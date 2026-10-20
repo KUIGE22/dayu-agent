@@ -654,3 +654,15 @@ ID冲突、五个 named 23505 分类与 receipt 故障的完整回滚；0008 精
 revision和完整快照不变。首次同步只阻挡实际 SELECT；named fault 使用owned PG
 trigger产生真实psycopg错误，不声称每个键在自然竞争时首先命中。head fixture在
 独占随机库将receipt与原六表同批清理，显式0007 fixture只清原六表。
+
+## Fins 文件历史记录基础组件测试
+
+`tests/fins/test_native_file_history_models.py` 验证严格编码、JSON 深度、状态与身份闭合，以及读取 reservation 的所属对象和容量边界。`tests/fins/test_native_file_history_records.py` 用隔离临时 workspace 验证 create-once 冲突、完整策略绑定、目录持久化、读取实例、安全路径、真实 FIFO 有界拒绝与清理控制流异常优先级；symlink 用例复用 `tests.conftest.requires_symlink`。
+
+```bash
+source .venv/bin/activate
+python -m pytest tests/fins/test_native_file_history_models.py tests/fins/test_native_file_history_records.py --noconftest -q -o addopts='' -p no:cacheprovider
+pyright --pythonpath .venv/bin/python dayu/fins/domain/file_history.py dayu/fins/storage/native_history_settings.py dayu/fins/storage/native_history_records.py tests/fins/test_native_file_history_models.py tests/fins/test_native_file_history_records.py
+```
+
+覆盖率使用 `--cov=dayu/fins/domain --cov=dayu/fins/storage --cov-branch`，把 `COVERAGE_FILE` 和 JSON report 显式指向本次独占的 `workspace/tmp/` 子目录。逐生产文件保留语句、分支及综合覆盖率原始计数，门槛采用完整模块的语句与分支综合值 >=80%。这里的单元验证覆盖基础组件，原生 S3 全链验证由独立 integration lane 执行。

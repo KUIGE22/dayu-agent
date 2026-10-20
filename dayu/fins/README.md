@@ -777,3 +777,15 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 5. [processors/registry.py](processors/registry.py)
 6. [storage/repository_protocols.py](storage/repository_protocols.py)
 7. [storage/fs_source_document_repository.py](storage/fs_source_document_repository.py)
+
+## 文件历史记录基础组件
+
+[domain/file_history.py](domain/file_history.py) 提供文件版本引用、部署策略、版本记录、发布意图和操作状态的严格值类型，以及 policy/record 的 canonical UTF-8 编解码与域分离 SHA-256。文件原始字节、记录和策略分别校验各自的哈希。
+
+`NativeReadBudget` 为一次物理读取预留 `L+1` 字节和一个 attempt，并发行归属于该 budget 的一次性 reservation；`start`、`observe` 校验实际所属对象与累计读取范围。
+
+[storage/native_history_settings.py](storage/native_history_settings.py) 从显式环境映射解析 `DAYU_FINS_NATIVE_HISTORY` 和已解析的 S3 settings，生成 `NativeHistoryPolicy`。策略与记录编码使用固定 schema/version、exact keys、有限嵌套和完整重编码比对。
+
+[storage/native_history_records.py](storage/native_history_records.py) 的 `NativeHistoryRecordStore` 管理 `.dayu/fins_history/v1/<repository_uuid>/` 下的 policy/record。策略持久化后，记录按完整 durable policy 绑定，以同目录临时文件、hard-link create-once、文件和父目录 fsync 发布；相同 canonical bytes 幂等，冲突抛 `NativeHistoryConflict`。`create_directories=False` 构造读取实例；固定 UUID 路径的读取核对 regular file、UID、权限、有界 EOF 及关闭结果。
+
+这些基础 API 由显式 policy 构造的本地 storage 实例使用。当前运行时的 S3 发布、批次恢复与 Source 读取仍按前文的实际流程执行。

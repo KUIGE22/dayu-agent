@@ -1,0 +1,152 @@
+{
+  "schema": "dayu.root-validation",
+  "version": 3,
+  "created_at": "2026-10-20T21:31:51.870729+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S1",
+  "freeze_manifest_sha256": "10f5d2aa274a7bc201af9e57a5f2574b3227cddd9f3080617b4b12fecc061ab6",
+  "files": {
+    "dayu/fins/domain/file_history.py": {
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "dayu/fins/storage/native_history_settings.py": {
+      "bytes": 7798,
+      "sha256": "b8d958fb1a2407eea0a906c1bfcf21fd2a5c955036a289ba71088c15130bf062"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "bytes": 24506,
+      "sha256": "dc8c99764d3d26af93a6939bfb3f7f1a814656affe4d36338620a77e1cbd30a1"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "bytes": 40866,
+      "sha256": "cb7641b54f2b60cf2f7a920274c4486200a5bbebcebad054e92edde0cb7ebd9c"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "bytes": 57678,
+      "sha256": "c4e323f148971f636fcb388f4505a20293334a93b7214f2bed287c3d1f37e463"
+    },
+    "dayu/fins/README.md": {
+      "bytes": 81144,
+      "sha256": "8d8ccb44f6375d9c9deae38cea7b67d0800d90ee45120e685857664b2e9b00da"
+    },
+    "tests/README.md": {
+      "bytes": 152281,
+      "sha256": "c66cf3ac69110e5e4bab2b814651e53ff064c71f900e182ccac3dc32b2d868ff"
+    }
+  },
+  "tests": {
+    "passed": 144,
+    "exit_code": 0,
+    "seconds": 2.23,
+    "argv": [
+      ".venv/bin/python",
+      "-m",
+      "pytest",
+      "tests/fins/test_native_file_history_models.py",
+      "tests/fins/test_native_file_history_records.py",
+      "--noconftest",
+      "-q",
+      "-o",
+      "addopts=",
+      "-p",
+      "no:cacheprovider",
+      "--cov=dayu/fins/domain",
+      "--cov=dayu/fins/storage",
+      "--cov-config=/dev/null",
+      "--cov-branch",
+      "--cov-report=json:/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix3.json"
+    ],
+    "environment": {
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix3.data"
+    }
+  },
+  "pyright": {
+    "executed": true,
+    "exit_code": 0,
+    "errors": 0,
+    "warnings": 0,
+    "informations": 0,
+    "scope": "five frozenPython files",
+    "pythonpath": ".venv/bin/python"
+  },
+  "coverage": {
+    "json": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix3.json",
+    "sha256": "1cceacd6b2459663c96c3d98d7e5cc0492edaaf8991df4413eaafe77cf95cb6f",
+    "whole_module_summaries": {
+      "dayu/fins/domain/file_history.py": {
+        "covered_lines": 670,
+        "num_statements": 793,
+        "percent_covered": 80.52946199829206,
+        "percent_covered_display": "81",
+        "missing_lines": 123,
+        "excluded_lines": 0,
+        "percent_statements_covered": 84.48928121059268,
+        "percent_statements_covered_display": "84",
+        "num_branches": 378,
+        "num_partial_branches": 97,
+        "covered_branches": 273,
+        "missing_branches": 105,
+        "percent_branches_covered": 72.22222222222223,
+        "percent_branches_covered_display": "72"
+      },
+      "dayu/fins/storage/native_history_settings.py": {
+        "covered_lines": 77,
+        "num_statements": 86,
+        "percent_covered": 87.93103448275862,
+        "percent_covered_display": "88",
+        "missing_lines": 9,
+        "excluded_lines": 0,
+        "percent_statements_covered": 89.53488372093024,
+        "percent_statements_covered_display": "90",
+        "num_branches": 30,
+        "num_partial_branches": 5,
+        "covered_branches": 25,
+        "missing_branches": 5,
+        "percent_branches_covered": 83.33333333333333,
+        "percent_branches_covered_display": "83"
+      },
+      "dayu/fins/storage/native_history_records.py": {
+        "covered_lines": 254,
+        "num_statements": 265,
+        "percent_covered": 93.47181008902078,
+        "percent_covered_display": "93",
+        "missing_lines": 11,
+        "excluded_lines": 0,
+        "percent_statements_covered": 95.84905660377359,
+        "percent_statements_covered_display": "96",
+        "num_branches": 72,
+        "num_partial_branches": 11,
+        "covered_branches": 61,
+        "missing_branches": 11,
+        "percent_branches_covered": 84.72222222222223,
+        "percent_branches_covered_display": "85"
+      }
+    },
+    "all_combined_at_least80": true,
+    "no_exclusions": true
+  },
+  "AST_docs_and_annotations": "Root validated and independent reviewers confirmed all193functions complete, no forbidden annotations",
+  "README_prefixes": "Root validated exact originalworking bytes + own additions",
+  "default_coverage": "unchanged since discovered worker deviation; original pre-turn file not reconstructable/proven",
+  "independent_code_review": {
+    "A": [
+      0,
+      0,
+      0
+    ],
+    "B": [
+      0,
+      0,
+      0
+    ],
+    "Root": [
+      0,
+      0,
+      0
+    ]
+  },
+  "S1_local_gate": "PASS ready for own-scope accepted slice checkpoint",
+  "S2_S5_runtime_full_quant_business": "OPEN",
+  "goal_active": true
+}

@@ -1,0 +1,58 @@
+{
+  "schema": "dayu.work-unit-fix",
+  "version": 1,
+  "created_at": "2026-10-20T21:06:00.696125+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S1",
+  "gate": "re_review_candidate",
+  "source_review": "/Users/wsk/workspace/dayu-agent/docs/reviews/code-review-20261021-045834.md",
+  "source_review_sha256": "35e2e8673911c996859026fbac9d708c44edb7b2edcbe28ac4a47ecfc74aae77",
+  "files": {
+    "dayu/fins/domain/file_history.py": {
+      "bytes": 62002,
+      "sha256": "8ff6c5c1d78aaa9bd71fb7506509a44a517c7cb7b79cced4139e6279c912887c"
+    },
+    "dayu/fins/storage/native_history_settings.py": {
+      "bytes": 7798,
+      "sha256": "b8d958fb1a2407eea0a906c1bfcf21fd2a5c955036a289ba71088c15130bf062"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "bytes": 24133,
+      "sha256": "f1a14c8b1a82804d4e78aae12e4db23e28be6c1f8caf02a31d0afbe07fcd694a"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "bytes": 37401,
+      "sha256": "2ab5a422ebff2e1c748ece8ae5c4bcf472c02638ac47edba7b2bb314d519860d"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "bytes": 34732,
+      "sha256": "8a2c7851321c84f997a12b3f045c8b483ac44f71724e76d85b6307c3b46e1734"
+    }
+  },
+  "findings": {
+    "C1": "worker fixed durable policy full comparison before record writes",
+    "C2": "worker fixed protected cleanup and original/control priority matrix",
+    "C3": "worker fixed mkdir parent fsync incl existing race",
+    "C4": "worker fixed NONBLOCK actual fd + FIFO tests",
+    "C5": "worker fixed pure state/context/time/MIME closure",
+    "C6": "worker fixed lexical depth guard + fixed parser ABI",
+    "R7": "worker measured model combined80.63410454155955; Root reproduction pending"
+  },
+  "worker_self_validation": {
+    "model_tests_passed": 46,
+    "records_tests_passed": 96,
+    "pyright": "0 diagnoses in both assigned scopes",
+    "model_combined_coverage": 80.63410454155955,
+    "settings_combined_coverage": 87.93103448275862,
+    "records_combined_coverage": 94.20731707317073,
+    "Black_Ruff": "worker passed as reported"
+  },
+  "Root_validation": "pending new exact 5-file combined test/type/branch coverage",
+  "README": "Root pending after final tests",
+  "remaining_risks": {
+    "same_slice": "independent re-review/Root validation required",
+    "later_slices": "S2-S5 SDK/migration/FS wiring/native pending",
+    "later_quant_unit": "full10/identity/SQL/business loop OPEN"
+  },
+  "S1_accepted": false
+}

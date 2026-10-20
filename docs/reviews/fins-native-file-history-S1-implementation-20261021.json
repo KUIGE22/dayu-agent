@@ -1,0 +1,85 @@
+{
+  "schema": "dayu.work-unit-implementation",
+  "version": 1,
+  "created_at": "2026-10-20T20:51:50.865934+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S1",
+  "gate": "code_review_candidate",
+  "accepted_plan_commit": "630eea03d7765ca1882ee4fe7a7c0db40b783272",
+  "approved_plan_sha256": "6d97bb821798f9c66c189dce68993d083d517b849c0b3bebbdcaf0c001f347ff",
+  "files": {
+    "dayu/fins/domain/file_history.py": {
+      "bytes": 57826,
+      "sha256": "d24b76bd31093279483d2deb68968cb8415c3fc69b5c133763b479cf836d5c8a"
+    },
+    "dayu/fins/storage/native_history_settings.py": {
+      "bytes": 7681,
+      "sha256": "4f48446fb1552fbdca51ceb35c527dcc0908cc49a40471726f993a0d7b3c9ef2"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "bytes": 20792,
+      "sha256": "be0229a6ddee081c02caa0e2b52037371ced849e416cde3369dc76f8c80f3847"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "bytes": 28748,
+      "sha256": "9b250cb30053dc9551d273a07d90b381f43f25e909d05fe201a1824693c9cc89"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "bytes": 22330,
+      "sha256": "1da2145a08b56356b0a3e981a54a78dd8ed044cd1087930161737a99023548d7"
+    }
+  },
+  "implemented": [
+    "pure typed reference/policy/record/intent/manifest/readspec data and strict codecs",
+    "physical read reservation ownership",
+    "explicit-env mapping policy parser, no credential reads",
+    "fixed-owner create-once policy/record storage with bounded reads"
+  ],
+  "worker_A_self_validation": {
+    "pytest_passed": 41,
+    "pyright_errors": 0,
+    "line_coverage_reported_rounded_percent": {
+      "domain": 80,
+      "settings": 89
+    }
+  },
+  "worker_B_self_validation": {
+    "pytest_passed": 21,
+    "pyright_errors": 0,
+    "line_coverage_reported_rounded_percent": {
+      "records": 88
+    }
+  },
+  "Root_preflight_fixes": [
+    {
+      "id": "RP1",
+      "problem": "full owner policy equality before first publish",
+      "status": "worker_fixed_pending_full_review"
+    },
+    {
+      "id": "RP2",
+      "problem": "shared .dayu parent default0755 must be preserved, history subtree private0700",
+      "status": "worker_fixed_pending_full_review"
+    },
+    {
+      "id": "RP3",
+      "problem": "_publish_once Chinese Args Returns Raises missing",
+      "status": "worker_fixed_pending_full_review"
+    }
+  ],
+  "Root_validation": "pending independent combined test/type/branch coverage",
+  "docs_decision": "Root will append current-implementation README increments after tests; pending",
+  "scope_deviation": {
+    "kind": "test_artifact_path",
+    "detail": "Worker A first two pytest-cov calls omitted COVERAGE_FILE and may have overwritten preexisting root .coverage. No pre-turn hash was frozen; cannot claim restored. Preserve current artifact; do not delete or infer old content. All subsequent worker/Root coverage uses dedicated workspace/tmp path.",
+    "current_default_coverage_sha256": "3bcd1feee121e57365dcd8c19dbb63d2c123690f96a7e42a68c82672ab0b4ba9",
+    "product_source_affected": false
+  },
+  "residual_risks": {
+    "current_slice": "actual independent review/test/type/each whole production module >=80 pending",
+    "later_slices": "SDK/fence/metadata migration/batch/Source/pipeline/startup/MinIO S2-S5 pending",
+    "later_quant_unit": "tenant/producer/all10/SQL/nativePG/full business chain OPEN"
+  },
+  "completion_status": "implementation candidate only, not S1 accepted or runtime history",
+  "no_S2_or_Git_DB_provider_writes": true
+}

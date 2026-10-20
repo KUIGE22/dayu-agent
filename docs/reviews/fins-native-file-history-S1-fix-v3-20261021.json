@@ -1,0 +1,60 @@
+{
+  "schema": "dayu.work-unit-fix",
+  "version": 3,
+  "at": "2026-10-20T21:28:26.651197+00:00",
+  "slice": "S1",
+  "source_review": "/Users/wsk/workspace/dayu-agent/docs/reviews/code-review-20261021-052645.md",
+  "source_review_sha256": "add7ef6dcada32d2958d48027fa93e48bd729e2ba842642e92e325a51e51abfd",
+  "files": {
+    "dayu/fins/domain/file_history.py": {
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "dayu/fins/storage/native_history_settings.py": {
+      "bytes": 7798,
+      "sha256": "b8d958fb1a2407eea0a906c1bfcf21fd2a5c955036a289ba71088c15130bf062"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "bytes": 24506,
+      "sha256": "dc8c99764d3d26af93a6939bfb3f7f1a814656affe4d36338620a77e1cbd30a1"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "bytes": 40866,
+      "sha256": "cb7641b54f2b60cf2f7a920274c4486200a5bbebcebad054e92edde0cb7ebd9c"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "bytes": 57678,
+      "sha256": "c4e323f148971f636fcb388f4505a20293334a93b7214f2bed287c3d1f37e463"
+    },
+    "dayu/fins/README.md": {
+      "bytes": 81144,
+      "sha256": "8d8ccb44f6375d9c9deae38cea7b67d0800d90ee45120e685857664b2e9b00da"
+    },
+    "tests/README.md": {
+      "bytes": 152281,
+      "sha256": "c66cf3ac69110e5e4bab2b814651e53ff064c71f900e182ccac3dc32b2d868ff"
+    }
+  },
+  "assigned_findings": {
+    "C2": "only test trace target now first executable statement after actual open assignment, preserves control identity/close-once/zero-link; no legacy code or production delta"
+  },
+  "Root_precheck": "5 code hashes and AST valid; readonly frozen init object.__setattr__ is not type erasure",
+  "README_decision": "Root appended current local component/test commands, original working bytes preserved as exact prefixes; own additions saved separately",
+  "worker_tests": {
+    "records": 97
+  },
+  "worker_pyright": "0/0/0",
+  "worker_combined_coverage": {
+    "domain": 80.52946199829206,
+    "settings": 87.93103448275862,
+    "records": 93.47181008902076
+  },
+  "Root_final_validation": "pending current exact7 freeze",
+  "review_A": "pending",
+  "review_B": "pending",
+  "S1_accepted": false,
+  "runtime_history_native_quant_business": "pending later slices and work units",
+  "delta_from_fix2": [
+    "tests/fins/test_native_file_history_records.py"
+  ]
+}
