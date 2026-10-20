@@ -666,3 +666,18 @@ pyright --pythonpath .venv/bin/python dayu/fins/domain/file_history.py dayu/fins
 ```
 
 覆盖率使用 `--cov=dayu/fins/domain --cov=dayu/fins/storage --cov-branch`，把 `COVERAGE_FILE` 和 JSON report 显式指向本次独占的 `workspace/tmp/` 子目录。逐生产文件保留语句、分支及综合覆盖率原始计数，门槛采用完整模块的语句与分支综合值 >=80%。这里的单元验证覆盖基础组件，原生 S3 全链验证由独立 integration lane 执行。
+
+
+## Fins S3 原生版本能力测试
+
+`tests/fins/test_native_file_history_s3.py` 使用 typed fake、本地实际文件和 loopback HTTP server 验证 native client 准入、原始 body 身份、PUT checksum/COMPLIANCE、COPY 精确源版本、GET 的单 reservation 与紧预算、EOF/hash/关闭，以及资源出生和成功移交阶段的控制流。`tests/fins/test_s3_file_store.py` 保留普通 S3 路径回归。
+
+真实 boto loopback 按全部 HTTP 方法计数，覆盖带/不带 region 的重定向、授权区域错误、COPY HTTP 200 内嵌错误、503 和读取 timeout；同时检查无隐式 HEAD、无区域重签名。生命周期用例覆盖 KeyboardInterrupt、SystemExit 和取消，并检查原异常对象与实际流关闭状态。
+
+```bash
+source .venv/bin/activate
+PYTHONDONTWRITEBYTECODE=1 python -m pytest tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py --noconftest -q -o addopts='' -p no:cacheprovider
+pyright --pythonpath .venv/bin/python dayu/fins/storage/s3_file_store.py dayu/fins/storage/s3_native_versions.py tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py
+```
+
+覆盖率按完整生产模块记录语句、分支与综合值，`COVERAGE_FILE` 和 JSON report 使用本次独占的 `workspace/tmp/` 路径。源码审查还核新增函数的完整类型签名及中文参数/返回/异常说明；默认 pyright 零诊断不能代替该检查。Loopback 证明当前 SDK 的传输行为；真实 MinIO 的版本保留与完整仓储发布另由 integration lane 验证。

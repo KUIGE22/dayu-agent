@@ -1,0 +1,153 @@
+{
+  "schema": "dayu.Root-independent-validation",
+  "version": 1,
+  "at": "2026-10-20T21:58:16.822036+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "candidate": "v1",
+  "HEAD": "18108a2ab9e09769f27c033fb99004b2bfc5d788",
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "bytes": 47625,
+      "sha256": "ccc59d745d398fa3ac7b78614fa577be58f46bc895cdd97d8a0bf25581cf87e9"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "bytes": 23487,
+      "sha256": "cc0d0b9f1cdd75d0576b935cfd4ae6cc4ed2b9e114ac2fb4b05cd1b801aa1464"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "bytes": 59168,
+      "sha256": "87e1bac1c8b758ed4f35834de13163546e53ad360d55b64cd199143579da9511"
+    }
+  },
+  "tests": {
+    "exit_code": 0,
+    "passed": 94,
+    "seconds": 5.58,
+    "argv": [
+      ".venv/bin/python",
+      "-m",
+      "pytest",
+      "tests/fins/test_s3_file_store.py",
+      "tests/fins/test_native_file_history_s3.py",
+      "--noconftest",
+      "-q",
+      "-o",
+      "addopts=",
+      "-p",
+      "no:cacheprovider",
+      "--cov=dayu/fins/storage",
+      "--cov-config=/dev/null",
+      "--cov-branch",
+      "--cov-report=json:/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-v1.json"
+    ],
+    "env": {
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-v1.data"
+    }
+  },
+  "pyright": {
+    "exit_code": 0,
+    "diagnostics": [
+      0,
+      0,
+      0
+    ],
+    "argv": [
+      ".venv/bin/python",
+      "-m",
+      "pyright",
+      "--pythonpath",
+      ".venv/bin/python",
+      "dayu/fins/storage/s3_file_store.py",
+      "dayu/fins/storage/s3_native_versions.py",
+      "tests/fins/test_s3_file_store.py",
+      "tests/fins/test_native_file_history_s3.py"
+    ],
+    "version_notice": "1.1.408 ->1.1.414 updater notice only; no update performed."
+  },
+  "coverage": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-v1.json",
+    "sha256": "edf3fbaf5d95f515242fb1e2308b8b8a102df919bb47c950cbb0ed56c5d15c4c",
+    "whole_modules": {
+      "dayu/fins/storage/s3_file_store.py": {
+        "covered_lines": 382,
+        "num_statements": 440,
+        "percent_covered": 84.0677966101695,
+        "percent_covered_display": "84",
+        "missing_lines": 58,
+        "excluded_lines": 33,
+        "percent_statements_covered": 86.81818181818181,
+        "percent_statements_covered_display": "87",
+        "num_branches": 150,
+        "num_partial_branches": 32,
+        "covered_branches": 114,
+        "missing_branches": 36,
+        "percent_branches_covered": 76.0,
+        "percent_branches_covered_display": "76"
+      },
+      "dayu/fins/storage/s3_native_versions.py": {
+        "covered_lines": 248,
+        "num_statements": 291,
+        "percent_covered": 82.36775818639798,
+        "percent_covered_display": "82",
+        "missing_lines": 43,
+        "excluded_lines": 3,
+        "percent_statements_covered": 85.2233676975945,
+        "percent_statements_covered_display": "85",
+        "num_branches": 106,
+        "num_partial_branches": 23,
+        "covered_branches": 79,
+        "missing_branches": 27,
+        "percent_branches_covered": 74.52830188679245,
+        "percent_branches_covered_display": "75"
+      }
+    },
+    "combined_each_ge80": true,
+    "exclusions": "Default coverage exclusions cover TYPE_CHECKING-only imports and Protocol ellipsis declarations; no pragma exclusion added."
+  },
+  "Root_adversarial_probes": [
+    {
+      "case": "Native Config region redirect",
+      "method": "Actual boto3 loopback GET VersionId; same Config/explicit dummy credentials as native configure; 301 + x-amz-bucket-region us-west-2 each response.",
+      "actual_requests": 2,
+      "configured_total_max_attempts": 1,
+      "result": "PermanentRedirect; single attempt invariant violated."
+    },
+    {
+      "case": "verified stream checksum interruption",
+      "method": "Patch existing explicit local verifier return tracked stream; inject same CancelledError at base64 checksum after acquisition.",
+      "original_exception_identity": true,
+      "close_attempted": false,
+      "closed": false
+    },
+    {
+      "case": "native client birth adoption window",
+      "method": "Line-trace same CancelledError at frozen configure line929 immediately after SDK factory return, then actual store.close.",
+      "original_exception_identity": true,
+      "ordinary_close_attempts": 1,
+      "native_close_attempts": 0,
+      "store_owned_native": false
+    },
+    {
+      "case": "GET cleanup preference control interruption",
+      "method": "Body close OSError then _prefer_native_cleanup same CancelledError; tracked spool.",
+      "original_exception_identity": true,
+      "spool_close_attempted": false,
+      "spool_closed": false
+    },
+    {
+      "case": "actual no-writer FIFO",
+      "method": "Child process actual _open_body on fresh workspace/tmp FIFO; bounded2s wait, then killed/fully reaped child and removed FIFO.",
+      "timed_out": true,
+      "deadline_seconds": 2
+    }
+  ],
+  "acceptance": false,
+  "status": "Tests/type/coverage pass but independent review/probes found blockers; no S2 commit/no S3a advance",
+  "native_MinIO": "not executed; S5",
+  "business_chain": "OPEN"
+}

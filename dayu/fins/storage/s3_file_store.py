@@ -32,7 +32,8 @@ import re
 import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import IO, TYPE_CHECKING, BinaryIO, Optional, Protocol, runtime_checkable
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, BinaryIO, Optional, Protocol, TypedDict, Unpack, runtime_checkable
 
 if TYPE_CHECKING:
     from _typeshed import WriteableBuffer
@@ -45,8 +46,25 @@ from botocore.exceptions import (
 )
 
 from dayu.fins.domain.document_models import FileObjectMeta
+from dayu.fins.domain.file_history import (
+    CopiedNativeObject,
+    NativeHistoryError,
+    NativeHistoryErrorCode,
+    NativeHistoryPolicy,
+    NativePublishIntent,
+    NativeReadBudget,
+    NativeReadReservation,
+    NativeVersionReadSpec,
+    StagedNativeObject,
+)
 
 from .file_store import FileStore
+from .s3_native_versions import (
+    copy_native_final as _copy_native_final,
+    put_native_staging as _put_native_staging,
+    read_native_version as _read_native_version,
+    validate_native_bucket as _validate_native_bucket,
+)
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
@@ -62,6 +80,93 @@ _MIN_PRESIGN_SECONDS = 1
 _STAGING_PREFIX = ".dayu-staging/"
 
 _MISSING_CODES = frozenset({"NoSuchKey", "NoSuchBucket", "NotFound", "404"})
+_S3_CLOSE_PRIMARY_SUPERSEDED_NOTE = "S3FileStore.close earlier failure superseded by control-flow cleanup"
+
+_S3_CLOSE_ORDINARY_NOTE = "S3FileStore.close cleanup failed: ordinary client"
+
+_S3_CLOSE_NATIVE_NOTE = "S3FileStore.close cleanup failed: native client"
+
+_NATIVE_S3_RETRY_SUPPRESSION_HANDLER_ID = "dayu.native.s3.single-attempt"
+
+class _S3RedirectContext(TypedDict, total=False):
+    """botocore S3 region redirect context中本模块读取的字段。"""
+
+    redirected: bool
+
+class _S3RequestContext(TypedDict, total=False):
+    """botocore request context中的S3 redirect局部字段。"""
+
+    s3_redirect: _S3RedirectContext
+
+class _S3RequestDict(TypedDict, total=False):
+    """botocore needs-retry事件中的请求切片。"""
+
+    context: _S3RequestContext
+
+class _NativeRetryEvent(TypedDict):
+    """native S3 retry suppression需要的唯一事件参数。"""
+
+    request_dict: _S3RequestDict
+
+def _suppress_native_region_redirect(**event: Unpack[_NativeRetryEvent]) -> None:
+    """在native client事件链中阻止SDK区域重定向和隐式HEAD探测。
+
+    Args:
+        event: botocore needs-retry事件，必须包含当前请求上下文。
+
+    Returns:
+        无；后续内置redirector读取标记后提前结束，不作区域探测或重签名；
+        native client仍使用标准配置的单次总尝试上限。
+
+    Raises:
+        无。
+    """
+
+    request_dict = event["request_dict"]
+    context = request_dict.get("context")
+    if context is None:
+        context = _S3RequestContext()
+        request_dict["context"] = context
+    redirect = context.get("s3_redirect")
+    if redirect is None:
+        redirect = _S3RedirectContext()
+        context["s3_redirect"] = redirect
+    # botocore的内置redirector随后检查此标记并在get_bucket_region/HEAD前退出。
+    redirect["redirected"] = True
+    return None
+
+
+
+def _prefer_store_close_exception(
+    primary: BaseException | None,
+    cleanup: BaseException,
+    note: str,
+    safe_notes: list[str],
+) -> BaseException:
+    """合并两个S3 client关闭错误，保留控制流中断优先级。
+
+    Args:
+        primary: 较早关闭失败；无时表示当前错误是首错。
+        cleanup: 后续client的关闭异常。
+        note: 固定、安全的client所有权说明。
+        safe_notes: 最终异常的固定note列表。
+
+    Returns:
+        应传播的异常；普通首错遇到控制流清理异常时后者优先。
+
+    Raises:
+        无。
+    """
+
+    if note not in safe_notes:
+        safe_notes.append(note)
+    if primary is None:
+        return cleanup
+    if isinstance(primary, Exception) and not isinstance(cleanup, Exception):
+        if _S3_CLOSE_PRIMARY_SUPERSEDED_NOTE not in safe_notes:
+            safe_notes.append(_S3_CLOSE_PRIMARY_SUPERSEDED_NOTE)
+        return cleanup
+    return primary
 
 
 @runtime_checkable
@@ -158,7 +263,98 @@ class StagedFileStoreProtocol(Protocol):
         ...
 
 
-class S3FileStore(FileStore, StagedFileStoreProtocol):
+@runtime_checkable
+class NativeVersionedFileStoreProtocol(Protocol):
+    """仅表达显式配置后的S3原生版本读写能力。"""
+
+    def configure_native_history(
+        self,
+        policy: NativeHistoryPolicy,
+        *,
+        access_key: str,
+        secret_key: str,
+    ) -> None:
+        """用本次显式凭据创建并只读准入独立native client。
+
+        Args:
+            policy: 与本store endpoint、region、bucket绑定的策略。
+            access_key: 本次调用提供的access key。
+            secret_key: 本次调用提供的secret key。
+
+        Returns:
+            无。
+
+        Raises:
+            NativeHistoryError: policy超限或bucket未满足版本/保留要求时抛出。
+            ValueError: 显式凭据为空或store已配置时抛出。
+        """
+
+        ...
+
+    def put_native_staging(self, intent: NativePublishIntent, body_path: Path) -> StagedNativeObject:
+        """验证本地原始body并发行确切暂存版本。
+
+        Args:
+            intent: 已冻结发布目标。
+            body_path: operation owner固定的原始body路径。
+
+        Returns:
+            实际发行的staging版本。
+
+        Raises:
+            NativeHistoryError: 超限或版本响应不完整时抛出。
+            OSError: 本地文件或S3 transport失败时抛出。
+        """
+
+        ...
+
+    def copy_native_final(
+        self,
+        intent: NativePublishIntent,
+        staged: StagedNativeObject,
+    ) -> CopiedNativeObject:
+        """将确切staging版本复制为受保留的final版本。
+
+        Args:
+            intent: 已冻结发布目标。
+            staged: PUT实际发行的暂存对象版本。
+
+        Returns:
+            实际目标版本及source版本身份。
+
+        Raises:
+            NativeHistoryError: 版本绑定、响应或保留不符时抛出。
+            OSError: S3 transport失败时抛出。
+        """
+
+        ...
+
+    def read_publication_candidate(
+        self,
+        expected: NativeVersionReadSpec,
+        *,
+        budget: NativeReadBudget,
+        reservation: NativeReadReservation,
+    ) -> bytes:
+        """在operation owner管理预算后验证读取发布candidate的原始字节。
+
+        Args:
+            expected: 精确版本及字节预期。
+            budget: 先行持久预留所属预算。
+            reservation: 已发行的一次性预留。
+
+        Returns:
+            校验完成的原始bytes。
+
+        Raises:
+            NativeHistoryError: 版本、预算、字节或保留不符时抛出。
+            OSError: S3/body/spool失败时抛出。
+        """
+
+        ...
+
+
+class S3FileStore(FileStore, StagedFileStoreProtocol, NativeVersionedFileStoreProtocol):
     """基于 boto3 的 S3-compatible 对象存储实现。"""
 
     def __init__(
@@ -197,6 +393,13 @@ class S3FileStore(FileStore, StagedFileStoreProtocol):
         if not secret_key or not secret_key.strip():
             raise ValueError("secret_key 不能为空")
         self._bucket = bucket
+        self._endpoint_url = endpoint_url
+        self._region = region
+        self._native_client: S3Client | None = None
+        self._native_policy: NativeHistoryPolicy | None = None
+        self._native_configured = False
+        self._client_closed = False
+        self._native_client_closed = False
         self._client: S3Client = boto3.client(
             "s3",
             endpoint_url=endpoint_url,
@@ -630,8 +833,149 @@ class S3FileStore(FileStore, StagedFileStoreProtocol):
 
         return _key_from_uri(uri)
 
+    def configure_native_history(
+        self,
+        policy: NativeHistoryPolicy,
+        *,
+        access_key: str,
+        secret_key: str,
+    ) -> None:
+        """创建独立、单次尝试的native client并只读核bucket能力。
+
+        Args:
+            policy: 与当前store物理S3位置精确绑定的策略。
+            access_key: 本次调用显式提供的access key。
+            secret_key: 本次调用显式提供的secret key。
+
+        Returns:
+            无。
+
+        Raises:
+            ValueError: 参数为空、策略位置不匹配或已尝试配置时抛出。
+            NativeHistoryError: 对象容量超单PUT/COPY范围或bucket准入失败时抛出。
+        """
+
+        if self._native_configured or self._native_client_closed or self._client_closed:
+            raise ValueError("native history client 已配置或store已关闭")
+        if not isinstance(policy, NativeHistoryPolicy):
+            raise ValueError("policy 类型无效")
+        if not access_key or not access_key.strip() or not secret_key or not secret_key.strip():
+            raise ValueError("native S3 凭据不能为空")
+        if policy.endpoint_url != self._endpoint_url or policy.region != self._region or policy.bucket != self._bucket:
+            raise ValueError("native history policy 与 S3FileStore 位置不匹配")
+        if policy.read_limits.max_object_bytes > _MAX_OBJECT_BYTES:
+            raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+        self._native_configured = True
+        self._native_client = boto3.client(
+            "s3",
+            endpoint_url=self._endpoint_url,
+            region_name=self._region,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            config=Config(
+                s3={"addressing_style": "path"},
+                signature_version="s3v4",
+                retries={"total_max_attempts": 1, "mode": "standard"},
+                connect_timeout=policy.connect_timeout_seconds,
+                read_timeout=policy.read_timeout_seconds,
+            ),
+        )
+        # factory返回的第一条可执行语句即由store持有第二个真实client。
+        native_client = self._native_client
+        native_client.meta.events.register_first(
+            "needs-retry.s3",
+            _suppress_native_region_redirect,
+            unique_id=_NATIVE_S3_RETRY_SUPPRESSION_HANDLER_ID,
+        )
+        _validate_native_bucket(native_client, self._bucket)
+        self._native_policy = policy
+
+    def put_native_staging(self, intent: NativePublishIntent, body_path: Path) -> StagedNativeObject:
+        """验证固定body并写入一个受COMPLIANCE保护的staging版本。
+
+        Args:
+            intent: 已冻结的完整发布意图。
+            body_path: operation owner构造的固定本地body路径。
+
+        Returns:
+            S3实际发行的暂存对象版本。
+
+        Raises:
+            NativeHistoryError: 缺少准入client、超过物理上限或响应不可信时抛出。
+            OSError: 本地body或S3 transport失败时抛出固定错误。
+            BaseException: 控制流异常在owned stream清理后传播。
+        """
+
+        client, policy = self._require_native_history()
+        return _put_native_staging(client, self._bucket, policy, intent, body_path)
+
+    def copy_native_final(
+        self,
+        intent: NativePublishIntent,
+        staged: StagedNativeObject,
+    ) -> CopiedNativeObject:
+        """按已捕获staging VersionId单次COPY并返回实际目标版本。
+
+        Args:
+            intent: 已冻结的完整发布意图。
+            staged: PUT返回的staging对象及版本身份。
+
+        Returns:
+            S3实际返回的final版本和copy-source版本身份。
+
+        Raises:
+            NativeHistoryError: 缺少准入client、身份不一致或retention不足时抛出。
+            OSError: S3 transport失败时抛出固定错误。
+        """
+
+        client, policy = self._require_native_history()
+        return _copy_native_final(client, self._bucket, policy, intent, staged)
+
+    def read_publication_candidate(
+        self,
+        expected: NativeVersionReadSpec,
+        *,
+        budget: NativeReadBudget,
+        reservation: NativeReadReservation,
+    ) -> bytes:
+        """在调用方持久预留后读取并校验精确发布版本。
+
+        Args:
+            expected: COPIED intent导出的精确版本与字节预期。
+            budget: operation级原生物理读取预算。
+            reservation: 调用方先行发行并持久化的预留。
+
+        Returns:
+            Body与spool已关闭后的原始字节。
+
+        Raises:
+            NativeHistoryError: 缺少准入client或版本/预算/字节/保留不符时抛出。
+            OSError: S3、Body或spool操作失败时抛出固定错误。
+            BaseException: 控制流中断时清理资源后传播。
+        """
+
+        client, policy = self._require_native_history()
+        return _read_native_version(client, self._bucket, policy, expected, budget, reservation)
+
+    def _require_native_history(self) -> tuple[S3Client, NativeHistoryPolicy]:
+        """返回已完成bucket准入的native client及其精确policy。
+
+        Args:
+            无。
+
+        Returns:
+            native S3 client与其immutable policy。
+
+        Raises:
+            NativeHistoryError: client未出生或准入未成功时抛出。
+        """
+
+        if self._native_client is None or self._native_policy is None or self._native_client_closed:
+            raise NativeHistoryError(NativeHistoryErrorCode.RETENTION_UNAVAILABLE)
+        return self._native_client, self._native_policy
+
     def close(self) -> None:
-        """关闭底层 S3 client（幂等）。
+        """分别关闭普通与native S3 client并保留异常优先级。
 
         Args:
             无。
@@ -640,10 +984,37 @@ class S3FileStore(FileStore, StagedFileStoreProtocol):
             无。
 
         Raises:
-            无。
+            BaseException: 任一client关闭失败时传播优先级最高的原异常。
         """
 
-        self._client.close()
+        primary: BaseException | None = None
+        notes: list[str] = []
+        ordinary_failed = False
+        try:
+            try:
+                if not self._client_closed:
+                    self._client.close()
+                    self._client_closed = True
+            except BaseException as exc:
+                primary = exc
+                ordinary_failed = True
+        except BaseException as stage_error:
+            # 处理ordinary异常的控制代码也可能被取消；继续传播控制流异常，
+            # 并在仍被保护的外层finally中释放native client。
+            primary = _prefer_store_close_exception(primary, stage_error, _S3_CLOSE_ORDINARY_NOTE, notes)
+        finally:
+            try:
+                if self._native_client is not None and not self._native_client_closed:
+                    self._native_client.close()
+                    self._native_client_closed = True
+            except BaseException as exc:
+                primary = _prefer_store_close_exception(primary, exc, _S3_CLOSE_NATIVE_NOTE, notes)
+                if ordinary_failed and primary is exc and _S3_CLOSE_ORDINARY_NOTE not in notes:
+                    notes.append(_S3_CLOSE_ORDINARY_NOTE)
+        if primary is not None:
+            for note in notes:
+                primary.add_note(note)
+            raise primary
 
 
 def validate_s3_key(key: str) -> str:
@@ -777,7 +1148,7 @@ class _SpooledRawReader(io.RawIOBase):
         data = self._spool.read(len(view))
         if data is None:
             raise OSError("spool 读取失败")
-        view[:len(data)] = data
+        view[: len(data)] = data
         return len(data)
 
     def seek(self, offset: int, whence: int = 0) -> int:
@@ -832,12 +1203,32 @@ class _SpooledRawReader(io.RawIOBase):
             super().close()
 
     def readable(self) -> bool:
-        """是否可读。"""
+        """返回当前适配流是否可读。
+
+        Args:
+            无。
+
+        Returns:
+            流未关闭时返回True，否则返回False。
+
+        Raises:
+            无。
+        """
 
         return not self.closed
 
     def seekable(self) -> bool:
-        """是否可 seek。"""
+        """返回当前适配流是否支持seek。
+
+        Args:
+            无。
+
+        Returns:
+            流未关闭时返回True，否则返回False。
+
+        Raises:
+            无。
+        """
 
         return not self.closed
 

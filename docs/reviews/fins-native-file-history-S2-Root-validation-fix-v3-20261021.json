@@ -1,0 +1,93 @@
+{
+  "schema": "dayu.Root-independent-validation",
+  "at": "2026-10-20T22:52:27.675158+00:00",
+  "candidate": "S2 fix-v3",
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446",
+      "bytes": 50204
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "sha256": "f4774761dbe7ff9c8549a76a93f31bb883713f238a44c4f224268608206dc5f7",
+      "bytes": 26516
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "sha256": "a34bfa2859b73bee960084fd8921da6eeb8cd376bdae3cf6c78b3495d1abd4d7",
+      "bytes": 107896
+    }
+  },
+  "tests": {
+    "passed": 135,
+    "seconds": 17.84,
+    "exit_code": 0
+  },
+  "pyright": [
+    0,
+    0,
+    0
+  ],
+  "AST_annotations_and_doc_sections": {
+    "issues": [],
+    "scope": [
+      "dayu/fins/storage/s3_file_store.py",
+      "dayu/fins/storage/s3_native_versions.py",
+      "tests/fins/test_native_file_history_s3.py"
+    ]
+  },
+  "coverage": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "covered_lines": 401,
+      "num_statements": 465,
+      "percent_covered": 83.52180936995154,
+      "percent_covered_display": "84",
+      "missing_lines": 64,
+      "excluded_lines": 33,
+      "percent_statements_covered": 86.23655913978494,
+      "percent_statements_covered_display": "86",
+      "num_branches": 154,
+      "num_partial_branches": 34,
+      "covered_branches": 116,
+      "missing_branches": 38,
+      "percent_branches_covered": 75.32467532467533,
+      "percent_branches_covered_display": "75"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "covered_lines": 302,
+      "num_statements": 346,
+      "percent_covered": 84.04255319148936,
+      "percent_covered_display": "84",
+      "missing_lines": 44,
+      "excluded_lines": 3,
+      "percent_statements_covered": 87.28323699421965,
+      "percent_statements_covered_display": "87",
+      "num_branches": 124,
+      "num_partial_branches": 27,
+      "covered_branches": 93,
+      "missing_branches": 31,
+      "percent_branches_covered": 75.0,
+      "percent_branches_covered_display": "75"
+    }
+  },
+  "coverage_paths": {
+    "data": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-fix-v3.data",
+    "json": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-fix-v3.json"
+  },
+  "Root_probe": {
+    "case": "first verification stream still live after former guard ended",
+    "line": 417,
+    "same_CancelledError_identity": true,
+    "streams_born": 1,
+    "first_closed": false,
+    "cleanup": "Root explicitly closed observed stream and removed temp body"
+  },
+  "Root_pre_review_open_HML": [
+    0,
+    1,
+    0
+  ],
+  "acceptance": false
+}

@@ -789,3 +789,14 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 [storage/native_history_records.py](storage/native_history_records.py) 的 `NativeHistoryRecordStore` 管理 `.dayu/fins_history/v1/<repository_uuid>/` 下的 policy/record。策略持久化后，记录按完整 durable policy 绑定，以同目录临时文件、hard-link create-once、文件和父目录 fsync 发布；相同 canonical bytes 幂等，冲突抛 `NativeHistoryConflict`。`create_directories=False` 构造读取实例；固定 UUID 路径的读取核对 regular file、UID、权限、有界 EOF 及关闭结果。
 
 这些基础 API 由显式 policy 构造的本地 storage 实例使用。当前运行时的 S3 发布、批次恢复与 Source 读取仍按前文的实际流程执行。
+
+
+## S3 原生版本能力
+
+[storage/s3_file_store.py](storage/s3_file_store.py) 的 `NativeVersionedFileStoreProtocol` 提供独立的原生版本能力。`S3FileStore.configure_native_history(policy, *, access_key, secret_key)` 校验 endpoint/region/bucket 和单对象上限，以显式凭据创建独立 client，并只读确认 bucket 已启用 versioning 与 Object Lock。普通 client 的重试配置保持既有行为；native client 使用一次总尝试、显式连接/读取 timeout 与公开 SDK event hook，抑制区域重定向和隐式 HEAD。两个实际 client 由同一个 store 释放。
+
+[storage/s3_native_versions.py](storage/s3_native_versions.py) 验证 operation owner 提供的本地原始 body，关闭验证流后重开并比对实际文件身份；PUT 携带 SHA-256 checksum 与 COMPLIANCE 截止时刻。COPY 固定 staging VersionId，校验实际目标版本和 CopySourceVersionId；版本发行后按确切版本核对保留期限。
+
+`read_publication_candidate` 接收精确 `NativeVersionReadSpec`、调用方已发行的同一 budget/reservation，入口拒绝宽于配置的预算，按更紧 chunk 读取原始 L 字节及一次 EOF probe，核 SHA、版本和 retention。Body 与 spool 清理完成后返回 bytes；失败不退款、不重新 reserve，也不回退 current key。
+
+该能力当前供显式配置的 storage 实例使用。批次 journal、文件 metadata 的历史引用、Source 历史读取与生产 startup 尚未接入此能力。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
