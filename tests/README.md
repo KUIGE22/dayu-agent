@@ -703,3 +703,26 @@ pyright --pythonpath .venv/bin/python dayu/fins/storage/s3_file_store.py dayu/fi
 精确 pytest/pyright argv、当前源码摘要、原始报告及两次运行的区分见 [Root 验证记录](../docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v6-final-20261021.json)。首次 full run 的 1080 项虽全绿，infra 综合覆盖率 77.14% 未达门槛；保留该失败证据，仅追加 10 个具有实际行为断言的测试后重新完整运行。最终覆盖率使用独占 `COVERAGE_FILE`、`--cov=dayu.file_lock --cov=dayu/fins/storage/ --cov-config=/dev/null --cov-branch`，没有追加或复用旧 coverage 数据，默认 `.coverage` 保持原样。
 
 上述结果对应当前冻结工作区的本片增量。原有未提交改动保留；native schema、迁移、真实 MinIO 保留证明与业务闭环继续由各自阶段验证。
+
+
+## CLI reset 与文件身份测试
+
+`tests/cli/test_fins_state_reset.py` 验证真实进程的 schema 锁竞争、闲置 writer lease 的 inode 保留、大小写与 Unicode 物理别名、保护符号链接和 hardlink 的删除前拒绝，以及恢复目录、失败传播和局部 EX 范围。普通符号链接只删除链接，保护路径的符号链接会拒绝整次 reset。`test_init_command.py` 使用每例独立的 owned home，只替换 `Path.home`，使真实 shell profile 持久化留在临时目录；原本地迁移与 provider 测试继续执行。
+
+完整回归从新建的非敏感环境启动，不继承 provider、平台库或代理配置，不覆盖 `HOME` / `CODEX_HOME`。例如在仓库根目录运行：
+
+```bash
+reset_test_dir=$(mktemp -d "$PWD/workspace/tmp/cli-reset-XXXXXX")
+env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  LC_ALL=C PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 \
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools DAYU_PLATFORM_PROFILE=development \
+  COVERAGE_FILE="$reset_test_dir/.coverage" \
+  .venv/bin/python -m pytest tests/cli/test_fins_state_reset.py \
+  tests/cli/test_init_command.py tests/cli/test_init_workspace_lock.py \
+  --noconftest -q -o addopts='' -p no:cacheprovider \
+  --cov=dayu/cli/ --cov-config=/dev/null --cov-branch \
+  --cov-report="json:$reset_test_dir/coverage.json" \
+  --junitxml="$reset_test_dir/pytest.xml"
+```
+
+类型门覆盖 helper、init 和上述三个测试文件；运行 Pyright 时还需将已安装 Node 的目录加入这个明确的工具 PATH。两个完整生产模块分别按语句与分支综合覆盖率核对至少 80%，不使用目录平均或新增排除规则。[Root 验证记录](../docs/reviews/fins-native-file-history-S3b-R-Root-validation-v1-20261021.json) 保存精确命令、环境、文件摘要和原始报告。这组测试不代表 Windows 实机支持，也不验证 native schema 或业务闭环。

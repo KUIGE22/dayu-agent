@@ -1,0 +1,102 @@
+{
+  "schema": "dayu.single-author-implementation",
+  "at": "2026-10-21T04:27:57.362207+00:00",
+  "state": "AUTHOR_FROZEN_WAITING_ROOT_VALIDATION_REVIEW",
+  "accepted": false,
+  "plan": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3b-reset-plan-v4-20261021.md",
+    "bytes": 21966,
+    "sha256": "0a23bd002ed53d8d00844b96dbd31d69a889e59fd16d02be37717e5a06ab0d24"
+  },
+  "accepted_plan_commit": "419b59ffc66d4e83767f16c9fbd76ea54761a5b1",
+  "branch": "codex/fact-promotion-auth",
+  "files": {
+    "dayu/cli/fins_state_reset.py": {
+      "bytes": 5366,
+      "sha256": "7e4c7df1272c8c24adce40d0b369bfe470f8c09f74f7a92234388961d983834e"
+    },
+    "dayu/cli/commands/init.py": {
+      "bytes": 74135,
+      "sha256": "2fceaff04f881d3e003b4fbb81dd039408cdd8f45e85b8b8bf3049adfda30316"
+    },
+    "tests/cli/test_fins_state_reset.py": {
+      "bytes": 24475,
+      "sha256": "a6897bb37a0e2cc73a4f5b4715e8c005c383e483c896aa9fc306f298558df8b8"
+    },
+    "tests/cli/test_init_command.py": {
+      "bytes": 133687,
+      "sha256": "d7344dcf68f2457085bccb8d3506ea8e29b697ed46839eb38c762da3e36824ba"
+    },
+    "tests/cli/test_init_workspace_lock.py": {
+      "bytes": 10116,
+      "sha256": "1086e01de7bb0d23539c4c903ba385d58a8fe087ebe0bd65df0a998f770c8f81"
+    }
+  },
+  "runner": "workspace/tmp/s3br-author-owned-runner/run.py",
+  "environment": "Each tool child uses explicit handoff.safe_env plus owned COVERAGE_FILE. Probe subprocesses likewise construct static safe env plus owned coverage path; no ambient env read/copied; no HOME/home/CODEX_HOME override.",
+  "commands": [
+    {
+      "argv": ".venv/bin/python workspace/tmp/s3br-author-owned-runner/run.py -m pytest tests/cli/test_fins_state_reset.py tests/cli/test_init_command.py tests/cli/test_init_workspace_lock.py --noconftest -q -o addopts= -p no:cacheprovider -k \"reset or real_persist_uses_owned_profile\"",
+      "result": "69 passed, 139 deselected in 8.14s; no skip; author targeted selection only"
+    },
+    {
+      "argv": ".venv/bin/python workspace/tmp/s3br-author-owned-runner/run.py -m pyright --pythonpath .venv/bin/python dayu/cli/fins_state_reset.py dayu/cli/commands/init.py tests/cli/test_fins_state_reset.py tests/cli/test_init_command.py tests/cli/test_init_workspace_lock.py",
+      "result": "0 errors, 0 warnings, 0 informations"
+    },
+    {
+      "argv": ".venv/bin/python workspace/tmp/s3br-author-owned-runner/run.py -m black --check dayu/cli/fins_state_reset.py tests/cli/test_fins_state_reset.py",
+      "result": "2 files would be left unchanged"
+    },
+    {
+      "argv": ".venv/bin/python workspace/tmp/s3br-author-owned-runner/run.py -m ruff check dayu/cli/fins_state_reset.py tests/cli/test_fins_state_reset.py",
+      "result": "All checks passed"
+    },
+    {
+      "argv": "AST docstring check of both new modules",
+      "result": "all functions have Args/Returns/Raises; exact5 pyright validates signatures"
+    }
+  ],
+  "matrix": {
+    "EX_before_first_state_read": "real same-process SH rejection inside first root lstat; subprocess SH blocks helper/public, bytes/inodes unchanged",
+    "preservation": "history policy/record/operation opaque bytes and inode; root inode; real open WriterLease fd inode, info bytes/inode; competitor rejected until release; ordinary symlink target unchanged",
+    "recovery": "3 names x nonempty/file/symlink/empty/absent, bad roots file/symlink/dangling",
+    "aliases": "3 ASCII variants + long-s lock/history names; true ASCII and long-s lock physical alias lease oracles executed on this volume without skip; hardlink identity each canonical name",
+    "protected_links": "3 canonical names x live/dangling; real canonical lock symlink to ordinary file idle lease through helper/public; competitor refuses until release",
+    "preflight_errors": "canonical and ordinary child lstat PermissionError original instance before target deletion",
+    "noop_bool": "missing root, empty root, only preserved, ordinary item, repeat; no synthetic preserved entries",
+    "locks_and_scope": "existing advisory busy/cancel/reset ordering selected; fresh EX in config/assets copy and migration recorder; helper cleanup fresh EX after injected failures",
+    "failures": "first and partial unlink OSError, CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit original instance; later config/assets unchanged; public fixed refusal and original control/advisory release",
+    "platform_import": "simulated unsupported POSIX flag rejects zero target deletion; clean CLI import child verifies dayu.fins absent",
+    "hermetic_persist": "function autouse Path.home only to owned home; real persisted zsh profile regression; existing local migration/provider functions retained"
+  },
+  "docs_decision": "Root owns README/controller; no author docs changes except this manifest",
+  "unchanged_evidence": "all pinned nonowned source inputs rehashed unchanged (Root-owned README/test README excluded); M plugin/test absent; HEAD unchanged and index empty",
+  "uncompleted": [
+    "Root fresh complete 3-module coverage gate",
+    "Root README update",
+    "Independent A/B deepreview and Root disposition",
+    "Root local accepted commit"
+  ],
+  "residuals": [
+    {
+      "owner": "Root",
+      "destination": "S3b-M/S3b-P",
+      "issue": "not started; parent S3b unaccepted"
+    },
+    {
+      "owner": "Root",
+      "destination": "WORKSPACE_FENCE_WINDOWS_SECURE_ACTIVATION",
+      "issue": "unsupported admission simulated only; no real Windows validation"
+    },
+    {
+      "owner": "Root",
+      "destination": "CLI_RESET_RUNTIME_LOCK_AUDIT",
+      "issue": "other runtime lock inodes outside this Fins-only scope"
+    },
+    {
+      "owner": "Root",
+      "destination": "final review",
+      "issue": "preflight/delete malicious namespace TOCTOU and legacy noncompliant writers remain plan non-goals"
+    }
+  ]
+}

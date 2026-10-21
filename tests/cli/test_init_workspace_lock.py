@@ -24,6 +24,7 @@ import pytest
 
 from dayu.cli.commands import init as init_module
 from dayu.state_dir_lock import StateDirSingleInstanceLock
+from dayu.fins.storage.workspace_migration_fence import acquire_workspace_exclusive_fence
 
 
 @pytest.fixture()
@@ -202,7 +203,16 @@ def test_init_reset_runs_inside_lock_when_acquired(
     workspace_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """成功拿到锁后，``--reset`` 删除动作必须在锁内执行（critical region 之前）。"""
+    """reset 在 advisory 内完成，复制在 Fins EX 之外。
+
+    Args:
+        workspace_root: 自有工作区。
+        monkeypatch: 本例替换管理器。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 清理顺序或锁范围不符。
+    """
 
     (workspace_root / "config").mkdir(parents=True, exist_ok=True)
     (workspace_root / "config" / "marker.txt").write_text("alive", encoding="utf-8")
@@ -214,7 +224,20 @@ def test_init_reset_runs_inside_lock_when_acquired(
     # 临界区内：要求 reset 先发生（config / assets 已被删除），否则 _copy_config
     # 会看到旧的 marker.txt 仍在 → 立即 fail。
     def _fake_copy_config(base_dir: Path, *, overwrite: bool) -> Path:
+        """复制时取得新的 EX 证明 reset EX 已结束。
+
+        Args:
+            base_dir: 自有工作区。
+            overwrite: 原复制参数。
+        Returns:
+            自有配置目录。
+        Raises:
+            AssertionError: 旧配置尚未删除。
+            WorkspaceFenceError: reset EX 尚未释放。
+        """
         del overwrite
+        with acquire_workspace_exclusive_fence(base_dir):
+            pass
         # reset 必须已经把旧 config 清掉
         assert not (base_dir / "config" / "marker.txt").exists(), (
             "reset 应该在 _copy_config 之前在锁内执行，但旧 marker 仍在"
