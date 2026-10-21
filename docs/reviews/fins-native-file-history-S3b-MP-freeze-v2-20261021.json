@@ -1,0 +1,1079 @@
+{
+  "schema": "dayu.s3bmp-plan-freeze.v2",
+  "at": "2026-10-21T05:30:52.197235+00:00",
+  "status": "CORRECTIVE_PLAN_REVIEW_ONLY_IMPLEMENTATION_UNAUTHORIZED",
+  "repo": "/Users/wsk/workspace/dayu-agent",
+  "HEAD": "800689822c917186d44e2ff17a0d0dcfe919623e",
+  "branch": "codex/fact-promotion-auth",
+  "plan": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3b-MP-plan-v2-20261021.md",
+    "bytes": 31838,
+    "sha256": "923f474de3f9bfb3613e5e4b1e7846c2f17fee392a5614249cbf920ec9ad0640"
+  },
+  "AGENTS": {
+    "path": "/Users/wsk/workspace/dayu-agent/AGENTS.md",
+    "bytes": 7200,
+    "sha256": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e"
+  },
+  "controller_observed": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-controller-state.json",
+    "bytes": 25771,
+    "sha256": "96cf7d41d6d060133d7999a22ddae26f3bfc9101dadef635f04392d198691012"
+  },
+  "baseline_dir": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-ikp4jm2d",
+  "input_pins": {
+    "AGENTS.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/AGENTS.md",
+      "bytes": 7200,
+      "sha256": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e"
+    },
+    "README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/README.md",
+      "bytes": 154003,
+      "sha256": "a04bbee3239b655fbc2e1618b954cc5b929b2e7f68a8b038c0ba7fcfa2a72ea2"
+    },
+    "dayu/cli/commands/init.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/cli/commands/init.py",
+      "bytes": 74135,
+      "sha256": "2fceaff04f881d3e003b4fbb81dd039408cdd8f45e85b8b8bf3049adfda30316"
+    },
+    "dayu/cli/fins_state_reset.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/cli/fins_state_reset.py",
+      "bytes": 5366,
+      "sha256": "7e4c7df1272c8c24adce40d0b369bfe470f8c09f74f7a92234388961d983834e"
+    },
+    "dayu/cli/workspace_migrations/__init__.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/cli/workspace_migrations/__init__.py",
+      "bytes": 1199,
+      "sha256": "4cfe116f94420792b9292ceb262996200712f1932578b8d5abd8eb41de4ff3ff"
+    },
+    "dayu/cli/workspace_migrations/runner.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/cli/workspace_migrations/runner.py",
+      "bytes": 3469,
+      "sha256": "f171638ad9217c07d4d834328e1ac7957f331c3be5ae9368c011a67cbf6663a7"
+    },
+    "dayu/fins/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/README.md",
+      "bytes": 84394,
+      "sha256": "a519a033ea55fe03c03585bdec0a823f53409304b0f44efbd60f516ebe151e26"
+    },
+    "dayu/fins/active_6k_retriage.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/active_6k_retriage.py",
+      "bytes": 21133,
+      "sha256": "fb975a2ceb8f9191a7a83952569a1030662837598a6ab7124acd8ebbd2107850"
+    },
+    "dayu/fins/domain/document_models.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/document_models.py",
+      "bytes": 20563,
+      "sha256": "07b85647765e768f4ba525aa4c8f0fd83f77eabdb8c40495ea5127bd66389fa0"
+    },
+    "dayu/fins/domain/evidence_locator.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/evidence_locator.py",
+      "bytes": 41535,
+      "sha256": "c801cc957117f6bd98857c044830e9338050fffafa746503b1af4be3e441e237"
+    },
+    "dayu/fins/domain/file_history.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/file_history.py",
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "dayu/fins/ground_truth_baseline.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/ground_truth_baseline.py",
+      "bytes": 14639,
+      "sha256": "ee477dd5a74292398b09e83cbfc9a78fdd23fdd599829afd706c57498d65ccfb"
+    },
+    "dayu/fins/pipelines/cn_download_source_upsert.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/cn_download_source_upsert.py",
+      "bytes": 13542,
+      "sha256": "fc0ccad30883c7b9346aac453415ae0215a555cc9e04b29cb2733d3f96e2574e"
+    },
+    "dayu/fins/pipelines/cn_pipeline.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/cn_pipeline.py",
+      "bytes": 70262,
+      "sha256": "d7c012284e54074841e078dcdbc683eaa5f568d04f59df10827e65bada85bbbb"
+    },
+    "dayu/fins/pipelines/docling_upload_service.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/docling_upload_service.py",
+      "bytes": 40393,
+      "sha256": "30e96128346a9344873d44a3d910c5e6bbfef371c6d6f26a5b965908dd274cdb"
+    },
+    "dayu/fins/pipelines/processed_snapshot_helpers.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/processed_snapshot_helpers.py",
+      "bytes": 3749,
+      "sha256": "8e345c4b57170410f43ed14ecf8f05f1e40e78f03c12ee0195af6e8bfccb6c0f"
+    },
+    "dayu/fins/pipelines/processing_helpers.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/processing_helpers.py",
+      "bytes": 14265,
+      "sha256": "2771a7ee5e1d38187845a5d9a20ebb1bbeaa3da16f404e38ba97f5bdf5aae0e3"
+    },
+    "dayu/fins/pipelines/sec_download_persistence.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_download_persistence.py",
+      "bytes": 12385,
+      "sha256": "d4a731cb85ef5b7b923fcf60f65a00ea97a56d33e1ee9c45812d9adc3c19dae9"
+    },
+    "dayu/fins/pipelines/sec_download_state.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_download_state.py",
+      "bytes": 14235,
+      "sha256": "c936902396e556f39bbb0041c4532534c8a4b1b46d5866f55d9df75c744d698e"
+    },
+    "dayu/fins/pipelines/sec_pipeline.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_pipeline.py",
+      "bytes": 68866,
+      "sha256": "edcfa2f43d1ba13f52ba3bbb175f21672f33e8815fcc2ac411de0ff8fe797a78"
+    },
+    "dayu/fins/pipelines/sec_process_workflow.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_process_workflow.py",
+      "bytes": 22090,
+      "sha256": "646705c2ce240f26a0b66979e82ec2f9be04f9a5abd0d35687fe897e06ed5d60"
+    },
+    "dayu/fins/pipelines/tool_snapshot_export.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/tool_snapshot_export.py",
+      "bytes": 48654,
+      "sha256": "8f491218066c6113f4786a56330daf4e26e0057b2391a89eab6e8c311712cf97"
+    },
+    "dayu/fins/rejected_6k_rescue.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/rejected_6k_rescue.py",
+      "bytes": 23134,
+      "sha256": "8c54f095b1df02b254816ab509939ac3cd2ab3f2e81b060a558fdda2c509dd4d"
+    },
+    "dayu/fins/score_docling_ci.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/score_docling_ci.py",
+      "bytes": 91121,
+      "sha256": "27fded5c0ca91d7095956d99da2cb11ca7448cc5c1b24fa7dc4d6ccf9800b868"
+    },
+    "dayu/fins/storage/_fs_blob_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_blob_core.py",
+      "bytes": 12975,
+      "sha256": "0596a06276a82ce70d5e4e8ea5dcc09155ec7b14283ba86681b4996a3591655a"
+    },
+    "dayu/fins/storage/_fs_maintenance_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_maintenance_core.py",
+      "bytes": 18997,
+      "sha256": "b1498ccbef91dafc9e45bdbefb9d8dc3d857e5094f4c31c6f7c4e249d736c000"
+    },
+    "dayu/fins/storage/_fs_processed_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_processed_core.py",
+      "bytes": 20719,
+      "sha256": "49d719d899ce0a4ee8de07f54e6ed6fc0a2a7b8cb16b538802d0800b6a342262"
+    },
+    "dayu/fins/storage/_fs_repository_factory.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_repository_factory.py",
+      "bytes": 1788,
+      "sha256": "1735d92e9bd3305dc21e81d2a5283abe6628c3af1fc99d203180d3abba00347b"
+    },
+    "dayu/fins/storage/_fs_source_document_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_source_document_core.py",
+      "bytes": 41089,
+      "sha256": "8add60df568cba792b96e7a9592e24eb2fa0d35f4b595424a3133dc186c1ce82"
+    },
+    "dayu/fins/storage/_fs_storage_infra.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_storage_infra.py",
+      "bytes": 111104,
+      "sha256": "0d9e8082240528098fe51d4d4504f74f1d6491b7e0437ed441e2fb8b66d49a13"
+    },
+    "dayu/fins/storage/_fs_storage_utils.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_storage_utils.py",
+      "bytes": 12706,
+      "sha256": "3393ef1272e46bcf6ba7c08f3bb991fe83922b2717943291e03374bd8a8e7f97"
+    },
+    "dayu/fins/storage/file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/file_store.py",
+      "bytes": 3025,
+      "sha256": "aef16c34fa40a5a145aa842755f8d199067d4c6085d7182ca209bdb061f0da5b"
+    },
+    "dayu/fins/storage/fs_document_blob_repository.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/fs_document_blob_repository.py",
+      "bytes": 2622,
+      "sha256": "cc344240b5c22d956aded67eecf86d77fa6ddf14243e3533b7393839c95fd662"
+    },
+    "dayu/fins/storage/fs_processed_document_repository.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/fs_processed_document_repository.py",
+      "bytes": 3119,
+      "sha256": "1f4b5095c92018e55551b8d6645fcf856833061121add3d725f832dba7dbdb81"
+    },
+    "dayu/fins/storage/local_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/local_file_store.py",
+      "bytes": 7176,
+      "sha256": "631bd79bb7cbd4dec812daef696c8d7fdfea549b76eb137f80d3bff38ec6f29d"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/native_history_records.py",
+      "bytes": 24506,
+      "sha256": "dc8c99764d3d26af93a6939bfb3f7f1a814656affe4d36338620a77e1cbd30a1"
+    },
+    "dayu/fins/storage/repository_protocols.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/repository_protocols.py",
+      "bytes": 9775,
+      "sha256": "a0385b37033438bdf6521d31b096b55c70142cc21438a82df1e349a49b7c4be0"
+    },
+    "dayu/fins/storage/s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/s3_file_store.py",
+      "bytes": 50204,
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446"
+    },
+    "dayu/fins/storage/workspace_migration_fence.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/workspace_migration_fence.py",
+      "bytes": 27079,
+      "sha256": "87e318011abd0441f15a10bb2aeeb2c318d66a11a87b130c24a3793e7676e9b1"
+    },
+    "dayu/fins/storage/writer_lease.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/writer_lease.py",
+      "bytes": 14519,
+      "sha256": "0ef64df17a46c3e11931c88e3ba2df0aa5d0ca4914bd279c0c4385c956c4a830"
+    },
+    "pyproject.toml": {
+      "path": "/Users/wsk/workspace/dayu-agent/pyproject.toml",
+      "bytes": 5415,
+      "sha256": "ea34468b77d9efe5c0b186732a5bd13fed2be9bbc55654b636e238fb29fca24e"
+    },
+    "tests/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/README.md",
+      "bytes": 157807,
+      "sha256": "d2abeb7e28a4d9776156132dda955163d896122f1b23e74b28de2e4c0df2e171"
+    },
+    "tests/cli/test_fins_state_reset.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/cli/test_fins_state_reset.py",
+      "bytes": 24475,
+      "sha256": "a6897bb37a0e2cc73a4f5b4715e8c005c383e483c896aa9fc306f298558df8b8"
+    },
+    "tests/cli/test_init_command.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/cli/test_init_command.py",
+      "bytes": 133687,
+      "sha256": "d7344dcf68f2457085bccb8d3506ea8e29b697ed46839eb38c762da3e36824ba"
+    },
+    "tests/cli/test_init_workspace_lock.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/cli/test_init_workspace_lock.py",
+      "bytes": 10116,
+      "sha256": "1086e01de7bb0d23539c4c903ba385d58a8fe087ebe0bd65df0a998f770c8f81"
+    },
+    "tests/cli/workspace_migrations/test_runner.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/cli/workspace_migrations/test_runner.py",
+      "bytes": 3409,
+      "sha256": "91754e4edcbdf107e5bd3e9d4f59f42a9bd869075f043cb4fc4d0e126b52020c"
+    },
+    "tests/fins/legacy_repository_adapters.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/legacy_repository_adapters.py",
+      "bytes": 20801,
+      "sha256": "711f7c52577a2f88d4063113a195367d3bb40ab40fca9d28e9ccbfe12f09e1ba"
+    },
+    "tests/fins/storage_testkit.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/storage_testkit.py",
+      "bytes": 2526,
+      "sha256": "bb9d288a1a55015303f106f601033afdb87b91fa6a73117b1cbe0ef3f2ccc6ee"
+    },
+    "tests/fins/test_active_6k_retriage.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_active_6k_retriage.py",
+      "bytes": 9269,
+      "sha256": "2f5f43390649dafa06989ac89cc84e88ba55b4b52d6d7d0790e70d74c9354ee2"
+    },
+    "tests/fins/test_batch_admission_classification.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_batch_admission_classification.py",
+      "bytes": 8032,
+      "sha256": "ed21990a29a4891b0ed133228afdd288a14059e0655bf9a0527d4a74aba4be62"
+    },
+    "tests/fins/test_blob_handle_path_traversal.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_blob_handle_path_traversal.py",
+      "bytes": 5256,
+      "sha256": "850cc0fb367424cc35c2ff6e768124e13edb99210d409312dbbed0e2126739d1"
+    },
+    "tests/fins/test_cn_download_workflow.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_cn_download_workflow.py",
+      "bytes": 75602,
+      "sha256": "b125e4a6a8063a7d7c36609f0436d127561dd3116ffc20cffa4d2eea1c372bf6"
+    },
+    "tests/fins/test_cn_pipeline.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_cn_pipeline.py",
+      "bytes": 24801,
+      "sha256": "b525b2434f6b70dae968aa616f03f8607cd48f54de0be5fbd575653822c91144"
+    },
+    "tests/fins/test_cn_pipeline_process.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_cn_pipeline_process.py",
+      "bytes": 19915,
+      "sha256": "d7b169e646c77894ef5ed5afe7ee713151ee73f1d6457c8b6a733921d61cfe3b"
+    },
+    "tests/fins/test_delete_entry_staged_delete.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_delete_entry_staged_delete.py",
+      "bytes": 11663,
+      "sha256": "fc0395b32ba690fd31634d744e561a9a58e430bbb9ef6b201a0b2408eec37f6a"
+    },
+    "tests/fins/test_destructive_inventory_contraction.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_destructive_inventory_contraction.py",
+      "bytes": 14279,
+      "sha256": "6bc290354946d8e311d4b51c8a642fe07a9ab1ecd3017de0871a72eb1943f9a2"
+    },
+    "tests/fins/test_docling_upload_service.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_docling_upload_service.py",
+      "bytes": 23547,
+      "sha256": "3395f3a61b75fa59a061ef7d54b985b7590998a82eadd9f7c970eeb9280d941c"
+    },
+    "tests/fins/test_ground_truth_baseline.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_ground_truth_baseline.py",
+      "bytes": 10135,
+      "sha256": "535de9216d634618ea5470a95f64242b1db818d1f776572bdccbae29d3d36283"
+    },
+    "tests/fins/test_helper_modules_extra.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_helper_modules_extra.py",
+      "bytes": 8274,
+      "sha256": "461dc398e1db6c797cb6a97aba421b6440be66f5feb4267753915b72a152c101"
+    },
+    "tests/fins/test_local_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_local_file_store.py",
+      "bytes": 3460,
+      "sha256": "89c0fccfcc750815147712d0afec2a69805da68dc803998541974033f16dc9b6"
+    },
+    "tests/fins/test_native_file_history_lifecycle.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_native_file_history_lifecycle.py",
+      "bytes": 179951,
+      "sha256": "e89a45bf6281fe0b2161ba0eebc86a7d570e90591904dc6af50fdba63f282e21"
+    },
+    "tests/fins/test_processing_helpers.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_processing_helpers.py",
+      "bytes": 11842,
+      "sha256": "2bf5cf14bb92eddcd765cb2b715a27b57df3671b76770a452d9de6a777c22592"
+    },
+    "tests/fins/test_rebuild_staged_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_rebuild_staged_store.py",
+      "bytes": 9775,
+      "sha256": "4762948b680588ca7377f9aa9c7e9f38949e4e815af6ef412d3aa8591a4fc647"
+    },
+    "tests/fins/test_rejected_6k_rescue.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_rejected_6k_rescue.py",
+      "bytes": 18729,
+      "sha256": "15dbc18cfd6473a22e81c68cd083b4630fbe20d22bd73984ca8e8e11b66b7bfc"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_s3_file_store.py",
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_score_docling_ci.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_score_docling_ci.py",
+      "bytes": 31520,
+      "sha256": "923f3035ca62ef8b88fcbaa547155100841d5cc60416cd14de4b77f5d8eb4434"
+    },
+    "tests/fins/test_score_sec_ci.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_score_sec_ci.py",
+      "bytes": 140304,
+      "sha256": "35f2b07b3b5bab3b71b1e689bc83950e18ba352ef141e88ff3725dc9f21dee3b"
+    },
+    "tests/fins/test_sec_6k_primary_document_diagnostics.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_6k_primary_document_diagnostics.py",
+      "bytes": 4930,
+      "sha256": "588cb8ee61035bb65e63552cab44c583e3649905f280de613d1c5ab715f6f52e"
+    },
+    "tests/fins/test_sec_6k_primary_document_repair.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_6k_primary_document_repair.py",
+      "bytes": 22925,
+      "sha256": "b4559efa903b34fea2cc723817fbfcb2dee70d39b94743874f890b970552f2a0"
+    },
+    "tests/fins/test_sec_6k_rule_diagnostics.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_6k_rule_diagnostics.py",
+      "bytes": 21322,
+      "sha256": "96908eb31e31f5be24415233c6c6a7a182240f86376b642f1657dca819665dda"
+    },
+    "tests/fins/test_sec_company_meta.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_company_meta.py",
+      "bytes": 2656,
+      "sha256": "ee1b184b1ffd82c547dfc922b16798ff4e12449bb636fe08393cddb5042dc340"
+    },
+    "tests/fins/test_sec_download_source_upsert.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_download_source_upsert.py",
+      "bytes": 8567,
+      "sha256": "83cd185534d662f76a8b638f8d085f3aec7f43c744bee21794b807abbd008200"
+    },
+    "tests/fins/test_sec_pipeline_download.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_download.py",
+      "bytes": 70129,
+      "sha256": "4075c2a58871a998fe8d451b92dae756e65a39b6735b3787cde74310f7285426"
+    },
+    "tests/fins/test_sec_pipeline_download_stream.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_download_stream.py",
+      "bytes": 28522,
+      "sha256": "41d46440e95d1e2b457ab7abe3c203ea67ae6e63da38a8e2fecee4e653bde473"
+    },
+    "tests/fins/test_sec_pipeline_helpers.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_helpers.py",
+      "bytes": 125105,
+      "sha256": "d345920c3333c007302a9e6a8781c3e2b2d06e0c02950c4a34d0ad483ba9ed25"
+    },
+    "tests/fins/test_sec_pipeline_process.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_process.py",
+      "bytes": 8267,
+      "sha256": "f8e3f7a92dd8584d4835555dc8ceeca5b5ed7fac373826617618cba887873ef5"
+    },
+    "tests/fins/test_sec_pipeline_process_filing_source.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_process_filing_source.py",
+      "bytes": 32434,
+      "sha256": "25a938bad00c04ad51b12f8b00515ec29daf830b604c87b98b78479be11a4834"
+    },
+    "tests/fins/test_sec_pipeline_process_material.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_process_material.py",
+      "bytes": 9721,
+      "sha256": "520a6289989fc6346d97bf643a4785b88456d581fb3305b745bf0c78e7d419a7"
+    },
+    "tests/fins/test_sec_pipeline_rejection_registry.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_rejection_registry.py",
+      "bytes": 25933,
+      "sha256": "f3e2794193c598d7346d2f903c543ad2d495d043e89e0eb778211650694de09e"
+    },
+    "tests/fins/test_sec_pipeline_upload_filing_stream.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_upload_filing_stream.py",
+      "bytes": 14822,
+      "sha256": "d0a20a9c110f75d0773830609bd68b1286e76ecce6cf9dfa01c48e25efcc662f"
+    },
+    "tests/fins/test_sec_pipeline_upload_material_stream.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_pipeline_upload_material_stream.py",
+      "bytes": 14273,
+      "sha256": "11729ba1c3a302ecc845a0919de900435656258657fc71392fb717d0f81987a2"
+    },
+    "tests/fins/test_sec_process_workflow.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_process_workflow.py",
+      "bytes": 12334,
+      "sha256": "f09ad764c109cf826f45f970fc7efcaccc3a24983b6e89a4610e16d2c85b4f68"
+    },
+    "tests/fins/test_sec_rebuild_workflow.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_rebuild_workflow.py",
+      "bytes": 14834,
+      "sha256": "5fc8dfdf0099dd3dee249ef6b736558ff63ba0fe33cb77701b2f6eeec17206a5"
+    },
+    "tests/fins/test_storage_batch_recovery.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_batch_recovery.py",
+      "bytes": 69595,
+      "sha256": "a275d40d3fd4fdd917db9cd8cceefba85106eaf98b8160e49f1dfe18dbb7d9e6"
+    },
+    "tests/fins/test_storage_cross_process_recovery.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_cross_process_recovery.py",
+      "bytes": 8636,
+      "sha256": "4c78347bee7af39304706b6729ae9a0a5f7c8d8d4fca3f9698a90a06e08a168f"
+    },
+    "tests/fins/test_storage_spec_gaps.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_spec_gaps.py",
+      "bytes": 11664,
+      "sha256": "b6eb1f96d33d8e86924c9d240d560f10c7b63764554bdf33ec573d71fd8574e0"
+    },
+    "tests/fins/test_storage_split_repositories.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_split_repositories.py",
+      "bytes": 28617,
+      "sha256": "3bf53d2336d8d8133c3fd334d7d9eee8d526256fb81e97417401c6ded3fcc0d5"
+    },
+    "tests/fins/test_store_source.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_store_source.py",
+      "bytes": 4994,
+      "sha256": "9aa8904cb7e0e9ec344232ff21d3b5a0eb1591c83fc1478f0ce7601f8f545c18"
+    },
+    "tests/fins/test_tool_snapshot_export.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_tool_snapshot_export.py",
+      "bytes": 30747,
+      "sha256": "f5b7dfa2979e220b58315e843afe4900d04a212efd0893fbb8d3a76e9a5a2905"
+    },
+    "tests/fins/test_tool_snapshot_export_helpers.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_tool_snapshot_export_helpers.py",
+      "bytes": 11639,
+      "sha256": "f8100248d65f19ea7f937f6038ead0a45380c3383f86005643879d044a9eda4e"
+    },
+    "tests/fins/test_upload_company_meta.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_upload_company_meta.py",
+      "bytes": 4463,
+      "sha256": "03b44565d221befac0c55f8380ad7bc722f5954a4de8c8289037048b8e45842c"
+    },
+    "tests/fins/test_upload_overwrite_batch.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_upload_overwrite_batch.py",
+      "bytes": 15088,
+      "sha256": "e02d63b9690fd70a422d64964cecb5fab1aa44121516259452c6302733278021"
+    },
+    "tests/fins/test_writer_lease.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_writer_lease.py",
+      "bytes": 69409,
+      "sha256": "d1609f10b1f228c9e7314783615d39c12f67ed74079ff00baea6fb1c5bc3068c"
+    },
+    "dayu/fins/score_sec_ci.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/score_sec_ci.py",
+      "bytes": 123132,
+      "sha256": "f7ac8168d614bcdbb98d6e66ee514b5f1e769f5ad6ae06c176b8513866449d24"
+    },
+    "dayu/fins/pipelines/sec_safe_meta_access.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_safe_meta_access.py",
+      "bytes": 3937,
+      "sha256": "e97c8b92f6c455b529220f8ad84bed05b397cf96955cceec833ede4f4587d657"
+    },
+    "tests/fins/test_sec_safe_meta_access.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_sec_safe_meta_access.py",
+      "bytes": 5414,
+      "sha256": "3d47a8900407ebae9668a0a3568ced26181dd7d40dd019cfdd1a85e497c11ff3"
+    },
+    "tests/fins/test_cn_pipeline_coverage_extra.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_cn_pipeline_coverage_extra.py",
+      "bytes": 7703,
+      "sha256": "9d66eec7e77eeda499592d18dfee787090e47716c9a9fbec7483f9ed72c2c64c"
+    },
+    "dayu/fins/pipelines/sec_download_filing_workflow.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/pipelines/sec_download_filing_workflow.py",
+      "bytes": 20327,
+      "sha256": "54849764994743f75f593752ff8f555304911c46ca8008662343b4610c67d9e1"
+    }
+  },
+  "implementation_allowlist": [
+    "dayu/fins/domain/document_models.py",
+    "dayu/fins/storage/_fs_storage_utils.py",
+    "dayu/fins/storage/_fs_source_document_core.py",
+    "dayu/fins/storage/_fs_processed_core.py",
+    "dayu/fins/storage/_fs_maintenance_core.py",
+    "dayu/fins/storage/_fs_blob_core.py",
+    "dayu/fins/storage/_fs_storage_infra.py",
+    "dayu/fins/storage/repository_protocols.py",
+    "dayu/fins/storage/fs_processed_document_repository.py",
+    "dayu/fins/pipelines/sec_download_persistence.py",
+    "dayu/fins/pipelines/sec_download_state.py",
+    "dayu/fins/pipelines/cn_download_source_upsert.py",
+    "dayu/fins/pipelines/docling_upload_service.py",
+    "dayu/fins/active_6k_retriage.py",
+    "dayu/fins/rejected_6k_rescue.py",
+    "dayu/fins/pipelines/tool_snapshot_export.py",
+    "dayu/fins/pipelines/processing_helpers.py",
+    "dayu/fins/pipelines/processed_snapshot_helpers.py",
+    "dayu/fins/pipelines/sec_process_workflow.py",
+    "dayu/fins/pipelines/sec_pipeline.py",
+    "dayu/fins/pipelines/cn_pipeline.py",
+    "dayu/fins/ground_truth_baseline.py",
+    "dayu/fins/score_docling_ci.py",
+    "dayu/cli/workspace_migrations/runner.py",
+    "tests/fins/test_native_file_history_lifecycle.py",
+    "tests/fins/test_storage_batch_recovery.py",
+    "tests/fins/test_storage_cross_process_recovery.py",
+    "tests/fins/test_storage_split_repositories.py",
+    "tests/fins/test_storage_spec_gaps.py",
+    "tests/fins/test_sec_company_meta.py",
+    "tests/fins/test_upload_company_meta.py",
+    "tests/fins/test_rebuild_staged_store.py",
+    "tests/fins/test_delete_entry_staged_delete.py",
+    "tests/fins/test_upload_overwrite_batch.py",
+    "tests/fins/test_destructive_inventory_contraction.py",
+    "tests/fins/test_batch_admission_classification.py",
+    "tests/fins/test_store_source.py",
+    "tests/fins/test_local_file_store.py",
+    "tests/fins/test_blob_handle_path_traversal.py",
+    "tests/fins/test_ground_truth_baseline.py",
+    "tests/fins/test_processing_helpers.py",
+    "tests/fins/test_sec_pipeline_process_material.py",
+    "tests/fins/test_sec_pipeline_process_filing_source.py",
+    "tests/fins/test_sec_rebuild_workflow.py",
+    "tests/fins/test_active_6k_retriage.py",
+    "tests/fins/test_sec_6k_primary_document_diagnostics.py",
+    "tests/fins/test_sec_download_source_upsert.py",
+    "tests/fins/test_sec_pipeline_download.py",
+    "tests/fins/test_sec_pipeline_download_stream.py",
+    "tests/fins/test_cn_pipeline.py",
+    "tests/fins/test_sec_6k_primary_document_repair.py",
+    "tests/fins/test_sec_6k_rule_diagnostics.py",
+    "tests/fins/test_sec_pipeline_upload_filing_stream.py",
+    "tests/fins/test_sec_pipeline_upload_material_stream.py",
+    "tests/fins/test_cn_pipeline_process.py",
+    "tests/fins/test_score_docling_ci.py",
+    "tests/fins/test_score_sec_ci.py",
+    "tests/fins/test_sec_pipeline_helpers.py",
+    "tests/fins/test_tool_snapshot_export.py",
+    "tests/fins/test_tool_snapshot_export_helpers.py",
+    "tests/fins/test_docling_upload_service.py",
+    "tests/fins/test_rejected_6k_rescue.py",
+    "tests/fins/test_sec_pipeline_rejection_registry.py",
+    "tests/fins/test_helper_modules_extra.py",
+    "tests/fins/test_cn_download_workflow.py",
+    "tests/fins/test_sec_process_workflow.py",
+    "tests/fins/test_sec_pipeline_process.py",
+    "tests/fins/storage_testkit.py",
+    "tests/fins/legacy_repository_adapters.py",
+    "tests/cli/workspace_migrations/test_runner.py",
+    "dayu/fins/domain/file_metadata.py",
+    "dayu/fins/domain/processed_snapshot.py",
+    "dayu/cli/workspace_migrations/fins_native_file_history.py",
+    "tests/fins/test_file_metadata.py",
+    "tests/fins/test_processed_snapshot_publication.py",
+    "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+    "dayu/fins/score_sec_ci.py",
+    "dayu/fins/pipelines/sec_safe_meta_access.py",
+    "dayu/fins/storage/local_file_store.py",
+    "tests/fins/test_sec_safe_meta_access.py",
+    "tests/fins/test_cn_pipeline_coverage_extra.py"
+  ],
+  "required_absences": [
+    "dayu/fins/domain/file_metadata.py",
+    "dayu/fins/domain/processed_snapshot.py",
+    "dayu/cli/workspace_migrations/fins_native_file_history.py",
+    "tests/fins/test_file_metadata.py",
+    "tests/fins/test_processed_snapshot_publication.py",
+    "tests/cli/workspace_migrations/test_fins_native_file_history.py"
+  ],
+  "read_only_dirty_test_paths": [
+    "tests/fins/test_s3_file_store.py",
+    "tests/fins/test_writer_lease.py"
+  ],
+  "root_only_docs": [
+    "README.md",
+    "dayu/fins/README.md",
+    "tests/README.md"
+  ],
+  "dirty_tracked_50": {
+    "constraints/lock-common-py311.txt": {
+      "path": "/Users/wsk/workspace/dayu-agent/constraints/lock-common-py311.txt",
+      "bytes": 3435,
+      "sha256": "1e303802c50f5f652d090c9c149d9ef1b6f8b713c2c8b297c2ad02162e43bbb8"
+    },
+    "dayu/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/README.md",
+      "bytes": 67907,
+      "sha256": "e97f54a93914114819986a91317955f6bb8909d04c9008712cba576919245cf2"
+    },
+    "dayu/contracts/agent_execution.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/contracts/agent_execution.py",
+      "bytes": 215091,
+      "sha256": "6998e84de0673fb6020852df387536954254b608ef2ed0b279eded91a6b32d45"
+    },
+    "dayu/fins/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/README.md",
+      "bytes": 84394,
+      "sha256": "a519a033ea55fe03c03585bdec0a823f53409304b0f44efbd60f516ebe151e26"
+    },
+    "dayu/fins/storage/s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/s3_file_store.py",
+      "bytes": 50204,
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446"
+    },
+    "dayu/fins/storage/writer_lease.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/writer_lease.py",
+      "bytes": 14519,
+      "sha256": "0ef64df17a46c3e11931c88e3ba2df0aa5d0ca4914bd279c0c4385c956c4a830"
+    },
+    "dayu/host/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/README.md",
+      "bytes": 74293,
+      "sha256": "0a1b1f1dc3d30fc74532b7271504f2058c0d77204a21e1140811cccc0ee4a7c8"
+    },
+    "dayu/host/agent_builder.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/agent_builder.py",
+      "bytes": 11454,
+      "sha256": "856fe16659f53bf88b38c3c3f67a4f22f454882472ce7d97b8a14dbb7668f653"
+    },
+    "dayu/host/executor.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/executor.py",
+      "bytes": 103388,
+      "sha256": "a9a06b88663e0fee78a42bf0b2513651409a5f51726315e8df556002f125be7a"
+    },
+    "dayu/host/host.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/host.py",
+      "bytes": 88906,
+      "sha256": "ac7bb53ceea900bda112cef2425a9d94149e1d5090abc155e6688d79af9b49fe"
+    },
+    "dayu/host/host_execution.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/host_execution.py",
+      "bytes": 6779,
+      "sha256": "33d6a8aaf6f3c4cfb4b5782dad10e6091587133d652a993f118b83ea819c0e71"
+    },
+    "dayu/host/redis_wakeup.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/redis_wakeup.py",
+      "bytes": 33942,
+      "sha256": "0c8c0e016893bca047fad4625364617571d49cb91fb61c31dbb675914981ee68"
+    },
+    "dayu/host/scene_preparer.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/scene_preparer.py",
+      "bytes": 45712,
+      "sha256": "8b8b3a7fe16218628c9f846f81c8f78d33e8d68220026be129aef76c9ef0c0d8"
+    },
+    "dayu/host/worker.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/host/worker.py",
+      "bytes": 66692,
+      "sha256": "bfa6fbf3820f3b4e2805db93194d27caeb2f7fb458e6b53ba8c6b07c9c097ce8"
+    },
+    "dayu/investment/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/README.md",
+      "bytes": 51323,
+      "sha256": "018a602e269a02beb5d6e887d6d9f1a082c5fa6a0d838eb097cb61aaef6172ad"
+    },
+    "dayu/investment/composition.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/composition.py",
+      "bytes": 17675,
+      "sha256": "78d4c818255b2a5b7bee950256b6c5f888192cbbcdb97e14f21f40b1dddb2ced"
+    },
+    "dayu/investment/domain/jobs.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/domain/jobs.py",
+      "bytes": 97307,
+      "sha256": "7eaaebdda6700664cb767d80219b5b617936e5954ec0987769e2315dbfd6fe89"
+    },
+    "dayu/investment/storage/migrations/env.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/migrations/env.py",
+      "bytes": 11020,
+      "sha256": "1556ed39633fa58ed45165b43bf3923e6faf1a354390846dbdf8b79e143f0dc0"
+    },
+    "dayu/investment/storage/postgres_identity.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/postgres_identity.py",
+      "bytes": 42422,
+      "sha256": "feb5c118bee7b86ac0cbcb61bd7e0352f22d9578519f350c10a32438526cd023"
+    },
+    "dayu/investment/storage/postgres_jobs.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/postgres_jobs.py",
+      "bytes": 211242,
+      "sha256": "1aafb377c07a827128dcb5ff960b589c0579cbf18821903a9af2c3fd9694c2dd"
+    },
+    "dayu/investment/storage/postgres_schedules.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/postgres_schedules.py",
+      "bytes": 86092,
+      "sha256": "a077058acf54874a87f9b376cce9d588e2f0ef8909c9576da298d0b7253775f2"
+    },
+    "dayu/investment/storage/postgres_sources.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/postgres_sources.py",
+      "bytes": 127668,
+      "sha256": "4fb1f78ac6f787b0a4259693b58427efa669d8285a63d9dffd30d45f9a6961d4"
+    },
+    "dayu/investment/storage/postgres_workspace_import.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/investment/storage/postgres_workspace_import.py",
+      "bytes": 36289,
+      "sha256": "a7f82f8875153b12ee14d64ededb828e038ef7a215ade11b0c7d5ab13f56fddb"
+    },
+    "dayu/services/investment_identity.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/services/investment_identity.py",
+      "bytes": 9936,
+      "sha256": "823353630eedeca81c5fb8c144418e60573baafac50198fef378672c580d303d"
+    },
+    "dayu/services/job_service.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/services/job_service.py",
+      "bytes": 89092,
+      "sha256": "17959c2904c411b829d7cbbdd0901e9d0505db09d7a375d41eb1830877d5ba37"
+    },
+    "dayu/services/startup_preparation.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/services/startup_preparation.py",
+      "bytes": 88820,
+      "sha256": "77aa56057ce4c07c9cfb1fe7fdc8790e019527cf1d892ea81fd49c49900ec92a"
+    },
+    "dayu/services/workspace_import.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/services/workspace_import.py",
+      "bytes": 4995,
+      "sha256": "c8d8fcb9a505b6614d19542ddce695deff0613e253bc785b13c39b31232a9f49"
+    },
+    "pyproject.toml": {
+      "path": "/Users/wsk/workspace/dayu-agent/pyproject.toml",
+      "bytes": 5415,
+      "sha256": "ea34468b77d9efe5c0b186732a5bd13fed2be9bbc55654b636e238fb29fca24e"
+    },
+    "tests/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/README.md",
+      "bytes": 157807,
+      "sha256": "d2abeb7e28a4d9776156132dda955163d896122f1b23e74b28de2e4c0df2e171"
+    },
+    "tests/application/conftest.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/conftest.py",
+      "bytes": 23387,
+      "sha256": "fc0ee5e1592b040469cb3c2d53653c233394e9e09d98589201748eb15be40dd3"
+    },
+    "tests/application/test_agent_builder_extra.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_agent_builder_extra.py",
+      "bytes": 10784,
+      "sha256": "5a3634c510948d8699a1ec7f401d513bf1077517b27f0df7ce0c4cfdd2a6c920"
+    },
+    "tests/application/test_host_executor.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_host_executor.py",
+      "bytes": 169477,
+      "sha256": "3f7c0eb435e5008ceae4687af7b868d64ab94387c6740323c0dea63cefac4304"
+    },
+    "tests/application/test_host_executor_replay.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_host_executor_replay.py",
+      "bytes": 22618,
+      "sha256": "339befe91f84ff9769927bfcad04463e96289a73e008f4dbe0b34e3f61f8fd3c"
+    },
+    "tests/application/test_job_service.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_job_service.py",
+      "bytes": 169892,
+      "sha256": "e87e061cbfd387ff4a65283477605bf418c0b40c3c784e8f12790a1cb7db9956"
+    },
+    "tests/application/test_redis_wakeup.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_redis_wakeup.py",
+      "bytes": 161601,
+      "sha256": "85288f142072074429b5d238fc9321cbd065e3e50b11162dda68a75a019e5a74"
+    },
+    "tests/application/test_service_startup_preparation.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/application/test_service_startup_preparation.py",
+      "bytes": 209671,
+      "sha256": "bfd1862fc4727916944e6e904a2d7c51c02c1c35ce07220c1365d56bb4c9bbc8"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_s3_file_store.py",
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_writer_lease.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_writer_lease.py",
+      "bytes": 69409,
+      "sha256": "d1609f10b1f228c9e7314783615d39c12f67ed74079ff00baea6fb1c5bc3068c"
+    },
+    "tests/integration/investment/conftest.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/conftest.py",
+      "bytes": 128764,
+      "sha256": "c9e40227a787b646de304e6dc698b3336277e5bea2d5d4097fdd3a284aaadec0"
+    },
+    "tests/integration/investment/test_identity_repositories_postgres.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_identity_repositories_postgres.py",
+      "bytes": 93405,
+      "sha256": "9c2d3d6a187472fbb847bee60824c50383c5b37d9d22c8bcf650d69a5023b919"
+    },
+    "tests/integration/investment/test_postgres_candidate_intake.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_postgres_candidate_intake.py",
+      "bytes": 75568,
+      "sha256": "e5da282210368c9bb91f791e0181ca82cbfb8d3cb4fd7b2dbad8d23cf2045748"
+    },
+    "tests/integration/investment/test_postgres_evidence.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_postgres_evidence.py",
+      "bytes": 116113,
+      "sha256": "69bb60d7fa0ab88d43a2018839f7df44aed6f8e53ee2795bfd2f586a06f53d43"
+    },
+    "tests/integration/investment/test_postgres_jobs.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_postgres_jobs.py",
+      "bytes": 218521,
+      "sha256": "cdd4cf548625a4ffcb429a6c6f291cf08b912120992cd2abbd6e8206c542389e"
+    },
+    "tests/integration/investment/test_postgres_schedules.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_postgres_schedules.py",
+      "bytes": 155263,
+      "sha256": "35ab1af9914d4b669bfb3d470812aa3643a07a635d798cec24dd14af99d11c07"
+    },
+    "tests/integration/investment/test_postgres_sources.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_postgres_sources.py",
+      "bytes": 229681,
+      "sha256": "5ae6dca3b59f409c00dca3f57909bf9e110004281db6c1f3bbd0ab71de7e8420"
+    },
+    "tests/integration/investment/test_redis_queue_wakeup.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_redis_queue_wakeup.py",
+      "bytes": 36125,
+      "sha256": "7492fc3cddd96469462240d07c101f4d00b1633a63dc9afc93a38baa221dfe4b"
+    },
+    "tests/integration/investment/test_source_sync_job.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_source_sync_job.py",
+      "bytes": 116427,
+      "sha256": "deb6f98444891d88d6bd42a99cc1627599b2ef47c11f789de253823ad50d1732"
+    },
+    "tests/integration/investment/test_workspace_migration.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/integration/investment/test_workspace_migration.py",
+      "bytes": 53046,
+      "sha256": "aae7e870a7312a07036cc459823e39042b218009aa268d4a8be39494365e6bdb"
+    },
+    "tests/investment/test_architecture_boundaries.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/investment/test_architecture_boundaries.py",
+      "bytes": 162521,
+      "sha256": "37577ac505fa612420e2aed4f4319440e1ece287a00ebbfe7082b99ba8e04d61"
+    },
+    "tests/investment/test_identity_repositories.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/investment/test_identity_repositories.py",
+      "bytes": 66415,
+      "sha256": "726824197677a0a0bb66d01ab86af3853c6293bcd7bee56adeaa29bc9148aa97"
+    }
+  },
+  "no_source_changes": true,
+  "validation_full_test_modules": [
+    "tests/fins/test_native_file_history_lifecycle.py",
+    "tests/fins/test_storage_batch_recovery.py",
+    "tests/fins/test_storage_cross_process_recovery.py",
+    "tests/fins/test_writer_lease.py",
+    "tests/fins/test_storage_split_repositories.py",
+    "tests/fins/test_storage_spec_gaps.py",
+    "tests/fins/test_sec_company_meta.py",
+    "tests/fins/test_upload_company_meta.py",
+    "tests/fins/test_rebuild_staged_store.py",
+    "tests/fins/test_delete_entry_staged_delete.py",
+    "tests/fins/test_upload_overwrite_batch.py",
+    "tests/fins/test_destructive_inventory_contraction.py",
+    "tests/fins/test_batch_admission_classification.py",
+    "tests/fins/test_s3_file_store.py",
+    "tests/fins/test_store_source.py",
+    "tests/fins/test_local_file_store.py",
+    "tests/fins/test_blob_handle_path_traversal.py",
+    "tests/fins/test_ground_truth_baseline.py",
+    "tests/fins/test_processing_helpers.py",
+    "tests/fins/test_sec_pipeline_process_material.py",
+    "tests/fins/test_sec_pipeline_process_filing_source.py",
+    "tests/fins/test_sec_rebuild_workflow.py",
+    "tests/fins/test_active_6k_retriage.py",
+    "tests/fins/test_sec_6k_primary_document_diagnostics.py",
+    "tests/fins/test_sec_download_source_upsert.py",
+    "tests/fins/test_sec_pipeline_download.py",
+    "tests/fins/test_sec_pipeline_download_stream.py",
+    "tests/fins/test_cn_pipeline.py",
+    "tests/fins/test_sec_6k_primary_document_repair.py",
+    "tests/fins/test_sec_6k_rule_diagnostics.py",
+    "tests/fins/test_sec_pipeline_upload_filing_stream.py",
+    "tests/fins/test_sec_pipeline_upload_material_stream.py",
+    "tests/fins/test_cn_pipeline_process.py",
+    "tests/fins/test_score_docling_ci.py",
+    "tests/fins/test_score_sec_ci.py",
+    "tests/fins/test_sec_pipeline_helpers.py",
+    "tests/fins/test_tool_snapshot_export.py",
+    "tests/fins/test_tool_snapshot_export_helpers.py",
+    "tests/fins/test_docling_upload_service.py",
+    "tests/fins/test_rejected_6k_rescue.py",
+    "tests/fins/test_sec_pipeline_rejection_registry.py",
+    "tests/fins/test_helper_modules_extra.py",
+    "tests/fins/test_cn_download_workflow.py",
+    "tests/fins/test_sec_process_workflow.py",
+    "tests/fins/test_sec_pipeline_process.py",
+    "tests/fins/test_file_metadata.py",
+    "tests/fins/test_processed_snapshot_publication.py",
+    "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+    "tests/cli/workspace_migrations/test_runner.py",
+    "tests/cli/test_fins_state_reset.py",
+    "tests/cli/test_init_command.py",
+    "tests/cli/test_init_workspace_lock.py",
+    "tests/fins/test_sec_safe_meta_access.py",
+    "tests/fins/test_cn_pipeline_coverage_extra.py"
+  ],
+  "notes": [
+    "All original 36 M input pins rechecked.",
+    "Index empty; no production/test implementation yet.",
+    "No secrets read; unknown untracked file contents not scanned.",
+    "S4 native processed hydration remains pending.",
+    "Initial freeze attempt stopped before controller/source writes for nonexistent guessed tests/cli/test_init_lock.py; actual accepted test_init_workspace_lock.py verified and used.",
+    "v1 initial A and B reviewed independently and fail; accepted findings explicitly adjudicated in v2 section10.",
+    "All v1 source pins unchanged; new necessary code/test files frozen from HEAD.",
+    "Root alias fixture and static SEC scorer AST evidence retained under baseline_dir; no implementation/test run."
+  ],
+  "untracked_inventory": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-ikp4jm2d/untracked-paths-before.txt",
+    "bytes": 14261050,
+    "sha256": "15fdd6d3e8f42d2df41ee0122bd6af5316fbeee9ee704e733360d7c91e0a261d",
+    "count": 79592,
+    "purpose": "Read-only path inventory, not files opened or authorized. Compact porcelain view below."
+  },
+  "status_porcelain_before": [
+    " M constraints/lock-common-py311.txt",
+    " M dayu/README.md",
+    " M dayu/contracts/agent_execution.py",
+    " M dayu/fins/README.md",
+    " M dayu/fins/storage/s3_file_store.py",
+    " M dayu/fins/storage/writer_lease.py",
+    " M dayu/host/README.md",
+    " M dayu/host/agent_builder.py",
+    " M dayu/host/executor.py",
+    " M dayu/host/host.py",
+    " M dayu/host/host_execution.py",
+    " M dayu/host/redis_wakeup.py",
+    " M dayu/host/scene_preparer.py",
+    " M dayu/host/worker.py",
+    " M dayu/investment/README.md",
+    " M dayu/investment/composition.py",
+    " M dayu/investment/domain/jobs.py",
+    " M dayu/investment/storage/migrations/env.py",
+    " M dayu/investment/storage/postgres_identity.py",
+    " M dayu/investment/storage/postgres_jobs.py",
+    " M dayu/investment/storage/postgres_schedules.py",
+    " M dayu/investment/storage/postgres_sources.py",
+    " M dayu/investment/storage/postgres_workspace_import.py",
+    " M dayu/services/investment_identity.py",
+    " M dayu/services/job_service.py",
+    " M dayu/services/startup_preparation.py",
+    " M dayu/services/workspace_import.py",
+    " M pyproject.toml",
+    " M tests/README.md",
+    " M tests/application/conftest.py",
+    " M tests/application/test_agent_builder_extra.py",
+    " M tests/application/test_host_executor.py",
+    " M tests/application/test_host_executor_replay.py",
+    " M tests/application/test_job_service.py",
+    " M tests/application/test_redis_wakeup.py",
+    " M tests/application/test_service_startup_preparation.py",
+    " M tests/fins/test_s3_file_store.py",
+    " M tests/fins/test_writer_lease.py",
+    " M tests/integration/investment/conftest.py",
+    " M tests/integration/investment/test_identity_repositories_postgres.py",
+    " M tests/integration/investment/test_postgres_candidate_intake.py",
+    " M tests/integration/investment/test_postgres_evidence.py",
+    " M tests/integration/investment/test_postgres_jobs.py",
+    " M tests/integration/investment/test_postgres_schedules.py",
+    " M tests/integration/investment/test_postgres_sources.py",
+    " M tests/integration/investment/test_redis_queue_wakeup.py",
+    " M tests/integration/investment/test_source_sync_job.py",
+    " M tests/integration/investment/test_workspace_migration.py",
+    " M tests/investment/test_architecture_boundaries.py",
+    " M tests/investment/test_identity_repositories.py",
+    "?? .artifacts/",
+    "?? dayu/contracts/agent_canonical_json.py",
+    "?? dayu/contracts/root_supervisor_auth_wire.py",
+    "?? dayu/contracts/root_supervisor_parser.py",
+    "?? dayu/contracts/root_supervisor_publication_shapes.py",
+    "?? dayu/contracts/root_supervisor_source_shapes.py",
+    "?? dayu/investment/domain/agent_jobs.py",
+    "?? dayu/investment/domain/baseline_allocation.py",
+    "?? dayu/investment/domain/evaluation_threshold_policy.py",
+    "?? dayu/investment/domain/execution_math.py",
+    "?? dayu/investment/domain/human_decision_precedence.py",
+    "?? dayu/investment/domain/portfolio_performance.py",
+    "?? dayu/investment/domain/producer_receipt.py",
+    "?? dayu/investment/domain/source_origin.py",
+    "?? dayu/investment/domain/strategy_weight_plan.py",
+    "?? dayu/investment/domain/treatment_reducer.py",
+    "?? dayu/investment/storage/session_factories.py",
+    "?? dayu/investment/storage/source_origin_protocols.py",
+    "?? docs/reviews/code-review-20261020-220431.md",
+    "?? docs/reviews/code-review-20261021-081300.md",
+    "?? docs/reviews/code-review-20261021-085249.md",
+    "?? docs/reviews/code-review-20261021-092736.md",
+    "?? docs/reviews/code-review-20261021-094833.md",
+    "?? docs/reviews/code-review-20261021-100821.md",
+    "?? docs/reviews/code-review-20261021-103442.md",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v1-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v2-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v3-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v4-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v5-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-Root-validation-v1-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-fix-v1-implementation-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-implementation-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-implementation-v2-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-fix-v1-early-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-fix-v2-early-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-fix-v3-early-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-fix-v4-early-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-fix-v5-early-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3a-review-scope-v1-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3b-MP-freeze-v1-20261021.json",
+    "?? docs/reviews/fins-native-file-history-S3b-MP-plan-v1-20261021.md",
+    "?? docs/reviews/fins-native-file-history-controller-state.json",
+    "?? docs/reviews/implementation-20260928-s31-aggregate-retry-fix-v2-codex.md",
+    "?? pyright-root-supervisor-parser.json",
+    "?? pyright-root-supervisor-publication-shapes.json",
+    "?? pyright-root-supervisor-source-shapes.json",
+    "?? pyright-root-supervisor.json",
+    "?? tests/application/test_agent_job_execution_binding.py",
+    "?? tests/application/test_root_supervisor_auth_wire.py",
+    "?? tests/application/test_root_supervisor_parser.py",
+    "?? tests/application/test_root_supervisor_publication_shapes.py",
+    "?? tests/application/test_root_supervisor_source_shapes.py",
+    "?? tests/integration/investment/test_session_factories_postgres.py",
+    "?? tests/investment/test_agent_execution_outcome_contract.py",
+    "?? tests/investment/test_baseline_allocation.py",
+    "?? tests/investment/test_evaluation_threshold_policy.py",
+    "?? tests/investment/test_execution_math.py",
+    "?? tests/investment/test_human_decision_precedence.py",
+    "?? tests/investment/test_portfolio_performance.py",
+    "?? tests/investment/test_producer_receipt.py",
+    "?? tests/investment/test_session_factories.py",
+    "?? tests/investment/test_source_origin_domain.py",
+    "?? tests/investment/test_source_origin_reader.py",
+    "?? tests/investment/test_strategy_weight_plan.py",
+    "?? tests/investment/test_treatment_reducer.py",
+    "?? tests/source_scan_support.py",
+    "?? tests/test_source_scan_support.py"
+  ],
+  "predecessor_freeze": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3b-MP-freeze-v1-20261021.json",
+    "bytes": 51124,
+    "sha256": "366ebca1fcce88f74be38dd009438698a4a6b0e47f913b1ea078d816dfd7f5f6"
+  },
+  "adjudication_evidence": {
+    "Root-plan-preflight-v1.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-ikp4jm2d/Root-plan-preflight-v1.json",
+      "bytes": 1222,
+      "sha256": "eb1204c0e11b51c822aafc5d9ddbf233d5ccd6fe70b5fc40342cea6fa875b8e9"
+    },
+    "Root-candidate-alias-probe-v1.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-ikp4jm2d/Root-candidate-alias-probe-v1.json",
+      "bytes": 555,
+      "sha256": "3b4dcdec38b9aabae1f56a9937b3ab9750c2018d13dea645ef80b584276d5e6a"
+    }
+  }
+}
