@@ -1,10 +1,10 @@
 {
   "schema": "dayu.work-unit-controller",
   "version": 1,
-  "updated_at": "2026-10-21T09:06:22.696976+00:00",
+  "updated_at": "2026-10-21T09:22:54.694552+00:00",
   "work_unit": "FINS_NATIVE_FILE_HISTORY",
-  "current_gate": "S3b-M/P code accepted at 0354eeb; S3b parent aggregate audit and S4a plan review next",
-  "current_slice": "S3b-aggregate",
+  "current_gate": "S3b parent accepted at 5b82e92; S4a journal plan revision and independent plan review next",
+  "current_slice": "S4a-plan",
   "goal_status": "active",
   "shadow_only": true,
   "plan": {
@@ -136,7 +136,7 @@
     }
   },
   "residual_work_units": {
-    "actual_Fins_history_wiring": "S1/S2/S3a/S3b-R accepted; S3b-M/P/S4a/S4b/S4c/S5 OPEN",
+    "actual_Fins_history_wiring": "S1/S2/S3a/S3b accepted; S4a/S4b/S4c/S5 OPEN; native runtime disabled",
     "quant_tenant_producer_profile": "OPEN",
     "all_ten_shapes_full_recursive_closure": "OPEN full recursive closure retained; user has no original source; new rules draft dualreview0/0/0 as DRAFT only",
     "O02_O26_O49_SQL_lock_and_native_PG": "OPEN",
@@ -854,7 +854,7 @@
     "plan": "docs/reviews/fins-native-file-history-S3b-MP-plan-v3-20261021.md",
     "freeze": "docs/reviews/fins-native-file-history-S3b-MP-freeze-v3-20261021.json",
     "reason": "strict metadata schema and snapshot single ownership must switch together",
-    "parent_S3b_accepted": false,
+    "parent_S3b_accepted": true,
     "business_loop_accepted": false,
     "native_feature_enabled": false,
     "S4_obligation": "processed nonnull list_files hydration before native activation",
@@ -913,7 +913,7 @@
     ],
     "README3": "Root own increment aftergreen; originalWIP exact HEAD projections prepared; other48/code81 unchanged",
     "code_accepted": true,
-    "parent_S3b_accepted": false,
+    "parent_S3b_accepted": true,
     "business_loop_accepted": false,
     "native_feature_enabled": false,
     "initial_code_review": {
@@ -1010,7 +1010,7 @@
   },
   "previous_goal_turn_classification": {
     "classification": "progress",
-    "evidence": "S3b-M/P corrective Root fresh1637/54, A/B/Root open0/0/0, exact83-path local code commit0354eeb; S3b parent and S4/business remain open."
+    "evidence": "S3b-R and S3b-M/P accepted; parent A/B/Root seam open0/0/0 and exact5-doc aggregate commit5b82e92. S4a-S5 and business loop remain open."
   },
   "S3b_MP_preflight_fix_recheck": {
     "artifact": "docs/reviews/code-review-20261021-143133.md",
@@ -1023,13 +1023,37 @@
     "kind": "Root preflight only; not independent review or code acceptance"
   },
   "S3b_parent_aggregate_status": {
-    "status": "PENDING_ROOT_AGGREGATE_REVIEW",
-    "S3b_R_commit": "800689822c917186d44e2ff17a0d0dcfe919623e",
-    "S3b_MP_commit": "0354eeb519a2eecc2a47832f000a275390f9b9ea",
-    "parent_accepted": false
+    "status": "ACCEPTED",
+    "R_commit": "800689822c917186d44e2ff17a0d0dcfe919623e",
+    "MP_code_commit": "0354eeb519a2eecc2a47832f000a275390f9b9ea",
+    "accepted_commit": "5b82e92cc8cb36fee679fd32b6df26791fee6221",
+    "review": "docs/reviews/fins-native-file-history-S3b-parent-aggregate-20261021.md",
+    "review_sha256": "066d883912863564cf8a3223264e88466ab29d768a6bfc53a0b40327d309c4a8",
+    "A_B_Root_open_HML": {
+      "A": [
+        0,
+        0,
+        0
+      ],
+      "B": [
+        0,
+        0,
+        0
+      ],
+      "Root": [
+        0,
+        0,
+        0
+      ]
+    },
+    "checkpoint": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S3b-parent-local-checkpoint-20261021.json",
+    "checkpoint_sha256": "80e3986b337daa6a2e53d13740a1f4c98e32b362def0baa823f5b9537b52d211",
+    "parent_accepted": true,
+    "native_feature_enabled": false,
+    "business_loop_accepted": false
   },
   "S4a_plan_draft": {
-    "status": "ADVISORY_DRAFT_ONLY",
+    "status": "STALE_ADVISORY_DRAFT_NEEDS_ROOT_REVISION_AND_PLAN_REVIEW",
     "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/s4a-draft-fast/s4a-native-journal-plan-draft.md",
     "sha256": "97c205143ab030dcfc8ebcfc691e2d0c3ed85955982efabb6435a66d1967e83c",
     "implementation_authorized": false
