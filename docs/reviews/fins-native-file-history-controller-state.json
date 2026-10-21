@@ -1,10 +1,10 @@
 {
   "schema": "dayu.work-unit-controller",
   "version": 1,
-  "updated_at": "2026-10-21T09:22:54.694552+00:00",
+  "updated_at": "2026-10-21T11:01:11+00:00",
   "work_unit": "FINS_NATIVE_FILE_HISTORY",
-  "current_gate": "S3b parent accepted at 5b82e92; S4a journal plan revision and independent plan review next",
-  "current_slice": "S4a-plan",
+  "current_gate": "S4a v8 plan accepted at e99b165; fresh implementation freeze and bounded S4a code/test dispatch next",
+  "current_slice": "S4a-implementation-freeze",
   "goal_status": "active",
   "shadow_only": true,
   "plan": {
@@ -1057,5 +1057,33 @@
     "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/s4a-draft-fast/s4a-native-journal-plan-draft.md",
     "sha256": "97c205143ab030dcfc8ebcfc691e2d0c3ed85955982efabb6435a66d1967e83c",
     "implementation_authorized": false
+  },
+  "S4a_plan_accepted": {
+    "status": "PLAN_ACCEPTED_CODE_NOT_STARTED",
+    "plan_path": "docs/reviews/fins-native-file-history-S4a-plan-v8-20261021.md",
+    "plan_sha256": "5d174d83249f34ac3ad1a233b21a1582b98839082b9a02fc2c322a66a8434404",
+    "plan_checkpoint_path": "docs/reviews/fins-native-file-history-S4a-plan-accepted-20261021.json",
+    "plan_checkpoint_commit": "e99b16572a1d6d610e707fa0658737fe0d0b325c",
+    "A_B_Root_open_HML": {
+      "A": [
+        0,
+        0,
+        0
+      ],
+      "B": [
+        0,
+        0,
+        0
+      ],
+      "Root": [
+        0,
+        0,
+        0
+      ]
+    },
+    "implementation_authorized_after_fresh_freeze": true,
+    "implementation_started": false,
+    "native_feature_enabled": false,
+    "business_loop_accepted": false
   }
 }
