@@ -80,14 +80,15 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._save_download_rejection_registry_impl,
-            ticker,
-            registry,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._save_download_rejection_registry_impl,
+                ticker,
+                registry,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _save_download_rejection_registry_impl(
         self,
@@ -140,30 +141,31 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             OSError: 写入失败时抛出。
             ValueError: 文件名为空时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        normalized_ticker = _normalize_ticker(ticker)
-        normalized_filename = str(filename).strip()
-        if not normalized_filename:
-            raise ValueError("filename 不能为空")
-        key = f"{normalized_ticker}/filings/{_REJECTED_FILINGS_DIRNAME}/{document_id}/{normalized_filename}"
-        if self._is_s3_mode():
-            token = self._active_batches.get(normalized_ticker)
-            if token is None:
-                raise RuntimeError("s3_write_requires_batch")
-            return self._stage_publish(
-                token,
-                final_key=key,
-                data=data,
+            normalized_ticker = _normalize_ticker(ticker)
+            normalized_filename = str(filename).strip()
+            if not normalized_filename:
+                raise ValueError("filename 不能为空")
+            key = f"{normalized_ticker}/filings/{_REJECTED_FILINGS_DIRNAME}/{document_id}/{normalized_filename}"
+            if self._is_s3_mode():
+                token = self._active_batches.get(normalized_ticker)
+                if token is None:
+                    raise RuntimeError("s3_write_requires_batch")
+                return self._stage_publish(
+                    token,
+                    final_key=key,
+                    data=data,
+                    content_type=content_type,
+                    metadata=metadata,
+                )
+            file_store = self._build_file_store(normalized_ticker)
+            return file_store.put_object(
+                key,
+                data,
                 content_type=content_type,
                 metadata=metadata,
             )
-        file_store = self._build_file_store(normalized_ticker)
-        return file_store.put_object(
-            key,
-            data,
-            content_type=content_type,
-            metadata=metadata,
-        )
 
     def upsert_rejected_filing_artifact(
         self,
@@ -180,13 +182,14 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_rejected_filing_artifact_impl,
-            req,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_rejected_filing_artifact_impl,
+                req,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _upsert_rejected_filing_artifact_impl(
         self,
@@ -371,13 +374,14 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         Raises:
             OSError: 清理失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._clear_filing_documents_impl,
-            ticker,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._clear_filing_documents_impl,
+                ticker,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _clear_filing_documents_impl(self, ticker: str) -> None:
         """执行 filings 目录清理（内部实现）。
@@ -466,15 +470,16 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             OSError: 清理或 manifest 更新失败时抛出。
             ValueError: 元数据或 manifest 内容非法时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            ticker,
-            self._cleanup_stale_filing_documents_impl,
-            ticker,
-            active_form_types,
-            valid_document_ids,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                ticker,
+                self._cleanup_stale_filing_documents_impl,
+                ticker,
+                active_form_types,
+                valid_document_ids,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _cleanup_stale_filing_documents_impl(
         self,
@@ -561,7 +566,6 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         Raises:
             OSError: journal 写入失败时抛出。
         """
-
 
         filings_dir = self._ticker_dir_for_write(ticker) / "filings"
         meta_path = filings_dir / document_id / _SOURCE_META_FILENAME

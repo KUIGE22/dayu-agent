@@ -681,3 +681,25 @@ pyright --pythonpath .venv/bin/python dayu/fins/storage/s3_file_store.py dayu/fi
 ```
 
 覆盖率按完整生产模块记录语句、分支与综合值，`COVERAGE_FILE` 和 JSON report 使用本次独占的 `workspace/tmp/` 路径。源码审查还核新增函数的完整类型签名及中文参数/返回/异常说明；默认 pyright 零诊断不能代替该检查。Loopback 证明当前 SDK 的传输行为；真实 MinIO 的版本保留与完整仓储发布另由 integration lane 验证。
+
+
+## Fins 工作区 fence 与生命周期测试
+
+`tests/fins/test_native_file_history_lifecycle.py` 以真实本地 fd、共享句柄、线程交错、owned fork 与独立 exec 进程验证 schema fence。覆盖首读前 SH、已有共享引用的失败准入撤销、generation 切换、捕获/分类/交接中断、最早控制流异常实例保持，以及 local/ticker/schema 清理顺序。独立进程在活动写者期间 EX 必须忙，在确认释放之后 EX 必须可取得；未知清理结果保留 poisoned owner，并验证本进程不重试 OS 操作。
+
+原有 batch、cross-process recovery、writer lease、普通 S3 与 pipeline 回归共同构成本片的 37 模块验证范围。2026-10-21 的最终 fresh nonappend run 为 **1090 passed**，精确 12 文件 pyright 为 **0 errors, 0 warnings, 0 informations**。八个完整生产模块的语句与分支综合覆盖率如下：
+
+| 模块 | 综合覆盖率 |
+| --- | ---: |
+| `dayu/file_lock.py` | 83.96% |
+| `_fs_storage_infra.py` | 81.63% |
+| `_fs_company_meta_core.py` | 82.97% |
+| `_fs_source_document_core.py` | 83.58% |
+| `_fs_processed_core.py` | 82.56% |
+| `_fs_blob_core.py` | 83.75% |
+| `_fs_maintenance_core.py` | 85.29% |
+| `workspace_migration_fence.py` | 85.75% |
+
+精确 pytest/pyright argv、当前源码摘要、原始报告及两次运行的区分见 [Root 验证记录](../docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v6-final-20261021.json)。首次 full run 的 1080 项虽全绿，infra 综合覆盖率 77.14% 未达门槛；保留该失败证据，仅追加 10 个具有实际行为断言的测试后重新完整运行。最终覆盖率使用独占 `COVERAGE_FILE`、`--cov=dayu.file_lock --cov=dayu/fins/storage/ --cov-config=/dev/null --cov-branch`，没有追加或复用旧 coverage 数据，默认 `.coverage` 保持原样。
+
+上述结果对应当前冻结工作区的本片增量。原有未提交改动保留；native schema、迁移、真实 MinIO 保留证明与业务闭环继续由各自阶段验证。

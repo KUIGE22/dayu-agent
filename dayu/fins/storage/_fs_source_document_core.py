@@ -138,15 +138,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 输入文件不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_source_document,
-            req,
-            SourceKind.MATERIAL,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_source_document,
+                req,
+                SourceKind.MATERIAL,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def update_material(self, req: MaterialUpdateRequest) -> DocumentHandle:
         """更新材料文档。
@@ -161,15 +162,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档或输入文件不存在时抛出。
             OSError: 更新失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_source_document,
-            req,
-            SourceKind.MATERIAL,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_source_document,
+                req,
+                SourceKind.MATERIAL,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def delete_material(self, req: MaterialDeleteRequest) -> None:
         """逻辑删除材料文档。
@@ -184,16 +186,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            req.ticker,
-            self._toggle_source_deleted,
-            req.ticker,
-            req.document_id,
-            SourceKind.MATERIAL,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                req.ticker,
+                self._toggle_source_deleted,
+                req.ticker,
+                req.document_id,
+                SourceKind.MATERIAL,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def restore_material(self, req: MaterialRestoreRequest) -> DocumentHandle:
         """恢复材料文档。
@@ -208,16 +211,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._toggle_source_deleted,
-            req.ticker,
-            req.document_id,
-            SourceKind.MATERIAL,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._toggle_source_deleted,
+                req.ticker,
+                req.document_id,
+                SourceKind.MATERIAL,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     # ========== filing CRUD ==========
 
@@ -235,15 +239,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 输入文件不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_source_document,
-            req,
-            SourceKind.FILING,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_source_document,
+                req,
+                SourceKind.FILING,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def update_filing(self, req: FilingUpdateRequest) -> DocumentHandle:
         """更新财报文档。
@@ -258,15 +263,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档或输入文件不存在时抛出。
             OSError: 更新失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_source_document,
-            req,
-            SourceKind.FILING,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_source_document,
+                req,
+                SourceKind.FILING,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def delete_filing(self, req: FilingDeleteRequest) -> None:
         """逻辑删除财报文档。
@@ -281,16 +287,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            req.ticker,
-            self._toggle_source_deleted,
-            req.ticker,
-            req.document_id,
-            SourceKind.FILING,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                req.ticker,
+                self._toggle_source_deleted,
+                req.ticker,
+                req.document_id,
+                SourceKind.FILING,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def restore_filing(self, req: FilingRestoreRequest) -> DocumentHandle:
         """恢复财报文档。
@@ -305,16 +312,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 文档不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._toggle_source_deleted,
-            req.ticker,
-            req.document_id,
-            SourceKind.FILING,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._toggle_source_deleted,
+                req.ticker,
+                req.document_id,
+                SourceKind.FILING,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def reset_source_document(
         self,
@@ -335,15 +343,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         Raises:
             OSError: 删除目录或 manifest 失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._reset_source_document_impl,
-            ticker,
-            document_id,
-            source_kind,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._reset_source_document_impl,
+                ticker,
+                document_id,
+                source_kind,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     # ========== 查询 ==========
 
@@ -393,9 +402,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         normalized_source_kind = _normalize_source_kind(source_kind)
         meta_path = self._source_meta_path_for_read(normalized_ticker, document_id, normalized_source_kind)
         if not meta_path.exists():
-            raise FileNotFoundError(
-                f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在"
-            )
+            raise FileNotFoundError(f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在")
         return _read_json_object(meta_path)
 
     def replace_source_meta(
@@ -425,16 +432,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             FileNotFoundError: 目标源文档不存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._replace_source_meta_impl,
-            ticker,
-            document_id,
-            source_kind,
-            meta,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._replace_source_meta_impl,
+                ticker,
+                document_id,
+                source_kind,
+                meta,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _replace_source_meta_impl(
         self,
@@ -463,9 +471,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         normalized_source_kind = _normalize_source_kind(source_kind)
         meta_path = self._source_meta_path(normalized_ticker, document_id, normalized_source_kind)
         if not meta_path.exists():
-            raise FileNotFoundError(
-                f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在"
-            )
+            raise FileNotFoundError(f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在")
         normalized_meta = dict(meta)
 
         if self._is_s3_mode():

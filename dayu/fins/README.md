@@ -800,3 +800,14 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 `read_publication_candidate` 接收精确 `NativeVersionReadSpec`、调用方已发行的同一 budget/reservation，入口拒绝宽于配置的预算，按更紧 chunk 读取原始 L 字节及一次 EOF probe，核 SHA、版本和 retention。Body 与 spool 清理完成后返回 bytes；失败不退款、不重新 reserve，也不回退 current key。
 
 该能力当前供显式配置的 storage 实例使用。批次 journal、文件 metadata 的历史引用、Source 历史读取与生产 startup 尚未接入此能力。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
+
+
+## 工作区 schema fence 与写批次生命周期
+
+[storage/workspace_migration_fence.py](storage/workspace_migration_fence.py) 按 canonical workspace 管理共享句柄，以工作区根目录的 `.dayu-fins-schema.lock` 建立跨进程锁。锁文件以 no-follow、非阻塞 opener 打开，校验 regular file、当前 UID 和 0600；文件位于 `.dayu` 外。进程内共享引用复用同一个实际锁 owner，排他获取非阻塞，拒绝共享升级及活动获取/释放；OS I/O 在 registry/Condition mutex 外执行。
+
+五个 storage mixin 的写入口、三类 manifest upsert 与 recovery 在首次业务读前取得 SH。写 batch 从 begin 持有 SH，直到 journal、local/staging、ticker 和 schema 依次结束；自动批次与 standalone 路径采用同一保护。`create_directories=False` 的 core 构造不创建目录或读取业务 metadata。未知解锁/关闭结果保留 poisoned owner，在本进程固定拒绝新获取及重复 OS 清理。可控的单次捕获、分类或交接中断保留最早控制流异常的原实例，包括 GeneratorExit。
+
+该实现面向 macOS/Linux 的 POSIX 本地文件系统，本次实际跨进程验证在 macOS 执行。Windows Fins 在 bootstrap/业务效果前拒绝。fork 子进程使用继承的 manager、handle 或 active core 时，在继承 mutex/FD/业务访问前固定拒绝；独立 spawn/exec 新导入进程正常参与锁竞争。
+
+此锁保护写者与格式迁移的互斥；普通读操作的整体隔离不由本节提供。文件历史 metadata schema、null-only 迁移、原生版本的批次发布与生产 startup 接入仍待后续阶段。

@@ -1,0 +1,242 @@
+{
+  "schema": "dayu.slice-code-review-scope",
+  "at": "2026-10-21T03:06:46.378185+00:00",
+  "slice": "S3a",
+  "gate": "test-only coverage closeout stable early audit",
+  "HEAD": "96b4bcc5fc9f6f17fe2b870525aa39fd3c1c6d6b",
+  "implementation_manifest": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3a-implementation-v2-20261021.json",
+    "bytes": 10436,
+    "sha256": "2b98ccca942b50deeefc0db813ae9f6953ddaaf275e729450cc89d70c37b82ee",
+    "note": "Original historical manifest, not current implementation gate; current stage1 freeze below."
+  },
+  "approved_contract": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3a-contract-addendum-v2-20261021.md",
+    "sha256": "536649bb1ec0bb6608951d95de2b8e603f7a47c177b28e296c688d179c1205fe"
+  },
+  "approved_plan": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-plan-v3.md",
+    "sha256": "6d97bb821798f9c66c189dce68993d083d517b849c0b3bebbdcaf0c001f347ff"
+  },
+  "baseline": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-8kbrmc87/baseline.json",
+  "changed_files": {
+    "dayu/file_lock.py": {
+      "bytes": 6369,
+      "sha256": "8fc5ffd3a21ada04ff201910ceee229166d995bd3b37fa554428c9be5fb02774"
+    },
+    "dayu/fins/storage/_fs_storage_infra.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_storage_infra.py",
+      "bytes": 111104,
+      "sha256": "0d9e8082240528098fe51d4d4504f74f1d6491b7e0437ed441e2fb8b66d49a13"
+    },
+    "dayu/fins/storage/_fs_company_meta_core.py": {
+      "bytes": 12934,
+      "sha256": "df6c46e45e1e1f978fa3ffad27dedc08322a6cd2e8aee4922313aaf0889aa7b5"
+    },
+    "dayu/fins/storage/_fs_source_document_core.py": {
+      "bytes": 41089,
+      "sha256": "8add60df568cba792b96e7a9592e24eb2fa0d35f4b595424a3133dc186c1ce82"
+    },
+    "dayu/fins/storage/_fs_processed_core.py": {
+      "bytes": 20719,
+      "sha256": "49d719d899ce0a4ee8de07f54e6ed6fc0a2a7b8cb16b538802d0800b6a342262"
+    },
+    "dayu/fins/storage/_fs_blob_core.py": {
+      "bytes": 12975,
+      "sha256": "0596a06276a82ce70d5e4e8ea5dcc09155ec7b14283ba86681b4996a3591655a"
+    },
+    "dayu/fins/storage/_fs_maintenance_core.py": {
+      "bytes": 18997,
+      "sha256": "b1498ccbef91dafc9e45bdbefb9d8dc3d857e5094f4c31c6f7c4e249d736c000"
+    },
+    "dayu/fins/storage/workspace_migration_fence.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/workspace_migration_fence.py",
+      "bytes": 27079,
+      "sha256": "87e318011abd0441f15a10bb2aeeb2c318d66a11a87b130c24a3793e7676e9b1"
+    },
+    "tests/fins/test_native_file_history_lifecycle.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_native_file_history_lifecycle.py",
+      "bytes": 179951,
+      "sha256": "e89a45bf6281fe0b2161ba0eebc86a7d570e90591904dc6af50fdba63f282e21"
+    },
+    "tests/fins/test_storage_batch_recovery.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_batch_recovery.py",
+      "bytes": 69595,
+      "sha256": "a275d40d3fd4fdd917db9cd8cceefba85106eaf98b8160e49f1dfe18dbb7d9e6"
+    }
+  },
+  "unchanged_protected": {
+    "tests/fins/storage_testkit.py": {
+      "bytes": 2526,
+      "sha256": "bb9d288a1a55015303f106f601033afdb87b91fa6a73117b1cbe0ef3f2ccc6ee"
+    },
+    "tests/fins/test_storage_cross_process_recovery.py": {
+      "bytes": 8636,
+      "sha256": "4c78347bee7af39304706b6729ae9a0a5f7c8d8d4fca3f9698a90a06e08a168f"
+    },
+    "tests/fins/test_writer_lease.py": {
+      "bytes": 69409,
+      "sha256": "d1609f10b1f228c9e7314783615d39c12f67ed74079ff00baea6fb1c5bc3068c"
+    },
+    "dayu/fins/README.md": {
+      "sha256": "755a3414f407b5b0c82ed340f8eb457ccbf38f6e9f092b88dd83d2da2042322e",
+      "bytes": 82745
+    },
+    "tests/README.md": {
+      "sha256": "dff8996a599f618625dd8270027891ee6aa8713322c0dec2bd394897c5acfbb9",
+      "bytes": 153845
+    }
+  },
+  "README": "Root will update after currentgreen; final review must recheck same code+new README pins and actual evidence. Early audit cannot be final PASS.",
+  "review_contract": "Independent corrective code audit all10changed/5protected, actualv2fix contract and acceptedC01-C10; no peer conclusions until own initial audit. Only read, no production/test/report writes. Root owns finalscope/README/acceptance.",
+  "required_boundaries": "Full local/S3/standalone fence; no metadata/native publish/startup/migration activation; POSIX support per acceptedv2, WindowsFins unsupported beforeeffects; no general readisolation/oldwriter authority/ten-shape/businesscompletion claim.",
+  "fix_contract": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3a-fix-contract-v1-20261021.md",
+    "bytes": 4435,
+    "sha256": "b636e68f5ae4c377cf3e1efb2a5d1bf3600071a9aa8838af3801e7643ab383f8"
+  },
+  "accepted_initial_findings": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/code-review-20261021-103442.md",
+    "bytes": 2051,
+    "sha256": "0916cb36bceec8422300f5b0f195a677f0bed08f0094e876fd5351aadb60f18f"
+  },
+  "fix_prepared_freeze": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-fix6-owner-wv1q_r3j/stage1-stable-freeze.json",
+    "bytes": 11773,
+    "sha256": "430b9565b43be95ade7229e28cdba7394ce7681c0db201caeeb0310d138d868f"
+  },
+  "current_validation": "Prior full37 1080PASS/type12zero but infra77.14 coverage FAIL. Only10newtests appended, production identical. New10PASS/type/style; mathematical union81.63 NOT finalgate. Need A/B delta noM then Root fresh37 second run for actual gate closure.",
+  "candidate_record": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-fix6-owner-wv1q_r3j/stage1-stable-freeze.json",
+    "bytes": 11773,
+    "sha256": "430b9565b43be95ade7229e28cdba7394ce7681c0db201caeeb0310d138d868f"
+  },
+  "required_review": "All production and existing164728B test prefix byte-identical to fix-v6 early0/0/0; review only appended10tests, meaningful publicentry/resource/original identity oracles and no coverage mirrors/exclusions. Verify allpins+controller+HEAD+emptyindex. Final37/readme/finalscope pending.",
+  "accepted_additional_C02": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S3a-fix-v4-C02-supplement-20261021.json",
+    "bytes": 2217,
+    "sha256": "24fa94c92361f2644ef2917b8f17e84e9a45a941492b17c7e1fe83e54692c1f0"
+  },
+  "protected_pins_all20": {
+    "dayu/file_lock.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/file_lock.py",
+      "bytes": 6369,
+      "sha256": "8fc5ffd3a21ada04ff201910ceee229166d995bd3b37fa554428c9be5fb02774"
+    },
+    "dayu/fins/storage/_fs_company_meta_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_company_meta_core.py",
+      "bytes": 12934,
+      "sha256": "df6c46e45e1e1f978fa3ffad27dedc08322a6cd2e8aee4922313aaf0889aa7b5"
+    },
+    "dayu/fins/storage/_fs_source_document_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_source_document_core.py",
+      "bytes": 41089,
+      "sha256": "8add60df568cba792b96e7a9592e24eb2fa0d35f4b595424a3133dc186c1ce82"
+    },
+    "dayu/fins/storage/_fs_processed_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_processed_core.py",
+      "bytes": 20719,
+      "sha256": "49d719d899ce0a4ee8de07f54e6ed6fc0a2a7b8cb16b538802d0800b6a342262"
+    },
+    "dayu/fins/storage/_fs_blob_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_blob_core.py",
+      "bytes": 12975,
+      "sha256": "0596a06276a82ce70d5e4e8ea5dcc09155ec7b14283ba86681b4996a3591655a"
+    },
+    "dayu/fins/storage/_fs_maintenance_core.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_maintenance_core.py",
+      "bytes": 18997,
+      "sha256": "b1498ccbef91dafc9e45bdbefb9d8dc3d857e5094f4c31c6f7c4e249d736c000"
+    },
+    "tests/fins/storage_testkit.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/storage_testkit.py",
+      "bytes": 2526,
+      "sha256": "bb9d288a1a55015303f106f601033afdb87b91fa6a73117b1cbe0ef3f2ccc6ee"
+    },
+    "tests/fins/test_storage_cross_process_recovery.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_storage_cross_process_recovery.py",
+      "bytes": 8636,
+      "sha256": "4c78347bee7af39304706b6729ae9a0a5f7c8d8d4fca3f9698a90a06e08a168f"
+    },
+    "tests/fins/test_writer_lease.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_writer_lease.py",
+      "bytes": 69409,
+      "sha256": "d1609f10b1f228c9e7314783615d39c12f67ed74079ff00baea6fb1c5bc3068c"
+    },
+    "dayu/fins/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/README.md",
+      "bytes": 82745,
+      "sha256": "755a3414f407b5b0c82ed340f8eb457ccbf38f6e9f092b88dd83d2da2042322e"
+    },
+    "tests/README.md": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/README.md",
+      "bytes": 153845,
+      "sha256": "dff8996a599f618625dd8270027891ee6aa8713322c0dec2bd394897c5acfbb9"
+    },
+    "dayu/fins/domain/file_history.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/file_history.py",
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "dayu/fins/storage/native_history_settings.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/native_history_settings.py",
+      "bytes": 7798,
+      "sha256": "b8d958fb1a2407eea0a906c1bfcf21fd2a5c955036a289ba71088c15130bf062"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/native_history_records.py",
+      "bytes": 24506,
+      "sha256": "dc8c99764d3d26af93a6939bfb3f7f1a814656affe4d36338620a77e1cbd30a1"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_native_file_history_models.py",
+      "bytes": 40866,
+      "sha256": "cb7641b54f2b60cf2f7a920274c4486200a5bbebcebad054e92edde0cb7ebd9c"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_native_file_history_records.py",
+      "bytes": 57678,
+      "sha256": "c4e323f148971f636fcb388f4505a20293334a93b7214f2bed287c3d1f37e463"
+    },
+    "dayu/fins/storage/s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/s3_file_store.py",
+      "bytes": 50204,
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/s3_native_versions.py",
+      "bytes": 27176,
+      "sha256": "60f2b71d00228b3a54a54dc22e3e1b6a0d725cf05eb69a7d9c0ea8950dc23ea7"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_s3_file_store.py",
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/fins/test_native_file_history_s3.py",
+      "bytes": 120699,
+      "sha256": "775075c1775b2b24262383b889d9615a2f99e7e639b795fe4a733862f4be436b"
+    }
+  },
+  "controller": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-controller-state.json",
+    "bytes": 17495,
+    "sha256": "908f457dd6c871f352b078b86b4cdf7baab5619be33a168beb635956819aa62c"
+  },
+  "current_handoff": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S3a-coverage-closeout-handoff-v1-20261021.json",
+    "bytes": 16933,
+    "sha256": "e36d77f9ed31888df9583a312948cd423dd0a2a5d9600feb060b4f96b58e174d"
+  },
+  "coverage_closeout_freeze": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-coverage-owner-y1k30hep/stage1-stable-freeze.json",
+    "bytes": 10739,
+    "sha256": "f3a7d202608400b135b22384d42bd00a51aa83159a0453d95e0a5c3eff9ee47e"
+  },
+  "first_Root_full_validation": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v6-first-20261021.json",
+    "bytes": 7787,
+    "sha256": "1266f18c131d8bf353ef8d232234e32c0c3c2aad6b9e351d6cb973a1cf39ba2b"
+  }
+}

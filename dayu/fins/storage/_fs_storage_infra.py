@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import shutil
 import socket
 import typing
@@ -53,6 +54,12 @@ from .remote_op_journal import (
     write_journal,
 )
 from .s3_file_store import StagedFileStoreProtocol
+from .workspace_migration_fence import (
+    WorkspaceFenceError,
+    WorkspaceFenceHandle,
+    acquire_workspace_shared_fence,
+    ensure_workspace_fence_supported,
+)
 
 _T = TypeVar("_T")
 
@@ -82,6 +89,49 @@ _DELETE_STATE_REMOTE_DELETED = "remote_deleted"
 _STAGING_PREFIX = ".dayu-staging/"
 
 _S3_WRITE_REQUIRES_BATCH = "s3_write_requires_batch"
+
+
+def _is_control_flow_error(error: BaseException) -> bool:
+    """识别必须保留身份的控制流异常。
+
+    Args:
+        error: 待判断的异常。
+
+    Returns:
+        KeyboardInterrupt、SystemExit、GeneratorExit 或 CancelledError 时返回真。
+
+    Raises:
+        无。
+    """
+
+    return isinstance(error, (KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError))
+
+
+def _preserve_primary_error(primary: BaseException, cleanup: BaseException) -> BaseException:
+    """按控制流优先级选择并附加固定安全说明。
+
+    Args:
+        primary: 业务或控制流原异常。
+        cleanup: 锁或资源清理异常。
+
+    Returns:
+        应传播的异常。
+
+    Raises:
+        无。
+    """
+
+    try:
+        selected = cleanup if _is_control_flow_error(cleanup) and not _is_control_flow_error(primary) else primary
+        selected.add_note("workspace schema fence 清理阶段发生异常。")
+        return selected
+    except BaseException as diagnostic_error:
+        # 两个已发生错误先于分类/选优/note 的中断，按完整 pair 重新选择。
+        if _is_control_flow_error(primary):
+            return primary
+        if _is_control_flow_error(cleanup):
+            return cleanup
+        return diagnostic_error if _is_control_flow_error(diagnostic_error) else primary
 
 
 class BatchAdmission(Enum):
@@ -158,6 +208,26 @@ def _parse_backup_directory_name(name: str) -> tuple[str, str] | None:
     return ticker, token_id
 
 
+class _BatchCleanupProgress:
+    """单次 batch 终结的 caller/helper 清理接管进度。"""
+
+    def __init__(self) -> None:
+        """创建尚未接管的本次清理进度。
+
+        Args:
+            无。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
+
+        self.phase: typing.Literal["pending", "running", "finished"] = "pending"
+        self.local_phase: typing.Literal["pending", "running", "finished"] = "pending"
+
+
 class _FsStorageInfra:
     """文件系统仓储基础设施基类。
 
@@ -188,6 +258,7 @@ class _FsStorageInfra:
             OSError: 目录创建失败时抛出。
         """
 
+        self._fence_owner_pid = os.getpid()
         self.workspace_root = workspace_root.resolve()
         self.portfolio_root = self.workspace_root / "portfolio"
         self.dayu_root = self.workspace_root / _DAYU_DIRNAME
@@ -199,13 +270,223 @@ class _FsStorageInfra:
         self._create_directories = create_directories
         self._batch_recovery_completed = False
         self._active_batches: dict[str, BatchToken] = {}
+        self._active_batch_fence_handles: dict[str, WorkspaceFenceHandle] = {}
+        self._active_batch_cleanup_progress: dict[str, _BatchCleanupProgress] = {}
         self._ticker_lock_streams: dict[str, TextIO] = {}
         self._company_meta_by_ticker: Optional[dict[str, CompanyMeta]] = None
         self._alias_index: Optional[dict[str, list[str]]] = None
         self._file_store = file_store
         if create_directories:
-            self.portfolio_root.mkdir(parents=True, exist_ok=True)
-            self._ensure_batch_storage_dirs()
+            ensure_workspace_fence_supported()
+            self.workspace_root.mkdir(parents=True, exist_ok=True)
+            with acquire_workspace_shared_fence(self.workspace_root):
+                self.portfolio_root.mkdir(parents=True, exist_ok=True)
+                self._ensure_batch_storage_dirs()
+
+    def _ensure_batch_process(self) -> None:
+        """在访问 batch metadata 和继承资源前验证创建进程。
+
+        Args:
+            无。
+
+        Returns:
+            当前进程拥有此 core 时返回无。
+
+        Raises:
+            WorkspaceFenceError: fork 子进程或当前平台未获准时抛出。
+        """
+
+        if os.getpid() != self._fence_owner_pid:
+            raise WorkspaceFenceError("workspace_schema_fence_forked")
+        ensure_workspace_fence_supported()
+
+    def _acquire_workspace_fence(self) -> WorkspaceFenceHandle:
+        """获取本 core 所属工作区的共享 schema fence。
+
+        Args:
+            无。
+
+        Returns:
+            当前工作区的共享 fence 句柄。
+
+        Raises:
+            WorkspaceFenceError: 平台不支持、锁忙或锁 owner 已损坏时抛出。
+            OSError: 锁文件获取失败时抛出。
+        """
+
+        return acquire_workspace_shared_fence(self.workspace_root)
+
+    def _release_batch_workspace_fence(
+        self,
+        token_id: str,
+        primary: BaseException | None,
+    ) -> None:
+        """在 ticker 与 token 清理完成后结束 batch 的工作区锁生命周期。
+
+        Args:
+            token_id: batch token 标识。
+            primary: 已有业务异常；成功路径传入无。
+
+        Returns:
+            无。
+
+        Raises:
+            BaseException: 锁释放失败且没有可保留的原异常时抛出；普通原错误遇控制流清理错误时抛出清理错误。
+        """
+
+        self._ensure_batch_process()
+        handle = self._active_batch_fence_handles.get(token_id)
+        if handle is None:
+            return
+        try:
+            handle.release()
+        except BaseException as cleanup_error:
+            if primary is None:
+                raise
+            try:
+                selected = _preserve_primary_error(primary, cleanup_error)
+            except BaseException as diagnostic_error:
+                selected = _preserve_primary_error(_preserve_primary_error(primary, cleanup_error), diagnostic_error)
+            if selected is not primary:
+                raise selected from primary
+            return
+        self._active_batch_fence_handles.pop(token_id, None)
+
+    def _finish_batch_local_resources(self, token: BatchToken) -> BaseException | None:
+        """尽力完成 batch 的活动状态、staging 和 ticker 清理。
+
+        Args:
+            token: 已提交或回滚的 batch token。
+
+        Returns:
+            所有清理都成功时返回无，否则返回按控制流优先级合并的异常。
+
+        Raises:
+            BaseException: 分类或 fold 中断时，在全部资源清理后透传最早控制流或首普通错误。
+        """
+
+        progress = self._active_batch_cleanup_progress[token.token_id]
+        errors: list[BaseException] = []
+        try:
+            try:
+                # 标记本身中断时，下面的 finally 仍拥有全部 local/ticker 清理。
+                progress.local_phase = "running"
+            finally:
+                try:
+                    try:
+                        current = self._active_batches.get(token.ticker)
+                        if current is not None and current.token_id == token.token_id:
+                            self._active_batches.pop(token.ticker, None)
+                    except BaseException as error:
+                        try:
+                            errors.append(error)
+                        except BaseException as capture_error:
+                            errors.extend((error, capture_error))
+                finally:
+                    try:
+                        try:
+                            shutil.rmtree(token.staging_root_dir, ignore_errors=True)
+                        except BaseException as error:
+                            try:
+                                errors.append(error)
+                            except BaseException as capture_error:
+                                errors.extend((error, capture_error))
+                    finally:
+                        try:
+                            self._release_ticker_lock(token.ticker)
+                        except BaseException as error:
+                            try:
+                                errors.append(error)
+                            except BaseException as capture_error:
+                                errors.extend((error, capture_error))
+        finally:
+            progress.local_phase = "finished"
+        selected: BaseException | None = None
+        try:
+            # errors 全部先于 fold 发生，先固定整份序列中的首个控制流。
+            for error in errors:
+                if _is_control_flow_error(error):
+                    selected = error
+                    break
+            for error in errors:
+                selected = error if selected is None else _preserve_primary_error(selected, error)
+        except BaseException as merge_error:
+            for error in errors:
+                if _is_control_flow_error(error):
+                    raise error
+            raise merge_error if _is_control_flow_error(merge_error) or not errors else errors[0]
+        return selected
+
+    def _finish_batch_under_exception(
+        self, token: BatchToken, primary: BaseException | None, progress: _BatchCleanupProgress
+    ) -> None:
+        """依次清理本次 terminal 的资源，只合并显式传入的本次异常。
+
+        Args:
+            token: 本次终结的 batch token。
+            primary: 本次 terminal 的业务异常；正常业务完成明确传无。
+            progress: 本次 caller 仍持有的清理接管进度。
+
+        Returns:
+            无；本次原异常继续由 caller 传播。
+
+        Raises:
+            BaseException: 本次清理失败且其优先级高于本次原异常时抛出。
+        """
+
+        cleanup: BaseException | None = None
+        handle = self._active_batch_fence_handles.get(token.token_id)
+        try:
+            progress.phase = "running"
+        finally:
+            try:
+                try:
+                    try:
+                        cleanup = self._finish_batch_local_resources(token)
+                    finally:
+                        if progress.local_phase == "pending":
+                            # local helper 连首行都未执行时，先接管 local/ticker 再结束 schema。
+                            cleanup = self._finish_batch_local_resources(token)
+                except BaseException as error:
+                    try:
+                        cleanup = error
+                    except BaseException as capture_error:
+                        cleanup = _preserve_primary_error(error, capture_error)
+            finally:
+                try:
+                    try:
+                        self._release_batch_workspace_fence(token.token_id, None)
+                    finally:
+                        if handle is not None and not handle._released and handle._state.cleanup_phase == "pending":
+                            # schema helper 未开始实际 owner cleanup 时，caller 仍负责接管。
+                            self._release_batch_workspace_fence(token.token_id, None)
+                except BaseException as error:
+                    try:
+                        cleanup = error if cleanup is None else _preserve_primary_error(cleanup, error)
+                    except BaseException as capture_error:
+                        cleanup = _preserve_primary_error(
+                            error if cleanup is None else _preserve_primary_error(cleanup, error), capture_error
+                        )
+                finally:
+                    progress.phase = "finished"
+                    if token.token_id not in self._active_batch_fence_handles:
+                        self._active_batch_cleanup_progress.pop(token.token_id, None)
+        try:
+            # caller 只知道业务 primary；此处必须在调用前保护仍由本 helper 持有的 cleanup。
+            selected = (
+                cleanup
+                if primary is None
+                else (primary if cleanup is None else _preserve_primary_error(primary, cleanup))
+            )
+        except BaseException as diagnostic_error:
+            if primary is None:
+                selected = diagnostic_error if cleanup is None else _preserve_primary_error(cleanup, diagnostic_error)
+            elif cleanup is None:
+                selected = _preserve_primary_error(primary, diagnostic_error)
+            else:
+                selected = _preserve_primary_error(_preserve_primary_error(primary, cleanup), diagnostic_error)
+        if selected is not None and selected is not primary:
+            raise selected
 
     def _is_s3_mode(self) -> bool:
         """判断当前是否运行在 S3 staged 模式。
@@ -367,10 +648,7 @@ class _FsStorageInfra:
                 delete_targets=[
                     target
                     for target in journal.delete_targets
-                    if not (
-                        target.final_key == final_key
-                        and target.delete_state == _DELETE_STATE_PENDING
-                    )
+                    if not (target.final_key == final_key and target.delete_state == _DELETE_STATE_PENDING)
                 ],
             )
         journal.publish_targets.append(
@@ -455,17 +733,18 @@ class _FsStorageInfra:
         Raises:
             OSError: 恢复过程访问文件系统失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        if self._batch_recovery_completed:
-            return ()
-        actions = self.recover_orphan_batches()
-        self._batch_recovery_completed = True
-        return actions
+            if self._batch_recovery_completed:
+                return ()
+            actions = self.recover_orphan_batches()
+            self._batch_recovery_completed = True
+            return actions
 
     # ========== 批处理事务 ==========
 
     def begin_batch(self, ticker: str) -> BatchToken:
-        """开启批处理事务。
+        """开启批处理并在整个 token 生命周期持有工作区共享 fence。
 
         Args:
             ticker: 股票代码。
@@ -474,41 +753,51 @@ class _FsStorageInfra:
             批处理 token。
 
         Raises:
-            RuntimeError: 同一 ticker 已存在活动事务时抛出。
-            OSError: 暂存目录准备失败时抛出。
+            RuntimeError: 同一 ticker 已存在活动事务或 fence 忙时抛出。
+            OSError: 暂存目录准备或锁操作失败时抛出。
+            BaseException: 取消或中断时完成已出生资源清理后透传。
         """
 
-        normalized_ticker = _normalize_ticker(ticker)
-        if normalized_ticker in self._active_batches:
-            raise RuntimeError(f"ticker={normalized_ticker} 已存在活动 batch")
-
-        self._ensure_batch_storage_dirs()
-        self.ensure_batch_recovery()
-        lock_stream = self._acquire_ticker_lock(normalized_ticker)
-        token_id = uuid.uuid4().hex
-        target_ticker_dir = self._target_ticker_dir(normalized_ticker)
-        staging_root_dir = self.batch_root / token_id
-        staging_ticker_dir = staging_root_dir / normalized_ticker
-        backup_dir = self.backup_root / f"{target_ticker_dir.name}.bak.{token_id}"
-        journal_path = staging_root_dir / _JOURNAL_FILENAME
-        token = BatchToken(
-            token_id=token_id,
-            ticker=normalized_ticker,
-            target_ticker_dir=target_ticker_dir,
-            staging_root_dir=staging_root_dir,
-            staging_ticker_dir=staging_ticker_dir,
-            backup_dir=backup_dir,
-            journal_path=journal_path,
-            ticker_lock_path=self._ticker_lock_path(normalized_ticker),
-            created_at=now_iso8601(),
-        )
+        self._ensure_batch_process()
+        token_id = ""
+        normalized_ticker = ""
+        staging_root_dir: Path | None = None
+        lock_stream: TextIO | None = None
+        fence: WorkspaceFenceHandle | None = None
+        primary: BaseException | None = None
+        errors: list[BaseException] = []
         try:
+            token_id = uuid.uuid4().hex
+            # 清理进度先于任何本次资源出生，terminal 不再分配接管凭据。
+            progress = _BatchCleanupProgress()
+            self._active_batch_cleanup_progress[token_id] = progress
+            fence = self._acquire_workspace_fence()
+            normalized_ticker = _normalize_ticker(ticker)
+            if normalized_ticker in self._active_batches:
+                raise RuntimeError(f"ticker={normalized_ticker} 已存在活动 batch")
+            self._ensure_batch_storage_dirs()
+            self.ensure_batch_recovery()
+            lock_stream = self._acquire_ticker_lock(normalized_ticker)
+            target_ticker_dir = self._target_ticker_dir(normalized_ticker)
+            staging_root_dir = self.batch_root / token_id
+            staging_ticker_dir = staging_root_dir / normalized_ticker
+            backup_dir = self.backup_root / f"{target_ticker_dir.name}.bak.{token_id}"
+            journal_path = staging_root_dir / _JOURNAL_FILENAME
+            token = BatchToken(
+                token_id=token_id,
+                ticker=normalized_ticker,
+                target_ticker_dir=target_ticker_dir,
+                staging_root_dir=staging_root_dir,
+                staging_ticker_dir=staging_ticker_dir,
+                backup_dir=backup_dir,
+                journal_path=journal_path,
+                ticker_lock_path=self._ticker_lock_path(normalized_ticker),
+                created_at=now_iso8601(),
+            )
+            self._active_batch_fence_handles[token_id] = fence
             self._write_batch_journal(token, _PHASE_STARTED)
             if self._is_s3_mode():
-                # S3 模式：copytree 只复制 FS metadata/manifest/journal tree。
-                # 本地 ticker dir 仅含 meta.json/manifest/.rejections 等元数据目录，
-                # blob bytes 不在本地、不参与 copytree；S3 bytes 发布/删除进度由
-                # remote journal 逐 target 管理。
+                # S3 模式下本地复制仅包含 metadata tree，远端对象状态由 journal 管理。
                 if target_ticker_dir.exists():
                     shutil.copytree(target_ticker_dir, staging_ticker_dir)
                 else:
@@ -518,15 +807,146 @@ class _FsStorageInfra:
                 shutil.copytree(target_ticker_dir, staging_ticker_dir)
             else:
                 self._ensure_ticker_structure(staging_ticker_dir)
-        except Exception:
-            shutil.rmtree(staging_root_dir, ignore_errors=True)
-            self._release_ticker_lock(normalized_ticker, stream=lock_stream)
-            raise
-
-        self._active_batches[normalized_ticker] = token
-        return token
+            self._active_batches[normalized_ticker] = token
+            return token
+        except BaseException as begin_error:
+            try:
+                try:
+                    try:
+                        primary = begin_error
+                    except BaseException as capture_error:
+                        primary = _preserve_primary_error(begin_error, capture_error)
+                finally:
+                    try:
+                        try:
+                            try:
+                                active_token = self._active_batches.get(normalized_ticker)
+                                if active_token is not None and active_token.token_id == token_id:
+                                    self._active_batches.pop(normalized_ticker, None)
+                            except BaseException as error:
+                                try:
+                                    errors.append(error)
+                                except BaseException as capture_error:
+                                    errors.extend((error, capture_error))
+                        finally:
+                            try:
+                                if staging_root_dir is not None:
+                                    shutil.rmtree(staging_root_dir, ignore_errors=True)
+                            except BaseException as error:
+                                try:
+                                    errors.append(error)
+                                except BaseException as capture_error:
+                                    errors.extend((error, capture_error))
+                    finally:
+                        try:
+                            try:
+                                if lock_stream is not None:
+                                    self._release_ticker_lock(normalized_ticker)
+                            except BaseException as error:
+                                try:
+                                    errors.append(error)
+                                except BaseException as capture_error:
+                                    errors.extend((error, capture_error))
+                        finally:
+                            if fence is not None:
+                                # UUID 等早期失败也先登记强 slot，再尝试结束 schema 生命周期。
+                                self._active_batch_fence_handles[token_id] = fence
+                                try:
+                                    fence.release()
+                                except BaseException as error:
+                                    try:
+                                        errors.append(error)
+                                    except BaseException as capture_error:
+                                        errors.extend((error, capture_error))
+                                else:
+                                    if self._active_batch_fence_handles.get(token_id) is fence:
+                                        self._active_batch_fence_handles.pop(token_id, None)
+                    if primary is None or not _is_control_flow_error(primary):
+                        for error in errors:
+                            if _is_control_flow_error(error):
+                                primary = error
+                                break
+                    for error in errors:
+                        primary = error if primary is None else _preserve_primary_error(primary, error)
+            except BaseException as processing_error:
+                # 原业务控制流在清理之前，完整清理序列又在本次 fold 失败之前。
+                if _is_control_flow_error(begin_error):
+                    primary = begin_error
+                elif primary is None or not _is_control_flow_error(primary):
+                    for error in errors:
+                        if _is_control_flow_error(error):
+                            primary = error
+                            break
+                    else:
+                        primary = _preserve_primary_error(begin_error if primary is None else primary, processing_error)
+            finally:
+                if token_id not in self._active_batch_fence_handles:
+                    self._active_batch_cleanup_progress.pop(token_id, None)
+            raise begin_error if primary is None else primary
 
     def commit_batch(self, token: BatchToken) -> None:
+        """提交批处理，并在所有本地/远端清理与 ticker 释放后结束 schema fence。
+
+        Args:
+            token: 当前活动批处理 token。
+
+        Returns:
+            无。
+
+        Raises:
+            ValueError: token 非当前活动事务时抛出。
+            OSError: 提交或 fence 清理失败时抛出。
+            BaseException: 控制流异常在完成 cleanup 后透传。
+        """
+
+        self._ensure_batch_process()
+        current = self._active_batches.get(token.ticker)
+        if current is None or current.token_id != token.token_id:
+            raise ValueError("无效的 batch token，无法提交")
+        progress = self._active_batch_cleanup_progress[token.token_id]
+        primary: BaseException | None = None
+        try:
+            self._commit_batch_under_fence(token)
+        except BaseException as original:
+            try:
+                try:
+                    primary = original
+                except BaseException as capture_error:
+                    primary = _preserve_primary_error(original, capture_error)
+            finally:
+                try:
+                    try:
+                        self._finish_batch_under_exception(token, primary, progress)
+                    finally:
+                        if progress.phase == "pending":
+                            self._finish_batch_under_exception(token, primary, progress)
+                except BaseException as cleanup_error:
+                    try:
+                        primary = _preserve_primary_error(original if primary is None else primary, cleanup_error)
+                    except BaseException as diagnostic_error:
+                        primary = _preserve_primary_error(
+                            _preserve_primary_error(original if primary is None else primary, cleanup_error),
+                            diagnostic_error,
+                        )
+            raise original if primary is None else primary
+        else:
+            try:
+                self._finish_batch_under_exception(token, None, progress)
+            except BaseException as cleanup_error:
+                try:
+                    if progress.phase == "pending":
+                        self._finish_batch_under_exception(token, cleanup_error, progress)
+                except BaseException as later_error:
+                    try:
+                        selected = _preserve_primary_error(cleanup_error, later_error)
+                    except BaseException as diagnostic_error:
+                        selected = _preserve_primary_error(
+                            _preserve_primary_error(cleanup_error, later_error), diagnostic_error
+                        )
+                    raise selected
+                raise
+
+    def _commit_batch_under_fence(self, token: BatchToken) -> None:
         """提交批处理事务。
 
         Args:
@@ -583,10 +1003,6 @@ class _FsStorageInfra:
                 self._write_batch_journal(token, _PHASE_ROLLED_BACK)
                 Log.warn(f"commit_batch 失败，已恢复备份: ticker={token.ticker}", module=self.MODULE)
             raise
-        finally:
-            self._active_batches.pop(token.ticker, None)
-            shutil.rmtree(token.staging_root_dir, ignore_errors=True)
-            self._release_ticker_lock(token.ticker)
 
     def _commit_s3_batch(self, token: BatchToken) -> None:
         """S3 模式下提交批处理事务（S14-CTRL-04 唯一 ordering）。
@@ -670,10 +1086,6 @@ class _FsStorageInfra:
             if backup_dir.exists() and not target_dir.exists():
                 shutil.move(str(backup_dir), str(target_dir))
             raise
-        finally:
-            self._active_batches.pop(token.ticker, None)
-            shutil.rmtree(token.staging_root_dir, ignore_errors=True)
-            self._release_ticker_lock(token.ticker)
 
     def _publish_one_target(self, target: RemotePublishTarget) -> None:
         """发布单个 publish target 到 final key。
@@ -822,6 +1234,68 @@ class _FsStorageInfra:
                 write_journal(self.dayu_root, journal)
 
     def rollback_batch(self, token: BatchToken) -> None:
+        """回滚批处理，并在所有本地/远端清理与 ticker 释放后结束 schema fence。
+
+        Args:
+            token: 当前活动批处理 token。
+
+        Returns:
+            无。
+
+        Raises:
+            ValueError: token 非当前活动事务时抛出。
+            OSError: 回滚或 fence 清理失败时抛出。
+            BaseException: 控制流异常在完成 cleanup 后透传。
+        """
+
+        self._ensure_batch_process()
+        current = self._active_batches.get(token.ticker)
+        if current is None or current.token_id != token.token_id:
+            raise ValueError("无效的 batch token，无法回滚")
+        progress = self._active_batch_cleanup_progress[token.token_id]
+        primary: BaseException | None = None
+        try:
+            self._rollback_batch_under_fence(token)
+        except BaseException as original:
+            try:
+                try:
+                    primary = original
+                except BaseException as capture_error:
+                    primary = _preserve_primary_error(original, capture_error)
+            finally:
+                try:
+                    try:
+                        self._finish_batch_under_exception(token, primary, progress)
+                    finally:
+                        if progress.phase == "pending":
+                            self._finish_batch_under_exception(token, primary, progress)
+                except BaseException as cleanup_error:
+                    try:
+                        primary = _preserve_primary_error(original if primary is None else primary, cleanup_error)
+                    except BaseException as diagnostic_error:
+                        primary = _preserve_primary_error(
+                            _preserve_primary_error(original if primary is None else primary, cleanup_error),
+                            diagnostic_error,
+                        )
+            raise original if primary is None else primary
+        else:
+            try:
+                self._finish_batch_under_exception(token, None, progress)
+            except BaseException as cleanup_error:
+                try:
+                    if progress.phase == "pending":
+                        self._finish_batch_under_exception(token, cleanup_error, progress)
+                except BaseException as later_error:
+                    try:
+                        selected = _preserve_primary_error(cleanup_error, later_error)
+                    except BaseException as diagnostic_error:
+                        selected = _preserve_primary_error(
+                            _preserve_primary_error(cleanup_error, later_error), diagnostic_error
+                        )
+                    raise selected
+                raise
+
+    def _rollback_batch_under_fence(self, token: BatchToken) -> None:
         """回滚批处理事务。
 
         Args:
@@ -840,26 +1314,50 @@ class _FsStorageInfra:
             raise ValueError("无效的 batch token，无法回滚")
         self._active_batches.pop(token.ticker, None)
         self._invalidate_company_meta_caches()
-        rollback_error: Exception | None = None
+        errors: list[BaseException] = []
         try:
-            self._write_batch_journal(token, _PHASE_ROLLED_BACK)
-        except Exception as exc:
-            rollback_error = exc
-            Log.warn(
-                f"rollback_batch 写入 journal 失败，但仍继续清理 staging 与释放锁: ticker={token.ticker}",
-                module=self.MODULE,
-            )
-        finally:
             try:
-                if self._is_s3_mode():
-                    self._rollback_s3_remote(token)
-            finally:
+                self._write_batch_journal(token, _PHASE_ROLLED_BACK)
+            except BaseException as error:
                 try:
-                    shutil.rmtree(token.staging_root_dir, ignore_errors=True)
-                finally:
-                    self._release_ticker_lock(token.ticker)
-        if rollback_error is not None:
-            raise rollback_error
+                    try:
+                        errors.append(error)
+                    except BaseException as capture_error:
+                        errors.extend((error, capture_error))
+                    Log.warn(
+                        f"rollback_batch 写入 journal 失败，但仍继续清理 staging 与释放锁: ticker={token.ticker}",
+                        module=self.MODULE,
+                    )
+                except BaseException as log_error:
+                    try:
+                        errors.append(log_error)
+                    except BaseException as capture_error:
+                        errors.extend((log_error, capture_error))
+        finally:
+            if self._is_s3_mode():
+                try:
+                    self._rollback_s3_remote(token)
+                except BaseException as error:
+                    try:
+                        errors.append(error)
+                    except BaseException as capture_error:
+                        errors.extend((error, capture_error))
+        selected: BaseException | None = None
+        try:
+            # errors 全部先于 fold 发生，先固定整份序列中的首个控制流。
+            for error in errors:
+                if _is_control_flow_error(error):
+                    selected = error
+                    break
+            for error in errors:
+                selected = error if selected is None else _preserve_primary_error(selected, error)
+        except BaseException as merge_error:
+            for error in errors:
+                if _is_control_flow_error(error):
+                    raise error
+            raise merge_error if _is_control_flow_error(merge_error) or not errors else errors[0]
+        if selected is not None:
+            raise selected
 
     def _rollback_s3_remote(self, token: BatchToken) -> None:
         """S3 模式回滚的远端清理：只删 operation-owned staging keys。
@@ -939,25 +1437,49 @@ class _FsStorageInfra:
                 ``s3_write_requires_batch``。
         """
 
+        self._ensure_batch_process()
         normalized_ticker = _normalize_ticker(ticker)
         if normalized_ticker in self._active_batches:
             return operation(*args, **kwargs)
         if self._is_s3_mode() and admission is BatchAdmission.EXPLICIT_REQUIRED:
             raise RuntimeError(_S3_WRITE_REQUIRES_BATCH)
+        operation_error: BaseException | None = None
         token = self.begin_batch(normalized_ticker)
         try:
             result = operation(*args, **kwargs)
-        except Exception as operation_error:
-            # 复杂逻辑说明：写操作失败时必须显式回滚 staging，避免留下半更新目录。
-            Log.warn(f"写操作失败，已回滚 batch: ticker={token.ticker}", module=self.MODULE)
-            rollback_error: Exception | None = None
+        except BaseException as original:
             try:
-                self.rollback_batch(token)
-            except Exception as exc:
-                rollback_error = exc
-            if rollback_error is not None:
-                operation_error.add_note(f"rollback_batch failed: {rollback_error}")
-            raise
+                try:
+                    try:
+                        operation_error = original
+                        Log.warn(f"写操作失败，正在回滚 batch: ticker={token.ticker}", module=self.MODULE)
+                    except BaseException as capture_or_log_error:
+                        try:
+                            operation_error = _preserve_primary_error(original, capture_or_log_error)
+                        except BaseException as diagnostic_error:
+                            operation_error = _preserve_primary_error(
+                                _preserve_primary_error(original, capture_or_log_error), diagnostic_error
+                            )
+                finally:
+                    try:
+                        self.rollback_batch(token)
+                    except BaseException as rollback_error:
+                        try:
+                            operation_error = _preserve_primary_error(
+                                original if operation_error is None else operation_error, rollback_error
+                            )
+                        except BaseException as diagnostic_error:
+                            operation_error = _preserve_primary_error(
+                                _preserve_primary_error(
+                                    original if operation_error is None else operation_error, rollback_error
+                                ),
+                                diagnostic_error,
+                            )
+            except BaseException as processing_error:
+                operation_error = _preserve_primary_error(
+                    original if operation_error is None else operation_error, processing_error
+                )
+            raise original if operation_error is None else operation_error
         self.commit_batch(token)
         return result
 
@@ -989,18 +1511,19 @@ class _FsStorageInfra:
         Raises:
             OSError: 文件系统访问失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        if not self._should_manage_batch_state():
-            return ()
-        self._ensure_batch_storage_dirs()
-        lock_stream = self._acquire_recovery_lock()
-        try:
-            actions = self._recover_remote_ops(dry_run=dry_run)
-            actions.extend(self._recover_orphan_batch_dirs(dry_run=dry_run))
-            actions.extend(self._recover_orphan_backup_dirs(dry_run=dry_run))
-        finally:
-            self._release_lock_stream(lock_stream)
-        return tuple(actions)
+            if not self._should_manage_batch_state():
+                return ()
+            self._ensure_batch_storage_dirs()
+            lock_stream = self._acquire_recovery_lock()
+            try:
+                actions = self._recover_remote_ops(dry_run=dry_run)
+                actions.extend(self._recover_orphan_batch_dirs(dry_run=dry_run))
+                actions.extend(self._recover_orphan_backup_dirs(dry_run=dry_run))
+            finally:
+                self._release_lock_stream(lock_stream)
+            return tuple(actions)
 
     def _recover_remote_ops(self, *, dry_run: bool) -> list[str]:
         """S3 模式下重放 remote-operation journal（S14-CTRL-04 recovery）。
@@ -1037,9 +1560,7 @@ class _FsStorageInfra:
                 if not dry_run:
                     remove_journal(self.dayu_root, operation_id)
                 continue
-            actions.extend(
-                self._recover_single_remote_op(journal, dry_run=dry_run)
-            )
+            actions.extend(self._recover_single_remote_op(journal, dry_run=dry_run))
         return actions
 
     def _recover_single_remote_op(self, journal: RemoteOpJournal, *, dry_run: bool) -> list[str]:
@@ -1156,10 +1677,7 @@ class _FsStorageInfra:
         from .remote_op_journal import write_journal
 
         write_journal(self.dayu_root, journal)
-        all_verified = all(
-            target.publish_state == _PUBLISH_STATE_FINAL_VERIFIED
-            for target in journal.publish_targets
-        )
+        all_verified = all(target.publish_state == _PUBLISH_STATE_FINAL_VERIFIED for target in journal.publish_targets)
         if not all_verified:
             return
         phase = journal.phase
@@ -1211,9 +1729,7 @@ class _FsStorageInfra:
         token_dir = self.batch_root / journal.operation_id
         staging_ticker_dir = token_dir / journal.ticker
         if not staging_ticker_dir.exists() or not staging_ticker_dir.is_dir():
-            raise RuntimeError(
-                f"FS batch staging 目录缺失/损坏，fail closed: operation={journal.operation_id}"
-            )
+            raise RuntimeError(f"FS batch staging 目录缺失/损坏，fail closed: operation={journal.operation_id}")
         target_dir = self._target_ticker_dir(journal.ticker)
         backup_dir = self.backup_root / f"{target_dir.name}.bak.{journal.operation_id}"
         if target_dir.exists():
@@ -1260,7 +1776,9 @@ class _FsStorageInfra:
             无。
         """
 
-        return self._create_directories or self.dayu_root.exists() or self.batch_root.exists() or self.backup_root.exists()
+        return (
+            self._create_directories or self.dayu_root.exists() or self.batch_root.exists() or self.backup_root.exists()
+        )
 
     def _ensure_batch_storage_dirs(self) -> None:
         """确保 `.dayu` 下的 batch 基础目录存在。
@@ -1496,7 +2014,10 @@ class _FsStorageInfra:
             return actions
         try:
             target_dir = self._target_ticker_dir(normalized_ticker)
-            backup_dir = Path(str(journal.get("backup_dir", "")).strip() or self.backup_root / f"{normalized_ticker}.bak.{token_dir.name}")
+            backup_dir = Path(
+                str(journal.get("backup_dir", "")).strip()
+                or self.backup_root / f"{normalized_ticker}.bak.{token_dir.name}"
+            )
             if phase == _PHASE_BACKED_UP_TARGET and backup_dir.exists() and not target_dir.exists():
                 actions.append(f"restore backup ticker={normalized_ticker} token={token_dir.name} phase={phase}")
                 if not dry_run:
@@ -1507,15 +2028,21 @@ class _FsStorageInfra:
                 if not dry_run:
                     shutil.rmtree(backup_dir, ignore_errors=True)
             elif backup_dir.exists() and not target_dir.exists():
-                actions.append(f"restore backup ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}")
+                actions.append(
+                    f"restore backup ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}"
+                )
                 if not dry_run:
                     target_dir.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(backup_dir), str(target_dir))
             elif backup_dir.exists() and target_dir.exists():
-                actions.append(f"delete backup ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}")
+                actions.append(
+                    f"delete backup ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}"
+                )
                 if not dry_run:
                     shutil.rmtree(backup_dir, ignore_errors=True)
-            actions.append(f"cleanup batch ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}")
+            actions.append(
+                f"cleanup batch ticker={normalized_ticker} token={token_dir.name} phase={phase or 'unknown'}"
+            )
             if not dry_run:
                 shutil.rmtree(token_dir, ignore_errors=True)
         finally:
@@ -1782,14 +2309,15 @@ class _FsStorageInfra:
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._upsert_filing_manifest_impl,
-            ticker,
-            items,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._upsert_filing_manifest_impl,
+                ticker,
+                items,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _upsert_filing_manifest_impl(self, ticker: str, items: list[FilingManifestItem]) -> None:
         """执行 filing manifest 合并写入（内部实现）。
@@ -1822,14 +2350,15 @@ class _FsStorageInfra:
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._upsert_material_manifest_impl,
-            ticker,
-            items,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._upsert_material_manifest_impl,
+                ticker,
+                items,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _upsert_material_manifest_impl(self, ticker: str, items: list[MaterialManifestItem]) -> None:
         """执行 material manifest 合并写入（内部实现）。
@@ -1862,14 +2391,15 @@ class _FsStorageInfra:
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._upsert_processed_manifest_impl,
-            ticker,
-            items,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._upsert_processed_manifest_impl,
+                ticker,
+                items,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _upsert_processed_manifest_impl(self, ticker: str, items: list[ProcessedManifestItem]) -> None:
         """执行 processed manifest 合并写入（内部实现）。

@@ -72,14 +72,15 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileExistsError: 产物已存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_processed,
-            req,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_processed,
+                req,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def update_processed(self, req: ProcessedUpdateRequest) -> DocumentHandle:
         """更新解析产物。
@@ -94,14 +95,15 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileNotFoundError: 产物不存在时抛出。
             OSError: 更新失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_processed,
-            req,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_processed,
+                req,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def delete_processed(self, req: ProcessedDeleteRequest) -> None:
         """删除解析产物。
@@ -116,13 +118,14 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileNotFoundError: 产物不存在时抛出。
             OSError: 删除失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            req.ticker,
-            self._delete_processed_impl,
-            req,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                req.ticker,
+                self._delete_processed_impl,
+                req,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _delete_processed_impl(self, req: ProcessedDeleteRequest) -> None:
         """执行解析产物删除（内部实现）。
@@ -236,14 +239,15 @@ class _FsProcessedMixin(_FsStorageInfra):
         Raises:
             OSError: 读写失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            ticker,
-            self._mark_processed_reprocess_required_impl,
-            ticker,
-            document_id,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                ticker,
+                self._mark_processed_reprocess_required_impl,
+                ticker,
+                document_id,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _mark_processed_reprocess_required_impl(self, ticker: str, document_id: str) -> bool:
         """执行重处理标记写入（内部实现）。
@@ -282,13 +286,14 @@ class _FsProcessedMixin(_FsStorageInfra):
         Raises:
             OSError: 清理失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._clear_processed_documents_impl,
-            ticker,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._clear_processed_documents_impl,
+                ticker,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _clear_processed_documents_impl(self, ticker: str) -> None:
         """执行 processed 目录清理（内部实现）。
@@ -348,7 +353,9 @@ class _FsProcessedMixin(_FsStorageInfra):
 
     # ========== 内部实现 ==========
 
-    def _upsert_processed(self, req: ProcessedCreateRequest | ProcessedUpdateRequest, is_create: bool) -> DocumentHandle:
+    def _upsert_processed(
+        self, req: ProcessedCreateRequest | ProcessedUpdateRequest, is_create: bool
+    ) -> DocumentHandle:
         """创建或更新解析产物。
 
         Args:
@@ -421,16 +428,8 @@ class _FsProcessedMixin(_FsStorageInfra):
         # 计数与是否含 financials 从请求与 previous meta 计算：S3 模式下新写
         # 字节只存在于 staging、尚未发布到 final key，读远端 final 会看到旧值
         # （S14-CTRL-13 inventory contraction，不读未发布对象）。
-        section_count = (
-            len(req.sections)
-            if req.sections is not None
-            else int(previous_meta.get("section_count", 0))
-        )
-        table_count = (
-            len(req.tables)
-            if req.tables is not None
-            else int(previous_meta.get("table_count", 0))
-        )
+        section_count = len(req.sections) if req.sections is not None else int(previous_meta.get("section_count", 0))
+        table_count = len(req.tables) if req.tables is not None else int(previous_meta.get("table_count", 0))
         has_xbrl = financials_present
 
         merged_meta = dict(previous_meta)
@@ -448,9 +447,7 @@ class _FsProcessedMixin(_FsStorageInfra):
         merged_meta["has_xbrl"] = has_xbrl
         merged_meta["processed_at"] = now_iso8601()
         # 显式持久化 authoritative files inventory（S14-CTRL-13）。
-        merged_meta["files"] = _merge_processed_files(
-            previous_files, new_files, financials_present=financials_present
-        )
+        merged_meta["files"] = _merge_processed_files(previous_files, new_files, financials_present=financials_present)
 
         _write_json(meta_path, merged_meta)
 

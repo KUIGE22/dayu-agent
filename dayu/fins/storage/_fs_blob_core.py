@@ -124,17 +124,14 @@ class _FsBlobMixin(_FsStorageInfra):
             key = _key_from_stored_uri(file_store, meta.uri)
             if not key.startswith(prefix):
                 continue
-            relative = key[len(prefix):]
+            relative = key[len(prefix) :]
             if not relative:
                 continue
             head, _, _ = relative.partition("/")
             if not head:
                 continue
             entries[head] = "/" not in relative
-        return [
-            DocumentEntry(name=name, is_file=is_file)
-            for name, is_file in sorted(entries.items())
-        ]
+        return [DocumentEntry(name=name, is_file=is_file) for name, is_file in sorted(entries.items())]
 
     def read_file_bytes(self, handle: SourceHandle | ProcessedHandle, filename: str) -> bytes:
         """读取文档目录下的单个文件内容。
@@ -202,14 +199,15 @@ class _FsBlobMixin(_FsStorageInfra):
             RuntimeError: S3 模式无 active batch 时抛出
                 ``s3_write_requires_batch``。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            handle.ticker,
-            self._delete_entry_impl,
-            handle,
-            name,
-            admission=BatchAdmission.EXPLICIT_REQUIRED,
-        )
+            self._execute_with_auto_batch(
+                handle.ticker,
+                self._delete_entry_impl,
+                handle,
+                name,
+                admission=BatchAdmission.EXPLICIT_REQUIRED,
+            )
 
     def _delete_entry_impl(self, handle: SourceHandle | ProcessedHandle, name: str) -> None:
         """执行单个直系条目删除（内部实现）。
@@ -290,25 +288,26 @@ class _FsBlobMixin(_FsStorageInfra):
             RuntimeError: S3 模式无 active batch 时抛出 ``s3_write_requires_batch``。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        normalized_filename = _normalize_entry_name(filename)
-        normalized_ticker = _normalize_ticker(handle.ticker)
-        key = self._build_store_key(handle, normalized_filename)
-        if self._is_s3_mode():
-            return self._store_file_s3(
-                normalized_ticker,
+            normalized_filename = _normalize_entry_name(filename)
+            normalized_ticker = _normalize_ticker(handle.ticker)
+            key = self._build_store_key(handle, normalized_filename)
+            if self._is_s3_mode():
+                return self._store_file_s3(
+                    normalized_ticker,
+                    key,
+                    data,
+                    content_type=content_type,
+                    metadata=metadata,
+                )
+            file_store = self._build_file_store(normalized_ticker)
+            return file_store.put_object(
                 key,
                 data,
                 content_type=content_type,
                 metadata=metadata,
             )
-        file_store = self._build_file_store(normalized_ticker)
-        return file_store.put_object(
-            key,
-            data,
-            content_type=content_type,
-            metadata=metadata,
-        )
 
     def _store_file_s3(
         self,
