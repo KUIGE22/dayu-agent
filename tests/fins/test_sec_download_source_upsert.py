@@ -79,7 +79,17 @@ class _SpySourceRepository:
 def test_upsert_downloaded_filing_source_document_creates_and_marks_reprocess(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证首次下载会创建 source 文档，并在 processed 已存在时标记重处理。"""
+    """验证首次下载会创建 source 文档，并在 processed 已存在时标记重处理。
+
+    Args:
+        monkeypatch: 测试边界替换工具。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     monkeypatch.setattr(sec_download_source_upsert, "now_iso8601", lambda: "2026-04-13T10:00:00+00:00")
     repository = _SpySourceRepository()
@@ -99,7 +109,7 @@ def test_upsert_downloaded_filing_source_document_creates_and_marks_reprocess(
         internal_document_id="0000000000-25-000001",
         filing=filing,
         primary_document="sample-10k.htm",
-        file_entries=[{"name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
+        file_entries=[{"native_history": None, "name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
         previous_meta=None,
         source_fingerprint="fp-v1",
         download_version="sec_pipeline_download_v1.2.0",
@@ -116,7 +126,9 @@ def test_upsert_downloaded_filing_source_document_creates_and_marks_reprocess(
     request, source_kind = repository.created_requests[0]
     assert source_kind == SourceKind.FILING
     assert request.primary_document == "sample-10k.htm"
-    assert request.file_entries == [{"name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}]
+    assert request.file_entries == [
+        {"native_history": None, "name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}
+    ]
     assert request.meta["document_version"] == "v1"
     assert request.meta["first_ingested_at"] == "2026-04-13T10:00:00+00:00"
     assert request.meta["created_at"] == "2026-04-13T10:00:00+00:00"
@@ -131,7 +143,17 @@ def test_upsert_downloaded_filing_source_document_creates_and_marks_reprocess(
 def test_upsert_downloaded_filing_source_document_updates_and_preserves_timestamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证增量更新会保留历史首入库时间与创建时间。"""
+    """验证增量更新会保留历史首入库时间与创建时间。
+
+    Args:
+        monkeypatch: 测试边界替换工具。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     monkeypatch.setattr(sec_download_source_upsert, "now_iso8601", lambda: "2026-04-13T10:00:00+00:00")
     repository = _SpySourceRepository()
@@ -152,7 +174,7 @@ def test_upsert_downloaded_filing_source_document_updates_and_preserves_timestam
         internal_document_id="0000000000-25-000001",
         filing=filing,
         primary_document="sample-10k.htm",
-        file_entries=[{"name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
+        file_entries=[{"native_history": None, "name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
         previous_meta={
             "first_ingested_at": "2025-02-02T00:00:00+00:00",
             "created_at": "2025-02-02T00:00:00+00:00",
@@ -185,7 +207,17 @@ def test_upsert_downloaded_filing_source_document_updates_and_preserves_timestam
 def test_upsert_downloaded_filing_source_document_marks_reprocess_when_fingerprint_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证历史指纹变化时会标记 processed 需重处理。"""
+    """验证历史指纹变化时会标记 processed 需重处理。
+
+    Args:
+        monkeypatch: 测试边界替换工具。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     monkeypatch.setattr(sec_download_source_upsert, "now_iso8601", lambda: "2026-04-13T10:00:00+00:00")
     repository = _SpySourceRepository()
@@ -205,7 +237,7 @@ def test_upsert_downloaded_filing_source_document_marks_reprocess_when_fingerpri
         internal_document_id="0000000000-25-000001",
         filing=filing,
         primary_document="sample-10k.htm",
-        file_entries=[{"name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
+        file_entries=[{"native_history": None, "name": "sample-10k.htm", "uri": "local://AAPL/sample-10k.htm"}],
         previous_meta={
             "first_ingested_at": "2025-02-02T00:00:00+00:00",
             "created_at": "2025-02-02T00:00:00+00:00",

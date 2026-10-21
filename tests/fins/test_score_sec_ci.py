@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.document_models import ProcessedUpdateRequest
+
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
+from dayu.fins.domain.file_history import NativeHistoryError
 
 from dayu.fins.domain.document_models import ProcessedCreateRequest, SourceDocumentUpsertRequest
 from dayu.fins.domain.enums import SourceKind
@@ -66,10 +70,10 @@ from dayu.fins.score_sec_ci import (
 )
 from tests.fins.storage_testkit import FsStorageTestContext, build_fs_storage_test_context
 
-
 # ---------------------------------------------------------------------------
 # 辅助工具
 # ---------------------------------------------------------------------------
+
 
 def _write_json(path: Path, payload: dict) -> None:
     """写入 JSON 测试文件。
@@ -255,7 +259,19 @@ def _register_processed_document_for_document_dir(
             )
         )
     except FileExistsError:
-        return
+        context.processed_repository.update_processed(
+            ProcessedUpdateRequest(
+                ticker=ticker,
+                document_id=document_id,
+                internal_document_id=document_id.replace("fil_", ""),
+                source_kind=SourceKind.FILING.value,
+                form_type=form_type,
+                meta={"form_type": form_type, "is_deleted": False},
+                sections=[],
+                tables=[],
+                financials=None,
+            )
+        )
 
 
 def _make_snapshot_document(
@@ -289,11 +305,14 @@ def _make_snapshot_document(
     ticker = document_dir.parent.parent.name
     context = build_fs_storage_test_context(workspace_root)
     handle = context.processed_repository.get_processed_handle(ticker, document_id)
-    return ProcessedSnapshotDocument(
-        ticker=ticker,
-        document_id=document_id,
-        handle=handle,
-    ), context
+    return (
+        ProcessedSnapshotDocument(
+            ticker=ticker,
+            document_id=document_id,
+            handle=handle,
+        ),
+        context,
+    )
 
 
 def _make_list_documents_payload(document_id: str, form_type: str) -> dict:
@@ -425,7 +444,14 @@ def _make_minimal_10q_truth(
     )
 
     read_calls = [
-        {"response": {"ref": "s_0001", "title": "Part I - Item 1", "content": part_i_item1_content, "tables": ["t_0001"]}},
+        {
+            "response": {
+                "ref": "s_0001",
+                "title": "Part I - Item 1",
+                "content": part_i_item1_content,
+                "tables": ["t_0001"],
+            }
+        },
         {"response": {"ref": "s_0002", "title": "Part I - Item 2", "content": part_i_item2_content, "tables": []}},
         {"response": {"ref": "s_0003", "title": "Part I - Item 3", "content": "x" * 500, "tables": []}},
         {"response": {"ref": "s_0004", "title": "Part I - Item 4", "content": "x" * 500, "tables": []}},
@@ -467,10 +493,14 @@ def _make_common_truth(document_dir: Path, *, form_type: str) -> None:
     """构造搜索、表格、财务报表等公共快照文件。
 
     Args:
+        form_type: 表单类型。
         document_dir: processed 文档目录。
 
     Returns:
         无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
     """
 
     _register_processed_document_for_document_dir(
@@ -495,7 +525,7 @@ def _make_common_truth(document_dir: Path, *, form_type: str) -> None:
                         "section": {"ref": "s_0002"},
                         "snippet": "This section discusses risk factors in detail for the reporting period.",
                     }
-                ]
+                ],
             },
         },
         {
@@ -513,7 +543,7 @@ def _make_common_truth(document_dir: Path, *, form_type: str) -> None:
                         "section": {"ref": "s_0003"},
                         "snippet": "Cash flow from operating activities increased substantially year over year.",
                     }
-                ]
+                ],
             },
         },
     ]
@@ -556,17 +586,35 @@ def _make_common_truth(document_dir: Path, *, form_type: str) -> None:
         {"period_end": "2023-09-30", "fiscal_year": 2023, "fiscal_period": "FY"},
     ]
     fs_calls = [
-        {"request": {"statement_type": "income"}, "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods}},
-        {"request": {"statement_type": "balance_sheet"}, "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods}},
-        {"request": {"statement_type": "cash_flow"}, "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods}},
-        {"request": {"statement_type": "equity"}, "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods}},
-        {"request": {"statement_type": "comprehensive_income"}, "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods}},
+        {
+            "request": {"statement_type": "income"},
+            "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods},
+        },
+        {
+            "request": {"statement_type": "balance_sheet"},
+            "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods},
+        },
+        {
+            "request": {"statement_type": "cash_flow"},
+            "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods},
+        },
+        {
+            "request": {"statement_type": "equity"},
+            "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods},
+        },
+        {
+            "request": {"statement_type": "comprehensive_income"},
+            "response": {"data_quality": "xbrl", "rows": _sample_rows, "periods": _sample_periods},
+        },
     ]
     _write_json(document_dir / "tool_snapshot_get_financial_statement.json", {"calls": fs_calls})
 
     _write_json(
         document_dir / "tool_snapshot_meta.json",
         {
+            "files": [],
+            "file_history": {},
+            "form_type": form_type,
             "snapshot_schema_version": "tool_snapshot_v1.0.0",
             "search_query_pack_name": _resolve_search_pack_name(form_type),
             "search_query_pack_version": "search_query_pack_v1.0.0",
@@ -578,6 +626,7 @@ def _make_common_truth(document_dir: Path, *, form_type: str) -> None:
 # ---------------------------------------------------------------------------
 # 测试：_extract_item
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestExtractItem:
@@ -617,6 +666,7 @@ class TestExtractItem:
 # ---------------------------------------------------------------------------
 # 测试：ToC 污染检测
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestTocContamination:
@@ -665,8 +715,10 @@ class TestTocContamination:
         # CCEP 场景：Item 18 仅有 "n/a"（公司使用 Item 17 提交 IFRS 财报）
         item_len_ccep = {"Item 18": 33}
         read_map_ccep = {
-            "sec_27": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "Item 18\nFinancial Statements.\nn/a"},
+            "sec_27": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "Item 18\nFinancial Statements.\nn/a",
+            },
         }
         hit = _detect_toc_contamination(item_len_ccep, read_map_ccep, profile)
         assert hit == [], f"CCEP 场景不应触发 ToC 误判，实际 hit={hit}"
@@ -674,8 +726,10 @@ class TestTocContamination:
         # TS 场景：Item 18 仅有标题文本
         item_len_ts = {"Item 18": 49}
         read_map_ts = {
-            "sec_27": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "Item 18\nFinancial Statements\nFinancial Statements"},
+            "sec_27": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "Item 18\nFinancial Statements\nFinancial Statements",
+            },
         }
         hit = _detect_toc_contamination(item_len_ts, read_map_ts, profile)
         assert hit == [], f"TS 场景不应触发 ToC 误判，实际 hit={hit}"
@@ -686,9 +740,11 @@ class TestTocContamination:
         profile = FORM_PROFILES["20-F"]
         item_len = {"Item 18": 120}
         read_map = {
-            "sec_25": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "ITEM\xa018.\nFINANCIAL STATEMENTS\nRefer to the consolidated "
-                                  "financial statements starting on page\nF-1\nof this annual report."},
+            "sec_25": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "ITEM\xa018.\nFINANCIAL STATEMENTS\nRefer to the consolidated "
+                "financial statements starting on page\nF-1\nof this annual report.",
+            },
         }
         hit = _detect_toc_contamination(item_len, read_map, profile)
         assert hit == [], f"TSM 场景 'starting on page F-1' 应为合法交叉引用，实际 hit={hit}"
@@ -700,9 +756,11 @@ class TestTocContamination:
         # BNTX 场景
         item_len_bntx = {"Item 18": 118}
         read_map_bntx = {
-            "sec_25": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "Item 18. Financial Statements\nThe financial statements are filed "
-                                  "as part of this Annual Report beginning on page\nF-1\n."},
+            "sec_25": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "Item 18. Financial Statements\nThe financial statements are filed "
+                "as part of this Annual Report beginning on page\nF-1\n.",
+            },
         }
         hit = _detect_toc_contamination(item_len_bntx, read_map_bntx, profile)
         assert hit == [], f"BNTX 场景 'beginning on page F-1' 应为合法交叉引用，实际 hit={hit}"
@@ -710,9 +768,11 @@ class TestTocContamination:
         # STNE 场景
         item_len_stne = {"Item 18": 103}
         read_map_stne = {
-            "sec_29": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "ITEM 18. Financial statements\nSee our audited consolidated "
-                                  "financial statements beginning at page\nF-1\n."},
+            "sec_29": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "ITEM 18. Financial statements\nSee our audited consolidated "
+                "financial statements beginning at page\nF-1\n.",
+            },
         }
         hit = _detect_toc_contamination(item_len_stne, read_map_stne, profile)
         assert hit == [], f"STNE 场景 'beginning at page F-1' 应为合法交叉引用，实际 hit={hit}"
@@ -723,11 +783,14 @@ class TestTocContamination:
         profile = FORM_PROFILES["20-F"]
         item_len = {"Item 18": 80}
         read_map = {
-            "sec_25": {"title": "Part IV - Item 18 - Financial Statements",
-                       "content": "Consolidated Balance Sheets F-3\nConsolidated Statements of Income F-5"},
+            "sec_25": {
+                "title": "Part IV - Item 18 - Financial Statements",
+                "content": "Consolidated Balance Sheets F-3\nConsolidated Statements of Income F-5",
+            },
         }
         hit = _detect_toc_contamination(item_len, read_map, profile)
         assert "Item 18" in hit, f"真实 ToC 目录行应触发检测，实际 hit={hit}"
+
 
 @pytest.mark.unit
 class TestFindFormDirs:
@@ -801,7 +864,9 @@ class TestFindFormDirs:
             form_type="6-K",
         )
         _register_processed_document_for_document_dir(document_dir=stale_dir, document_id="fil_stale", form_type="6-K")
-        _register_processed_document_for_document_dir(document_dir=active_dir, document_id="fil_active", form_type="6-K")
+        _register_processed_document_for_document_dir(
+            document_dir=active_dir, document_id="fil_active", form_type="6-K"
+        )
 
         found = find_form_dirs(str(workspace_root), ["AAA"], "6-K")
 
@@ -849,6 +914,7 @@ class TestFindFormDirs:
 # ---------------------------------------------------------------------------
 # 测试：10-K 批量评分
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestScoreBatch10K:
@@ -1046,6 +1112,7 @@ class TestScoreBatch10K:
 # 测试：10-Q 批量评分
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestScoreBatch10Q:
     """10-Q 批量评分集成测试。"""
@@ -1116,6 +1183,7 @@ class TestScoreBatch10Q:
 # ---------------------------------------------------------------------------
 # 测试：20-F 批量评分
 # ---------------------------------------------------------------------------
+
 
 def _make_minimal_20f_truth(
     *,
@@ -1330,6 +1398,7 @@ class TestScoreBatch20F:
 # 测试：D4 表格数据质量
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestTableDataQuality:
     """D4 表格数据质量评估测试。"""
@@ -1403,6 +1472,7 @@ class TestTableDataQuality:
 # 测试：D5 表格 caption 填充率
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestTableCaptionFill:
     """D5 表格 caption 填充率评估测试。"""
@@ -1459,6 +1529,7 @@ class TestTableCaptionFill:
 # 测试：E4 截断检测
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestTruncationDetection:
     """E4 章节截断检测测试。"""
@@ -1500,6 +1571,7 @@ class TestTruncationDetection:
 # 测试：E5 边界溢出检测
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestBoundaryLeakage:
     """E5 边界溢出检测测试。"""
@@ -1532,6 +1604,7 @@ class TestBoundaryLeakage:
 # ---------------------------------------------------------------------------
 # 测试：新维度 D/E 评分对总分的影响
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestNewDimensionScoring:
@@ -1615,10 +1688,7 @@ class TestCrossReferenceDetection:
         Raises:
             AssertionError: 断言失败时抛出。
         """
-        content = (
-            "The information required by this Item is contained on "
-            "pages F-1 through F-46 of this report."
-        )
+        content = "The information required by this Item is contained on " "pages F-1 through F-46 of this report."
         assert _is_sec_cross_reference(content) is True
 
     @pytest.mark.unit
@@ -1745,8 +1815,7 @@ class TestCrossReferenceDetection:
             document_id="fil_xref",
             item7_content="Financial analysis. " * 500,
             item8_content=(
-                "The information required by this Item is contained "
-                "on pages F-1 through F-46 of this report."
+                "The information required by this Item is contained " "on pages F-1 through F-46 of this report."
             ),
         )
 
@@ -1807,10 +1876,7 @@ class TestCrossReferenceDetection:
         Raises:
             AssertionError: 断言失败时抛出。
         """
-        content = (
-            "Risk factors are previously disclosed in our Form 10-K "
-            "filed with the SEC on February 1, 2024."
-        )
+        content = "Risk factors are previously disclosed in our Form 10-K " "filed with the SEC on February 1, 2024."
         assert _is_sec_cross_reference(content) is True
 
     @pytest.mark.unit
@@ -1826,10 +1892,7 @@ class TestCrossReferenceDetection:
         Raises:
             AssertionError: 断言失败时抛出。
         """
-        content = (
-            "There have been no material changes to the Company's "
-            "risk factors as previously disclosed."
-        )
+        content = "There have been no material changes to the Company's " "risk factors as previously disclosed."
         assert _is_sec_cross_reference(content) is True
 
     @pytest.mark.unit
@@ -1845,10 +1908,7 @@ class TestCrossReferenceDetection:
         Raises:
             AssertionError: 断言失败时抛出。
         """
-        content = (
-            "The financial statements are included at the end of "
-            "this annual report on Form 20-F."
-        )
+        content = "The financial statements are included at the end of " "this annual report on Form 20-F."
         assert _is_sec_cross_reference(content) is True
 
     @pytest.mark.unit
@@ -1877,10 +1937,7 @@ class TestCrossReferenceDetection:
         Raises:
             AssertionError: 断言失败时抛出。
         """
-        content = (
-            "See the information under Part I, Item 1A in our "
-            "Annual Report on Form 10-K."
-        )
+        content = "See the information under Part I, Item 1A in our " "Annual Report on Form 10-K."
         assert _is_sec_cross_reference(content) is True
 
     @pytest.mark.unit
@@ -2008,30 +2065,48 @@ class TestDataLoadingHelpers:
         assert calls[0]["response"]["ref"] == "sec_1"
 
         _write_json(doc_dir / "tool_snapshot_read_section.json", {"calls": "bad-calls"})
-        assert _load_truth_calls(
-            snapshot=snapshot,
-            blob_repository=context.blob_repository,
-            tool_name="read_section",
-        ) == []
+        assert (
+            _load_truth_calls(
+                snapshot=snapshot,
+                blob_repository=context.blob_repository,
+                tool_name="read_section",
+            )
+            == []
+        )
 
     def test_load_snapshot_meta_required_validates_required_fields(self, tmp_path: Path) -> None:
-        """缺少 v2 元字段时应抛出 ValueError。"""
+        """缺少 v2 元字段时应抛出 ValueError。
+
+        Args:
+            tmp_path: 隔离测试工作区。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: 行为不满足断言时抛出。
+        """
         doc_dir = tmp_path / "workspace" / "portfolio" / "AAA" / "processed" / "fil_meta_invalid"
         snapshot, context = _make_snapshot_document(
             document_dir=doc_dir,
             document_id="fil_meta_invalid",
             form_type="10-K",
         )
-        _write_json(doc_dir / "tool_snapshot_meta.json", {"snapshot_schema_version": "tool_snapshot_v1"})
+        _write_json(
+            doc_dir / "tool_snapshot_meta.json",
+            {"files": [], "file_history": {}, "snapshot_schema_version": "tool_snapshot_v1"},
+        )
         with pytest.raises(ValueError, match="snapshot_schema_version"):
             _load_snapshot_meta_required(
                 snapshot=snapshot,
-                blob_repository=context.blob_repository,
+                processed_repository=context.processed_repository,
             )
 
         _write_json(
             doc_dir / "tool_snapshot_meta.json",
             {
+                "files": [],
+                "file_history": {},
                 "snapshot_schema_version": "tool_snapshot_v1.0.0",
                 "search_query_pack_name": "annual_quarter_core40",
                 "search_query_pack_version": "search_query_pack_v1.0.0",
@@ -2040,12 +2115,22 @@ class TestDataLoadingHelpers:
         )
         meta = _load_snapshot_meta_required(
             snapshot=snapshot,
-            blob_repository=context.blob_repository,
+            processed_repository=context.processed_repository,
         )
         assert meta["search_query_count"] == 2
 
     def test_detect_form_type_matches_current_document_id(self, tmp_path: Path) -> None:
-        """仅匹配当前目录文档 ID，且返回大写 form。"""
+        """仅匹配当前目录文档 ID，且返回大写 form。
+
+        Args:
+            tmp_path: 隔离测试工作区。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: 行为不满足断言时抛出。
+        """
         doc_dir = tmp_path / "workspace" / "portfolio" / "AAA" / "processed" / "fil_abc"
         snapshot, context = _make_snapshot_document(
             document_dir=doc_dir,
@@ -2062,10 +2147,14 @@ class TestDataLoadingHelpers:
                 ]
             },
         )
-        assert _detect_form_type(
-            snapshot=snapshot,
-            blob_repository=context.blob_repository,
-        ) == "10-Q"
+        assert (
+            _detect_form_type(
+                processed_repository=context.processed_repository,
+                snapshot=snapshot,
+                blob_repository=context.blob_repository,
+            )
+            == "10-Q"
+        )
 
     def test_build_maps_and_item_len_keep_longest_content(self) -> None:
         """章节映射与 Item 长度映射应过滤无效记录并保留最长内容。"""
@@ -2108,7 +2197,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2121,7 +2212,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2134,7 +2227,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
             ],
@@ -2158,7 +2253,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [{"section": {"ref": "sec_1"}, "snippet": "cash flow statement expanded " * 8}],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2171,7 +2268,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [{"section": {"ref": "sec_2"}, "snippet": "risk factors remain stable " * 8}],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 0, "phrase_variant": 1, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 0, "phrase_variant": 1, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2184,7 +2283,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 0, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
             ],
@@ -2208,7 +2309,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [{"section": {"ref": "sec_1"}, "snippet": "cash flow growth " * 20}],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2221,7 +2324,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [{"section": {"ref": "sec_2"}, "snippet": "risk factors updated " * 20}],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
                 {
@@ -2234,7 +2339,9 @@ class TestSearchAndConsistencyHelpers:
                     },
                     "response": {
                         "matches": [{"section": {"ref": "sec_3"}, "snippet": "operating margin improved " * 20}],
-                        "diagnostics": {"strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}},
+                        "diagnostics": {
+                            "strategy_hit_counts": {"exact": 1, "phrase_variant": 0, "synonym": 0, "token": 0}
+                        },
                     },
                 },
             ],
@@ -2274,7 +2381,15 @@ class TestSearchAndConsistencyHelpers:
         sections = [{"ref": "sec_1", "title": "Item 1.01"}]
         read_map = {"sec_1": {"title": "Item 1.01", "content": "ok", "tables": ["tbl_1"]}}
         list_tables_calls = [
-            {"response": {"tables": [{"table_ref": "tbl_1", "section_ref": "sec_1"}, {"table_ref": None, "section_ref": None}, "bad"]}}
+            {
+                "response": {
+                    "tables": [
+                        {"table_ref": "tbl_1", "section_ref": "sec_1"},
+                        {"table_ref": None, "section_ref": None},
+                        "bad",
+                    ]
+                }
+            }
         ]
         get_table_calls = [{"response": {"data": {"kind": "markdown", "markdown": "| A |\n|---|\n| 1 |"}}}]
         score = _score_consistency(
@@ -2345,7 +2460,10 @@ class TestSearchAndConsistencyHelpers:
             [
                 {"request": "bad", "response": {}},
                 {"request": {"statement_type": "income"}, "response": "bad"},
-                {"request": {"statement_type": "income"}, "response": {"data_quality": "xbrl", "rows": [{}] * 12, "periods": [1, 2]}},
+                {
+                    "request": {"statement_type": "income"},
+                    "response": {"data_quality": "xbrl", "rows": [{}] * 12, "periods": [1, 2]},
+                },
             ]
         )
         assert points >= 1.0
@@ -2373,7 +2491,10 @@ class TestSearchAndConsistencyHelpers:
     def test_evaluate_financial_depth_partial_with_real_rows_is_usable(self) -> None:
         """data_quality='partial' + rows 非空时，应仍算可用（提取到了部分数据）。"""
         fs_calls = [
-            {"request": {"statement_type": "income"}, "response": {"data_quality": "partial", "rows": [{}] * 15, "periods": [1, 2]}},
+            {
+                "request": {"statement_type": "income"},
+                "response": {"data_quality": "partial", "rows": [{}] * 15, "periods": [1, 2]},
+            },
         ]
         _, details = _evaluate_financial_statement_depth(fs_calls)
         assert "income" in details["available_statements"]
@@ -2479,7 +2600,9 @@ class TestReportAndCliPaths:
         assert cfg.min_doc_pass == 90.0
         assert cfg.min_batch_p10 == 75.0
 
-    def test_print_console_summary_and_main_paths(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_print_console_summary_and_main_paths(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         """覆盖控制台摘要与 main 的 pass/fail 两条路径。"""
         failed_batch = self._make_batch(passed=False)
         _print_console_summary(failed_batch, "10-K")
@@ -2565,6 +2688,7 @@ class TestReportAndCliPaths:
 # 维度 S：语义可寻址性
 # ---------------------------------------------------------------------------
 
+
 def _make_sections(items: list[dict]) -> list[dict]:
     """构造测试用 section 列表，每个元素至少包含 ref/title/level/item/topic。
 
@@ -2592,10 +2716,12 @@ class TestSemanticCoverage:
 
     def test_not_applicable_returns_full_marks(self) -> None:
         """不适用表单（6-K / 8-K）返回满分且记录 skip_reason。"""
-        sections = _make_sections([
-            {"title": "Cover Page", "topic": None},
-            {"title": "Financial Results", "topic": None},
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Cover Page", "topic": None},
+                {"title": "Financial Results", "topic": None},
+            ]
+        )
         dim = _score_semantic_coverage(sections, SIX_K_PROFILE)
         assert dim.points == 10.0
         assert dim.max_points == 10.0
@@ -2603,23 +2729,27 @@ class TestSemanticCoverage:
 
     def test_eight_k_not_applicable_returns_full_marks(self) -> None:
         """8-K 同样不适用，返回满分。"""
-        sections = _make_sections([
-            {"title": "Item 2.02", "topic": None},
-            {"title": "Item 9.01", "topic": None},
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Item 2.02", "topic": None},
+                {"title": "Item 9.01", "topic": None},
+            ]
+        )
         dim = _score_semantic_coverage(sections, EIGHT_K_PROFILE)
         assert dim.points == 10.0
         assert dim.details["skip_reason"] == "not_applicable"
 
     def test_full_score_when_all_topics_filled(self) -> None:
         """全部 Level-1 非特殊 section 有 topic，应得满分 10.0。"""
-        sections = _make_sections([
-            {"title": "Cover Page", "topic": None},               # 排除
-            {"title": "Part I - Item 1A", "topic": "risk_factors"},
-            {"title": "Part I - Item 7", "topic": "mda"},
-            {"title": "Part I - Item 8", "topic": "financial_statements"},
-            {"title": "SIGNATURE", "topic": "signature"},          # 排除
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Cover Page", "topic": None},  # 排除
+                {"title": "Part I - Item 1A", "topic": "risk_factors"},
+                {"title": "Part I - Item 7", "topic": "mda"},
+                {"title": "Part I - Item 8", "topic": "financial_statements"},
+                {"title": "SIGNATURE", "topic": "signature"},  # 排除
+            ]
+        )
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         assert dim.points == 10.0
         assert dim.details["topic_coverage_rate"] == 1.0
@@ -2629,15 +2759,17 @@ class TestSemanticCoverage:
 
     def test_partial_score_70_to_89_pct_gives_6_points(self) -> None:
         """topic 填充率 70%-89% 应得 6 分。"""
-        sections = _make_sections([
-            {"title": "Cover Page", "topic": None},
-            {"title": "Item 1", "topic": "business"},
-            {"title": "Item 1A", "topic": "risk_factors"},
-            {"title": "Item 7", "topic": "mda"},
-            {"title": "Item 8", "topic": "financial_statements"},
-            {"title": "Item 7A", "topic": None},                    # 未填充
-            {"title": "Item 15", "topic": None},                   # 未填充 → 4/6 = 66.7%
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Cover Page", "topic": None},
+                {"title": "Item 1", "topic": "business"},
+                {"title": "Item 1A", "topic": "risk_factors"},
+                {"title": "Item 7", "topic": "mda"},
+                {"title": "Item 8", "topic": "financial_statements"},
+                {"title": "Item 7A", "topic": None},  # 未填充
+                {"title": "Item 15", "topic": None},  # 未填充 → 4/6 = 66.7%
+            ]
+        )
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         # 4/6 ≈ 0.667，在 [50%, 70%) → 3 分
         assert dim.points == 3.0
@@ -2645,51 +2777,59 @@ class TestSemanticCoverage:
 
     def test_partial_score_70_pct_boundary_gives_6_points(self) -> None:
         """topic 填充率恰好 70% 应得 6 分。"""
-        sections = _make_sections([
-            {"title": "Item 1", "topic": "business"},
-            {"title": "Item 1A", "topic": "risk_factors"},
-            {"title": "Item 7", "topic": "mda"},
-            {"title": "Item 8", "topic": "financial_statements"},
-            {"title": "Item 7A", "topic": None},
-            {"title": "Item 9", "topic": None},
-            {"title": "Item 15", "topic": None},
-            {"title": "Item 16", "topic": None},
-            {"title": "Item 5", "topic": "market_for_equity"},
-            {"title": "Item 6", "topic": "selected_financial_data"},
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Item 1", "topic": "business"},
+                {"title": "Item 1A", "topic": "risk_factors"},
+                {"title": "Item 7", "topic": "mda"},
+                {"title": "Item 8", "topic": "financial_statements"},
+                {"title": "Item 7A", "topic": None},
+                {"title": "Item 9", "topic": None},
+                {"title": "Item 15", "topic": None},
+                {"title": "Item 16", "topic": None},
+                {"title": "Item 5", "topic": "market_for_equity"},
+                {"title": "Item 6", "topic": "selected_financial_data"},
+            ]
+        )
         # 6/10 = 60% → 3 分
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         assert dim.points == 3.0
 
     def test_zero_score_below_50_pct(self) -> None:
         """填充率 < 50% 应得 0 分。"""
-        sections = _make_sections([
-            {"title": "Item 1", "topic": None},
-            {"title": "Item 1A", "topic": None},
-            {"title": "Item 7", "topic": None},
-            {"title": "Item 8", "topic": "financial_statements"},
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Item 1", "topic": None},
+                {"title": "Item 1A", "topic": None},
+                {"title": "Item 7", "topic": None},
+                {"title": "Item 8", "topic": "financial_statements"},
+            ]
+        )
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         assert dim.points == 0.0
         assert len(dim.details["missing_topic_sections"]) == 3
 
     def test_no_scored_sections_returns_full_marks(self) -> None:
         """Level-1 全为特殊 section 时（极短文件）应默认满分。"""
-        sections = _make_sections([
-            {"title": "Cover Page", "topic": None},
-            {"title": "SIGNATURE", "topic": "signature"},
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Cover Page", "topic": None},
+                {"title": "SIGNATURE", "topic": "signature"},
+            ]
+        )
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         assert dim.points == 10.0
         assert dim.details["skip_reason"] == "no_scored_sections"
 
     def test_only_level1_sections_are_scored(self) -> None:
         """Level 2+ 子章节不应计入 S 维度评分。"""
-        sections = _make_sections([
-            {"title": "Item 1", "level": 1, "topic": "business"},
-            {"title": "A. Overview", "level": 2, "topic": None},  # 子章节，不计入
-            {"title": "B. Details", "level": 2, "topic": None},  # 子章节，不计入
-        ])
+        sections = _make_sections(
+            [
+                {"title": "Item 1", "level": 1, "topic": "business"},
+                {"title": "A. Overview", "level": 2, "topic": None},  # 子章节，不计入
+                {"title": "B. Details", "level": 2, "topic": None},  # 子章节，不计入
+            ]
+        )
         dim = _score_semantic_coverage(sections, TEN_K_PROFILE)
         assert dim.points == 10.0
         assert dim.details["scored_section_count"] == 1
@@ -2712,6 +2852,7 @@ class TestSemanticCoverage:
 # ---------------------------------------------------------------------------
 # _build_ref_to_item_map 单元测试
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestBuildRefToItemMap:
@@ -2773,6 +2914,7 @@ class TestBuildRefToItemMap:
 # _build_item_content_len：子节内容累加测试
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.unit
 class TestBuildItemContentLenWithSections:
     """验证 _build_item_content_len 在传入 sections 时正确累加子节内容。"""
@@ -2833,6 +2975,7 @@ class TestBuildItemContentLenWithSections:
 # ---------------------------------------------------------------------------
 # _detect_truncated_sections：parent_refs 豁免测试
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.unit
 class TestDetectTruncatedSectionsWithParentRefs:
@@ -2975,10 +3118,7 @@ class TestBatchFinancialCoverageGate:
 
     def test_ten_k_partial_coverage_below_threshold(self) -> None:
         """10-K 覆盖率 80%（< 99%）应低于阈值，用于验证告警触发逻辑。"""
-        docs = (
-            [_make_coverage_doc(["income"])] * 8
-            + [_make_coverage_doc([])] * 2
-        )
+        docs = [_make_coverage_doc(["income"])] * 8 + [_make_coverage_doc([])] * 2
         result = _check_batch_financial_coverage_rate(docs, TEN_K_PROFILE)
         assert result is not None
         coverage, threshold = result
@@ -2992,10 +3132,7 @@ class TestBatchFinancialCoverageGate:
 
     def test_ten_q_full_coverage_passes(self) -> None:
         """10-Q 全量覆盖（100%）应满足 99% 阈值。"""
-        docs = [
-            _make_coverage_doc(["income", "balance_sheet"])
-            for _ in range(20)
-        ]
+        docs = [_make_coverage_doc(["income", "balance_sheet"]) for _ in range(20)]
         result = _check_batch_financial_coverage_rate(docs, TEN_Q_PROFILE)
         assert result is not None
         coverage, threshold = result
@@ -3027,10 +3164,7 @@ class TestBatchFinancialCoverageGate:
 
     def test_six_k_below_90_percent_triggers(self) -> None:
         """6-K 覆盖率 80%（< 90%）应低于阈值。"""
-        docs = (
-            [_make_coverage_doc([], core_available=["income"])] * 8
-            + [_make_coverage_doc([], core_available=[])] * 2
-        )
+        docs = [_make_coverage_doc([], core_available=["income"])] * 8 + [_make_coverage_doc([], core_available=[])] * 2
         result = _check_batch_financial_coverage_rate(docs, SIX_K_PROFILE)
         assert result is not None
         coverage, threshold = result
@@ -3051,17 +3185,25 @@ class TestBatchFinancialCoverageGate:
             total_score=60.0,
             grade="fail",
             hard_gate=HardGateResult(passed=True, reasons=[]),
-            dimensions={"D_consistency": DimensionScore(
-                points=0.0,
-                max_points=15.0,
-                details={
-                    "available_statements": ["income", "balance_sheet", "cash_flow", "equity", "comprehensive_income"],
-                    "missing_statement_count": 0,  # partial quality 被计入了
-                    "mean_row_count": 0.0,         # 但实际 rows 全为空
-                    "period_counts": [0, 0, 0, 0, 0],
-                    "all_periods_ge2": False,
-                },
-            )},
+            dimensions={
+                "D_consistency": DimensionScore(
+                    points=0.0,
+                    max_points=15.0,
+                    details={
+                        "available_statements": [
+                            "income",
+                            "balance_sheet",
+                            "cash_flow",
+                            "equity",
+                            "comprehensive_income",
+                        ],
+                        "missing_statement_count": 0,  # partial quality 被计入了
+                        "mean_row_count": 0.0,  # 但实际 rows 全为空
+                        "period_counts": [0, 0, 0, 0, 0],
+                        "all_periods_ge2": False,
+                    },
+                )
+            },
         )
         result = _check_batch_financial_coverage_rate([doc_partial_no_rows], TWENTY_F_PROFILE)
         assert result is not None
@@ -3076,16 +3218,18 @@ class TestBatchFinancialCoverageGate:
             total_score=55.0,
             grade="fail",
             hard_gate=HardGateResult(passed=True, reasons=[]),
-            dimensions={"D_consistency": DimensionScore(
-                points=0.0,
-                max_points=15.0,
-                details={
-                    "d3_mode": "six_k_release_core",
-                    "core_available": ["income", "balance_sheet"],  # partial quality 被计入
-                    "mean_row_count": 0.0,                           # 但实际 rows 全为空
-                    "period_counts": [0, 0],
-                },
-            )},
+            dimensions={
+                "D_consistency": DimensionScore(
+                    points=0.0,
+                    max_points=15.0,
+                    details={
+                        "d3_mode": "six_k_release_core",
+                        "core_available": ["income", "balance_sheet"],  # partial quality 被计入
+                        "mean_row_count": 0.0,  # 但实际 rows 全为空
+                        "period_counts": [0, 0],
+                    },
+                )
+            },
         )
         result = _check_batch_financial_coverage_rate([doc_partial], SIX_K_PROFILE)
         assert result is not None
@@ -3399,3 +3543,180 @@ class TestBatchFinancialCoverageGate:
         md = md_path.read_text(encoding="utf-8")
         assert "## Completeness Hard Gate" in md
         assert "AAA/fil_missing" in md
+
+
+def test_form_detection_fallback_requires_missing_metadata(tmp_path: Path, mocker: MockerFixture) -> None:
+    """已存在 metadata 无 form 时不得回退 body，损坏 schema 同样传播。
+
+    Args:
+        tmp_path: 隔离工作区。
+        mocker: body 读取调用计数探针。
+    Returns:
+        无。
+    Raises:
+        AssertionError: fallback 超出真正缺 metadata 的边界。
+    """
+    directory = tmp_path / "workspace/portfolio/AAA/processed/fil_boundary"
+    snapshot, context = _make_snapshot_document(document_dir=directory, document_id="fil_boundary", form_type="10-Q")
+    _write_json(directory / "tool_snapshot_list_documents.json", _make_list_documents_payload("fil_boundary", "10-Q"))
+    metadata = directory / "tool_snapshot_meta.json"
+    metadata.write_text('{"files":[],"file_history":{}}')
+    read = mocker.spy(context.blob_repository, "read_file_bytes")
+    assert (
+        _detect_form_type(
+            snapshot=snapshot,
+            blob_repository=context.blob_repository,
+            processed_repository=context.processed_repository,
+        )
+        is None
+    )
+    assert read.call_count == 0
+    metadata.unlink()
+    assert (
+        _detect_form_type(
+            snapshot=snapshot,
+            blob_repository=context.blob_repository,
+            processed_repository=context.processed_repository,
+        )
+        == "10-Q"
+    )
+    assert read.call_count == 1
+    read.reset_mock()
+    metadata.write_text('{"files":[]}')
+    with pytest.raises(NativeHistoryError):
+        _detect_form_type(
+            snapshot=snapshot,
+            blob_repository=context.blob_repository,
+            processed_repository=context.processed_repository,
+        )
+    assert read.call_count == 0
+
+
+@pytest.mark.parametrize("damage", ["json", "inventory", "missing", "migration"])
+@pytest.mark.parametrize("discover_form", [False, True])
+def test_mixed_sec_batch_control_corruption_reports_healthy_document(
+    tmp_path: Path, damage: str, discover_form: bool
+) -> None:
+    """评分及form发现按单文档记录坏control并继续健康样本。
+
+    Args:
+        tmp_path: 隔离工作区。
+        damage: control损坏或缺失类型。
+        discover_form: 是否清除manifest form以执行真实detector。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 完整性报告或待迁移错误不满足契约。
+    """
+    from dayu.fins.domain.file_history import NativeHistoryErrorCode
+
+    base = tmp_path / "portfolio"
+    for document_id in ("fil_good", "fil_bad"):
+        _make_minimal_10k_truth(
+            document_dir=base / "AAA/processed" / document_id,
+            document_id=document_id,
+            item7_content="x" * 7000,
+            item8_content="x" * 15000,
+        )
+    context = build_fs_storage_test_context(tmp_path)
+    if discover_form:
+        context.processed_repository.update_processed(
+            ProcessedUpdateRequest(
+                ticker="AAA",
+                document_id="fil_bad",
+                internal_document_id="fil_bad",
+                source_kind=SourceKind.FILING.value,
+                meta={"form_type": None},
+            )
+        )
+    control = base / "AAA/processed/fil_bad/tool_snapshot_meta.json"
+    if damage == "json":
+        control.write_text("{")
+    elif damage == "inventory":
+        control.write_text('{"files":["a.json"],"file_history":{}}')
+    elif damage == "migration":
+        control.write_text('{"files":[]}')
+    else:
+        control.unlink()
+    cfg = ScoreConfig(min_batch_avg=0, min_batch_p10=0, min_doc_warn=0)
+    if damage == "migration":
+        with pytest.raises(NativeHistoryError) as error:
+            score_batch(str(base), ["AAA"], cfg)
+        assert error.value.code == NativeHistoryErrorCode.MIGRATION_REQUIRED
+        return
+    batch = score_batch(str(base), ["AAA"], cfg)
+    assert [doc.document_id for doc in batch.documents] == ["fil_good"]
+    assert not batch.passed
+    assert [failure.document_id for failure in batch.completeness_failures] == ["fil_bad"]
+    for extension in ("json", "md"):
+        path = tmp_path / f"report.{extension}"
+        if extension == "json":
+            write_json_report(str(path), batch, cfg, "10-K")
+        else:
+            write_markdown_report(str(path), batch, cfg, "10-K")
+        assert "fil_good" in path.read_text() and "fil_bad" in path.read_text()
+
+
+@pytest.mark.parametrize("code", ["MIGRATION_REQUIRED", "CONFLICT", "io"])
+def test_control_non_invalid_error_preserves_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """非损坏类control错误保持原对象传播。
+
+    Args:
+        tmp_path: 隔离工作区。
+        monkeypatch: 作用域替身工具。
+        code: 待迁移、其它native或普通I/O类别。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 错误身份改变或被转换为完整性结果。
+    """
+    from unittest.mock import Mock
+    from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+    from dayu.fins.storage.fs_processed_document_repository import FsProcessedDocumentRepository
+
+    _make_minimal_10k_truth(
+        document_dir=tmp_path / "portfolio/AAA/processed/fil_doc",
+        document_id="fil_doc",
+        item7_content="x" * 7000,
+        item8_content="x" * 15000,
+    )
+    error = OSError("control_io") if code == "io" else NativeHistoryError(NativeHistoryErrorCode(code))
+    monkeypatch.setattr(FsProcessedDocumentRepository, "get_processed_meta", Mock(side_effect=error))
+    with pytest.raises(OSError) as caught:
+        score_batch(str(tmp_path), ["AAA"], ScoreConfig())
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("code", ["INVALID_RECORD", "MIGRATION_REQUIRED", "CONFLICT", "io"])
+def test_form_detector_preserves_control_error_without_body_fallback(
+    tmp_path: Path, mocker: MockerFixture, code: str
+) -> None:
+    """detector不转换control错误也不读取fallback body。
+
+    Args:
+        tmp_path: 隔离工作区。
+        mocker: 错误及body调用探针。
+        code: 严格control错误类别。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原异常身份或零fallback约束失效。
+    """
+    from dayu.fins.domain.file_history import NativeHistoryErrorCode
+
+    snapshot, context = _make_snapshot_document(
+        document_dir=tmp_path / "portfolio/AAA/processed/fil_doc", document_id="fil_doc", form_type="10-K"
+    )
+    error = OSError("control_io") if code == "io" else NativeHistoryError(NativeHistoryErrorCode(code))
+    mocker.patch.object(context.processed_repository, "get_processed_meta", side_effect=error)
+    read = mocker.spy(context.blob_repository, "read_file_bytes")
+    with pytest.raises(OSError) as caught:
+        _detect_form_type(
+            snapshot=snapshot,
+            processed_repository=context.processed_repository,
+            blob_repository=context.blob_repository,
+        )
+    assert caught.value is error
+    read.assert_not_called()

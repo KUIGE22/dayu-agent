@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_metadata import validate_file_metadata
+from dayu.fins.domain.file_history import NativeFileLocationKind
+
 import asyncio
 import json
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from dayu.fins.domain.document_models import now_iso8601
 from dayu.fins.downloaders.sec_downloader import (
     BrowseEdgarFiling,
     RemoteFileDescriptor,
@@ -16,9 +18,6 @@ from dayu.fins.downloaders.sec_downloader import (
 )
 from dayu.fins.storage import FilingMaintenanceRepositoryProtocol
 from dayu.workspace_paths import SEC_CACHE_RELATIVE_DIR, build_sec_cache_dir
-
-from .sec_6k_rules import _infer_filename_from_uri
-
 
 _SEC_CACHE_DIR = SEC_CACHE_RELATIVE_DIR.as_posix()
 _SEC_CACHE_TTL_HOURS = 24
@@ -238,7 +237,11 @@ async def _read_sec_cache_async(
         反序列化后的缓存对象；无效或过期时返回 None。
     """
     return await asyncio.to_thread(
-        _read_sec_cache, workspace_root, category, key, ttl_hours,
+        _read_sec_cache,
+        workspace_root,
+        category,
+        key,
+        ttl_hours,
     )
 
 
@@ -259,7 +262,11 @@ async def _write_sec_cache_async(
         data: 待缓存数据。
     """
     await asyncio.to_thread(
-        _write_sec_cache, workspace_root, category, key, data,
+        _write_sec_cache,
+        workspace_root,
+        category,
+        key,
+        data,
     )
 
 
@@ -326,19 +333,10 @@ def _index_file_entries(meta: Optional[dict[str, Any]]) -> dict[str, dict[str, A
         无。
     """
 
-    if not meta:
+    if meta is None:
         return {}
-    files = meta.get("files", [])
-    if not isinstance(files, list):
-        return {}
-    mapping: dict[str, dict[str, Any]] = {}
-    for item in files:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or _infer_filename_from_uri(item.get("uri", ""))).strip()
-        if name:
-            mapping[name] = item
-    return mapping
+    validate_file_metadata(meta, location_kind=NativeFileLocationKind.SOURCE)
+    return {item["name"]: item for item in meta["files"]}
 
 
 def _normalize_rebuild_file_entries(previous_meta: dict[str, Any]) -> list[dict[str, Any]]:
@@ -354,26 +352,8 @@ def _normalize_rebuild_file_entries(previous_meta: dict[str, Any]) -> list[dict[
         无。
     """
 
-    indexed_entries = _index_file_entries(previous_meta)
-    normalized: list[dict[str, Any]] = []
-    for name in sorted(indexed_entries.keys()):
-        item = indexed_entries[name]
-        normalized.append(
-            {
-                "name": name,
-                "uri": item.get("uri"),
-                "etag": item.get("etag"),
-                "last_modified": item.get("last_modified"),
-                "size": item.get("size"),
-                "content_type": item.get("content_type"),
-                "sha256": item.get("sha256"),
-                "source_url": item.get("source_url"),
-                "http_etag": item.get("http_etag"),
-                "http_last_modified": item.get("http_last_modified"),
-                "ingested_at": item.get("ingested_at") or now_iso8601(),
-            }
-        )
-    return normalized
+    validate_file_metadata(previous_meta, location_kind=NativeFileLocationKind.SOURCE)
+    return [dict(item) for item in previous_meta["files"]]
 
 
 def _resolve_rebuild_source_fingerprint(
@@ -410,9 +390,7 @@ def _resolve_rebuild_source_fingerprint(
                 name=name,
                 source_url=str(item.get("source_url", "")).strip(),
                 http_etag=str(item.get("http_etag") or item.get("etag") or "").strip() or None,
-                http_last_modified=str(
-                    item.get("http_last_modified") or item.get("last_modified") or ""
-                ).strip()
+                http_last_modified=str(item.get("http_last_modified") or item.get("last_modified") or "").strip()
                 or None,
                 remote_size=normalized_size,
                 http_status=None,
@@ -482,9 +460,7 @@ def _remote_files_equivalent_to_previous_meta(
             continue
 
         remote_last_modified = str(descriptor.http_last_modified or "").strip()
-        previous_last_modified = str(
-            previous.get("http_last_modified") or previous.get("last_modified") or ""
-        ).strip()
+        previous_last_modified = str(previous.get("http_last_modified") or previous.get("last_modified") or "").strip()
         if remote_last_modified and previous_last_modified:
             if remote_last_modified != previous_last_modified:
                 return False

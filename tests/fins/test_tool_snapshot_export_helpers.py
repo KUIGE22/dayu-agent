@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
-from io import BytesIO
-from pathlib import Path
 from typing import Any, BinaryIO, Optional, cast
 
 import pytest
 
-from dayu.fins.domain.document_models import CompanyMeta, CompanyMetaInventoryEntry, FileObjectMeta, ProcessedHandle, SourceHandle
+from dayu.fins.domain.document_models import (
+    CompanyMeta,
+    CompanyMetaInventoryEntry,
+    FileObjectMeta,
+    ProcessedHandle,
+    SourceHandle,
+)
 from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.processed_snapshot import is_snapshot_file_name
 from dayu.fins.storage import CompanyMetaRepositoryProtocol, DocumentBlobRepositoryProtocol
 from dayu.fins.pipelines import tool_snapshot_export as module
 
@@ -99,10 +104,20 @@ class _ServiceStub:
 
 @pytest.mark.unit
 def test_snapshot_file_name_and_query_builders() -> None:
-    """覆盖快照文件名判断与查询词构建分支。"""
+    """覆盖快照文件名判断与查询词构建分支。
 
-    assert module.is_snapshot_file_name(" ") is False
-    assert module.is_snapshot_file_name("tool_snapshot_a.json") is True
+    Args:
+        无。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
+
+    assert is_snapshot_file_name(" ") is False
+    assert is_snapshot_file_name("tool_snapshot_a.json") is True
 
     assert module._build_search_queries("US", form_type="SC 13G") == list(module.US_OWNERSHIP_PACK_QUERIES)
     assert module._build_search_queries("US", form_type="10-K") == list(module.US_ANNUAL_QUARTER_CORE40_QUERIES)
@@ -138,9 +153,7 @@ def test_collect_helpers_and_page_candidates() -> None:
     assert module._collect_section_refs(sections_response={"sections": "bad"}) == []
     assert module._collect_table_refs(list_tables_response={"tables": "bad"}) == []
 
-    section_refs = module._collect_section_refs(
-        sections_response={"sections": [None, {"ref": " sec_1 "}, {"ref": ""}]}
-    )
+    section_refs = module._collect_section_refs(sections_response={"sections": [None, {"ref": " sec_1 "}, {"ref": ""}]})
     assert section_refs == ["sec_1"]
 
     table_refs = module._collect_table_refs(
@@ -215,6 +228,7 @@ def test_validate_handle_and_text_normalizers() -> None:
     assert module._extract_page_range({"page_range": [1, 2]}) == [1, 2]
 
     from dayu.fins._converters import normalize_optional_text, require_non_empty_text
+
     assert normalize_optional_text("  ") is None
     assert normalize_optional_text(" x ") == "x"
     with pytest.raises(ValueError, match="不能为空"):
@@ -223,7 +237,17 @@ def test_validate_handle_and_text_normalizers() -> None:
 
 @pytest.mark.unit
 def test_query_call_builder_read_company_and_write_snapshot() -> None:
-    """覆盖 query_xbrl 请求组装、公司信息回退和快照写入。"""
+    """覆盖 query_xbrl 请求组装、公司信息回退和快照写入。
+
+    Args:
+        无。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     service = _ServiceStub()
     request = module._build_query_xbrl_facts_call(
@@ -261,45 +285,13 @@ def test_query_call_builder_read_company_and_write_snapshot() -> None:
         market="US",
         calls=[],
     )
-    meta = module._build_tool_snapshot_meta(
-        ticker="AAPL",
-        document_id="fil_1",
-        source_kind=SourceKind.FILING,
-        market="US",
-        mode="offline",
-        parser_signature="sig",
-        expected_parser_signature="expected_sig",
-        source_document_version="v1",
-        source_fingerprint="fp",
-        form_type="10-K",
-        document_type="annual_report",
-        has_financial_statement=True,
-        has_xbrl=True,
-        financial_statement_availability="structured_data_available",
-        has_structured_financial_statements=True,
-        has_financial_statement_sections=True,
-        has_financial_data=True,
-        search_queries=[],
-        search_query_pack_name=module.OFFLINE_SEARCH_QUERY_PACK_NAME,
-        search_query_pack_version=module.TOOL_SNAPSHOT_SEARCH_QUERY_PACK_VERSION,
-        search_query_count=0,
-        xbrl_concepts=[],
-        statement_types=["income"],
-        tools=["list_documents"],
-        written_files=["tool_snapshot_list_documents.json"],
-    )
     assert payload["tool"] == "list_documents"
-    assert meta["parser_signature"] == "sig"
-    assert meta["expected_parser_signature"] == "expected_sig"
-    assert meta["search_query_pack_name"] == module.OFFLINE_SEARCH_QUERY_PACK_NAME
-    assert meta["search_query_count"] == 0
-
     handle = ProcessedHandle(ticker="AAPL", document_id="fil_1")
     module._write_tool_snapshot_file(
         repository=cast(DocumentBlobRepositoryProtocol, repo),
         processed_handle=handle,
-        file_name="tool_snapshot_meta.json",
+        file_name="tool_snapshot_list_documents.json",
         payload={"a": 1},
     )
-    raw = repo.stored["AAPL:fil_1:tool_snapshot_meta.json"]
+    raw = repo.stored["AAPL:fil_1:tool_snapshot_list_documents.json"]
     assert json.loads(raw.decode("utf-8"))["a"] == 1

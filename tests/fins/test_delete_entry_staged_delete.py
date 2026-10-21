@@ -113,11 +113,7 @@ def test_s3_repeated_delete_intent_same_key_is_deduplicated(tmp_path: Path) -> N
     core.delete_entry(handle, "a.json")
     core.delete_entry(handle, "a.json")
     journal = core._remote_journal(token)
-    matches = [
-        target
-        for target in journal.delete_targets
-        if target.final_key == "AAPL/processed/d1/a.json"
-    ]
+    matches = [target for target in journal.delete_targets if target.final_key == "AAPL/processed/d1/a.json"]
     assert len(matches) == 1
     assert matches[0].delete_state == "pending"
     core.rollback_batch(token)
@@ -206,16 +202,23 @@ def test_s3_store_and_read_rejected_file(tmp_path: Path) -> None:
     assert meta.uri.endswith("AAPL/filings/.rejections/rej_1/a.pdf")
     core.commit_batch(token)
     assert fake.staged_objects.get("AAPL/filings/.rejections/rej_1/a.pdf") == b"%PDF-rejected"
-    assert (
-        core.read_rejected_filing_file_bytes("AAPL", "rej_1", "a.pdf")
-        == b"%PDF-rejected"
-    )
+    assert core.read_rejected_filing_file_bytes("AAPL", "rej_1", "a.pdf") == b"%PDF-rejected"
     with pytest.raises(FileNotFoundError):
         core.read_rejected_filing_file_bytes("AAPL", "rej_1", "missing.pdf")
 
 
 def test_s3_clear_filing_documents_records_intents(tmp_path: Path) -> None:
-    """S3 模式 clear_filing_documents 逐 key 记 delete intents，commit 后远端删除。"""
+    """S3 模式 clear_filing_documents 逐 key 记 delete intents，commit 后远端删除。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     from dayu.fins.domain.document_models import FilingCreateRequest, SourceHandle
 
@@ -231,7 +234,13 @@ def test_s3_clear_filing_documents_records_intents(tmp_path: Path) -> None:
             form_type="10-K",
             primary_document="a.pdf",
             file_entries=[
-                {"name": "a.pdf", "uri": meta_a.uri, "size": meta_a.size, "sha256": meta_a.sha256},
+                {
+                    "native_history": None,
+                    "name": "a.pdf",
+                    "uri": meta_a.uri,
+                    "size": meta_a.size,
+                    "sha256": meta_a.sha256,
+                },
             ],
         )
     )
@@ -242,7 +251,17 @@ def test_s3_clear_filing_documents_records_intents(tmp_path: Path) -> None:
 
 
 def test_s3_cleanup_stale_filing_documents_records_intents(tmp_path: Path) -> None:
-    """S3 模式 cleanup_stale_filing_documents 记 delete intents，commit 后远端删除。"""
+    """S3 模式 cleanup_stale_filing_documents 记 delete intents，commit 后远端删除。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     from dayu.fins.domain.document_models import FilingCreateRequest, SourceHandle
 
@@ -258,7 +277,13 @@ def test_s3_cleanup_stale_filing_documents_records_intents(tmp_path: Path) -> No
             form_type="10-K",
             primary_document="a.pdf",
             file_entries=[
-                {"name": "a.pdf", "uri": meta_a.uri, "size": meta_a.size, "sha256": meta_a.sha256},
+                {
+                    "native_history": None,
+                    "name": "a.pdf",
+                    "uri": meta_a.uri,
+                    "size": meta_a.size,
+                    "sha256": meta_a.sha256,
+                },
             ],
         )
     )

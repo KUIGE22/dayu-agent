@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError
+
 import datetime as dt
 import json
 from pathlib import Path
@@ -68,7 +70,9 @@ def test_fmp_fetch_results_rejects_invalid_json_and_non_array(monkeypatch: pytes
     with pytest.raises(alias_module.FmpAliasInferenceError, match="非 JSON"):
         alias_module._fetch_fmp_search_results(endpoint="search-name", query="demo", limit=1, api_key="key")
 
-    monkeypatch.setattr(alias_module.urllib.request, "urlopen", lambda *args, **kwargs: _Response(json.dumps({"bad": 1})))
+    monkeypatch.setattr(
+        alias_module.urllib.request, "urlopen", lambda *args, **kwargs: _Response(json.dumps({"bad": 1}))
+    )
     with pytest.raises(alias_module.FmpAliasInferenceError, match="期望数组"):
         alias_module._fetch_fmp_search_results(endpoint="search-name", query="demo", limit=1, api_key="key")
 
@@ -102,7 +106,17 @@ def test_sec_dom_helpers_extract_context_and_node_guards() -> None:
 
 @pytest.mark.unit
 def test_sec_rebuild_workflow_failure_paths() -> None:
-    """重建工作流应覆盖日期非法与单文档失败分支。"""
+    """重建工作流应覆盖日期非法与单文档失败分支。
+
+    Args:
+        无。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     with pytest.raises(ValueError, match="start_date"):
         rebuild_workflow.build_rebuild_filter_spec(
@@ -114,22 +128,28 @@ def test_sec_rebuild_workflow_failure_paths() -> None:
             parse_date=lambda raw, end: dt.date.fromisoformat(raw),
         )
 
-    assert rebuild_workflow.passes_rebuild_filters(
-        meta={"filing_date": "2024-01-01"},
-        target_forms={"10-K"},
-        start_bound=None,
-        end_bound=None,
-        normalize_form=lambda raw: raw,
-        parse_date=lambda raw, end: dt.date.fromisoformat(raw),
-    ) is False
-    assert rebuild_workflow.passes_rebuild_filters(
-        meta={"form_type": "10-K", "filing_date": "bad-date"},
-        target_forms={"10-K"},
-        start_bound=dt.date(2024, 1, 1),
-        end_bound=dt.date(2024, 12, 31),
-        normalize_form=lambda raw: raw,
-        parse_date=lambda raw, end: (_ for _ in ()).throw(ValueError("bad")),
-    ) is False
+    assert (
+        rebuild_workflow.passes_rebuild_filters(
+            meta={"filing_date": "2024-01-01"},
+            target_forms={"10-K"},
+            start_bound=None,
+            end_bound=None,
+            normalize_form=lambda raw: raw,
+            parse_date=lambda raw, end: dt.date.fromisoformat(raw),
+        )
+        is False
+    )
+    assert (
+        rebuild_workflow.passes_rebuild_filters(
+            meta={"form_type": "10-K", "filing_date": "bad-date"},
+            target_forms={"10-K"},
+            start_bound=dt.date(2024, 1, 1),
+            end_bound=dt.date(2024, 12, 31),
+            normalize_form=lambda raw: raw,
+            parse_date=lambda raw, end: (_ for _ in ()).throw(ValueError("bad")),
+        )
+        is False
+    )
 
     failure_missing_form = rebuild_workflow.rebuild_single_local_filing(
         source_repository=cast(Any, object()),
@@ -144,7 +164,7 @@ def test_sec_rebuild_workflow_failure_paths() -> None:
         source_repository=cast(Any, object()),
         ticker="AAPL",
         document_id="fil_2",
-        previous_meta={"form_type": "10-K", "filing_date": "2024-01-01"},
+        previous_meta={"files": [], "form_type": "10-K", "filing_date": "2024-01-01"},
         company_meta=None,
         pipeline_download_version="v1",
         overwrite_rebuilt_meta=lambda *args, **kwargs: None,
@@ -156,7 +176,17 @@ def test_sec_rebuild_workflow_failure_paths() -> None:
 
 @pytest.mark.unit
 def test_sec_download_state_helpers_cover_cache_roundtrip_and_equivalence() -> None:
-    """SEC 下载状态 helper 应覆盖缓存、序列化和等价性判断。"""
+    """SEC 下载状态 helper 应覆盖缓存、序列化和等价性判断。
+
+    Args:
+        无。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     filing = BrowseEdgarFiling(
         form_type="10-K",
@@ -170,11 +200,14 @@ def test_sec_download_state_helpers_cover_cache_roundtrip_and_equivalence() -> N
 
     assert restored == [filing]
     assert download_state._index_file_entries(None) == {}
-    assert download_state._index_file_entries({"files": "bad"}) == {}
+    with pytest.raises(NativeHistoryError):
+        download_state._index_file_entries({"files": "bad"})
 
     meta = {
         "files": [
             {
+                "name": "sample.htm",
+                "native_history": None,
                 "uri": "https://example.com/sample.htm",
                 "etag": "etag-1",
                 "size": 10,
@@ -195,16 +228,85 @@ def test_sec_download_state_helpers_cover_cache_roundtrip_and_equivalence() -> N
 
     assert normalized[0]["name"] == "sample.htm"
     assert fingerprint
-    assert download_state._has_same_file_name_set(
-        remote_files=[descriptor],
-        existing_files={"sample.htm": normalized[0]},
-    ) is True
-    assert download_state._remote_files_equivalent_to_previous_meta(
-        previous_meta={"files": normalized},
-        remote_files=[descriptor],
-    ) is True
+    assert (
+        download_state._has_same_file_name_set(
+            remote_files=[descriptor],
+            existing_files={"sample.htm": normalized[0]},
+        )
+        is True
+    )
+    assert (
+        download_state._remote_files_equivalent_to_previous_meta(
+            previous_meta={"files": normalized},
+            remote_files=[descriptor],
+        )
+        is True
+    )
 
     with TemporaryDirectory() as tmp_dir:
         workspace_root = Path(tmp_dir)
         download_state._write_sec_cache(workspace_root, "demo", "key", {"value": 1})
         assert download_state._read_sec_cache(workspace_root, "demo", "key") == {"value": 1}
+
+
+@pytest.mark.parametrize(
+    "remote_date, old_date, remote_size, old_size, expected",
+    [
+        ("2026-10-21", "2026-10-21", 10, 11, True),
+        ("2026-10-21", "2026-10-20", 10, 10, False),
+        (None, None, 10, 10, True),
+        (None, None, 10, 11, False),
+        (None, None, None, None, True),
+    ],
+)
+def test_remote_equivalence_fallback_fields(
+    remote_date: str | None, old_date: str | None, remote_size: int | None, old_size: int | None, expected: bool
+) -> None:
+    """无 ETag 时仍按已有日期和大小规则比较新格式源 inventory。
+
+    Args:
+        remote_date: 远端修改日期。
+        old_date: 原条目修改日期。
+        remote_size: 远端大小。
+        old_size: 原条目大小。
+        expected: 预期等价结果。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 文件等价性比较错误。
+    """
+    descriptor = RemoteFileDescriptor(
+        name="a",
+        source_url="https://example.invalid/a",
+        http_etag=None,
+        http_last_modified=remote_date,
+        remote_size=remote_size,
+    )
+    meta = {
+        "files": [
+            {"name": "a", "uri": "local://a", "native_history": None, "http_last_modified": old_date, "size": old_size}
+        ]
+    }
+    assert (
+        download_state._remote_files_equivalent_to_previous_meta(previous_meta=meta, remote_files=[descriptor])
+        is expected
+    )
+
+
+@pytest.mark.parametrize("filename, source_label", [("", "original"), ("a", "")])
+def test_cn_source_builder_rejects_empty_identity(filename: str, source_label: str) -> None:
+    """CN/HK 共用新输入 builder 拒绝空身份。
+
+    Args:
+        filename: 新文件名。
+        source_label: 文件来源标签。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 空身份被接受。
+    """
+    from dayu.fins.domain.document_models import FileObjectMeta
+    from dayu.fins.pipelines.cn_download_source_upsert import build_cn_file_entry
+
+    with pytest.raises(ValueError):
+        build_cn_file_entry(filename=filename, file_meta=FileObjectMeta(uri="local://a"), source_label=source_label)

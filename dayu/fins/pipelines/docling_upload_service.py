@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_metadata import encode_native_file_reference
+
 import hashlib
 import json
 import mimetypes
@@ -94,6 +96,7 @@ class _PendingFileAsset:
     sha256: str
     size: int
     source: str
+
 
 class DoclingUploadService:
     """Docling 上传服务。"""
@@ -392,6 +395,7 @@ class DoclingUploadService:
                     "size": file_meta.size,
                     "content_type": file_meta.content_type,
                     "sha256": file_meta.sha256 or asset.sha256,
+                    "native_history": encode_native_file_reference(file_meta.native_history),
                     "ingested_at": now_iso8601(),
                     "source": asset.source,
                 }
@@ -1045,9 +1049,7 @@ def validate_material_upload_ids(
     normalized_document_id = str(document_id or "").strip()
     normalized_internal_document_id = str(internal_document_id or "").strip()
     if normalized_document_id and normalized_document_id != stable_document_id:
-        raise ValueError(
-            "显式 --document-id 与按 form_type/material_name/fiscal 生成的稳定 document_id 不一致"
-        )
+        raise ValueError("显式 --document-id 与按 form_type/material_name/fiscal 生成的稳定 document_id 不一致")
     if normalized_internal_document_id and normalized_internal_document_id != stable_internal_document_id:
         raise ValueError(
             "显式 --internal-document-id 与按 form_type/material_name/fiscal 生成的稳定 internal_document_id 不一致"

@@ -20,6 +20,13 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeFileVersionReference
+from dayu.fins.domain.file_metadata import (
+    decode_native_file_reference,
+    encode_native_file_reference,
+    validate_file_metadata,
+)
+
 DocumentMeta = dict[str, Any]
 """文档元数据字典类型别名。"""
 
@@ -34,6 +41,7 @@ class FileObjectMeta:
     size: Optional[int] = None
     content_type: Optional[str] = None
     sha256: Optional[str] = None
+    native_history: NativeFileVersionReference | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,7 @@ class SourceFileEntry:
     size: Optional[int] = None
     content_type: Optional[str] = None
     sha256: Optional[str] = None
+    native_history: NativeFileVersionReference | None = None
     source_url: Optional[str] = None
     http_etag: Optional[str] = None
     http_last_modified: Optional[str] = None
@@ -69,7 +78,9 @@ class SourceFileEntry:
             无。
         """
 
-        return asdict(self)
+        payload = asdict(self)
+        payload["native_history"] = encode_native_file_reference(self.native_history)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SourceFileEntry":
@@ -86,8 +97,9 @@ class SourceFileEntry:
             ValueError: 必填字段为空时抛出。
         """
 
-        name = str(data["name"]).strip()
-        uri = str(data["uri"]).strip()
+        validate_file_metadata({"files": [data]}, location_kind=NativeFileLocationKind.SOURCE)
+        name = data["name"]
+        uri = data["uri"]
         if not name:
             raise ValueError("SourceFileEntry.name 不能为空")
         if not uri:
@@ -102,6 +114,7 @@ class SourceFileEntry:
             size=size,
             content_type=_optional_str(data.get("content_type")),
             sha256=_optional_str(data.get("sha256")),
+            native_history=decode_native_file_reference(data["native_history"]),
             source_url=_optional_str(data.get("source_url")),
             http_etag=_optional_str(data.get("http_etag")),
             http_last_modified=_optional_str(data.get("http_last_modified")),
@@ -191,11 +204,7 @@ class CompanyMeta:
             company_id=str(data["company_id"]),
             company_name=str(data["company_name"]),
             ticker=str(data["ticker"]),
-            ticker_aliases=[
-                str(item).strip()
-                for item in ticker_aliases
-                if str(item).strip()
-            ],
+            ticker_aliases=[str(item).strip() for item in ticker_aliases if str(item).strip()],
             market=str(data["market"]),
             resolver_version=str(data["resolver_version"]),
             updated_at=str(data["updated_at"]),
@@ -394,6 +403,7 @@ class RejectedFilingArtifact:
             ValueError: 必填字段非法时抛出。
         """
 
+        validate_file_metadata(data, location_kind=NativeFileLocationKind.REJECTED)
         return cls(
             ticker=str(data["ticker"]).strip(),
             document_id=str(data["document_id"]).strip(),
@@ -409,11 +419,7 @@ class RejectedFilingArtifact:
             rejection_category=str(data["rejection_category"]).strip(),
             classification_version=str(data["classification_version"]).strip(),
             source_fingerprint=str(data.get("source_fingerprint", "")).strip(),
-            files=[
-                SourceFileEntry.from_dict(item)
-                for item in data.get("files", [])
-                if isinstance(item, dict)
-            ],
+            files=[SourceFileEntry.from_dict(item) for item in data["files"]],
             fiscal_year=int(data["fiscal_year"]) if isinstance(data.get("fiscal_year"), int) else None,
             fiscal_period=_optional_str(data.get("fiscal_period")),
             report_kind=_optional_str(data.get("report_kind")),

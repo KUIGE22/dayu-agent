@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
+from dayu.fins.domain.file_history import NativeFileLocationKind
+from ._fs_storage_utils import _read_file_metadata
+
 import os
 import asyncio
 import shutil
@@ -34,7 +38,6 @@ from dayu.log import Log
 
 from ._fs_storage_utils import (
     _DOWNLOAD_REJECTIONS_FILENAME,
-    _PROCESSED_META_FILENAME,
     _REJECTED_FILINGS_DIRNAME,
     _SOURCE_META_FILENAME,
     _normalize_entry_name,
@@ -2204,7 +2207,10 @@ class _FsStorageInfra:
             meta_path = self._source_meta_path_for_read(normalized_ticker, handle.document_id, source_kind)
         if not meta_path.exists():
             raise FileNotFoundError(f"meta.json 不存在: {meta_path}")
-        return _read_json_object(meta_path)
+        return _read_file_metadata(
+            meta_path,
+            NativeFileLocationKind.PROCESSED if isinstance(handle, ProcessedHandle) else NativeFileLocationKind.SOURCE,
+        )
 
     # ========== core 辅助 ==========
 
@@ -2820,7 +2826,7 @@ class _FsStorageInfra:
             OSError: 路径构建失败时抛出。
         """
 
-        return self._processed_dir_for_write(ticker, document_id) / _PROCESSED_META_FILENAME
+        return self._processed_dir_for_write(ticker, document_id) / PROCESSED_META_FILENAME
 
     def _processed_meta_path_for_read(self, ticker: str, document_id: str) -> Path:
         """获取解析产物 tool_snapshot_meta.json 路径（用于读取）。
@@ -2836,7 +2842,7 @@ class _FsStorageInfra:
             无。
         """
 
-        return self._processed_dir_for_read(ticker, document_id) / _PROCESSED_META_FILENAME
+        return self._processed_dir_for_read(ticker, document_id) / PROCESSED_META_FILENAME
 
     def _download_rejections_path(self, ticker: str) -> Path:
         """返回下载拒绝注册表路径。

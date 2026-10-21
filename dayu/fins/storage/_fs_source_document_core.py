@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError, NativeHistoryErrorCode
+from dayu.fins.domain.file_metadata import validate_file_metadata
+from ._fs_storage_utils import _read_file_metadata
+
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -45,7 +49,6 @@ from ._fs_storage_utils import (
     _normalize_file_entries,
     _normalize_source_kind,
     _normalize_ticker,
-    _read_json_object,
     _resolve_primary_uri,
     _write_json,
 )
@@ -379,7 +382,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         ]
         for meta_path in meta_candidates:
             if meta_path.exists():
-                return _read_json_object(meta_path)
+                return _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
         raise FileNotFoundError(f"document_id={document_id} 的 meta.json 不存在")
 
     def get_source_meta(self, ticker: str, document_id: str, source_kind: SourceKind) -> DocumentMeta:
@@ -403,7 +406,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         meta_path = self._source_meta_path_for_read(normalized_ticker, document_id, normalized_source_kind)
         if not meta_path.exists():
             raise FileNotFoundError(f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在")
-        return _read_json_object(meta_path)
+        return _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
 
     def replace_source_meta(
         self,
@@ -474,10 +477,12 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             raise FileNotFoundError(f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在")
         normalized_meta = dict(meta)
 
+        validate_file_metadata(normalized_meta, location_kind=NativeFileLocationKind.SOURCE)
+
         if self._is_s3_mode():
             # inventory contraction：diff old/new files，removed 文件记
             # action=delete target（S14-CTRL-13）。
-            previous_meta = _read_json_object(meta_path)
+            previous_meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
             previous_files = _extract_file_payloads(previous_meta)
             new_files = _extract_file_payloads(normalized_meta)
             token = self._active_batches.get(normalized_ticker)
@@ -710,6 +715,9 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         normalized_ticker = _normalize_ticker(ticker)
         normalized_source_kind = _normalize_source_kind(source_kind)
         document_dir = self._source_root(normalized_ticker, normalized_source_kind) / document_id
+        existing_meta = document_dir / _SOURCE_META_FILENAME
+        if existing_meta.exists():
+            _read_file_metadata(existing_meta, NativeFileLocationKind.SOURCE)
         if self._is_s3_mode() and document_dir.exists():
             self._stage_delete_source_document_keys(normalized_ticker, document_id, normalized_source_kind)
         if document_dir.exists():
@@ -750,7 +758,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         meta_path = self._source_meta_path_for_read(ticker, document_id, source_kind)
         if not meta_path.exists():
             return
-        meta = _read_json_object(meta_path)
+        meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
         for payload in _extract_file_payloads(meta):
             name = str(payload.get("name") or _infer_filename_from_uri(str(payload.get("uri", "")))).strip()
             if not name:
@@ -843,6 +851,8 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             OSError: 构建 Source 失败时抛出。
         """
 
+        if file_meta.native_history is not None:
+            raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
         uri = str(file_meta.uri or "").strip()
         if not uri:
             raise ValueError("file_meta.uri 不能为空")
@@ -922,9 +932,11 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             raise FileNotFoundError(f"文档不存在: {meta_path}")
 
         document_dir.mkdir(parents=True, exist_ok=True)
-        previous_meta = _read_json_object(meta_path) if meta_path.exists() else {}
+        previous_meta: DocumentMeta = (
+            _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE) if meta_path.exists() else {}
+        )
 
-        previous_files = _extract_file_payloads(previous_meta)
+        previous_files = _extract_file_payloads(previous_meta) if meta_exists else []
         if req.file_entries is not None:
             file_payloads = _normalize_file_entries(req.file_entries)
         elif req.files:
@@ -957,6 +969,8 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         if selected_primary_document is not None:
             merged_meta["primary_document"] = selected_primary_document
         merged_meta["files"] = file_payloads
+
+        validate_file_metadata(merged_meta, location_kind=NativeFileLocationKind.SOURCE)
 
         if self._is_s3_mode():
             # inventory contraction：source file-list shrink 时把 removed 文件
@@ -1058,7 +1072,7 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         if not meta_path.exists():
             raise FileNotFoundError(f"文档不存在: {meta_path}")
 
-        meta = _read_json_object(meta_path)
+        meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
         meta["is_deleted"] = deleted
         meta["deleted_at"] = now_iso8601() if deleted else None
         meta["updated_at"] = now_iso8601()

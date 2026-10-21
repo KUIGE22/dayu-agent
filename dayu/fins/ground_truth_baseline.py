@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.processed_snapshot import validate_snapshot_header
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
+
 import argparse
 import json
 import shutil
@@ -33,7 +36,6 @@ GROUND_TRUTH_REQUIRED_FILES = [
     "tool_snapshot_get_page_content.json",
     "tool_snapshot_get_financial_statement.json",
     "tool_snapshot_query_xbrl_facts.json",
-    "tool_snapshot_meta.json",
 ]
 
 
@@ -122,6 +124,8 @@ def promote_ground_truth_sample(
         ticker=normalized_ticker,
         document_id=normalized_document_id,
     )
+    source_truth_meta = processed_repository.get_processed_meta(normalized_ticker, normalized_document_id)
+    validate_snapshot_header(source_truth_meta)
     _assert_required_truth_files(
         blob_repository=blob_repository,
         source_handle=source_handle,
@@ -139,11 +143,8 @@ def promote_ground_truth_sample(
         source_handle=source_handle,
         target_dir=target_dir,
     )
-    source_truth_meta = _read_processed_json(
-        blob_repository=blob_repository,
-        source_handle=source_handle,
-        file_name="tool_snapshot_meta.json",
-    )
+    _write_json(path=target_dir / PROCESSED_META_FILENAME, payload=source_truth_meta)
+    copied_files.append(PROCESSED_META_FILENAME)
     manifest_path = baseline_root / "manifest.json"
     manifest_payload = _load_or_init_manifest(manifest_path=manifest_path)
     updated_manifest = _upsert_manifest_sample(
@@ -192,9 +193,7 @@ def _build_processed_handle(
     try:
         return repository.get_processed_handle(ticker, document_id)
     except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            f"源 processed 文档不存在: processed:{ticker}/{document_id}"
-        ) from exc
+        raise FileNotFoundError(f"源 processed 文档不存在: processed:{ticker}/{document_id}") from exc
 
 
 def _format_processed_locator(source_handle: ProcessedHandle) -> str:
@@ -211,6 +210,7 @@ def _format_processed_locator(source_handle: ProcessedHandle) -> str:
     """
 
     return f"processed:{source_handle.ticker}/{source_handle.document_id}"
+
 
 def _assert_required_truth_files(
     *,
@@ -231,11 +231,7 @@ def _assert_required_truth_files(
     """
 
     missing_files: list[str] = []
-    existing_entries = {
-        entry.name
-        for entry in blob_repository.list_entries(source_handle)
-        if entry.is_file
-    }
+    existing_entries = {entry.name for entry in blob_repository.list_entries(source_handle) if entry.is_file}
     for file_name in GROUND_TRUTH_REQUIRED_FILES:
         if file_name not in existing_entries:
             missing_files.append(file_name)

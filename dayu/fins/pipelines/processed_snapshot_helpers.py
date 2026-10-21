@@ -10,23 +10,22 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Optional
 
 from dayu.fins.domain.document_models import ProcessedHandle
+from dayu.fins.domain.processed_snapshot import validate_snapshot_header
 from dayu.fins.storage import (
     DocumentBlobRepositoryProtocol,
     ProcessedDocumentRepositoryProtocol,
 )
 
-from .tool_snapshot_export import (
-    TOOL_SNAPSHOT_META_FILE_NAME,
-    build_snapshot_file_names,
-)
+from dayu.fins.domain.processed_snapshot import build_snapshot_file_names
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
 
 
 def match_snapshot_files(
     *,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
     repository: DocumentBlobRepositoryProtocol,
     ticker: str,
     document_id: str,
@@ -35,6 +34,7 @@ def match_snapshot_files(
     """校验快照文件集合是否与当前模式严格一致。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         repository: 文档文件对象仓储。
         ticker: 股票代码。
         document_id: 文档 ID。
@@ -47,15 +47,18 @@ def match_snapshot_files(
         OSError: 仓储读取失败时抛出。
     """
 
+    meta = safe_read_snapshot_meta(repository=processed_repository, ticker=ticker, document_id=document_id)
+    if meta is None:
+        return False
+    validate_snapshot_header(meta)
+    if meta.get("reprocess_required", False) or meta["mode"] != ("ci" if ci else "offline"):
+        return False
+    expected_files = set(build_snapshot_file_names(ci=ci)) - {PROCESSED_META_FILENAME}
+    if set(meta["files"]) != expected_files:
+        return False
     handle = ProcessedHandle(ticker=ticker, document_id=document_id)
     entries = repository.list_entries(handle)
-    if not entries:
-        return False
-    if any(not entry.is_file for entry in entries):
-        return False
-    expected_files = set(build_snapshot_file_names(ci=ci))
-    existing_files = {entry.name for entry in entries}
-    return existing_files == expected_files
+    return all(entry.is_file for entry in entries) and {entry.name for entry in entries} == expected_files
 
 
 def cleanup_processed_snapshot_dir(
@@ -89,7 +92,7 @@ def cleanup_processed_snapshot_dir(
 
 def safe_read_snapshot_meta(
     *,
-    repository: DocumentBlobRepositoryProtocol,
+    repository: ProcessedDocumentRepositoryProtocol,
     ticker: str,
     document_id: str,
 ) -> Optional[dict[str, Any]]:
@@ -101,22 +104,16 @@ def safe_read_snapshot_meta(
         document_id: 文档 ID。
 
     Returns:
-        JSON 字典；文件不存在、解码失败或格式非法时返回 `None`。
+        JSON 字典；仅文件真正不存在时返回 `None`。
 
     Raises:
         OSError: 仓储底层读取失败且不属于可恢复场景时抛出。
     """
 
-    handle = ProcessedHandle(ticker=ticker, document_id=document_id)
     try:
-        payload = json.loads(
-            repository.read_file_bytes(handle, TOOL_SNAPSHOT_META_FILE_NAME).decode("utf-8")
-        )
-    except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError, json.JSONDecodeError):
+        return repository.get_processed_meta(ticker, document_id)
+    except FileNotFoundError:
         return None
-    if not isinstance(payload, dict):
-        return None
-    return payload
 
 
 def clear_processed_documents(

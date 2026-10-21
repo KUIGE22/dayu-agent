@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_metadata import encode_native_file_reference, decode_native_file_reference
+
 from collections.abc import AsyncGenerator, Callable
 from functools import partial
 from typing import Any, BinaryIO, Optional, Protocol
@@ -112,6 +114,7 @@ def build_file_entries(
                     "size": file_meta.size,
                     "content_type": file_meta.content_type,
                     "sha256": file_meta.sha256,
+                    "native_history": encode_native_file_reference(file_meta.native_history),
                     "source_url": item.get("source_url"),
                     "http_etag": item.get("http_etag"),
                     "http_last_modified": item.get("http_last_modified"),
@@ -322,6 +325,7 @@ def _build_typed_source_file_entries(file_entries: list[dict[str, Any]]) -> list
                 size=_coerce_optional_int(item.get("size")),
                 content_type=_normalize_optional_string(item.get("content_type")),
                 sha256=_normalize_optional_string(item.get("sha256")),
+                native_history=decode_native_file_reference(item["native_history"]),
                 source_url=_normalize_optional_string(item.get("source_url")),
                 http_etag=_normalize_optional_string(item.get("http_etag")),
                 http_last_modified=_normalize_optional_string(item.get("http_last_modified")),

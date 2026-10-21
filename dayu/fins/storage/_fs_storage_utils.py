@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import stat
 import os
 import uuid
 from pathlib import Path
@@ -14,11 +15,19 @@ from typing import Any, Optional
 
 from dayu.fins.domain.document_models import FileObjectMeta, now_iso8601
 from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.evidence_locator import JsonValue
+from dayu.fins.domain.file_history import NativeFileLocationKind
+from dayu.fins.domain.file_metadata import (
+    PROCESSED_META_FILENAME,
+    decode_file_metadata,
+    decode_native_file_reference,
+    encode_native_file_reference,
+    validate_file_metadata,
+)
 from dayu.fins.ticker_normalization import try_normalize_ticker
 
 # -- 文件名常量 --
 _SOURCE_META_FILENAME = "meta.json"
-_PROCESSED_META_FILENAME = "tool_snapshot_meta.json"
 _DOWNLOAD_REJECTIONS_FILENAME = "_download_rejections.json"
 _REJECTED_FILINGS_DIRNAME = ".rejections"
 
@@ -226,34 +235,22 @@ def _extract_file_payloads(meta: dict[str, Any]) -> list[dict[str, Any]]:
         无。
     """
 
-    files = meta.get("files", [])
-    if not isinstance(files, list):
-        return []
-    return [item for item in files if isinstance(item, dict)]
+    validate_file_metadata(meta, location_kind=NativeFileLocationKind.SOURCE)
+    return meta["files"]
 
 
 def _normalize_file_entries(file_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """标准化外部传入的文件条目。
+    """验证新请求文件条目并保留全部业务字段。
 
     Args:
-        file_entries: 外部文件条目列表。
-
+        file_entries: 明确新格式条目。
     Returns:
-        规范化后的文件条目列表。
-
+        条目副本。
     Raises:
-        无。
+        NativeHistoryError: 清单格式不合法。
     """
-
-    normalized: list[dict[str, Any]] = []
-    for item in file_entries:
-        if not isinstance(item, dict):
-            continue
-        payload = dict(item)
-        if not payload.get("name"):
-            payload["name"] = _infer_filename_from_uri(payload.get("uri", ""))
-        normalized.append(payload)
-    return normalized
+    validate_file_metadata({"files": file_entries}, location_kind=NativeFileLocationKind.SOURCE)
+    return [dict(item) for item in file_entries]
 
 
 def _build_file_payloads(files: list[FileObjectMeta]) -> list[dict[str, Any]]:
@@ -281,6 +278,7 @@ def _build_file_payloads(files: list[FileObjectMeta]) -> list[dict[str, Any]]:
                 "size": item.size,
                 "content_type": item.content_type,
                 "sha256": item.sha256,
+                "native_history": encode_native_file_reference(item.native_history),
                 "ingested_at": now_iso8601(),
             }
         )
@@ -345,6 +343,7 @@ def _file_object_meta_from_dict(payload: dict[str, Any]) -> FileObjectMeta:
         KeyError: 缺少 uri 时抛出。
     """
 
+    validate_file_metadata({"files": [payload]}, location_kind=NativeFileLocationKind.SOURCE)
     return FileObjectMeta(
         uri=str(payload["uri"]),
         etag=str(payload.get("etag")) if payload.get("etag") is not None else None,
@@ -352,6 +351,7 @@ def _file_object_meta_from_dict(payload: dict[str, Any]) -> FileObjectMeta:
         size=_coerce_optional_int(payload.get("size")),
         content_type=str(payload.get("content_type")) if payload.get("content_type") is not None else None,
         sha256=str(payload.get("sha256")) if payload.get("sha256") is not None else None,
+        native_history=decode_native_file_reference(payload["native_history"]),
     )
 
 
@@ -507,3 +507,49 @@ def _list_directory_names(root: Path) -> list[str]:
     names = [path.name for path in root.iterdir() if path.is_dir() and not path.name.startswith(".")]
     names.sort()
     return names
+
+
+def _read_file_metadata(path: Path, location_kind: NativeFileLocationKind) -> dict[str, JsonValue]:
+    """读取明确角色的严格文件 metadata。
+
+    Args:
+        path: 业务 metadata 路径。
+        location_kind: 明确位置角色。
+    Returns:
+        验证后的 JSON 对象。
+    Raises:
+        OSError: 读取失败。
+        NativeHistoryError: 格式非法或必须迁移。
+    """
+    return decode_file_metadata(path.read_bytes(), location_kind=location_kind)
+
+
+PROCESSED_BODY_GUARD_ERROR = "processed_body_control_or_alias"
+
+
+def _guard_processed_body_path(path: Path) -> None:
+    """在 resolve 前检查静态末组件别名。
+
+    Args:
+        path: 未 resolve 的 processed 直系 body 路径。
+    Returns:
+        无。
+    Raises:
+        ValueError: control 名字域、符号链接或硬链接别名。
+        OSError: lstat 失败。
+    """
+    if path.name.casefold() == PROCESSED_META_FILENAME.casefold():
+        raise ValueError(PROCESSED_BODY_GUARD_ERROR)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+        raise ValueError(PROCESSED_BODY_GUARD_ERROR)
+    control = path.parent / PROCESSED_META_FILENAME
+    try:
+        control_info = control.lstat()
+    except FileNotFoundError:
+        return
+    if (info.st_dev, info.st_ino) == (control_info.st_dev, control_info.st_ino):
+        raise ValueError(PROCESSED_BODY_GUARD_ERROR)

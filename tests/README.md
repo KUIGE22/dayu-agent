@@ -726,3 +726,27 @@ env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
 ```
 
 类型门覆盖 helper、init 和上述三个测试文件；运行 Pyright 时还需将已安装 Node 的目录加入这个明确的工具 PATH。两个完整生产模块分别按语句与分支综合覆盖率核对至少 80%，不使用目录平均或新增排除规则。[Root 验证记录](../docs/reviews/fins-native-file-history-S3b-R-Root-validation-v1-20261021.json) 保存精确命令、环境、文件摘要和原始报告。这组测试不代表 Windows 实机支持，也不验证 native schema 或业务闭环。
+
+
+## Fins 文件清单迁移与 snapshot 所有权测试
+
+`test_file_metadata.py` 覆盖显式空值与非空引用、缺失和损坏字段的错误区分、规范文件名、重复键、非有限数字及完整 JSON UTF-8 值域。`test_processed_snapshot_publication.py` 覆盖 header/manifest 发布与复用、实际 body inventory、控制文件不进入 blob 效果，以及 local、注入 LocalFileStore 和显式 batch 的控制别名拒绝。真实 SEC/CN 流程另验证 begin 后 cleanup 仍会检查 committed 原始别名。
+
+`tests/cli/workspace_migrations/test_fins_native_file_history.py` 使用独占临时工作区验证四类目录、普通噪声文件、旧格式与合法非空引用、marker 后新增旧文件、真实进程 SH/EX 互斥，以及写入/fsync/replace/close 和取消失败的原异常传播。fixture 明确创建新格式数据；测试不会通过业务读取或 autouse 补字段兼容旧格式。
+
+可先运行聚焦验证：
+
+```bash
+metadata_test_dir=$(mktemp -d "$PWD/workspace/tmp/fins-metadata-XXXXXX")
+env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  LC_ALL=C PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 \
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools DAYU_PLATFORM_PROFILE=development \
+  COVERAGE_FILE="$metadata_test_dir/.coverage" \
+  .venv/bin/python -m pytest tests/fins/test_file_metadata.py \
+  tests/fins/test_processed_snapshot_publication.py \
+  tests/cli/workspace_migrations/test_fins_native_file_history.py \
+  tests/cli/workspace_migrations/test_runner.py tests/fins/test_sec_safe_meta_access.py \
+  -q -o addopts='' -p no:cacheprovider --junitxml="$metadata_test_dir/pytest.xml"
+```
+
+完整验收还包含既有 batch、跨进程 lifecycle、source/processed、SEC/CN、评分、基线与 CLI 初始化的 54 模块回归；逐个修改 production 完整模块按语句与分支综合计数核对至少 80%，并对所有修改 Python 文件运行 Black、Ruff、Pyright 与函数说明/注解审计。聚焦测试不替代完整门槛，格式迁移验证不代表原生历史发布或模拟交易业务闭环已完成。

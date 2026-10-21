@@ -19,6 +19,13 @@ FS/local 模式行为逐字节不变。
 
 from __future__ import annotations
 
+import unicodedata
+
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+from ._fs_storage_utils import _guard_processed_body_path
+from .local_file_store import LocalFileStore
+
 import shutil
 from typing import BinaryIO, Optional
 
@@ -78,28 +85,66 @@ def _get_object(file_store: FileStore, key: str) -> BinaryIO:
 class _FsBlobMixin(_FsStorageInfra):
     """Blob / 文件条目操作 mixin。"""
 
-    def list_entries(self, handle: SourceHandle | ProcessedHandle) -> list[DocumentEntry]:
-        """列出文档目录下的直系条目。
+    def _guard_processed_entries(self, handle: SourceHandle | ProcessedHandle, name: str | None = None) -> None:
+        """预检 committed 与 staging 两视图的原始 entries。
 
         Args:
-            handle: 源文档/解析产物句柄。
-
+            handle: 文档句柄。
+            name: 单个请求名称，空值表示全体直系 entries。
         Returns:
-            直系条目列表；目录不存在时返回空列表。
-
+            无。
         Raises:
-            OSError: 读取目录失败时抛出。
+            ValueError: 名字域或静态别名不合法。
+            OSError: lstat 或目录枚举失败。
         """
-
+        if not isinstance(handle, ProcessedHandle):
+            return
+        if name is not None:
+            name = _normalize_entry_name(name)
+            if name.casefold() == PROCESSED_META_FILENAME.casefold():
+                raise ValueError("processed_body_control_or_alias")
         if self._is_s3_mode():
-            return self._list_entries_s3(handle)
-        directory = self._handle_dir_path(handle)
-        if not directory.exists() or not directory.is_dir():
-            return []
-        return [
-            DocumentEntry(name=child.name, is_file=child.is_file())
-            for child in sorted(directory.iterdir(), key=lambda item: item.name)
-        ]
+            return
+        ticker = _normalize_ticker(handle.ticker)
+        token = self._active_batches.get(ticker)
+        roots = (
+            [token.target_ticker_dir, token.staging_ticker_dir]
+            if token is not None
+            else [self._ticker_dir_for_read(ticker)]
+        )
+        for root in roots:
+            directory = root / "processed" / handle.document_id
+            if name is not None:
+                _guard_processed_body_path(directory / name)
+            elif directory.exists():
+                for path in sorted(directory.iterdir()):
+                    if path.name.casefold() != PROCESSED_META_FILENAME.casefold():
+                        _guard_processed_body_path(path)
+
+    def list_entries(self, handle: SourceHandle | ProcessedHandle) -> list[DocumentEntry]:
+        """预检后列出文档直系 body entries。
+
+        Args:
+            handle: 文档句柄。
+        Returns:
+            不包含 processed control 的直系 entries。
+        Raises:
+            ValueError: 存在静态别名。
+            OSError: 读取失败。
+        """
+        with self._acquire_workspace_fence():
+            self._guard_processed_entries(handle)
+            if self._is_s3_mode():
+                return self._list_entries_s3(handle)
+            directory = self._handle_dir_path(handle)
+            if not directory.exists() or not directory.is_dir():
+                return []
+            return [
+                DocumentEntry(name=child.name, is_file=child.is_file())
+                for child in sorted(directory.iterdir())
+                if not isinstance(handle, ProcessedHandle)
+                or child.name.casefold() != PROCESSED_META_FILENAME.casefold()
+            ]
 
     def _list_entries_s3(self, handle: SourceHandle | ProcessedHandle) -> list[DocumentEntry]:
         """经 FileStore 列出文档目录直系条目。
@@ -130,6 +175,8 @@ class _FsBlobMixin(_FsStorageInfra):
             head, _, _ = relative.partition("/")
             if not head:
                 continue
+            if isinstance(handle, ProcessedHandle) and head.casefold() == PROCESSED_META_FILENAME.casefold():
+                continue
             entries[head] = "/" not in relative
         return [DocumentEntry(name=name, is_file=is_file) for name, is_file in sorted(entries.items())]
 
@@ -147,16 +194,37 @@ class _FsBlobMixin(_FsStorageInfra):
             FileNotFoundError: 文件不存在时抛出。
             IsADirectoryError: 目标为目录时抛出。
             OSError: 读取失败时抛出。
+            ValueError: 文件名非法、processed control保留名或静态别名被拒绝时抛出。
+        NativeHistoryError: metadata非法、待迁移或已登记非空历史引用不可读取时抛出。
         """
 
-        if self._is_s3_mode():
-            return self._read_file_bytes_s3(handle, filename)
-        path = self._resolve_handle_child_path(handle, filename)
-        if not path.exists():
-            raise FileNotFoundError(f"文件不存在: {path}")
-        if path.is_dir():
-            raise IsADirectoryError(f"目标是目录，无法按文件读取: {path}")
-        return path.read_bytes()
+        with self._acquire_workspace_fence():
+            name = _normalize_entry_name(filename)
+            if isinstance(handle, ProcessedHandle) and name.casefold() == PROCESSED_META_FILENAME.casefold():
+                raise ValueError("processed_body_control_or_alias")
+            logical_name = unicodedata.normalize("NFC", name).casefold()
+            try:
+                meta = self._get_handle_meta(handle)
+            except FileNotFoundError:
+                meta = None
+            if meta is not None:
+                if isinstance(handle, ProcessedHandle):
+                    for stored_name, reference in meta["file_history"].items():
+                        if stored_name.casefold() == logical_name and reference is not None:
+                            raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
+                else:
+                    for item in meta["files"]:
+                        if item["name"].casefold() == logical_name and item["native_history"] is not None:
+                            raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
+            self._guard_processed_entries(handle, filename)
+            if self._is_s3_mode():
+                return self._read_file_bytes_s3(handle, filename)
+            path = self._resolve_handle_child_path(handle, filename)
+            if not path.exists():
+                raise FileNotFoundError("body_not_found")
+            if path.is_dir():
+                raise IsADirectoryError("body_is_directory")
+            return path.read_bytes()
 
     def _read_file_bytes_s3(self, handle: SourceHandle | ProcessedHandle, filename: str) -> bytes:
         """经 FileStore 读取单个文件字节。
@@ -200,7 +268,7 @@ class _FsBlobMixin(_FsStorageInfra):
                 ``s3_write_requires_batch``。
         """
         with self._acquire_workspace_fence():
-
+            self._guard_processed_entries(handle, name)
             self._execute_with_auto_batch(
                 handle.ticker,
                 self._delete_entry_impl,
@@ -224,6 +292,7 @@ class _FsBlobMixin(_FsStorageInfra):
             OSError: 删除失败时抛出。
         """
 
+        self._guard_processed_entries(handle, name)
         if self._is_s3_mode():
             self._delete_entry_impl_s3(handle, name)
             return
@@ -290,6 +359,7 @@ class _FsBlobMixin(_FsStorageInfra):
         """
         with self._acquire_workspace_fence():
 
+            self._guard_processed_entries(handle, filename)
             normalized_filename = _normalize_entry_name(filename)
             normalized_ticker = _normalize_ticker(handle.ticker)
             key = self._build_store_key(handle, normalized_filename)
@@ -387,9 +457,12 @@ class _FsBlobMixin(_FsStorageInfra):
         files = meta.get("files", [])
         if not isinstance(files, list):
             raise ValueError("meta.files 必须为 list")
-        result: list[FileObjectMeta] = []
-        for item in files:
-            if not isinstance(item, dict):
-                continue
-            result.append(_file_object_meta_from_dict(item))
-        return result
+        if isinstance(handle, ProcessedHandle):
+            if any(value is not None for value in meta["file_history"].values()):
+                raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
+            self._guard_processed_entries(handle)
+            file_store = self._file_store
+            if file_store is None:
+                file_store = LocalFileStore(self._ticker_dir_for_read(handle.ticker).parent)
+            return [file_store.stat_object(self._build_store_key(handle, name)) for name in files]
+        return [_file_object_meta_from_dict(item) for item in files]

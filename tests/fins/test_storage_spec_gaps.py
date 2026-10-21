@@ -77,7 +77,7 @@ def _create_filing(
             form_type=form_type,
             primary_document="main.html",
             file_entries=[
-                {"name": "main.html", "uri": f"local://{ticker}/{document_id}/main.html"}
+                {"native_history": None, "name": "main.html", "uri": f"local://{ticker}/{document_id}/main.html"}
             ],
             meta={"fiscal_year": 2024, "fiscal_period": "FY"},
         ),
@@ -165,9 +165,7 @@ class TestProcessedClearDocuments:
         for _ in range(3):
             ctx.processed_repository.clear_processed_documents("AAPL")
 
-    def test_clear_unknown_ticker_does_not_raise(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_clear_unknown_ticker_does_not_raise(self, ctx: FsStorageTestContext) -> None:
         """对从未创建过 processed 的 ticker 调 clear 不抛。
 
         Args:
@@ -186,9 +184,7 @@ class TestProcessedClearDocuments:
 class TestBlobDeleteEntryEdgeCases:
     """P0:`delete_entry` 在 missing / 是目录 两种边界的契约行为。"""
 
-    def test_delete_missing_raises_file_not_found(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_delete_missing_raises_file_not_found(self, ctx: FsStorageTestContext) -> None:
         """删除不存在的条目必须抛 FileNotFoundError(docstring L102)。
 
         Args:
@@ -201,19 +197,13 @@ class TestBlobDeleteEntryEdgeCases:
             AssertionError: 未抛 FileNotFoundError 时抛出。
         """
 
-        _create_filing(
-            ctx, ticker="AAPL", document_id="fil_del_001", form_type="10-K"
-        )
-        source_handle = ctx.source_repository.get_source_handle(
-            "AAPL", "fil_del_001", SourceKind.FILING
-        )
+        _create_filing(ctx, ticker="AAPL", document_id="fil_del_001", form_type="10-K")
+        source_handle = ctx.source_repository.get_source_handle("AAPL", "fil_del_001", SourceKind.FILING)
 
         with pytest.raises(FileNotFoundError):
             ctx.blob_repository.delete_entry(source_handle, "ghost.txt")
 
-    def test_delete_directory_recursively_removes(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_delete_directory_recursively_removes(self, ctx: FsStorageTestContext) -> None:
         """当前实现:目标是目录时 `shutil.rmtree(path)` 递归清空(`_fs_blob_core.py:109-110`)。
 
         本测试文档化该 surprising 行为,而非将其断言为 bug。reviewer 应审查:
@@ -230,12 +220,8 @@ class TestBlobDeleteEntryEdgeCases:
             AssertionError: 目录未被删除时抛出。
         """
 
-        _create_filing(
-            ctx, ticker="AAPL", document_id="fil_del_002", form_type="10-K"
-        )
-        source_handle = ctx.source_repository.get_source_handle(
-            "AAPL", "fil_del_002", SourceKind.FILING
-        )
+        _create_filing(ctx, ticker="AAPL", document_id="fil_del_002", form_type="10-K")
+        source_handle = ctx.source_repository.get_source_handle("AAPL", "fil_del_002", SourceKind.FILING)
 
         ctx.blob_repository.store_file(
             source_handle,
@@ -252,9 +238,7 @@ class TestBlobDeleteEntryEdgeCases:
 class TestMaintenanceCleanupStaleCount:
     """P1:`cleanup_stale_filing_documents` 返回实际清理数量(int)。"""
 
-    def test_cleanup_returns_count_of_removed(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_cleanup_returns_count_of_removed(self, ctx: FsStorageTestContext) -> None:
         """active_form_types ∩ NOT in valid_document_ids 的数量 = 返回值。
 
         - fil_keep(10-K)→ in active, in valid → 保留
@@ -272,9 +256,7 @@ class TestMaintenanceCleanupStaleCount:
             AssertionError: 返回值不等 1 或 fil_keep / fil_other_form 被误删时抛出。
         """
 
-        _create_filing(
-            ctx, ticker="TSLA", document_id="fil_keep", form_type="10-K"
-        )
+        _create_filing(ctx, ticker="TSLA", document_id="fil_keep", form_type="10-K")
         _create_filing(
             ctx,
             ticker="TSLA",
@@ -298,17 +280,11 @@ class TestMaintenanceCleanupStaleCount:
 
         assert removed == 1
         ctx.source_repository.get_source_meta("TSLA", "fil_keep", SourceKind.FILING)
-        ctx.source_repository.get_source_meta(
-            "TSLA", "fil_other_form", SourceKind.FILING
-        )
+        ctx.source_repository.get_source_meta("TSLA", "fil_other_form", SourceKind.FILING)
         with pytest.raises(FileNotFoundError):
-            ctx.source_repository.get_source_meta(
-                "TSLA", "fil_stale", SourceKind.FILING
-            )
+            ctx.source_repository.get_source_meta("TSLA", "fil_stale", SourceKind.FILING)
 
-    def test_cleanup_empty_active_set_is_noop(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_cleanup_empty_active_set_is_noop(self, ctx: FsStorageTestContext) -> None:
         """active_form_types 为空时直接返回 0,不动任何 filing(L406-407)。
 
         Args:
@@ -321,9 +297,7 @@ class TestMaintenanceCleanupStaleCount:
             AssertionError: 返回非 0 或 filing 被误删时抛出。
         """
 
-        _create_filing(
-            ctx, ticker="TSLA", document_id="fil_a", form_type="10-K"
-        )
+        _create_filing(ctx, ticker="TSLA", document_id="fil_a", form_type="10-K")
 
         removed = ctx.filing_maintenance_repository.cleanup_stale_filing_documents(
             "TSLA",
@@ -338,9 +312,7 @@ class TestMaintenanceCleanupStaleCount:
 class TestMaintenanceClearFilingIsolation:
     """P1:`clear_filing_documents` 只动 filings/,不动 processed/。"""
 
-    def test_clear_filing_keeps_processed_untouched(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_clear_filing_keeps_processed_untouched(self, ctx: FsStorageTestContext) -> None:
         """同 ticker 下 filing + processed 共存,clear_filing 后 processed 仍可读。
 
         Args:
@@ -353,28 +325,20 @@ class TestMaintenanceClearFilingIsolation:
             AssertionError: clear 后 processed 也被删除时抛出。
         """
 
-        _create_filing(
-            ctx, ticker="NVDA", document_id="fil_iso_001", form_type="10-K"
-        )
-        _create_processed(
-            ctx, ticker="NVDA", document_id="proc_iso_001", internal_document_id="iso"
-        )
+        _create_filing(ctx, ticker="NVDA", document_id="fil_iso_001", form_type="10-K")
+        _create_processed(ctx, ticker="NVDA", document_id="proc_iso_001", internal_document_id="iso")
 
         ctx.filing_maintenance_repository.clear_filing_documents("NVDA")
 
         with pytest.raises(FileNotFoundError):
-            ctx.source_repository.get_source_meta(
-                "NVDA", "fil_iso_001", SourceKind.FILING
-            )
+            ctx.source_repository.get_source_meta("NVDA", "fil_iso_001", SourceKind.FILING)
         ctx.processed_repository.get_processed_handle("NVDA", "proc_iso_001")
 
 
 class TestProcessedGetHandleMissing:
     """P2:`get_processed_handle` 对不存在文档抛 FileNotFoundError(L130)。"""
 
-    def test_get_handle_for_missing_document_raises(
-        self, ctx: FsStorageTestContext
-    ) -> None:
+    def test_get_handle_for_missing_document_raises(self, ctx: FsStorageTestContext) -> None:
         """从未创建过的 (ticker, document_id) → FileNotFoundError。
 
         Args:
@@ -389,3 +353,32 @@ class TestProcessedGetHandleMissing:
 
         with pytest.raises(FileNotFoundError):
             ctx.processed_repository.get_processed_handle("UNKNOWN", "fil_no_such")
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("report_htm.xml", True),
+        ("report_ins.xml", True),
+        ("report.xml", True),
+        ("report.html", False),
+        ("report_pre.xml", False),
+        ("report_cal.xml", False),
+        ("report_def.xml", False),
+        ("report_lab.xml", False),
+    ],
+)
+def test_xbrl_instance_inventory_names(name: str, expected: bool) -> None:
+    """source inventory 不能把 XBRL linkbase 当成财务 instance。
+
+    Args:
+        name: 远端直系文件名。
+        expected: 是否为 instance。
+    Returns:
+        无。
+    Raises:
+        AssertionError: instance 分类错误。
+    """
+    from dayu.fins.storage._fs_source_document_core import _has_filing_xbrl_instance_s3_key
+
+    assert _has_filing_xbrl_instance_s3_key(f"AAPL/filings/doc/{name}") is expected

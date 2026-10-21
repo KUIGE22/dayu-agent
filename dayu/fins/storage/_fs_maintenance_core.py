@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.document_models import DocumentMeta
+
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError
+from dayu.fins.domain.file_metadata import validate_file_metadata
+from ._fs_storage_utils import _read_file_metadata
+
 import shutil
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -49,6 +55,8 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             return {}
         try:
             data = _read_json_object(path)
+        except NativeHistoryError:
+            raise
         except (ValueError, OSError):
             return {}
         result: dict[str, dict[str, str]] = {}
@@ -210,7 +218,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         normalized_ticker = _normalize_ticker(req.ticker)
         meta_path = self._rejected_filing_meta_path(normalized_ticker, req.document_id)
         now = now_iso8601()
-        previous_meta = _read_json_object(meta_path) if meta_path.exists() else {}
+        previous_meta: DocumentMeta = (
+            _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE) if meta_path.exists() else {}
+        )
         artifact = RejectedFilingArtifact(
             ticker=normalized_ticker,
             document_id=req.document_id,
@@ -237,7 +247,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             created_at=str(previous_meta.get("created_at", "")).strip() or now,
             updated_at=now,
         )
-        _write_json(meta_path, artifact.to_meta_dict())
+        payload = artifact.to_meta_dict()
+        validate_file_metadata(payload, location_kind=NativeFileLocationKind.REJECTED)
+        _write_json(meta_path, payload)
         return artifact
 
     def get_rejected_filing_artifact(
@@ -260,7 +272,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
-        meta = _read_json_object(self._rejected_filing_meta_path_for_read(normalized_ticker, document_id))
+        meta: DocumentMeta = _read_file_metadata(
+            self._rejected_filing_meta_path_for_read(normalized_ticker, document_id), NativeFileLocationKind.REJECTED
+        )
         return RejectedFilingArtifact.from_meta_dict(meta)
 
     def list_rejected_filing_artifacts(
@@ -400,6 +414,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         filings_dir = self._ticker_dir_for_write(normalized_ticker) / "filings"
         if not filings_dir.exists():
             return
+        for child in sorted(filings_dir.iterdir()):
+            if child.is_dir() and (child / _SOURCE_META_FILENAME).exists():
+                _read_file_metadata(child / _SOURCE_META_FILENAME, NativeFileLocationKind.SOURCE)
         if self._is_s3_mode():
             self._stage_delete_filings_dir(normalized_ticker, filings_dir)
         for child in filings_dir.iterdir():
@@ -432,7 +449,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             if not meta_path.exists():
                 continue
             try:
-                meta = _read_json_object(meta_path)
+                meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
+            except NativeHistoryError:
+                raise
             except (ValueError, OSError):
                 continue
             files = meta.get("files", [])
@@ -515,7 +534,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             if not meta_path.exists():
                 continue
             try:
-                meta = _read_json_object(meta_path)
+                meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
+            except NativeHistoryError:
+                raise
             except (ValueError, OSError):
                 continue
             form_type = str(meta.get("form_type", "")).strip()
@@ -572,7 +593,9 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         if not meta_path.exists():
             return
         try:
-            meta = _read_json_object(meta_path)
+            meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE)
+        except NativeHistoryError:
+            raise
         except (ValueError, OSError):
             return
         files = meta.get("files", [])

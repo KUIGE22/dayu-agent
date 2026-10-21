@@ -53,6 +53,10 @@ def _write_snapshot_json(
         OSError: 写入失败时抛出。
     """
 
+    if file_name == "tool_snapshot_meta.json":
+        path = context.core._processed_meta_path(handle.ticker, handle.document_id)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return
     context.blob_repository.store_file(
         handle,
         file_name,
@@ -537,10 +541,26 @@ def _meta_payload(
     form_type: str,
     document_type: str,
 ) -> JsonObject:
-    """构造 tool_snapshot_meta payload。"""
+    """构造 tool_snapshot_meta payload。
+
+    Args:
+        ticker: 规范股票代码。
+        document_id: 文档身份。
+        source_kind: 文档来源种类。
+        form_type: 表单类型。
+        document_type: 面向工具的文档类型。
+
+    Returns:
+        当前操作的已验证结果。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     search_queries = ["主营业务", "营业收入", "净利润", "现金流"]
     return {
+        "files": [],
+        "file_history": {},
         "snapshot_type": "snapshot_meta",
         "schema_version": "tool_snapshot_v1.0.0",
         "snapshot_schema_version": "tool_snapshot_v1.0.0",
@@ -592,7 +612,9 @@ def _write_annual_snapshot(
             document_type="annual_report",
         ),
         "tool_snapshot_get_document_sections.json": {"calls": [{"response": {"sections": sections}}]},
-        "tool_snapshot_read_section.json": {"calls": _read_section_calls(sections, dangling_placeholder=dangling_placeholder)},
+        "tool_snapshot_read_section.json": {
+            "calls": _read_section_calls(sections, dangling_placeholder=dangling_placeholder)
+        },
         "tool_snapshot_search_document.json": {"calls": search_calls},
         "tool_snapshot_list_tables.json": _list_tables_payload(),
         "tool_snapshot_get_table.json": _get_table_payload(),
@@ -630,11 +652,19 @@ def _write_material_snapshot(
             "calls": [
                 {
                     "request": {"ref": "s_0001"},
-                    "response": {"ref": "s_0001", "title": "重大交易公告", "content": _long_context("公告 事项 交易 影响 风险")},
+                    "response": {
+                        "ref": "s_0001",
+                        "title": "重大交易公告",
+                        "content": _long_context("公告 事项 交易 影响 风险"),
+                    },
                 },
                 {
                     "request": {"ref": "s_0002"},
-                    "response": {"ref": "s_0002", "title": "影响和风险提示", "content": _long_context("董事会 风险提示")},
+                    "response": {
+                        "ref": "s_0002",
+                        "title": "影响和风险提示",
+                        "content": _long_context("董事会 风险提示"),
+                    },
                 },
             ]
         },
@@ -759,7 +789,17 @@ def test_discover_docling_snapshots_resolves_report_kind_filters(tmp_path: Path)
 
 @pytest.mark.unit
 def test_bad_snapshot_meta_becomes_completeness_failure(tmp_path: Path) -> None:
-    """坏 meta 应进入 completeness hard gate，而不是中断整批评分。"""
+    """坏 meta 应进入 completeness hard gate，而不是中断整批评分。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     handle = _prepare_source_and_processed(
@@ -773,7 +813,7 @@ def test_bad_snapshot_meta_becomes_completeness_failure(tmp_path: Path) -> None:
         context,
         handle=handle,
         file_name="tool_snapshot_meta.json",
-        payload={"snapshot_schema_version": "tool_snapshot_v1.0.0", "market": "CN"},
+        payload={"files": [], "file_history": {}, "snapshot_schema_version": "tool_snapshot_v1.0.0", "market": "CN"},
     )
 
     batch = score_batch(base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="all", source_kind="all")
@@ -785,7 +825,17 @@ def test_bad_snapshot_meta_becomes_completeness_failure(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_table_placeholder_dangling_triggers_hard_gate(tmp_path: Path) -> None:
-    """read_section.content 中的悬挂表格占位符应触发 hard gate。"""
+    """read_section.content 中的悬挂表格占位符应触发 hard gate。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     handle = _prepare_source_and_processed(
@@ -809,7 +859,7 @@ def test_table_placeholder_dangling_triggers_hard_gate(tmp_path: Path) -> None:
         source_kind_filter="filing",
     ).snapshots[0]
 
-    doc = score_document(snapshot, context.blob_repository, ScoreConfig())
+    doc = score_document(snapshot, context.blob_repository, context.processed_repository, ScoreConfig())
 
     assert doc.hard_gate.passed is False
     assert any("悬挂 table placeholder" in reason for reason in doc.hard_gate.reasons)
@@ -830,7 +880,9 @@ def test_table_placeholder_valid_reference_passes_for_active_filing(tmp_path: Pa
     )
     _write_annual_snapshot(context, ticker="000001", document_id="fil_annual_ok", handle=handle)
 
-    batch = score_batch(base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="annual", source_kind="filing")
+    batch = score_batch(
+        base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="annual", source_kind="filing"
+    )
 
     assert batch.passed is True
     assert len(batch.documents) == 1
@@ -860,7 +912,9 @@ def test_missing_non_meta_snapshot_only_zeroes_related_dimension(tmp_path: Path)
         omit_files=("tool_snapshot_search_document.json",),
     )
 
-    batch = score_batch(base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="annual", source_kind="filing")
+    batch = score_batch(
+        base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="annual", source_kind="filing"
+    )
 
     assert batch.completeness_failures == []
     assert len(batch.documents) == 1
@@ -874,7 +928,17 @@ def test_missing_non_meta_snapshot_only_zeroes_related_dimension(tmp_path: Path)
 
 @pytest.mark.unit
 def test_search_call_count_mismatch_reduces_search_and_traceability_scores(tmp_path: Path) -> None:
-    """search calls 少于 meta query pack 时应在 C/E 维显式扣分。"""
+    """search calls 少于 meta query pack 时应在 C/E 维显式扣分。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     handle = _prepare_source_and_processed(
@@ -898,7 +962,7 @@ def test_search_call_count_mismatch_reduces_search_and_traceability_scores(tmp_p
         source_kind_filter="filing",
     ).snapshots[0]
 
-    doc = score_document(snapshot, context.blob_repository, ScoreConfig())
+    doc = score_document(snapshot, context.blob_repository, context.processed_repository, ScoreConfig())
 
     assert doc.dimensions["C_search"].details["search_query_count"] == 4
     assert doc.dimensions["C_search"].details["call_count"] == 2
@@ -971,7 +1035,9 @@ def test_plain_material_without_tables_does_not_fail_default_thresholds(tmp_path
     )
     _write_material_snapshot(context, ticker="000001", document_id="mat_plain_notice", handle=handle)
 
-    batch = score_batch(base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="material", source_kind="material")
+    batch = score_batch(
+        base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig(), report_kind="material", source_kind="material"
+    )
 
     assert batch.passed is True
     assert batch.documents[0].total_score >= 85.0
@@ -1000,3 +1066,83 @@ def test_parse_args_accepts_basic_cli_path() -> None:
     assert args.tickers == "000001,00700"
     assert args.source_kind == "material"
     assert args.report_kind == "material"
+
+
+@pytest.mark.parametrize("damage", ["json", "inventory", "missing", "migration"])
+def test_mixed_batch_control_corruption_reports_healthy_document(tmp_path: Path, damage: str) -> None:
+    """单文档坏control进入报告，待迁移错误继续向上传播。
+
+    Args:
+        tmp_path: 隔离工作区。
+        damage: control损坏或缺失类型。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 健康样本未评分或错误边界改变。
+    """
+    from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+    from dayu.fins.score_docling_ci import write_json_report, write_markdown_report
+
+    context = build_fs_storage_test_context(tmp_path)
+    for document_id in ("fil_good", "fil_bad"):
+        handle = _prepare_source_and_processed(
+            context, ticker="000001", document_id=document_id, source_kind=SourceKind.FILING, form_type="FY"
+        )
+        _write_annual_snapshot(context, ticker="000001", document_id=document_id, handle=handle)
+    control = tmp_path / "portfolio/000001/processed/fil_bad/tool_snapshot_meta.json"
+    if damage == "json":
+        control.write_text("{")
+    elif damage == "inventory":
+        control.write_text('{"files":["a.json"],"file_history":{}}')
+    elif damage == "migration":
+        control.write_text('{"files":[]}')
+    else:
+        control.unlink()
+    cfg = ScoreConfig()
+    if damage == "migration":
+        with pytest.raises(NativeHistoryError) as error:
+            score_batch(base=str(tmp_path), tickers=["000001"], cfg=cfg)
+        assert error.value.code == NativeHistoryErrorCode.MIGRATION_REQUIRED
+        return
+    batch = score_batch(base=str(tmp_path), tickers=["000001"], cfg=cfg)
+    assert [doc.document_id for doc in batch.documents] == ["fil_good"]
+    assert not batch.passed
+    assert [failure.document_id for failure in batch.completeness_failures] == ["fil_bad"]
+    for extension in ("json", "md"):
+        path = tmp_path / f"report.{extension}"
+        if extension == "json":
+            write_json_report(path=str(path), batch=batch, cfg=cfg, report_kind="all", source_kind="all")
+        else:
+            write_markdown_report(path=str(path), batch=batch, cfg=cfg, report_kind="all", source_kind="all")
+        assert "fil_good" in path.read_text() and "fil_bad" in path.read_text()
+
+
+@pytest.mark.parametrize("code", ["MIGRATION_REQUIRED", "CONFLICT", "io"])
+def test_control_non_invalid_error_preserves_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """非损坏类control错误保持原对象传播。
+
+    Args:
+        tmp_path: 隔离工作区。
+        monkeypatch: 作用域替身工具。
+        code: 待迁移、其它native或普通I/O类别。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 错误身份改变或被转换为完整性结果。
+    """
+    from unittest.mock import Mock
+    from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+    from dayu.fins.storage.fs_processed_document_repository import FsProcessedDocumentRepository
+
+    context = build_fs_storage_test_context(tmp_path)
+    handle = _prepare_source_and_processed(
+        context, ticker="000001", document_id="fil_doc", source_kind=SourceKind.FILING, form_type="FY"
+    )
+    _write_annual_snapshot(context, ticker="000001", document_id="fil_doc", handle=handle)
+    error = OSError("control_io") if code == "io" else NativeHistoryError(NativeHistoryErrorCode(code))
+    monkeypatch.setattr(FsProcessedDocumentRepository, "get_processed_meta", Mock(side_effect=error))
+    with pytest.raises(OSError) as caught:
+        score_batch(base=str(tmp_path), tickers=["000001"], cfg=ScoreConfig())
+    assert caught.value is error

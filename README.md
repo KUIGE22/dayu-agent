@@ -235,6 +235,7 @@ API Key 申请地址：
 - 如需接入 OpenRouter 等聚合服务，可在 `init` 中选择”自定义 OpenAI 兼容 API”，填写 `CUSTOM_OPENAI_API_KEY`、Base URL、模型 ID 与最大上下文 tokens。
 - 本地 Ollama 模型和自定义 OpenAI 兼容 API 在 `init` 时会根据最大上下文 tokens 自动配置 `conversation_memory`（>= 100 万 tokens 扩大工作记忆上限，< 100 万收紧情景记忆预算）；Ollama 的 `write_chapter` 并发 lane 默认设为 2。
 - `--reset` 确认后会保留 `workspace/.dayu/` 根目录及其中的 Fins 历史、writer 锁和诊断文件，清理其余内部状态，再删除并重建 `workspace/config/` 与 `workspace/assets/`。执行前先停止使用该工作区的 CLI 运行时。当前重置支持 macOS/Linux 的 POSIX 本地文件系统；有活动 Fins 操作、恢复目录非空或保护路径异常时，会在删除任何目标前拒绝本次重置。
+- 升级后的 Fins 文件 metadata 若提示需要迁移，先停止该工作区的 CLI 运行时，再运行 `dayu-cli init`。init 会在工作区排他锁内为现有 source/rejected 清单补齐显式 `native_history: null`，为 processed body 清单补齐 `file_history` 空引用映射；已有合法引用和文件字节保持原样。有未完成恢复状态、非法清单或路径别名时迁移失败，修复后可重试；普通业务读取不会自动升级格式。此迁移不生成原生版本或历史记录。
 - 升级 dayu 后若运行命令时看到 `HostStore 检测到旧版 SQLite schema 与当前实现不兼容` 报错，按提示处理：优先删除报错信息里 `db_path` 指向的数据库文件后重启（仅丢失 host 运行状态，保留 conversation 历史与 `run.json`）；如果不方便定位，也可以先停止该工作区的 CLI 运行时，再用 `dayu-cli init --reset` 重建初始化产物并清理普通运行状态（保留 Fins 历史与 writer 文件）。
 - 联网搜索默认可走 `auto`，若配置了 Tavily / Serper，会优先使用对应 provider。
 - 若运行环境需要访问 `localhost`、私网 IP 或内网域名，可在 `workspace/config/run.json` 的 `web_tools_config.allow_private_network_url` 中显式打开内网访问开关。

@@ -1,0 +1,1771 @@
+{
+  "schema": "dayu.fins.s3bmp.independent-corrective-code-review.a.v2",
+  "at": "2026-10-21T16:51:26.264069+08:00",
+  "reviewer": "independent capable reviewer A",
+  "status": "PASS",
+  "open_HML": {
+    "H": 0,
+    "M": 0,
+    "L": 0
+  },
+  "new_material_findings": [],
+  "residual_material_findings": [],
+  "findings": [],
+  "complete_scope": true,
+  "scope": {
+    "repo": "/Users/wsk/workspace/dayu-agent",
+    "HEAD": "d6f3c00a0fe9cfa4f3672d58177e07382046ff11",
+    "branch": "codex/fact-promotion-auth",
+    "scope_path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3b-MP-code-review-scope-v2-20261021.json",
+    "scope_pin": {
+      "bytes": 39879,
+      "sha256": "ff60964da1542086b36686cdafe7ec5b41e2b4d269a7e9a920e60d2f95b2c057"
+    },
+    "before_working": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-ikp4jm2d/before-working",
+    "modified_python_count": 59,
+    "production_count": 30,
+    "tests_helpers_count": 29,
+    "README_count": 3,
+    "initial_complete_own_review": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-full-fo4jdhh6/review-a/code-review-20261021-150649.md",
+      "bytes": 13531,
+      "sha256": "53beaaf3d711af05f407d7b2b988c866ffc0dddf0a8489f6b1af44359b0b4b54"
+    },
+    "review_basis": "Full final scope compared against before-working/required absences. Own prior complete review retained for 51 identical Python files and three identical READMEs; exact byte identity revalidated; complete final incremental content and callers reviewed for all 8 corrective paths, including newly modified test_local_file_store. Not a four-probe-only review.",
+    "corrective_paths": [
+      "dayu/fins/storage/_fs_blob_core.py",
+      "dayu/fins/score_docling_ci.py",
+      "tests/fins/test_local_file_store.py",
+      "tests/fins/test_score_docling_ci.py",
+      "tests/fins/test_score_sec_ci.py",
+      "tests/fins/test_processed_snapshot_publication.py",
+      "dayu/fins/score_sec_ci.py",
+      "dayu/fins/storage/local_file_store.py"
+    ],
+    "unchanged_paths": [
+      "dayu/fins/domain/document_models.py",
+      "dayu/fins/storage/_fs_storage_utils.py",
+      "dayu/fins/storage/_fs_source_document_core.py",
+      "dayu/fins/storage/_fs_processed_core.py",
+      "dayu/fins/storage/_fs_maintenance_core.py",
+      "dayu/fins/storage/_fs_storage_infra.py",
+      "dayu/fins/storage/repository_protocols.py",
+      "dayu/fins/storage/fs_processed_document_repository.py",
+      "dayu/fins/pipelines/sec_download_persistence.py",
+      "dayu/fins/pipelines/sec_download_state.py",
+      "dayu/fins/pipelines/cn_download_source_upsert.py",
+      "dayu/fins/pipelines/docling_upload_service.py",
+      "dayu/fins/active_6k_retriage.py",
+      "dayu/fins/rejected_6k_rescue.py",
+      "dayu/fins/pipelines/tool_snapshot_export.py",
+      "dayu/fins/pipelines/processing_helpers.py",
+      "dayu/fins/pipelines/processed_snapshot_helpers.py",
+      "dayu/fins/pipelines/sec_process_workflow.py",
+      "dayu/fins/pipelines/sec_pipeline.py",
+      "dayu/fins/pipelines/cn_pipeline.py",
+      "dayu/fins/ground_truth_baseline.py",
+      "dayu/cli/workspace_migrations/runner.py",
+      "tests/fins/test_storage_cross_process_recovery.py",
+      "tests/fins/test_storage_split_repositories.py",
+      "tests/fins/test_storage_spec_gaps.py",
+      "tests/fins/test_rebuild_staged_store.py",
+      "tests/fins/test_delete_entry_staged_delete.py",
+      "tests/fins/test_destructive_inventory_contraction.py",
+      "tests/fins/test_batch_admission_classification.py",
+      "tests/fins/test_ground_truth_baseline.py",
+      "tests/fins/test_sec_rebuild_workflow.py",
+      "tests/fins/test_active_6k_retriage.py",
+      "tests/fins/test_sec_download_source_upsert.py",
+      "tests/fins/test_sec_pipeline_download.py",
+      "tests/fins/test_sec_pipeline_download_stream.py",
+      "tests/fins/test_sec_pipeline_helpers.py",
+      "tests/fins/test_tool_snapshot_export.py",
+      "tests/fins/test_tool_snapshot_export_helpers.py",
+      "tests/fins/test_sec_pipeline_rejection_registry.py",
+      "tests/fins/test_helper_modules_extra.py",
+      "tests/fins/test_cn_download_workflow.py",
+      "tests/fins/storage_testkit.py",
+      "tests/fins/legacy_repository_adapters.py",
+      "dayu/fins/domain/file_metadata.py",
+      "dayu/fins/domain/processed_snapshot.py",
+      "dayu/cli/workspace_migrations/fins_native_file_history.py",
+      "tests/fins/test_file_metadata.py",
+      "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+      "dayu/fins/pipelines/sec_safe_meta_access.py",
+      "tests/fins/test_sec_safe_meta_access.py",
+      "tests/fins/test_cn_pipeline_coverage_extra.py"
+    ],
+    "independence": "Did not read or contact peer B corrective review. Read own initial and Root adjudication as permitted; no subreviewers or writers delegated.",
+    "write_scope": "Only assigned review-a-corrective directory; no source/tests/README/controller/other docs/index writes."
+  },
+  "closures": [
+    {
+      "id": "C1",
+      "severity_before": "M",
+      "status": "closed",
+      "source": "A-M1 plus Root NFC/NFD",
+      "locations": [
+        "dayu/fins/storage/_fs_blob_core.py:201-222"
+      ],
+      "mechanism": "请求仅在逻辑名称匹配时做 NFC＋casefold；持久 metadata 名称已通过 NFC 校验。processed map 与 source files 都在 body guard、本地路径解析及远端 body 读取前查询该身份，不改写持久名称、实际请求 key、ref 或 URI。",
+      "evidence": "原 A 大小写反例的四个请求现均返回 NOT_PUBLISHED；独立执行的12个角色/local/S3/大小写与NFD拒绝用例，以及8个 null/未登记请求保留原 key 用例全部通过。"
+    },
+    {
+      "id": "C2",
+      "severity_before": "M",
+      "status": "closed",
+      "source": "A-M2 plus Root C2",
+      "locations": [
+        "dayu/fins/storage/local_file_store.py:168-225"
+      ],
+      "mechanism": "先拒绝原 key 中的 .. 组件，再使用同一 Path.parts 词法视图构造 guard 与实际未 resolve 路径；processed 家族与 control 保留名均按 casefold 识别，末组件别名检查先于 resolve，并保留根目录约束。列表也按规范相对路径及同一家族/名称规则过滤。",
+      "evidence": "原 A LocalFileStore 的12个 key/操作反例现均抛 ValueError；独立执行30个控制 key/API 用例、source同名普通文件与正常processed正向用例、4个真实注入store的symlink/hardlink及doc/doc-dot用例，内容/inode/流位置/.part副作用检查全部通过。"
+    },
+    {
+      "id": "C3",
+      "severity_before": "M",
+      "status": "closed",
+      "source": "Root C3 adjudication",
+      "locations": [
+        "dayu/fins/score_docling_ci.py:1084",
+        "dayu/fins/score_docling_ci.py:2357",
+        "dayu/fins/score_docling_ci.py:2560",
+        "dayu/fins/score_sec_ci.py:1147",
+        "dayu/fins/score_sec_ci.py:2888",
+        "dayu/fins/score_sec_ci.py:3129"
+      ],
+      "mechanism": "只把权威 control loader 的 INVALID_RECORD 转成已有单文档 metadata 完整性 ValueError；SEC 发现阶段把 detector 的 INVALID_RECORD 归到当前文档。Docling 发现阶段记录缺失 control，健康文档继续处理。repository/loader/detector保持严格；MIGRATION_REQUIRED、CONFLICT及普通I/O错误原对象传播，body读取位于该窄catch之外。",
+      "evidence": "独立执行两个scorer的健康＋坏JSON/inventory/缺失/migration混合批、SEC已知manifest-form与detector发现分支、JSON/Markdown报告可达、非INVALID错误身份及4类SEC detector零fallback用例，全部通过。"
+    },
+    {
+      "id": "C4",
+      "severity_before": "L",
+      "status": "closed",
+      "source": "Root C4 adjudication",
+      "locations": [
+        "dayu/fins/score_docling_ci.py:804",
+        "dayu/fins/score_sec_ci.py:917"
+      ],
+      "mechanism": "两处陈旧 blob_repository Args 已删除。独立按修改/新增函数AST签名与Args双向核对，并要求Returns/Raises段以及完整参数/返回注解。",
+      "evidence": "reviewer-function-audit.json：238个修改/新增函数，缺失/额外参数、必需说明段及注解均为零问题；其中114个production、124个tests/helpers。"
+    }
+  ],
+  "validation": {
+    "independent_raw_evidence": {
+      "root": {
+        "junit": {
+          "tests": 1637,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "modules": [
+          "tests/fins/test_native_file_history_lifecycle.py",
+          "tests/fins/test_storage_batch_recovery.py",
+          "tests/fins/test_storage_cross_process_recovery.py",
+          "tests/fins/test_writer_lease.py",
+          "tests/fins/test_storage_split_repositories.py",
+          "tests/fins/test_storage_spec_gaps.py",
+          "tests/fins/test_sec_company_meta.py",
+          "tests/fins/test_upload_company_meta.py",
+          "tests/fins/test_rebuild_staged_store.py",
+          "tests/fins/test_delete_entry_staged_delete.py",
+          "tests/fins/test_upload_overwrite_batch.py",
+          "tests/fins/test_destructive_inventory_contraction.py",
+          "tests/fins/test_batch_admission_classification.py",
+          "tests/fins/test_s3_file_store.py",
+          "tests/fins/test_store_source.py",
+          "tests/fins/test_local_file_store.py",
+          "tests/fins/test_blob_handle_path_traversal.py",
+          "tests/fins/test_ground_truth_baseline.py",
+          "tests/fins/test_processing_helpers.py",
+          "tests/fins/test_sec_pipeline_process_material.py",
+          "tests/fins/test_sec_pipeline_process_filing_source.py",
+          "tests/fins/test_sec_rebuild_workflow.py",
+          "tests/fins/test_active_6k_retriage.py",
+          "tests/fins/test_sec_6k_primary_document_diagnostics.py",
+          "tests/fins/test_sec_download_source_upsert.py",
+          "tests/fins/test_sec_pipeline_download.py",
+          "tests/fins/test_sec_pipeline_download_stream.py",
+          "tests/fins/test_cn_pipeline.py",
+          "tests/fins/test_sec_6k_primary_document_repair.py",
+          "tests/fins/test_sec_6k_rule_diagnostics.py",
+          "tests/fins/test_sec_pipeline_upload_filing_stream.py",
+          "tests/fins/test_sec_pipeline_upload_material_stream.py",
+          "tests/fins/test_cn_pipeline_process.py",
+          "tests/fins/test_score_docling_ci.py",
+          "tests/fins/test_score_sec_ci.py",
+          "tests/fins/test_sec_pipeline_helpers.py",
+          "tests/fins/test_tool_snapshot_export.py",
+          "tests/fins/test_tool_snapshot_export_helpers.py",
+          "tests/fins/test_docling_upload_service.py",
+          "tests/fins/test_rejected_6k_rescue.py",
+          "tests/fins/test_sec_pipeline_rejection_registry.py",
+          "tests/fins/test_helper_modules_extra.py",
+          "tests/fins/test_cn_download_workflow.py",
+          "tests/fins/test_sec_process_workflow.py",
+          "tests/fins/test_sec_pipeline_process.py",
+          "tests/fins/test_file_metadata.py",
+          "tests/fins/test_processed_snapshot_publication.py",
+          "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+          "tests/cli/workspace_migrations/test_runner.py",
+          "tests/cli/test_fins_state_reset.py",
+          "tests/cli/test_init_command.py",
+          "tests/cli/test_init_workspace_lock.py",
+          "tests/fins/test_sec_safe_meta_access.py",
+          "tests/fins/test_cn_pipeline_coverage_extra.py"
+        ],
+        "coverage": [
+          {
+            "path": "dayu/cli/workspace_migrations/fins_native_file_history.py",
+            "numerator": 182,
+            "denominator": 199,
+            "percent": 91.4572864321608
+          },
+          {
+            "path": "dayu/cli/workspace_migrations/runner.py",
+            "numerator": 38,
+            "denominator": 44,
+            "percent": 86.36363636363636
+          },
+          {
+            "path": "dayu/fins/active_6k_retriage.py",
+            "numerator": 186,
+            "denominator": 224,
+            "percent": 83.03571428571429
+          },
+          {
+            "path": "dayu/fins/domain/document_models.py",
+            "numerator": 319,
+            "denominator": 324,
+            "percent": 98.45679012345678
+          },
+          {
+            "path": "dayu/fins/domain/file_metadata.py",
+            "numerator": 219,
+            "denominator": 236,
+            "percent": 92.79661016949153
+          },
+          {
+            "path": "dayu/fins/domain/processed_snapshot.py",
+            "numerator": 148,
+            "denominator": 180,
+            "percent": 82.22222222222223
+          },
+          {
+            "path": "dayu/fins/ground_truth_baseline.py",
+            "numerator": 136,
+            "denominator": 151,
+            "percent": 90.06622516556291
+          },
+          {
+            "path": "dayu/fins/pipelines/cn_download_source_upsert.py",
+            "numerator": 98,
+            "denominator": 118,
+            "percent": 83.05084745762711
+          },
+          {
+            "path": "dayu/fins/pipelines/cn_pipeline.py",
+            "numerator": 381,
+            "denominator": 441,
+            "percent": 86.39455782312925
+          },
+          {
+            "path": "dayu/fins/pipelines/docling_upload_service.py",
+            "numerator": 419,
+            "denominator": 443,
+            "percent": 94.5823927765237
+          },
+          {
+            "path": "dayu/fins/pipelines/processed_snapshot_helpers.py",
+            "numerator": 39,
+            "denominator": 43,
+            "percent": 90.69767441860465
+          },
+          {
+            "path": "dayu/fins/pipelines/processing_helpers.py",
+            "numerator": 150,
+            "denominator": 159,
+            "percent": 94.33962264150944
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_download_persistence.py",
+            "numerator": 127,
+            "denominator": 130,
+            "percent": 97.6923076923077
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_download_state.py",
+            "numerator": 156,
+            "denominator": 172,
+            "percent": 90.69767441860465
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_pipeline.py",
+            "numerator": 390,
+            "denominator": 441,
+            "percent": 88.43537414965986
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_process_workflow.py",
+            "numerator": 150,
+            "denominator": 169,
+            "percent": 88.75739644970415
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_safe_meta_access.py",
+            "numerator": 41,
+            "denominator": 41,
+            "percent": 100.0
+          },
+          {
+            "path": "dayu/fins/pipelines/tool_snapshot_export.py",
+            "numerator": 407,
+            "denominator": 421,
+            "percent": 96.67458432304038
+          },
+          {
+            "path": "dayu/fins/rejected_6k_rescue.py",
+            "numerator": 209,
+            "denominator": 237,
+            "percent": 88.18565400843882
+          },
+          {
+            "path": "dayu/fins/score_docling_ci.py",
+            "numerator": 959,
+            "denominator": 1171,
+            "percent": 81.89581554227156
+          },
+          {
+            "path": "dayu/fins/score_sec_ci.py",
+            "numerator": 1517,
+            "denominator": 1770,
+            "percent": 85.70621468926554
+          },
+          {
+            "path": "dayu/fins/storage/_fs_blob_core.py",
+            "numerator": 221,
+            "denominator": 249,
+            "percent": 88.75502008032129
+          },
+          {
+            "path": "dayu/fins/storage/_fs_maintenance_core.py",
+            "numerator": 251,
+            "denominator": 293,
+            "percent": 85.66552901023891
+          },
+          {
+            "path": "dayu/fins/storage/_fs_processed_core.py",
+            "numerator": 276,
+            "denominator": 333,
+            "percent": 82.88288288288288
+          },
+          {
+            "path": "dayu/fins/storage/_fs_source_document_core.py",
+            "numerator": 353,
+            "denominator": 416,
+            "percent": 84.85576923076923
+          },
+          {
+            "path": "dayu/fins/storage/_fs_storage_infra.py",
+            "numerator": 1203,
+            "denominator": 1473,
+            "percent": 81.67006109979633
+          },
+          {
+            "path": "dayu/fins/storage/_fs_storage_utils.py",
+            "numerator": 199,
+            "denominator": 232,
+            "percent": 85.77586206896552
+          },
+          {
+            "path": "dayu/fins/storage/fs_processed_document_repository.py",
+            "numerator": 33,
+            "denominator": 35,
+            "percent": 94.28571428571429
+          },
+          {
+            "path": "dayu/fins/storage/local_file_store.py",
+            "numerator": 125,
+            "denominator": 132,
+            "percent": 94.6969696969697
+          },
+          {
+            "path": "dayu/fins/storage/repository_protocols.py",
+            "numerator": 59,
+            "denominator": 59,
+            "percent": 100.0
+          }
+        ],
+        "raw_junit": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/junit.xml",
+        "raw_coverage": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/coverage.json"
+      },
+      "author": {
+        "junit": {
+          "tests": 1637,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "modules": [
+          "tests/fins/test_native_file_history_lifecycle.py",
+          "tests/fins/test_storage_batch_recovery.py",
+          "tests/fins/test_storage_cross_process_recovery.py",
+          "tests/fins/test_writer_lease.py",
+          "tests/fins/test_storage_split_repositories.py",
+          "tests/fins/test_storage_spec_gaps.py",
+          "tests/fins/test_sec_company_meta.py",
+          "tests/fins/test_upload_company_meta.py",
+          "tests/fins/test_rebuild_staged_store.py",
+          "tests/fins/test_delete_entry_staged_delete.py",
+          "tests/fins/test_upload_overwrite_batch.py",
+          "tests/fins/test_destructive_inventory_contraction.py",
+          "tests/fins/test_batch_admission_classification.py",
+          "tests/fins/test_s3_file_store.py",
+          "tests/fins/test_store_source.py",
+          "tests/fins/test_local_file_store.py",
+          "tests/fins/test_blob_handle_path_traversal.py",
+          "tests/fins/test_ground_truth_baseline.py",
+          "tests/fins/test_processing_helpers.py",
+          "tests/fins/test_sec_pipeline_process_material.py",
+          "tests/fins/test_sec_pipeline_process_filing_source.py",
+          "tests/fins/test_sec_rebuild_workflow.py",
+          "tests/fins/test_active_6k_retriage.py",
+          "tests/fins/test_sec_6k_primary_document_diagnostics.py",
+          "tests/fins/test_sec_download_source_upsert.py",
+          "tests/fins/test_sec_pipeline_download.py",
+          "tests/fins/test_sec_pipeline_download_stream.py",
+          "tests/fins/test_cn_pipeline.py",
+          "tests/fins/test_sec_6k_primary_document_repair.py",
+          "tests/fins/test_sec_6k_rule_diagnostics.py",
+          "tests/fins/test_sec_pipeline_upload_filing_stream.py",
+          "tests/fins/test_sec_pipeline_upload_material_stream.py",
+          "tests/fins/test_cn_pipeline_process.py",
+          "tests/fins/test_score_docling_ci.py",
+          "tests/fins/test_score_sec_ci.py",
+          "tests/fins/test_sec_pipeline_helpers.py",
+          "tests/fins/test_tool_snapshot_export.py",
+          "tests/fins/test_tool_snapshot_export_helpers.py",
+          "tests/fins/test_docling_upload_service.py",
+          "tests/fins/test_rejected_6k_rescue.py",
+          "tests/fins/test_sec_pipeline_rejection_registry.py",
+          "tests/fins/test_helper_modules_extra.py",
+          "tests/fins/test_cn_download_workflow.py",
+          "tests/fins/test_sec_process_workflow.py",
+          "tests/fins/test_sec_pipeline_process.py",
+          "tests/fins/test_file_metadata.py",
+          "tests/fins/test_processed_snapshot_publication.py",
+          "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+          "tests/cli/workspace_migrations/test_runner.py",
+          "tests/cli/test_fins_state_reset.py",
+          "tests/cli/test_init_command.py",
+          "tests/cli/test_init_workspace_lock.py",
+          "tests/fins/test_sec_safe_meta_access.py",
+          "tests/fins/test_cn_pipeline_coverage_extra.py"
+        ],
+        "coverage": [
+          {
+            "path": "dayu/cli/workspace_migrations/fins_native_file_history.py",
+            "numerator": 182,
+            "denominator": 199,
+            "percent": 91.4572864321608
+          },
+          {
+            "path": "dayu/cli/workspace_migrations/runner.py",
+            "numerator": 38,
+            "denominator": 44,
+            "percent": 86.36363636363636
+          },
+          {
+            "path": "dayu/fins/active_6k_retriage.py",
+            "numerator": 186,
+            "denominator": 224,
+            "percent": 83.03571428571429
+          },
+          {
+            "path": "dayu/fins/domain/document_models.py",
+            "numerator": 319,
+            "denominator": 324,
+            "percent": 98.45679012345678
+          },
+          {
+            "path": "dayu/fins/domain/file_metadata.py",
+            "numerator": 219,
+            "denominator": 236,
+            "percent": 92.79661016949153
+          },
+          {
+            "path": "dayu/fins/domain/processed_snapshot.py",
+            "numerator": 148,
+            "denominator": 180,
+            "percent": 82.22222222222223
+          },
+          {
+            "path": "dayu/fins/ground_truth_baseline.py",
+            "numerator": 136,
+            "denominator": 151,
+            "percent": 90.06622516556291
+          },
+          {
+            "path": "dayu/fins/pipelines/cn_download_source_upsert.py",
+            "numerator": 98,
+            "denominator": 118,
+            "percent": 83.05084745762711
+          },
+          {
+            "path": "dayu/fins/pipelines/cn_pipeline.py",
+            "numerator": 381,
+            "denominator": 441,
+            "percent": 86.39455782312925
+          },
+          {
+            "path": "dayu/fins/pipelines/docling_upload_service.py",
+            "numerator": 419,
+            "denominator": 443,
+            "percent": 94.5823927765237
+          },
+          {
+            "path": "dayu/fins/pipelines/processed_snapshot_helpers.py",
+            "numerator": 39,
+            "denominator": 43,
+            "percent": 90.69767441860465
+          },
+          {
+            "path": "dayu/fins/pipelines/processing_helpers.py",
+            "numerator": 150,
+            "denominator": 159,
+            "percent": 94.33962264150944
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_download_persistence.py",
+            "numerator": 127,
+            "denominator": 130,
+            "percent": 97.6923076923077
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_download_state.py",
+            "numerator": 156,
+            "denominator": 172,
+            "percent": 90.69767441860465
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_pipeline.py",
+            "numerator": 390,
+            "denominator": 441,
+            "percent": 88.43537414965986
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_process_workflow.py",
+            "numerator": 150,
+            "denominator": 169,
+            "percent": 88.75739644970415
+          },
+          {
+            "path": "dayu/fins/pipelines/sec_safe_meta_access.py",
+            "numerator": 41,
+            "denominator": 41,
+            "percent": 100.0
+          },
+          {
+            "path": "dayu/fins/pipelines/tool_snapshot_export.py",
+            "numerator": 407,
+            "denominator": 421,
+            "percent": 96.67458432304038
+          },
+          {
+            "path": "dayu/fins/rejected_6k_rescue.py",
+            "numerator": 209,
+            "denominator": 237,
+            "percent": 88.18565400843882
+          },
+          {
+            "path": "dayu/fins/score_docling_ci.py",
+            "numerator": 959,
+            "denominator": 1171,
+            "percent": 81.89581554227156
+          },
+          {
+            "path": "dayu/fins/score_sec_ci.py",
+            "numerator": 1517,
+            "denominator": 1770,
+            "percent": 85.70621468926554
+          },
+          {
+            "path": "dayu/fins/storage/_fs_blob_core.py",
+            "numerator": 221,
+            "denominator": 249,
+            "percent": 88.75502008032129
+          },
+          {
+            "path": "dayu/fins/storage/_fs_maintenance_core.py",
+            "numerator": 251,
+            "denominator": 293,
+            "percent": 85.66552901023891
+          },
+          {
+            "path": "dayu/fins/storage/_fs_processed_core.py",
+            "numerator": 276,
+            "denominator": 333,
+            "percent": 82.88288288288288
+          },
+          {
+            "path": "dayu/fins/storage/_fs_source_document_core.py",
+            "numerator": 353,
+            "denominator": 416,
+            "percent": 84.85576923076923
+          },
+          {
+            "path": "dayu/fins/storage/_fs_storage_infra.py",
+            "numerator": 1203,
+            "denominator": 1473,
+            "percent": 81.67006109979633
+          },
+          {
+            "path": "dayu/fins/storage/_fs_storage_utils.py",
+            "numerator": 199,
+            "denominator": 232,
+            "percent": 85.77586206896552
+          },
+          {
+            "path": "dayu/fins/storage/fs_processed_document_repository.py",
+            "numerator": 33,
+            "denominator": 35,
+            "percent": 94.28571428571429
+          },
+          {
+            "path": "dayu/fins/storage/local_file_store.py",
+            "numerator": 125,
+            "denominator": 132,
+            "percent": 94.6969696969697
+          },
+          {
+            "path": "dayu/fins/storage/repository_protocols.py",
+            "numerator": 59,
+            "denominator": 59,
+            "percent": 100.0
+          }
+        ],
+        "raw_junit": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-author-2f8op00d/full54-1792571047103996000.xml",
+        "raw_coverage": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-author-2f8op00d/coverage-1792571047103996000.json"
+      }
+    },
+    "artifact_pins_verified": 139,
+    "exact_static_paths_count": 59,
+    "root_static_exit_codes": {
+      "pyright": 0,
+      "black": 0,
+      "ruff": 0
+    },
+    "root_no_cacheprovider": true,
+    "author_owned_cache_exception": "Accepted command addendum pin verified; author and Root commands explicitly differ. Both actual final full54 raw JUnit have 1637/0/0/0.",
+    "root_coverage_no_new_exclusions": true,
+    "reviewer_function_audit": {
+      "functions": 238,
+      "production": 114,
+      "problems": []
+    },
+    "reviewer_bounded_tests": {
+      "tests": 77,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "probe_environment": "Fresh scope.safe_env; own COVERAGE_FILE and repo PYTHONPATH; no inherited environment, no HOME/CODEX_HOME override. No full54 rerun.",
+    "probes": [
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_casefold.py",
+        "bytes": 1662,
+        "sha256": "d614e811910a8bb70cc66bc22ffb32e8d89714384f6680b5a743d8806bfde77f"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_casefold.py.stdout.txt",
+        "bytes": 479,
+        "sha256": "3cda7e4af85c40d11e9a70061aff657f738c381554589e611b27a57587b037fe"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_casefold.py.stderr.txt",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_local_keys.py",
+        "bytes": 1276,
+        "sha256": "56cb05f7a0bd88e7a4453b47cdbd0873f645d51aa3a87e43c74040162996736b"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_local_keys.py.stdout.txt",
+        "bytes": 2056,
+        "sha256": "8b18fd2fe44b9722d7438e49c92d16f3a8bab55ff5e2d71563e74201a01c561f"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/probe_local_keys.py.stderr.txt",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/bounded-command.json",
+        "bytes": 1514,
+        "sha256": "76879a4c734a3fab2cfd50cada9fb143ba3ac4269c2ad1e21e12efe0704c0dfc"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/bounded-corrective.xml",
+        "bytes": 13192,
+        "sha256": "c713e88bfd9ed9a2aeb9da5040df861b01566d227108dea6eb59b7e8fe4ed290"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/bounded-corrective.stdout.txt",
+        "bytes": 195,
+        "sha256": "fae0d60cdd2ea86824fce4aca5a95d01df9bc059ea5040d061569e267ee0c531"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/bounded-corrective.stderr.txt",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/reviewer-function-audit.json",
+        "bytes": 76034,
+        "sha256": "3059a2406194be3b6eed00be5cfb8860cf3c50c9f4b5b89157892bc0fb4b9722"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/independent-validation-counts.json",
+        "bytes": 16422,
+        "sha256": "d65f7f32cc39640b2e878f29633ed76973b6b753a5ae6cb3b38403ddc330b5b9"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/validation-artifact-pin-checks.json",
+        "bytes": 18454,
+        "sha256": "41f1f9afef999d9b8745cf6a7a31bd5b5c9a19656a3b26fcf394bf83ad0f9837"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/identity-before.json",
+        "bytes": 13204,
+        "sha256": "c892965243dd510689e74f79ca629b8f6a7442675fdc445d514e9d0bb3a1feed"
+      },
+      {
+        "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/identity-after.json",
+        "bytes": 13327,
+        "sha256": "f54302d961b4a4de7a332d04e817d9d14673df18055f3a6f15cfe49e5ee96aa5"
+      }
+    ]
+  },
+  "path_identity": [
+    {
+      "path": "dayu/fins/domain/document_models.py",
+      "before": {
+        "bytes": 20563,
+        "sha256": "07b85647765e768f4ba525aa4c8f0fd83f77eabdb8c40495ea5127bd66389fa0"
+      },
+      "after": {
+        "bytes": 21110,
+        "sha256": "411c27fd5aad96e8d13b7054af33545e0ddaa1399f6d8ceafe6434e181598008"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_storage_utils.py",
+      "before": {
+        "bytes": 12706,
+        "sha256": "3393ef1272e46bcf6ba7c08f3bb991fe83922b2717943291e03374bd8a8e7f97"
+      },
+      "after": {
+        "bytes": 14553,
+        "sha256": "dc4b3faecc0ec0b656b56f6f792c29dda16e2fb216bdf9a238e99022b37ad699"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_source_document_core.py",
+      "before": {
+        "bytes": 41089,
+        "sha256": "8add60df568cba792b96e7a9592e24eb2fa0d35f4b595424a3133dc186c1ce82"
+      },
+      "after": {
+        "bytes": 42076,
+        "sha256": "d8aea386ae8b31c28381d8c2c7bbefde344d330184d67981a38e5cee42c3d2f8"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_processed_core.py",
+      "before": {
+        "bytes": 20719,
+        "sha256": "49d719d899ce0a4ee8de07f54e6ed6fc0a2a7b8cb16b538802d0800b6a342262"
+      },
+      "after": {
+        "bytes": 27026,
+        "sha256": "89f6a2dd055a192a3dd3884463811bebfae40cd9cfab0f23999a87741d358051"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_maintenance_core.py",
+      "before": {
+        "bytes": 18997,
+        "sha256": "b1498ccbef91dafc9e45bdbefb9d8dc3d857e5094f4c31c6f7c4e249d736c000"
+      },
+      "after": {
+        "bytes": 20109,
+        "sha256": "b0de1a2d4ac0405384257091cc226f335f9ea76e220684f99654d8e0e10985d3"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_blob_core.py",
+      "before": {
+        "bytes": 12975,
+        "sha256": "0596a06276a82ce70d5e4e8ea5dcc09155ec7b14283ba86681b4996a3591655a"
+      },
+      "after": {
+        "bytes": 17066,
+        "sha256": "77b38770f082e4af97609c9afe2482c51a6bcf1d1d07d334c1033b6c4acfc8f4"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_storage_infra.py",
+      "before": {
+        "bytes": 111104,
+        "sha256": "0d9e8082240528098fe51d4d4504f74f1d6491b7e0437ed441e2fb8b66d49a13"
+      },
+      "after": {
+        "bytes": 111401,
+        "sha256": "8d0af107772d22a9eba514f9d7df6dc754a1d078df5a607d9f3ce313b216e2eb"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/repository_protocols.py",
+      "before": {
+        "bytes": 9775,
+        "sha256": "a0385b37033438bdf6521d31b096b55c70142cc21438a82df1e349a49b7c4be0"
+      },
+      "after": {
+        "bytes": 10604,
+        "sha256": "2ec26c5b5baeeb0f856b723ee96e2c4febe47210a3380e3d9323b95050d75d0e"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/fs_processed_document_repository.py",
+      "before": {
+        "bytes": 3119,
+        "sha256": "1f4b5095c92018e55551b8d6645fcf856833061121add3d725f832dba7dbdb81"
+      },
+      "after": {
+        "bytes": 4091,
+        "sha256": "2438254e24581c5e997928b71509919c302ad6b71060c8b0ad031ef80ae25f79"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/sec_download_persistence.py",
+      "before": {
+        "bytes": 12385,
+        "sha256": "d4a731cb85ef5b7b923fcf60f65a00ea97a56d33e1ee9c45812d9adc3c19dae9"
+      },
+      "after": {
+        "bytes": 12667,
+        "sha256": "5ca00dbbda8504c10b1138bae52c5cb214930f9ee88024eab2e6feeb59eaa0c9"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/sec_download_state.py",
+      "before": {
+        "bytes": 14235,
+        "sha256": "c936902396e556f39bbb0041c4532534c8a4b1b46d5866f55d9df75c744d698e"
+      },
+      "after": {
+        "bytes": 13332,
+        "sha256": "2d197ed8f7133911927eea4aa87208bb49eed73a2b4d553a296fa1ff8b4541b8"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/cn_download_source_upsert.py",
+      "before": {
+        "bytes": 13542,
+        "sha256": "fc0ccad30883c7b9346aac453415ae0215a555cc9e04b29cb2733d3f96e2574e"
+      },
+      "after": {
+        "bytes": 13895,
+        "sha256": "f9f6f06b920f170c00b6a3f74fb50c823e23d06e8a1802b1979a66ae44452557"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/docling_upload_service.py",
+      "before": {
+        "bytes": 40393,
+        "sha256": "30e96128346a9344873d44a3d910c5e6bbfef371c6d6f26a5b965908dd274cdb"
+      },
+      "after": {
+        "bytes": 40539,
+        "sha256": "9fde72fcab666e7587cbf29eb74f7c42739a8785e9b747ba5d44e7773a11d443"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/active_6k_retriage.py",
+      "before": {
+        "bytes": 21133,
+        "sha256": "fb975a2ceb8f9191a7a83952569a1030662837598a6ab7124acd8ebbd2107850"
+      },
+      "after": {
+        "bytes": 21097,
+        "sha256": "21dce1d68bbbdcbb17290627572793889d5a316990f2157da19a5cc2ac21abf4"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/rejected_6k_rescue.py",
+      "before": {
+        "bytes": 23134,
+        "sha256": "8c54f095b1df02b254816ab509939ac3cd2ab3f2e81b060a558fdda2c509dd4d"
+      },
+      "after": {
+        "bytes": 23162,
+        "sha256": "1d6da5dd47a3619ff31022c13f42473575c3ee7d1581a5d0308180def69f543e"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/tool_snapshot_export.py",
+      "before": {
+        "bytes": 48654,
+        "sha256": "8f491218066c6113f4786a56330daf4e26e0057b2391a89eab6e8c311712cf97"
+      },
+      "after": {
+        "bytes": 43732,
+        "sha256": "0878373e1512ff840d731363e00d7a8d878dcae32a72472b2ba07bf1ff690f7c"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/processing_helpers.py",
+      "before": {
+        "bytes": 14265,
+        "sha256": "2771a7ee5e1d38187845a5d9a20ebb1bbeaa3da16f404e38ba97f5bdf5aae0e3"
+      },
+      "after": {
+        "bytes": 11975,
+        "sha256": "f0dcb9fb7e19d91cf021ed22e8ecdcb5924c2f36696d4be9849d32b4ff56aaab"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/processed_snapshot_helpers.py",
+      "before": {
+        "bytes": 3749,
+        "sha256": "8e345c4b57170410f43ed14ecf8f05f1e40e78f03c12ee0195af6e8bfccb6c0f"
+      },
+      "after": {
+        "bytes": 3972,
+        "sha256": "2bde03a6f97abca3e5c44c8c178151b66fffe8471bfc9232ba5731a3016037a7"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/sec_process_workflow.py",
+      "before": {
+        "bytes": 22090,
+        "sha256": "646705c2ce240f26a0b66979e82ec2f9be04f9a5abd0d35687fe897e06ed5d60"
+      },
+      "after": {
+        "bytes": 21691,
+        "sha256": "dc4e25b43536b07807eb9887bf2e84f9813b02ac7dfea4fabd20fd485b856207"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/sec_pipeline.py",
+      "before": {
+        "bytes": 68866,
+        "sha256": "edcfa2f43d1ba13f52ba3bbb175f21672f33e8815fcc2ac411de0ff8fe797a78"
+      },
+      "after": {
+        "bytes": 69180,
+        "sha256": "6d643159928bf649a04a780bf0e77d28dbc7d4b7889bf0c3a1e4d81b3ee5c8f4"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/pipelines/cn_pipeline.py",
+      "before": {
+        "bytes": 70262,
+        "sha256": "d7c012284e54074841e078dcdbc683eaa5f568d04f59df10827e65bada85bbbb"
+      },
+      "after": {
+        "bytes": 71391,
+        "sha256": "7c79481c2751317793052a738117e0b5c059b4fb5962417a77622a4d759b399c"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/ground_truth_baseline.py",
+      "before": {
+        "bytes": 14639,
+        "sha256": "ee477dd5a74292398b09e83cbfc9a78fdd23fdd599829afd706c57498d65ccfb"
+      },
+      "after": {
+        "bytes": 14813,
+        "sha256": "e9f389f8150a3bf8cb744c591fdc6c8212ded0b490d335ae1673c02bf3dc7891"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/score_docling_ci.py",
+      "before": {
+        "bytes": 91121,
+        "sha256": "27fded5c0ca91d7095956d99da2cb11ca7448cc5c1b24fa7dc4d6ccf9800b868"
+      },
+      "after": {
+        "bytes": 95013,
+        "sha256": "b177ac5010cbdcf4ac0ae7a26ea10f4faba39fa3334ab18c5822adf6c64e0c65"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "dayu/cli/workspace_migrations/runner.py",
+      "before": {
+        "bytes": 3469,
+        "sha256": "f171638ad9217c07d4d834328e1ac7957f331c3be5ae9368c011a67cbf6663a7"
+      },
+      "after": {
+        "bytes": 3835,
+        "sha256": "d65820dad5c27943e8df7d48938d9fd7572b171a69e73326365ccf5c90a7f004"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_storage_cross_process_recovery.py",
+      "before": {
+        "bytes": 8636,
+        "sha256": "4c78347bee7af39304706b6729ae9a0a5f7c8d8d4fca3f9698a90a06e08a168f"
+      },
+      "after": {
+        "bytes": 8454,
+        "sha256": "8044950513382a561b21fe6802104919fdb8ad53694ebfd189f242f13571275a"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_storage_split_repositories.py",
+      "before": {
+        "bytes": 28617,
+        "sha256": "3bf53d2336d8d8133c3fd334d7d9eee8d526256fb81e97417401c6ded3fcc0d5"
+      },
+      "after": {
+        "bytes": 28873,
+        "sha256": "0c6194cfc7ae398347997bbf86266a73ff0395322391ec7b6ff2c66022549c76"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_storage_spec_gaps.py",
+      "before": {
+        "bytes": 11664,
+        "sha256": "b6eb1f96d33d8e86924c9d240d560f10c7b63764554bdf33ec573d71fd8574e0"
+      },
+      "after": {
+        "bytes": 12179,
+        "sha256": "e00e11aca56916155b20c128bb5c5707ed7c60dfdb62a2882e573174cc1a1731"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_rebuild_staged_store.py",
+      "before": {
+        "bytes": 9775,
+        "sha256": "4762948b680588ca7377f9aa9c7e9f38949e4e815af6ef412d3aa8591a4fc647"
+      },
+      "after": {
+        "bytes": 9807,
+        "sha256": "978a2fa2d9618a0f14927141beb4b5010af09b479ff91feacf4494282ecf0361"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_delete_entry_staged_delete.py",
+      "before": {
+        "bytes": 11663,
+        "sha256": "fc0395b32ba690fd31634d744e561a9a58e430bbb9ef6b201a0b2408eec37f6a"
+      },
+      "after": {
+        "bytes": 12213,
+        "sha256": "1c3c786bafcb97cd20ed5ce04a4d02ad08dd9342a9d905d331224aa3eb3daafb"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_destructive_inventory_contraction.py",
+      "before": {
+        "bytes": 14279,
+        "sha256": "6bc290354946d8e311d4b51c8a642fe07a9ab1ecd3017de0871a72eb1943f9a2"
+      },
+      "after": {
+        "bytes": 14749,
+        "sha256": "bef029cf90c3241bfa055108de5c2b052d9d4a47a061c2824567ca64c14d6b46"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_batch_admission_classification.py",
+      "before": {
+        "bytes": 8032,
+        "sha256": "ed21990a29a4891b0ed133228afdd288a14059e0655bf9a0527d4a74aba4be62"
+      },
+      "after": {
+        "bytes": 8040,
+        "sha256": "3207b309aecfbaf8a73973f9a61bb7f51ffa000c3d0fdef3fd0ec7820354058f"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_local_file_store.py",
+      "before": {
+        "bytes": 3460,
+        "sha256": "89c0fccfcc750815147712d0afec2a69805da68dc803998541974033f16dc9b6"
+      },
+      "after": {
+        "bytes": 6385,
+        "sha256": "60e6bcbe083d0ea4478431703357a3178d386bf4e399c4824529a6a2b8bc5181"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "tests/fins/test_ground_truth_baseline.py",
+      "before": {
+        "bytes": 10135,
+        "sha256": "535de9216d634618ea5470a95f64242b1db818d1f776572bdccbae29d3d36283"
+      },
+      "after": {
+        "bytes": 10533,
+        "sha256": "808d0860ed9915ff7e448374abc5147915b511ec5a28ee7a08ae37bdbb8b25c7"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_sec_rebuild_workflow.py",
+      "before": {
+        "bytes": 14834,
+        "sha256": "5fc8dfdf0099dd3dee249ef6b736558ff63ba0fe33cb77701b2f6eeec17206a5"
+      },
+      "after": {
+        "bytes": 15587,
+        "sha256": "e66079bbc555349093ea14ceb8e9b303610be538b72f1ca89a8c1bffcf28563c"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_active_6k_retriage.py",
+      "before": {
+        "bytes": 9269,
+        "sha256": "2f5f43390649dafa06989ac89cc84e88ba55b4b52d6d7d0790e70d74c9354ee2"
+      },
+      "after": {
+        "bytes": 11380,
+        "sha256": "50f8a90975f2a40d110bb38398a1f8290b1203214d10296e357c2a15096fb78a"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_sec_download_source_upsert.py",
+      "before": {
+        "bytes": 8567,
+        "sha256": "83cd185534d662f76a8b638f8d085f3aec7f43c744bee21794b807abbd008200"
+      },
+      "after": {
+        "bytes": 9173,
+        "sha256": "7b0f48b0c56a3d778b5389de606f832a8f3e9ec9812914e827580f0b25f1453c"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_sec_pipeline_download.py",
+      "before": {
+        "bytes": 70129,
+        "sha256": "4075c2a58871a998fe8d451b92dae756e65a39b6735b3787cde74310f7285426"
+      },
+      "after": {
+        "bytes": 72710,
+        "sha256": "639b9f7a32bdbb1e5f0a94231e4b2126c8e865c7ae581d34733fc593778957c7"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_sec_pipeline_download_stream.py",
+      "before": {
+        "bytes": 28522,
+        "sha256": "41d46440e95d1e2b457ab7abe3c203ea67ae6e63da38a8e2fecee4e653bde473"
+      },
+      "after": {
+        "bytes": 28696,
+        "sha256": "0d37108114abc1fdc977f4698af0c2ded204d70b368bf31f408f36db25712d93"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_score_docling_ci.py",
+      "before": {
+        "bytes": 31520,
+        "sha256": "923f3035ca62ef8b88fcbaa547155100841d5cc60416cd14de4b77f5d8eb4434"
+      },
+      "after": {
+        "bytes": 36734,
+        "sha256": "2199654ca344d00bfd982cb6a6ca61c74d5c488078406de417c839451f32c429"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "tests/fins/test_score_sec_ci.py",
+      "before": {
+        "bytes": 140304,
+        "sha256": "35f2b07b3b5bab3b71b1e689bc83950e18ba352ef141e88ff3725dc9f21dee3b"
+      },
+      "after": {
+        "bytes": 150359,
+        "sha256": "79150c4ad8b8e7ee436e3d363ac876f35814c6ae4a168bdf964a308fe2cf60e9"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "tests/fins/test_sec_pipeline_helpers.py",
+      "before": {
+        "bytes": 125105,
+        "sha256": "d345920c3333c007302a9e6a8781c3e2b2d06e0c02950c4a34d0ad483ba9ed25"
+      },
+      "after": {
+        "bytes": 126137,
+        "sha256": "61fd473a070080b6b87c4563aa5816cee7d1cab27160643bd3910b6022960c38"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_tool_snapshot_export.py",
+      "before": {
+        "bytes": 30747,
+        "sha256": "f5b7dfa2979e220b58315e843afe4900d04a212efd0893fbb8d3a76e9a5a2905"
+      },
+      "after": {
+        "bytes": 31552,
+        "sha256": "1aed97c48b0bfb46e18e3a84061908459b3dbddc9544cd8f390b766b7bdb3e54"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_tool_snapshot_export_helpers.py",
+      "before": {
+        "bytes": 11639,
+        "sha256": "f8100248d65f19ea7f937f6038ead0a45380c3383f86005643879d044a9eda4e"
+      },
+      "after": {
+        "bytes": 10674,
+        "sha256": "1548ee4eb567625794518e07dbec937581f0353b28baa115f09f61f74346b2f7"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_sec_pipeline_rejection_registry.py",
+      "before": {
+        "bytes": 25933,
+        "sha256": "f3e2794193c598d7346d2f903c543ad2d495d043e89e0eb778211650694de09e"
+      },
+      "after": {
+        "bytes": 26049,
+        "sha256": "17c79a71d8ddea5ae485aba19018c6fe9f43d146b982dd46da2e9efdb36559ed"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_helper_modules_extra.py",
+      "before": {
+        "bytes": 8274,
+        "sha256": "461dc398e1db6c797cb6a97aba421b6440be66f5feb4267753915b72a152c101"
+      },
+      "after": {
+        "bytes": 11047,
+        "sha256": "98cd881dc851b826a4a8135cfbca49c2e67aadd90debbdcdac4af3be252c0050"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_cn_download_workflow.py",
+      "before": {
+        "bytes": 75602,
+        "sha256": "b125e4a6a8063a7d7c36609f0436d127561dd3116ffc20cffa4d2eea1c372bf6"
+      },
+      "after": {
+        "bytes": 76194,
+        "sha256": "4b6e2760fb97fcd6a37fb59d1bb6c5fc73bd97b3281954353bf981d500460b51"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/storage_testkit.py",
+      "before": {
+        "bytes": 2526,
+        "sha256": "bb9d288a1a55015303f106f601033afdb87b91fa6a73117b1cbe0ef3f2ccc6ee"
+      },
+      "after": {
+        "bytes": 4132,
+        "sha256": "ae4bf5d39cc585f49187f8c27226ab5b30bb00adad5f4a87c2afe9cbf9525506"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/legacy_repository_adapters.py",
+      "before": {
+        "bytes": 20801,
+        "sha256": "711f7c52577a2f88d4063113a195367d3bb40ab40fca9d28e9ccbfe12f09e1ba"
+      },
+      "after": {
+        "bytes": 23840,
+        "sha256": "65f0ab2bda1dedcf8646ab686c3b96d2b059fbfdfcabd5c5b84853f0471fca98"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/domain/file_metadata.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 9943,
+        "sha256": "5e19de50f8ad81871001c2f53be5642ec4ce498314201bda0d98f3430b31500f"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/domain/processed_snapshot.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 13772,
+        "sha256": "6415608f6c1a8e282fef76e09088216c91b50766cea204d91a6e4b9a5f3d82f8"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/cli/workspace_migrations/fins_native_file_history.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 9132,
+        "sha256": "5b08a18e19fdc508c9478174c1647067001c88d9bc9bd6184726b9fc278b9a93"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_file_metadata.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 8252,
+        "sha256": "1788e7c56938d796199278b630420b5e6b08059444ee49bb2e6e1c8e0b5737e8"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_processed_snapshot_publication.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 20978,
+        "sha256": "d277c1975160159b40d1a15e91e919ad5d5dcdefc2276abb4d4db14b0f694500"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "tests/cli/workspace_migrations/test_fins_native_file_history.py",
+      "before": {
+        "required_absent": true
+      },
+      "after": {
+        "bytes": 15087,
+        "sha256": "501b6243a3cfa8cf722ac2c64b2564f3bab04d732c44358a04e69cf1427e02ff"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/score_sec_ci.py",
+      "before": {
+        "bytes": 123132,
+        "sha256": "f7ac8168d614bcdbb98d6e66ee514b5f1e769f5ad6ae06c176b8513866449d24"
+      },
+      "after": {
+        "bytes": 125898,
+        "sha256": "e23aecbcd0a3c18746ec42e4c597a645401b8c6a6601177ea12396bb695cebe2"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "dayu/fins/pipelines/sec_safe_meta_access.py",
+      "before": {
+        "bytes": 3937,
+        "sha256": "e97c8b92f6c455b529220f8ad84bed05b397cf96955cceec833ede4f4587d657"
+      },
+      "after": {
+        "bytes": 4131,
+        "sha256": "c784f077fa924a76496122d2bd12cadc90bc412bb99f1972fe0f103dce070175"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "dayu/fins/storage/local_file_store.py",
+      "before": {
+        "bytes": 7176,
+        "sha256": "631bd79bb7cbd4dec812daef696c8d7fdfea549b76eb137f80d3bff38ec6f29d"
+      },
+      "after": {
+        "bytes": 8035,
+        "sha256": "5c1d44d359bc659e534c95ac2649bad0885be118d761aadf3ecd75e90336cda8"
+      },
+      "basis": "full final corrective delta and call chain reviewed"
+    },
+    {
+      "path": "tests/fins/test_sec_safe_meta_access.py",
+      "before": {
+        "bytes": 5414,
+        "sha256": "3d47a8900407ebae9668a0a3568ced26181dd7d40dd019cfdd1a85e497c11ff3"
+      },
+      "after": {
+        "bytes": 7437,
+        "sha256": "e5b1e21968ae92bfcb790e5a3eae43a80d7efa0c0651944f8ca4aa0d491e0804"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "tests/fins/test_cn_pipeline_coverage_extra.py",
+      "before": {
+        "bytes": 7703,
+        "sha256": "9d66eec7e77eeda499592d18dfee787090e47716c9a9fbec7483f9ed72c2c64c"
+      },
+      "after": {
+        "bytes": 9114,
+        "sha256": "95987e1ea2c9e4a550b959d5bf4df15f13e028f2f709a7b3e886701efb129b09"
+      },
+      "basis": "own initial complete review, byte-identical final content revalidated"
+    },
+    {
+      "path": "README.md",
+      "before": {
+        "bytes": 154003,
+        "sha256": "a04bbee3239b655fbc2e1618b954cc5b929b2e7f68a8b038c0ba7fcfa2a72ea2"
+      },
+      "after": {
+        "bytes": 154534,
+        "sha256": "1ef782ca6e62d5fd68b464eeaa7d38870227ab3fe042be30d2cd38b4eff3e505"
+      },
+      "basis": "complete README final increment reviewed, unchanged since own initial"
+    },
+    {
+      "path": "dayu/fins/README.md",
+      "before": {
+        "bytes": 84394,
+        "sha256": "a519a033ea55fe03c03585bdec0a823f53409304b0f44efbd60f516ebe151e26"
+      },
+      "after": {
+        "bytes": 87032,
+        "sha256": "5d41a7ad1ef6d862a03870cfb584cc973860aa822d721cdf73f82b188ac3680d"
+      },
+      "basis": "complete README final increment reviewed, unchanged since own initial"
+    },
+    {
+      "path": "tests/README.md",
+      "before": {
+        "bytes": 157807,
+        "sha256": "d2abeb7e28a4d9776156132dda955163d896122f1b23e74b28de2e4c0df2e171"
+      },
+      "after": {
+        "bytes": 159910,
+        "sha256": "f5037fcb4499f919f74d83e2e65b0f172f4dabf6468d55f1e6c3d90736a28911"
+      },
+      "basis": "complete README final increment reviewed, unchanged since own initial"
+    }
+  ],
+  "final_identity": {
+    "at": "2026-10-21T08:51:26.172371+00:00",
+    "HEAD": "d6f3c00a0fe9cfa4f3672d58177e07382046ff11",
+    "branch": "codex/fact-promotion-auth",
+    "index_empty": true,
+    "scope_pin": {
+      "bytes": 39879,
+      "sha256": "ff60964da1542086b36686cdafe7ec5b41e2b4d269a7e9a920e60d2f95b2c057"
+    },
+    "code81": {
+      "dayu/fins/domain/document_models.py": true,
+      "dayu/fins/storage/_fs_storage_utils.py": true,
+      "dayu/fins/storage/_fs_source_document_core.py": true,
+      "dayu/fins/storage/_fs_processed_core.py": true,
+      "dayu/fins/storage/_fs_maintenance_core.py": true,
+      "dayu/fins/storage/_fs_blob_core.py": true,
+      "dayu/fins/storage/_fs_storage_infra.py": true,
+      "dayu/fins/storage/repository_protocols.py": true,
+      "dayu/fins/storage/fs_processed_document_repository.py": true,
+      "dayu/fins/pipelines/sec_download_persistence.py": true,
+      "dayu/fins/pipelines/sec_download_state.py": true,
+      "dayu/fins/pipelines/cn_download_source_upsert.py": true,
+      "dayu/fins/pipelines/docling_upload_service.py": true,
+      "dayu/fins/active_6k_retriage.py": true,
+      "dayu/fins/rejected_6k_rescue.py": true,
+      "dayu/fins/pipelines/tool_snapshot_export.py": true,
+      "dayu/fins/pipelines/processing_helpers.py": true,
+      "dayu/fins/pipelines/processed_snapshot_helpers.py": true,
+      "dayu/fins/pipelines/sec_process_workflow.py": true,
+      "dayu/fins/pipelines/sec_pipeline.py": true,
+      "dayu/fins/pipelines/cn_pipeline.py": true,
+      "dayu/fins/ground_truth_baseline.py": true,
+      "dayu/fins/score_docling_ci.py": true,
+      "dayu/cli/workspace_migrations/runner.py": true,
+      "tests/fins/test_native_file_history_lifecycle.py": true,
+      "tests/fins/test_storage_batch_recovery.py": true,
+      "tests/fins/test_storage_cross_process_recovery.py": true,
+      "tests/fins/test_storage_split_repositories.py": true,
+      "tests/fins/test_storage_spec_gaps.py": true,
+      "tests/fins/test_sec_company_meta.py": true,
+      "tests/fins/test_upload_company_meta.py": true,
+      "tests/fins/test_rebuild_staged_store.py": true,
+      "tests/fins/test_delete_entry_staged_delete.py": true,
+      "tests/fins/test_upload_overwrite_batch.py": true,
+      "tests/fins/test_destructive_inventory_contraction.py": true,
+      "tests/fins/test_batch_admission_classification.py": true,
+      "tests/fins/test_store_source.py": true,
+      "tests/fins/test_local_file_store.py": true,
+      "tests/fins/test_blob_handle_path_traversal.py": true,
+      "tests/fins/test_ground_truth_baseline.py": true,
+      "tests/fins/test_processing_helpers.py": true,
+      "tests/fins/test_sec_pipeline_process_material.py": true,
+      "tests/fins/test_sec_pipeline_process_filing_source.py": true,
+      "tests/fins/test_sec_rebuild_workflow.py": true,
+      "tests/fins/test_active_6k_retriage.py": true,
+      "tests/fins/test_sec_6k_primary_document_diagnostics.py": true,
+      "tests/fins/test_sec_download_source_upsert.py": true,
+      "tests/fins/test_sec_pipeline_download.py": true,
+      "tests/fins/test_sec_pipeline_download_stream.py": true,
+      "tests/fins/test_cn_pipeline.py": true,
+      "tests/fins/test_sec_6k_primary_document_repair.py": true,
+      "tests/fins/test_sec_6k_rule_diagnostics.py": true,
+      "tests/fins/test_sec_pipeline_upload_filing_stream.py": true,
+      "tests/fins/test_sec_pipeline_upload_material_stream.py": true,
+      "tests/fins/test_cn_pipeline_process.py": true,
+      "tests/fins/test_score_docling_ci.py": true,
+      "tests/fins/test_score_sec_ci.py": true,
+      "tests/fins/test_sec_pipeline_helpers.py": true,
+      "tests/fins/test_tool_snapshot_export.py": true,
+      "tests/fins/test_tool_snapshot_export_helpers.py": true,
+      "tests/fins/test_docling_upload_service.py": true,
+      "tests/fins/test_rejected_6k_rescue.py": true,
+      "tests/fins/test_sec_pipeline_rejection_registry.py": true,
+      "tests/fins/test_helper_modules_extra.py": true,
+      "tests/fins/test_cn_download_workflow.py": true,
+      "tests/fins/test_sec_process_workflow.py": true,
+      "tests/fins/test_sec_pipeline_process.py": true,
+      "tests/fins/storage_testkit.py": true,
+      "tests/fins/legacy_repository_adapters.py": true,
+      "tests/cli/workspace_migrations/test_runner.py": true,
+      "dayu/fins/domain/file_metadata.py": true,
+      "dayu/fins/domain/processed_snapshot.py": true,
+      "dayu/cli/workspace_migrations/fins_native_file_history.py": true,
+      "tests/fins/test_file_metadata.py": true,
+      "tests/fins/test_processed_snapshot_publication.py": true,
+      "tests/cli/workspace_migrations/test_fins_native_file_history.py": true,
+      "dayu/fins/score_sec_ci.py": true,
+      "dayu/fins/pipelines/sec_safe_meta_access.py": true,
+      "dayu/fins/storage/local_file_store.py": true,
+      "tests/fins/test_sec_safe_meta_access.py": true,
+      "tests/fins/test_cn_pipeline_coverage_extra.py": true
+    },
+    "readme3": {
+      "README.md": true,
+      "dayu/fins/README.md": true,
+      "tests/README.md": true
+    },
+    "protected48": {
+      "constraints/lock-common-py311.txt": true,
+      "dayu/README.md": true,
+      "dayu/contracts/agent_execution.py": true,
+      "dayu/fins/storage/s3_file_store.py": true,
+      "dayu/fins/storage/writer_lease.py": true,
+      "dayu/host/README.md": true,
+      "dayu/host/agent_builder.py": true,
+      "dayu/host/executor.py": true,
+      "dayu/host/host.py": true,
+      "dayu/host/host_execution.py": true,
+      "dayu/host/redis_wakeup.py": true,
+      "dayu/host/scene_preparer.py": true,
+      "dayu/host/worker.py": true,
+      "dayu/investment/README.md": true,
+      "dayu/investment/composition.py": true,
+      "dayu/investment/domain/jobs.py": true,
+      "dayu/investment/storage/migrations/env.py": true,
+      "dayu/investment/storage/postgres_identity.py": true,
+      "dayu/investment/storage/postgres_jobs.py": true,
+      "dayu/investment/storage/postgres_schedules.py": true,
+      "dayu/investment/storage/postgres_sources.py": true,
+      "dayu/investment/storage/postgres_workspace_import.py": true,
+      "dayu/services/investment_identity.py": true,
+      "dayu/services/job_service.py": true,
+      "dayu/services/startup_preparation.py": true,
+      "dayu/services/workspace_import.py": true,
+      "pyproject.toml": true,
+      "tests/application/conftest.py": true,
+      "tests/application/test_agent_builder_extra.py": true,
+      "tests/application/test_host_executor.py": true,
+      "tests/application/test_host_executor_replay.py": true,
+      "tests/application/test_job_service.py": true,
+      "tests/application/test_redis_wakeup.py": true,
+      "tests/application/test_service_startup_preparation.py": true,
+      "tests/fins/test_s3_file_store.py": true,
+      "tests/fins/test_writer_lease.py": true,
+      "tests/integration/investment/conftest.py": true,
+      "tests/integration/investment/test_identity_repositories_postgres.py": true,
+      "tests/integration/investment/test_postgres_candidate_intake.py": true,
+      "tests/integration/investment/test_postgres_evidence.py": true,
+      "tests/integration/investment/test_postgres_jobs.py": true,
+      "tests/integration/investment/test_postgres_schedules.py": true,
+      "tests/integration/investment/test_postgres_sources.py": true,
+      "tests/integration/investment/test_redis_queue_wakeup.py": true,
+      "tests/integration/investment/test_source_sync_job.py": true,
+      "tests/integration/investment/test_workspace_migration.py": true,
+      "tests/investment/test_architecture_boundaries.py": true,
+      "tests/investment/test_identity_repositories.py": true
+    },
+    "before98": {
+      "AGENTS.md": true,
+      "README.md": true,
+      "dayu/cli/commands/init.py": true,
+      "dayu/cli/fins_state_reset.py": true,
+      "dayu/cli/workspace_migrations/__init__.py": true,
+      "dayu/cli/workspace_migrations/runner.py": true,
+      "dayu/fins/README.md": true,
+      "dayu/fins/active_6k_retriage.py": true,
+      "dayu/fins/domain/document_models.py": true,
+      "dayu/fins/domain/evidence_locator.py": true,
+      "dayu/fins/domain/file_history.py": true,
+      "dayu/fins/ground_truth_baseline.py": true,
+      "dayu/fins/pipelines/cn_download_source_upsert.py": true,
+      "dayu/fins/pipelines/cn_pipeline.py": true,
+      "dayu/fins/pipelines/docling_upload_service.py": true,
+      "dayu/fins/pipelines/processed_snapshot_helpers.py": true,
+      "dayu/fins/pipelines/processing_helpers.py": true,
+      "dayu/fins/pipelines/sec_download_persistence.py": true,
+      "dayu/fins/pipelines/sec_download_state.py": true,
+      "dayu/fins/pipelines/sec_pipeline.py": true,
+      "dayu/fins/pipelines/sec_process_workflow.py": true,
+      "dayu/fins/pipelines/tool_snapshot_export.py": true,
+      "dayu/fins/rejected_6k_rescue.py": true,
+      "dayu/fins/score_docling_ci.py": true,
+      "dayu/fins/storage/_fs_blob_core.py": true,
+      "dayu/fins/storage/_fs_maintenance_core.py": true,
+      "dayu/fins/storage/_fs_processed_core.py": true,
+      "dayu/fins/storage/_fs_repository_factory.py": true,
+      "dayu/fins/storage/_fs_source_document_core.py": true,
+      "dayu/fins/storage/_fs_storage_infra.py": true,
+      "dayu/fins/storage/_fs_storage_utils.py": true,
+      "dayu/fins/storage/file_store.py": true,
+      "dayu/fins/storage/fs_document_blob_repository.py": true,
+      "dayu/fins/storage/fs_processed_document_repository.py": true,
+      "dayu/fins/storage/local_file_store.py": true,
+      "dayu/fins/storage/native_history_records.py": true,
+      "dayu/fins/storage/repository_protocols.py": true,
+      "dayu/fins/storage/s3_file_store.py": true,
+      "dayu/fins/storage/workspace_migration_fence.py": true,
+      "dayu/fins/storage/writer_lease.py": true,
+      "pyproject.toml": true,
+      "tests/README.md": true,
+      "tests/cli/test_fins_state_reset.py": true,
+      "tests/cli/test_init_command.py": true,
+      "tests/cli/test_init_workspace_lock.py": true,
+      "tests/cli/workspace_migrations/test_runner.py": true,
+      "tests/fins/legacy_repository_adapters.py": true,
+      "tests/fins/storage_testkit.py": true,
+      "tests/fins/test_active_6k_retriage.py": true,
+      "tests/fins/test_batch_admission_classification.py": true,
+      "tests/fins/test_blob_handle_path_traversal.py": true,
+      "tests/fins/test_cn_download_workflow.py": true,
+      "tests/fins/test_cn_pipeline.py": true,
+      "tests/fins/test_cn_pipeline_process.py": true,
+      "tests/fins/test_delete_entry_staged_delete.py": true,
+      "tests/fins/test_destructive_inventory_contraction.py": true,
+      "tests/fins/test_docling_upload_service.py": true,
+      "tests/fins/test_ground_truth_baseline.py": true,
+      "tests/fins/test_helper_modules_extra.py": true,
+      "tests/fins/test_local_file_store.py": true,
+      "tests/fins/test_native_file_history_lifecycle.py": true,
+      "tests/fins/test_processing_helpers.py": true,
+      "tests/fins/test_rebuild_staged_store.py": true,
+      "tests/fins/test_rejected_6k_rescue.py": true,
+      "tests/fins/test_s3_file_store.py": true,
+      "tests/fins/test_score_docling_ci.py": true,
+      "tests/fins/test_score_sec_ci.py": true,
+      "tests/fins/test_sec_6k_primary_document_diagnostics.py": true,
+      "tests/fins/test_sec_6k_primary_document_repair.py": true,
+      "tests/fins/test_sec_6k_rule_diagnostics.py": true,
+      "tests/fins/test_sec_company_meta.py": true,
+      "tests/fins/test_sec_download_source_upsert.py": true,
+      "tests/fins/test_sec_pipeline_download.py": true,
+      "tests/fins/test_sec_pipeline_download_stream.py": true,
+      "tests/fins/test_sec_pipeline_helpers.py": true,
+      "tests/fins/test_sec_pipeline_process.py": true,
+      "tests/fins/test_sec_pipeline_process_filing_source.py": true,
+      "tests/fins/test_sec_pipeline_process_material.py": true,
+      "tests/fins/test_sec_pipeline_rejection_registry.py": true,
+      "tests/fins/test_sec_pipeline_upload_filing_stream.py": true,
+      "tests/fins/test_sec_pipeline_upload_material_stream.py": true,
+      "tests/fins/test_sec_process_workflow.py": true,
+      "tests/fins/test_sec_rebuild_workflow.py": true,
+      "tests/fins/test_storage_batch_recovery.py": true,
+      "tests/fins/test_storage_cross_process_recovery.py": true,
+      "tests/fins/test_storage_spec_gaps.py": true,
+      "tests/fins/test_storage_split_repositories.py": true,
+      "tests/fins/test_store_source.py": true,
+      "tests/fins/test_tool_snapshot_export.py": true,
+      "tests/fins/test_tool_snapshot_export_helpers.py": true,
+      "tests/fins/test_upload_company_meta.py": true,
+      "tests/fins/test_upload_overwrite_batch.py": true,
+      "tests/fins/test_writer_lease.py": true,
+      "dayu/fins/score_sec_ci.py": true,
+      "dayu/fins/pipelines/sec_safe_meta_access.py": true,
+      "tests/fins/test_sec_safe_meta_access.py": true,
+      "tests/fins/test_cn_pipeline_coverage_extra.py": true,
+      "dayu/fins/pipelines/sec_download_filing_workflow.py": true
+    },
+    "required_absences6": {
+      "dayu/fins/domain/file_metadata.py": true,
+      "dayu/fins/domain/processed_snapshot.py": true,
+      "dayu/cli/workspace_migrations/fins_native_file_history.py": true,
+      "tests/fins/test_file_metadata.py": true,
+      "tests/fins/test_processed_snapshot_publication.py": true,
+      "tests/cli/workspace_migrations/test_fins_native_file_history.py": true
+    },
+    "authorities": {
+      "plan": true,
+      "source_freeze": true,
+      "initial_code_review_scope": true,
+      "initial_A": true,
+      "root_initial_adjudication": true,
+      "corrective_handoff": true,
+      "validation_command_addendum": true,
+      "author_v1_immutable": true,
+      "root_validation_v1_immutable": true,
+      "author_v2": true,
+      "root_validation_v2": true
+    }
+  },
+  "open_questions": [],
+  "residual_risk": [
+    "本次为完整当前增量审查，不宣称逐行重审全仓未修改代码。",
+    "S4原生发布、policy/record认证、精确历史reader、processed水合、startup及MinIO仍延期；本结论不代表S3b父级汇总或业务闭环接受。",
+    "advisory fence不能阻止不守约的旧进程或恶意TOCTOU；该限制保留在既定部署边界。"
+  ],
+  "output_files": {
+    "markdown": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/code-review-20261021-165126.md",
+    "json": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-MP-Root-corrective-k05w_4_r/review-a-corrective/code-review-20261021-165126.json"
+  }
+}
