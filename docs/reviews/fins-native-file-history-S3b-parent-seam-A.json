@@ -1,0 +1,55 @@
+{
+  "review": "S3b parent cross-slice seam review Lane A",
+  "date": "2026-10-21",
+  "repository": "/Users/wsk/workspace/dayu-agent",
+  "branch": "codex/fact-promotion-auth",
+  "identity": {
+    "before_head": "090a01d669ed073d798260a31535d12cb2d484c5",
+    "after_head": "090a01d669ed073d798260a31535d12cb2d484c5",
+    "worktree_written": false,
+    "R_slice": {
+      "before_head": "419b59ffc66d4e83767f16c9fbd76ea54761a5b1",
+      "after_head": "800689822c917186d44e2ff17a0d0dcfe919623e",
+      "final_review": "docs/reviews/code-review-20261021-124153.md",
+      "current_head_contains_after": true
+    },
+    "MP_slice": {
+      "before_head": "d6f3c00a0fe9cfa4f3672d58177e07382046ff11",
+      "after_head": "0354eeb519a2eecc2a47832f000a275390f9b9ea",
+      "final_review": "docs/reviews/code-review-20261021-170202.md",
+      "current_head_contains_after": true
+    },
+    "current_unrelated_dirty_state": "present; names observed, contents not read"
+  },
+  "scope": [
+    "R init/reset/EX fence ordering and failure behavior",
+    "M/P strict source/rejected/processed metadata schema",
+    "null-only migration semantics and retry",
+    "ordinary-mode compatibility boundary and non-null ref handling"
+  ],
+  "open_hml": {"H": 0, "M": 0, "L": 0},
+  "findings": [],
+  "evidence": [
+    {"path": "dayu/cli/commands/init.py", "lines": [713, 738], "claim": "reset helper acquires Fins EX through clear helper before config/assets targets are removed"},
+    {"path": "dayu/cli/commands/init.py", "lines": [1890, 1956], "claim": "workspace init advisory encloses reset, config/assets copy, migration; provider follows finally"},
+    {"path": "dayu/cli/fins_state_reset.py", "lines": [129, 155], "claim": "schema EX precedes .dayu inspection, recovery/name/inode preflight and deletion"},
+    {"path": "dayu/cli/workspace_migrations/fins_native_file_history.py", "lines": [218, 270], "claim": "migration holds EX before namespace and business metadata reads, rewrites then writes marker"},
+    {"path": "dayu/cli/workspace_migrations/runner.py", "lines": [55, 65], "claim": "Fins migration is invoked first in workspace migration order"},
+    {"path": "dayu/fins/domain/file_metadata.py", "lines": [228, 329], "claim": "strict decode rejects missing fields; only explicit upgrader inserts null and preserves processed files list"},
+    {"path": "tests/cli/workspace_migrations/test_fins_native_file_history.py", "lines": [102, 123], "claim": "partial migration failure leaves prior rewrite and retry completes idempotently"},
+    {"path": "tests/cli/workspace_migrations/test_fins_native_file_history.py", "lines": [412, 444], "claim": "real SH holder blocks EX migration before metadata reads"},
+    {"path": "tests/fins/test_file_metadata.py", "lines": [105, 123], "claim": "ordinary reader reports MIGRATION_REQUIRED and explicit upgrader alone inserts null"},
+    {"path": "tests/fins/test_processed_snapshot_publication.py", "lines": [162, 179], "claim": "non-null processed reference stays rejected before S4 reader"},
+    {"path": "tests/fins/test_processed_snapshot_publication.py", "lines": [465, 489], "claim": "null and unregistered body preserve ordinary mode reads"}
+  ],
+  "residual_boundaries": [
+    "Advisory EX does not fence old uncooperative processes or direct external filesystem writers; deployment stop check is required by accepted plan.",
+    "S4 exact VersionId reader, processed non-null hydration, native startup and MinIO remain outside this review; parent S3b acceptance remains pending."
+  ],
+  "actions_not_performed": [
+    "No tests executed",
+    "No real CLI init/reset/provider/DB/Docker run",
+    "No credentials, .env, profiles, or unknown untracked contents read",
+    "No repo source/test/README/docs/controller/index changes"
+  ]
+}

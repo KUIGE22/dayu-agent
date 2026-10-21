@@ -1,0 +1,118 @@
+{
+  "branch": "codex/fact-promotion-auth",
+  "evidence": [
+    {
+      "chain": "R reset + M/P migration",
+      "locations": [
+        "dayu/cli/fins_state_reset.py:129-156",
+        "dayu/cli/commands/init.py:729-738",
+        "dayu/cli/commands/init.py:1922-1949",
+        "dayu/cli/workspace_migrations/fins_native_file_history.py:230-270"
+      ]
+    },
+    {
+      "chain": "strict metadata",
+      "locations": [
+        "dayu/fins/domain/file_metadata.py:129-154",
+        "dayu/fins/domain/file_metadata.py:204-329"
+      ]
+    },
+    {
+      "chain": "source/processed nonnull gate",
+      "locations": [
+        "dayu/fins/storage/_fs_blob_core.py:201-227",
+        "dayu/fins/storage/_fs_blob_core.py:442-468",
+        "dayu/fins/storage/_fs_source_document_core.py:839-869"
+      ]
+    },
+    {
+      "chain": "processed snapshot single owner",
+      "locations": [
+        "dayu/fins/pipelines/tool_snapshot_export.py:753-834",
+        "dayu/fins/storage/_fs_processed_core.py:92-170",
+        "dayu/fins/storage/_fs_processed_core.py:475-583"
+      ]
+    },
+    {
+      "chain": "both scorers",
+      "locations": [
+        "dayu/fins/score_docling_ci.py:804-851",
+        "dayu/fins/score_docling_ci.py:2357-2401",
+        "dayu/fins/score_docling_ci.py:2560-2611",
+        "dayu/fins/score_sec_ci.py:917-955",
+        "dayu/fins/score_sec_ci.py:1147-1256",
+        "dayu/fins/score_sec_ci.py:2888-2940",
+        "dayu/fins/score_sec_ci.py:3129-3173"
+      ]
+    }
+  ],
+  "findings": [],
+  "head": "090a01d669ed073d798260a31535d12cb2d484c5",
+  "index_paths": [],
+  "open_HML": {
+    "H": 0,
+    "L": 0,
+    "M": 0
+  },
+  "parent_accepted_by_this_lane": false,
+  "repository": "/Users/wsk/workspace/dayu-agent",
+  "residual_boundaries": [
+    "S4a/S4b/S4c/S5 native journal/publication/exact GET/processed hydration/startup/MinIO",
+    "S4 rejected reader must prevent current fallback and check diagnostics error propagation",
+    "shadow investment business loop not accepted",
+    "unrelated pre-existing WIP not reviewed"
+  ],
+  "reviewed_sha256": {
+    "AGENTS.md": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e",
+    "dayu/cli/commands/init.py": "2fceaff04f881d3e003b4fbb81dd039408cdd8f45e85b8b8bf3049adfda30316",
+    "dayu/cli/fins_state_reset.py": "7e4c7df1272c8c24adce40d0b369bfe470f8c09f74f7a92234388961d983834e",
+    "dayu/cli/workspace_migrations/fins_native_file_history.py": "5b08a18e19fdc508c9478174c1647067001c88d9bc9bd6184726b9fc278b9a93",
+    "dayu/fins/active_6k_retriage.py": "21dce1d68bbbdcbb17290627572793889d5a316990f2157da19a5cc2ac21abf4",
+    "dayu/fins/domain/file_metadata.py": "5e19de50f8ad81871001c2f53be5642ec4ce498314201bda0d98f3430b31500f",
+    "dayu/fins/domain/processed_snapshot.py": "6415608f6c1a8e282fef76e09088216c91b50766cea204d91a6e4b9a5f3d82f8",
+    "dayu/fins/pipelines/cn_download_source_upsert.py": "f9f6f06b920f170c00b6a3f74fb50c823e23d06e8a1802b1979a66ae44452557",
+    "dayu/fins/pipelines/docling_upload_service.py": "9fde72fcab666e7587cbf29eb74f7c42739a8785e9b747ba5d44e7773a11d443",
+    "dayu/fins/pipelines/processed_snapshot_helpers.py": "2bde03a6f97abca3e5c44c8c178151b66fffe8471bfc9232ba5731a3016037a7",
+    "dayu/fins/pipelines/sec_download_persistence.py": "5ca00dbbda8504c10b1138bae52c5cb214930f9ee88024eab2e6feeb59eaa0c9",
+    "dayu/fins/pipelines/sec_download_state.py": "2d197ed8f7133911927eea4aa87208bb49eed73a2b4d553a296fa1ff8b4541b8",
+    "dayu/fins/pipelines/tool_snapshot_export.py": "0878373e1512ff840d731363e00d7a8d878dcae32a72472b2ba07bf1ff690f7c",
+    "dayu/fins/rejected_6k_rescue.py": "1d6da5dd47a3619ff31022c13f42473575c3ee7d1581a5d0308180def69f543e",
+    "dayu/fins/score_docling_ci.py": "b177ac5010cbdcf4ac0ae7a26ea10f4faba39fa3334ab18c5822adf6c64e0c65",
+    "dayu/fins/score_sec_ci.py": "e23aecbcd0a3c18746ec42e4c597a645401b8c6a6601177ea12396bb695cebe2",
+    "dayu/fins/sec_6k_rule_diagnostics.py": "a3604d0054f70904c5d8317e7e55f1a4f1bc580679f3a2c0c3e30f474bc5fd60",
+    "dayu/fins/storage/_fs_blob_core.py": "77b38770f082e4af97609c9afe2482c51a6bcf1d1d07d334c1033b6c4acfc8f4",
+    "dayu/fins/storage/_fs_maintenance_core.py": "b0de1a2d4ac0405384257091cc226f335f9ea76e220684f99654d8e0e10985d3",
+    "dayu/fins/storage/_fs_processed_core.py": "89f6a2dd055a192a3dd3884463811bebfae40cd9cfab0f23999a87741d358051",
+    "dayu/fins/storage/_fs_source_document_core.py": "d8aea386ae8b31c28381d8c2c7bbefde344d330184d67981a38e5cee42c3d2f8",
+    "docs/reviews/code-review-20261021-124153.md": "d19ecb322c7a90b34fe63715f0509165b4e0fa826e667c0edbd9103448453fff",
+    "docs/reviews/code-review-20261021-170202.md": "ff291562b075cb7a978f9e43a48e5eaff430e9e32e77009241b903f4947abea2",
+    "docs/reviews/fins-native-file-history-S3b-MP-independent-review-A-v2.md": "ed14093e6dc62efaa355a6c619f6bfadbb16382551f5d6aad43dae39f36d6e98",
+    "docs/reviews/fins-native-file-history-S3b-MP-independent-review-B-v2.md": "07b7c626618f5abbb08b50dc59c337bd6668c222357fea001734883af5119729",
+    "docs/reviews/fins-native-file-history-S3b-MP-plan-v3-20261021.md": "a5d090bf67a3c4fee12a1039d22c102b627e6e6deb2612ff5dee079d87c42267",
+    "docs/reviews/fins-native-file-history-S3b-reset-plan-v4-20261021.md": "0a23bd002ed53d8d00844b96dbd31d69a889e59fd16d02be37717e5a06ab0d24",
+    "docs/reviews/fins-native-file-history-controller-state.json": "cc06b55a668ba04927be2a84d9438a226dd88a103a429895fe089d50726a426d",
+    "docs/reviews/fins-native-file-history-plan-v3.md": "6d97bb821798f9c66c189dce68993d083d517b849c0b3bebbdcaf0c001f347ff"
+  },
+  "reviewed_source_status_porcelain": "",
+  "synthetic_future_gate_probe": {
+    "classification": "S4 rejected exact-reader obligation, not current S3b finding; current producer returns null",
+    "locations": [
+      "dayu/fins/storage/_fs_maintenance_core.py:312-375",
+      "dayu/fins/rejected_6k_rescue.py:339-371",
+      "dayu/fins/rejected_6k_rescue.py:579-602",
+      "dayu/fins/sec_6k_rule_diagnostics.py:652-660"
+    ],
+    "persisted_ref_unchanged": true,
+    "read_after_current_overwrite": "new",
+    "read_before_current_overwrite": "old",
+    "scope": "isolated TemporaryDirectory local workspace; manually supplied structurally valid rejected nonnull ref; no real provider"
+  },
+  "timestamp_utc": "2026-10-21T09:17:36Z",
+  "validation_this_lane": {
+    "cli_init_reset_executed": false,
+    "isolated_local_probe": "passed",
+    "provider_db_docker_network_executed": false,
+    "pytest_reexecuted": false
+  },
+  "verdict": "NO_NEW_MATERIAL_FINDING_IN_CURRENT_S3B_SCOPE"
+}
