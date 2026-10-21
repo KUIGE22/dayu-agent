@@ -1,0 +1,112 @@
+{
+  "at": "2026-10-21T04:10:00.783959+00:00",
+  "note": "Root owned tempfiles only; no product reset or product import; raw observations preserved. ASCII/Unicode physical alias detected on current host; negative controls do not prove all FS folds.",
+  "ASCII": {
+    "at": "2026-10-21T04:04:39.187846+00:00",
+    "kind": "Root observed owned probe, not product execution",
+    "owned_parent": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-Root-gx9rezbm",
+    "case_insensitive": true,
+    "uppercase_inode": 87564902,
+    "lowercase_inode": 87564902,
+    "probe_names": [
+      "FINS_WRITER.LOCK",
+      "fins_writer.lock"
+    ],
+    "source": "Actual prior Root process created uppercase owned file and statted lowercase alias; TemporaryDirectory cleaned itself. No product import/reset/writer executed."
+  },
+  "Unicode": {
+    "at": "2026-10-21T04:07:36.074422+00:00",
+    "kind": "Root owned Unicode alias probe, no product execution",
+    "results": [
+      {
+        "variant": "finſ_writer.lock",
+        "canonical": "fins_writer.lock",
+        "lower": "finſ_writer.lock",
+        "casefold": "fins_writer.lock",
+        "is_physical_alias": true,
+        "variant_inode": 87565793,
+        "canonical_inode": 87565793
+      },
+      {
+        "variant": "finſ_hiſtory",
+        "canonical": "fins_history",
+        "lower": "finſ_hiſtory",
+        "casefold": "fins_history",
+        "is_physical_alias": true,
+        "variant_inode": 87565795,
+        "canonical_inode": 87565795
+      },
+      {
+        "variant": "fins_writer.locK",
+        "canonical": "fins_writer.lock",
+        "lower": "fins_writer.lock",
+        "casefold": "fins_writer.lock",
+        "is_physical_alias": true,
+        "variant_inode": 87565797,
+        "canonical_inode": 87565797
+      },
+      {
+        "variant": "fıns_writer.lock",
+        "canonical": "fins_writer.lock",
+        "lower": "fıns_writer.lock",
+        "casefold": "fıns_writer.lock",
+        "is_physical_alias": false,
+        "variant_inode": 87565799,
+        "canonical_inode": null
+      },
+      {
+        "variant": "fİns_writer.lock",
+        "canonical": "fins_writer.lock",
+        "lower": "fi̇ns_writer.lock",
+        "casefold": "fi̇ns_writer.lock",
+        "is_physical_alias": false,
+        "variant_inode": 87565801,
+        "canonical_inode": null
+      }
+    ]
+  },
+  "negative_controls": [
+    {
+      "codepoint": "0x200c",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0x200d",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0xad",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0x200b",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0xfe0f",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0x34f",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    },
+    {
+      "codepoint": "0x2060",
+      "is_alias": false,
+      "same_inode": false,
+      "casefold_matches": false
+    }
+  ]
+}
