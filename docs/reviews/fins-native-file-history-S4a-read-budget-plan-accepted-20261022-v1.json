@@ -1,0 +1,87 @@
+{
+  "schema": "dayu.fins.native-history.read-budget-plan-accepted.v1",
+  "at": "2026-10-22T13:34:34.502568+08:00",
+  "status": "NARROW_READ_BUDGET_PLAN_V3_ACCEPTED_ONLY_NO_CODE_AUTHORITY",
+  "target": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-read-budget-contract-20261022-v3.md",
+    "bytes": 24804,
+    "sha256": "5cb603295dfd0391ff84115af9c896f673583466cd31658a5905bf84bc473a25"
+  },
+  "review_freeze": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-read-budget-plan-review-freeze-20261022-v2.json",
+    "bytes": 9699,
+    "sha256": "92360e4abd3ee0215cc07c3e80ebc12ad39fdc87b1f9afeaaa167ca63bbff5cd"
+  },
+  "Root_reverified_freeze_pins": 30,
+  "A": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-133153.md",
+    "bytes": 6606,
+    "sha256": "0a32a7dc64bbaec431c6da8ca4e4cb7098c7d28166f9f28987cdcfd7c1d25ba1",
+    "open_HML": [
+      0,
+      0,
+      0
+    ]
+  },
+  "B": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-133217.md",
+    "bytes": 6891,
+    "sha256": "e07bdbc85cd90b007eed210b30056137759a13516e8e11b1f46c12f32502e2b7",
+    "actual_model": "gpt-6-astra low independentcorrectivereview",
+    "open_HML": [
+      0,
+      0,
+      0
+    ]
+  },
+  "prior_native_B": {
+    "report": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-132803.md",
+      "bytes": 9752,
+      "sha256": "d9284d1ebabbff4e2d20c93b065be5b0480ea5084fe3dccd8c98100c99348c7f"
+    },
+    "actual_model": "claude-sonnet-5",
+    "reported_open_HML": [
+      0,
+      0,
+      3
+    ],
+    "disposition": "3clarifications adopted in v3, independentlyclosedA/B; historicalreportretained, no quota/failureclaim"
+  },
+  "closed_plan_findings": [
+    "B-L1",
+    "B-L2",
+    "B-L3"
+  ],
+  "Root": {
+    "open_HML": [
+      0,
+      0,
+      0
+    ],
+    "reads": "fullv2+fullv2-to-v3diff and actualsourcev3/v8/domain/S1/S2 citedearlier; bothfinalcorrectivereportsfullyread; allfreezeinputsrehashed",
+    "facts": [
+      "actualacceptedCAScheckpoint89f/stable6bd+testf039 replaces candidateauthority; helperASTbyteidentityconfirmed",
+      "entirereserve5steps andcomplete/CAS/privateidentityregistration/return singleunbrokenRLock explicit",
+      "oldinventoryhistoricalonly replacedbycurrentexactsourcepins/actualreverification",
+      "algorithms/signatures/2fullreplays/min4caps/I64/L+1/nonrefund/tokenidentity/oraclewholebefore/publicationCOMPLETEseparation unchanged",
+      "B2activebatchOPEN notplainhistoricalGETrestriction; B3localrejectdoesnotclosefulltrueownerexit/fencenewordinalrecovery obligations"
+    ]
+  },
+  "implementation_authorized": false,
+  "current_before_oracle_code_gate_unchanged": true,
+  "required_before_budget_handoff": [
+    "actualprivatebefore-reforaclecodeacceptedA/B/Root onfinaldisk",
+    "acceptedCASplusoraclefinalcodefreshfreeze exactHEAD/allowlist/protection",
+    "docs-onlylocalplancommitwhennoothercodeauthoractive",
+    "exacttest/static/wholejournalcoverage and independentcodegates innewhandoff"
+  ],
+  "remaining_full_scope": [
+    "S4bplainhistoricalreader noactivebatch/currentabsent/DONEsource exactref/minbudget",
+    "trueownerexit/actualguard-fenceapprovedfreshattempt/fulloldcharges/recoverypositivecase",
+    "typedFAILED exactsame-tokenbodybytes+allclose evidence, publicationCOMPLETE+READ_VERIFIEDatomicowner",
+    "fullS4a/S4b/S4c/S5, originalten-shapefullsourceclosure, realshadowbusinessloop"
+  ],
+  "whole_S4a_accepted": false,
+  "business_loop_accepted": false
+}
