@@ -1,0 +1,44 @@
+{
+  "schema": "S4a.remaining.completion-plan-v2.authoring-freeze.v1",
+  "at": "2026-10-22T15:52:04.201602+08:00",
+  "status": "DRAFT_ONLY_ROOT_PROPOSED_DECISIONS_PENDING_DUAL_REVIEW",
+  "previous_authoring_freeze": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-remaining-completion-plan-authoring-freeze-20261022-v1.json",
+    "bytes": 12282,
+    "sha256": "8fbddf3106eb673d1ef42f29687781b6f9e4e344cae58dde283adae04937a417"
+  },
+  "previous_draft": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-remaining-completion-plan-DRAFT-20261022-v1.md",
+    "bytes": 32551,
+    "sha256": "e39488d2f20de66a8ae6d5ed23ebdbafe03abad86925e6ba019bcf6d1be90414"
+  },
+  "root_proposed_decisions": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-remaining-completion-root-decisions-DRAFT-20261022-v1.md",
+    "bytes": 4297,
+    "sha256": "aa5def39427f16fc9e2e2ca6f79c3eef3a0a56b7f67772e7fee06ba6892cb66e"
+  },
+  "additional_frozen_source_pins": [
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/_fs_storage_infra.py",
+      "bytes": 111401,
+      "sha256": "8d0af107772d22a9eba514f9d7df6dc754a1d078df5a607d9f3ce313b216e2eb"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/document_models.py",
+      "bytes": 21110,
+      "sha256": "411c27fd5aad96e8d13b7054af33545e0ddaa1399f6d8ceafe6434e181598008"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/fs_batching_repository.py",
+      "bytes": 1918,
+      "sha256": "6d98e7edc6ce0469d96fab768e927eaecd497b3365a847a09c46ad4f786f4c2e"
+    }
+  ],
+  "retained_input_contract": "All31 original authoring freeze pins remain required, stable accepted oracle snapshot only; mutable/frozen budget candidate is not this plan input. No originalcode/originaldesign/source changes.",
+  "write_allowlist": [
+    "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-remaining-completion-plan-DRAFT-20261022-v2.md",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/S4a-remaining-completion-plan-author-v2"
+  ],
+  "forbidden": "No code/test/README/controller/otherdocs/original/v1/index/HEAD/config/credentials/SDK/PG/network/NAS/otheragents/producttests/commit. Do not read actual budget candidate.",
+  "finish": "Fully read back v2/report, rehash all sources, separate actual source from proposed newG2 norm and conditional G3; stop for independent dualreview."
+}
