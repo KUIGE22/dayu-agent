@@ -825,3 +825,19 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 [../cli/workspace_migrations/fins_native_file_history.py](../cli/workspace_migrations/fins_native_file_history.py) 由 `dayu-cli init` 调度，在工作区 EX fence 内扫描 filings、materials、rejected 和 processed 的精确 metadata 路径。恢复目录须为空或缺席；先完成路径类型与 inode 别名预检，再补齐缺失的空引用字段。逐文件原子替换并保留权限，格式 marker 最后发布；已有 marker 不跳过扫描。失败可能留下已完成的文件前缀，重试会继续扫描，既有合法字段与未修改文件字节保持不变。迁移不调用 blob、生成版本 ID 或回填历史记录。
 
 当前非空历史引用的 body 读取以 `NOT_PUBLISHED` 拒绝，先于 current-key GET/stat；完整的历史发布、processed 文件对象水合与生产 startup 仍由后续阶段完成。
+
+## 原生历史 journal 本地组件
+
+[storage/native_history_journal.py](storage/native_history_journal.py) 的 `NativeHistoryJournalStore` 管理固定 history 根内的 operation JSON、候选 body 与 metadata。`read_operation(operation_id)` 有界校验完整 canonical JSON、原 P1 策略及身份；`create_operation_once(initial)` 只接受当前策略的初始 OPEN 空目标、空 attempt 快照，并核对实际完整 before 树。相同 canonical 字节可幂等复用，冲突不覆盖。`create_directories=False` 不创建目录或授予写权限。
+
+`freeze_candidate(operation_id, target_id, owned_source, expected_length, expected_sha256)` 接管输入流关闭责任，将真实 L/H/EOF 验证后的 body 固定到 operation 私有路径；`verify_candidate(...)` 有界回读该固定文件。`replace_operation(expected, updated)` 只接受完整旧字节相等及代码列举的窄动作，包括追加 target/delete、首次 prepared/after 冻结和已有 METADATA_COMMITTED/CLEANUP_PENDING 的清理终态；普通 CAS 不产生远端成功、READ_VERIFIED 或 OPEN→METADATA_COMMITTED。
+
+`reserve_read(expected, read_id, target_id, file_reference, byte_length)` 返回更新后的 operation、原 budget 与 reservation。所有历史 attempt 全额重放，失败不退款；旧 ref 先通过真实 S1、完整 before 及位置绑定。`complete_read_after_success(expected, read_id, budget, reservation, content)` 仅消费本 store 原发行对象和精确内容，持久化旧 ref COMPLETE 后清退本次发行。已经观察的 journal 读取或资源结果不确定时，store 保留证据、进入不可逆 poison 并清退私有发行，后续写拒绝；这不把真正首次缺席或干净输入冲突一律视为损坏。
+
+`publish_record_and_advance(expected, target_id)` 只从已持久 READ_VERIFIED/candidate 进入：以原 P1 的真实 S1 owner 发布并完整回读 policy/record，在发布前后检查原保留截止，最后推进单个目标到 RECORD_DURABLE。它持久化本地记录，不执行对象上传或制造读取成功证据。
+
+`write_metadata_candidate_file(operation_id, entry, owned_source)` 接管原始输入并校验固定私有文件的 L/H/EOF、关闭和目录耐久；`verify_metadata_candidate_tree(operation_id, expected_after)` 检查完整候选树。首次 after 冻结核完整 before/prepared/candidate、逐引用 S1 与 assignment；G2 只允许既定引用值的 token span 改变，其余原始字节不变。终态核对保留下来的持久引用，不要求恢复已经删除的旧 raw/current。
+
+G3 检查三个完整根：本 operation 的 native 私有根、`repo_batches/<operation_id>`（包含其事务文件）和 `repo_backups/<ticker>.bak.<operation_id>`。任一残留（含空根）阻止 DONE；已 METADATA_COMMITTED 且有残留时可进入 CLEANUP_PENDING，三根确认缺席、父目录耐久和全部关闭成功后才允许对应 DONE 窄转换。这里不执行物理提交或清理，也不提供跨进程提交许可。
+
+这些本地组件尚未接入仓储原生批次发布、Source 历史读取或生产 startup。现有上层非空历史 body 读取仍按其 NOT_PUBLISHED 边界拒绝；单元级状态和候选文件证据不等于实际对象存储、完整仓储或投资业务闭环已启用。

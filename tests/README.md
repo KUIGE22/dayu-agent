@@ -750,3 +750,34 @@ env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
 ```
 
 完整验收还包含既有 batch、跨进程 lifecycle、source/processed、SEC/CN、评分、基线与 CLI 初始化的 54 模块回归；逐个修改 production 完整模块按语句与分支综合计数核对至少 80%，并对所有修改 Python 文件运行 Black、Ruff、Pyright 与函数说明/注解审计。聚焦测试不替代完整门槛，格式迁移验证不代表原生历史发布或模拟交易业务闭环已完成。
+
+## 原生历史 journal 本地测试
+
+`tests/fins/test_native_file_history_batch.py` 用独占临时工作区验证严格 canonical JSON、完整 before 与逐引用 S1、create-once/窄 CAS、候选 body L/H/EOF、原对象读取预算与旧 ref COMPLETE、metadata 三树和 G2 原始字节、G3 三个完整根，以及实际文件描述符关闭、控制异常优先级与发行清退。合成 METADATA_COMMITTED/CLEANUP_PENDING 仅测试局部终态门，不证明真实 FS swap、SDK 返回或外层 batch/guard 连续性。
+
+在已配置的仓库虚拟环境中运行完整模块；每次使用新的独占目录，umask 只作用于相应子进程。022 使用 standalone branch coverage，077 独立运行普通 pytest。禁用自动 cov 与 cacheprovider，避免收集插件改变覆盖范围；不传 `--source`，最后从完整采集结果提取整个 journal 模块的语句/分支原始计数。
+
+```bash
+source .venv/bin/activate
+mkdir -p "$PWD/workspace/tmp"
+journal_test_dir="$(mktemp -d "$PWD/workspace/tmp/native-history-XXXXXX")"
+(
+  set -e
+  umask 022
+  PYTHONDONTWRITEBYTECODE=1 COVERAGE_FILE="$journal_test_dir/.coverage" \
+    python -B -m coverage run --branch -m pytest -q \
+    -p no:cacheprovider -p no:cov tests/fins/test_native_file_history_batch.py \
+    --basetemp="$journal_test_dir/pytest-022"
+  COVERAGE_FILE="$journal_test_dir/.coverage" python -B -m coverage json \
+    --include='*/native_history_journal.py' -o "$journal_test_dir/coverage.json"
+)
+(
+  set -e
+  umask 077
+  PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -q \
+    -p no:cacheprovider -p no:cov tests/fins/test_native_file_history_batch.py \
+    --basetemp="$journal_test_dir/pytest-077"
+)
+```
+
+按完整生产模块的 `(covered_lines + covered_branches) / (num_statements + num_branches)` 核对综合覆盖率至少 80%，excluded_lines 必须为 0；保留精确源/test 摘要、命令、exit、stdout/stderr 和 coverage JSON。格式、Ruff 与 Pyright 同时覆盖 source/test 两文件。局部 FS/CPU 验证不能代替 SDK/真实 backend 或仓储业务接线的整体验收。
