@@ -1,0 +1,59 @@
+{
+  "schema": "dayu.fins.native-history.CAS-plan-fix-handoff.v1",
+  "at": "2026-10-22T11:16:20.600880+08:00",
+  "gate": "PARALLEL_NEXT_PLAN_FIX_ONLY_CURRENT_BODY_CODE_GATE_UNCHANGED",
+  "plan": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-CAS-contract-20261022-v1.md",
+    "sha256": "e0e31c85d3cdfd227cb005821c199bf8313cf60d0f3ca7a0f188227aea1caceb",
+    "bytes": 15592
+  },
+  "A": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-111328.md",
+    "sha256": "50e7ca65151fce1f64f603e58eddb0c35b7d489e11dde06d7579a6463cfc3177",
+    "bytes": 11125
+  },
+  "B": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-111324.md",
+    "sha256": "b4cc948b6c9a74f44ef6cb0125ad8b4714300e5f0a176513f5232b250a5e6985",
+    "bytes": 8228
+  },
+  "reproduction": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/cas-root-repro-v1/retention.json",
+    "sha256": "83165e58edc8deb89a8f060bb3bd2ef79809af062a8ce5e030b1700a6dfaa7b4",
+    "bytes": 521
+  },
+  "Root_adjudication": {
+    "id": "CAS-R1",
+    "from": "CAS-B1",
+    "severity": "M",
+    "decision": "accepted",
+    "proof": "exact frozen codec pure reproducer exit0: P1=86400, retain_until=recorded_at passes domain and canonical roundtrip; source s3_native_versions.py:535-559 equality explicitly rejects; no SDK called",
+    "required": "For newly added PREPARED only, require retain_until == ceil UTC whole second(recorded_at + ORIGINAL P1.retention_seconds); reject shorter/longer/nonceil and datetime arithmetic/range overflow as fixed INVALID_RECORD before temp/replace; do not rewrite supplied times; existing target times preserved",
+    "original_A": "PASS but its residual warns not to confuse domain shape with P1 relation; B provides concrete missing rule",
+    "scope": "No broadened historical codec rejection, no now/P2 remote action checks, no new wire/API/enum, no SDK dependency or protected production-file change"
+  },
+  "Root_G1_G4": "accept as conservative narrowed slice proposals after independent A/B evidence; does not close full parent phase or eliminate later oracle/cleanup obligations",
+  "open_HML": [
+    0,
+    1,
+    0
+  ],
+  "write_allowlist": [
+    "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-CAS-contract-20261022-v2.md"
+  ],
+  "temp_allowlist": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/cas-plan-v1",
+  "tests_to_specify": [
+    "P1 whole-second and microsecond ceil positives",
+    "too-short/too-long/wrong ceil negatives",
+    "P1!=P2 retention: original P1 formula only; no current policy substitution",
+    "datetime overflow safe INVALID_RECORD; no temp/replace/journal/body/memo mutation or dispatch",
+    "existing/historical target times not recalculated or rejected by new admission rule"
+  ],
+  "forbidden": [
+    "mutating active body source/tests",
+    "editing v1/parent/config/README/index",
+    "SDK/network/product tests/commit",
+    "new global abstraction or source allowlist expansion"
+  ],
+  "completion": "minimal v2 create-once, full readback SHA; re-review A/B pending; next code still waits body final acceptance and new freeze"
+}

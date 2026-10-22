@@ -1,0 +1,49 @@
+{
+  "schema": "dayu.fins.native-history.CAS-plan-review-freeze.v1",
+  "at": "2026-10-22T11:10:10.663372+08:00",
+  "gate": "READ_ONLY_NEXT_CAS_CONTRACT_INDEPENDENT_DUAL_REVIEW_PREPARATION",
+  "current_code_gate_unchanged": "BODY_CANDIDATE_CLAUDE_SONNET_IMPLEMENTATION",
+  "items": {
+    "target": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-CAS-contract-20261022-v1.md",
+      "bytes": 15592,
+      "sha256": "e0e31c85d3cdfd227cb005821c199bf8313cf60d0f3ca7a0f188227aea1caceb"
+    },
+    "v8": {
+      "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S4a-plan-v8-20261021.md",
+      "bytes": 34469,
+      "sha256": "5d174d83249f34ac3ad1a233b21a1582b98839082b9a02fc2c322a66a8434404"
+    },
+    "body_contract": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md",
+      "bytes": 16171,
+      "sha256": "572d3021052016f276cc8d7f25a513087fdc83185e563f4a272aa7f563bbc6c8"
+    },
+    "stable_subset": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/accepted-subset-v1/dayu/fins/storage/native_history_journal.py",
+      "bytes": 70263,
+      "sha256": "11ea03625d1ff33bc70b9b8cfe9e792e8e873b85a4c1c9a2b03cd7892e260b1d"
+    },
+    "inventory": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/next-cas-inventory/summary.json",
+      "bytes": 11309,
+      "sha256": "c0256218b453f807893e341eb74fd2af29f74b06ae99dec7f8e565eef022b1b7"
+    },
+    "domain": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/file_history.py",
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    }
+  },
+  "Root_candidate_scope_decisions_for_review": {
+    "G1": "provisionally reasonable: frozen logical business set vs internal COPY dispatch marker; reviewers must challenge",
+    "G2": "provisionally reasonable conservative RESERVED ABORTED refusal; not proof of owner exit",
+    "G3": "provisionally allow narrowed slice deferring first freeze/delete/after until oracle; not full v8 implementation accepted",
+    "G4": "provisionally close cleanup completion transitions until real cleanup evidence; not new full lifecycle acceptance"
+  },
+  "read_scope": "only fixed listed files and immutable parent/domain/records facts; never changing isolated body journal/test",
+  "source_write_allowlist": [],
+  "review_write_allowlist": "own create-once CONTROL/docs/reviews/plan-review-systemtimestamp.md; respective CAS review tmp directory only",
+  "implementation_authorization": false,
+  "completion": "independent evidence findings and explicit open H/M/L; no plan/source fixes; Root adjudication after both; next implementation waits final body acceptance + fresh code freeze"
+}

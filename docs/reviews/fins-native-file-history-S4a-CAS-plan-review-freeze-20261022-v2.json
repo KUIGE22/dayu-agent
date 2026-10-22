@@ -1,0 +1,65 @@
+{
+  "schema": "dayu.fins.native-history.CAS-plan-review-freeze.v2",
+  "at": "2026-10-22T11:18:32.389757+08:00",
+  "gate": "READ_ONLY_NEXT_CAS_CONTRACT_INDEPENDENT_DUAL_REVIEW_PREPARATION",
+  "current_code_gate_unchanged": "BODY_CANDIDATE_CLAUDE_SONNET_IMPLEMENTATION",
+  "items": {
+    "target": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-CAS-contract-20261022-v2.md",
+      "bytes": 17496,
+      "sha256": "3133c501fc6534f1ce74a7e947784b6ec32dd8414b5b658d71a07397fc4fd65b"
+    },
+    "v8": {
+      "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S4a-plan-v8-20261021.md",
+      "bytes": 34469,
+      "sha256": "5d174d83249f34ac3ad1a233b21a1582b98839082b9a02fc2c322a66a8434404"
+    },
+    "body_contract": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md",
+      "bytes": 16171,
+      "sha256": "572d3021052016f276cc8d7f25a513087fdc83185e563f4a272aa7f563bbc6c8"
+    },
+    "stable_subset": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/accepted-subset-v1/dayu/fins/storage/native_history_journal.py",
+      "bytes": 70263,
+      "sha256": "11ea03625d1ff33bc70b9b8cfe9e792e8e873b85a4c1c9a2b03cd7892e260b1d"
+    },
+    "inventory": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/next-cas-inventory/summary.json",
+      "bytes": 11309,
+      "sha256": "c0256218b453f807893e341eb74fd2af29f74b06ae99dec7f8e565eef022b1b7"
+    },
+    "domain": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/domain/file_history.py",
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "fix_handoff": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-CAS-plan-fix-handoff-20261022-v1.json",
+      "bytes": 3277,
+      "sha256": "af0157563756e3103545c2a6bbdae3ac1eb3bc77e5c9e9c2874e42fa601ef111"
+    },
+    "reproduction": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/cas-root-repro-v1/retention.json",
+      "bytes": 521,
+      "sha256": "83165e58edc8deb89a8f060bb3bd2ef79809af062a8ce5e030b1700a6dfaa7b4"
+    },
+    "retention_rule_source": {
+      "path": "/Users/wsk/workspace/dayu-agent/dayu/fins/storage/s3_native_versions.py",
+      "bytes": 27176,
+      "sha256": "60f2b71d00228b3a54a54dc22e3e1b6a0d725cf05eb69a7d9c0ea8950dc23ea7"
+    }
+  },
+  "Root_candidate_scope_decisions_for_review": {
+    "G1": "provisionally reasonable: frozen logical business set vs internal COPY dispatch marker; reviewers must challenge",
+    "G2": "provisionally reasonable conservative RESERVED ABORTED refusal; not proof of owner exit",
+    "G3": "provisionally allow narrowed slice deferring first freeze/delete/after until oracle; not full v8 implementation accepted",
+    "G4": "provisionally close cleanup completion transitions until real cleanup evidence; not new full lifecycle acceptance"
+  },
+  "read_scope": "only fixed listed files and immutable parent/domain/records facts; never changing isolated body journal/test",
+  "source_write_allowlist": [],
+  "review_write_allowlist": "own create-once CONTROL/docs/reviews/plan-review-systemtimestamp.md; respective CAS review tmp directory only",
+  "implementation_authorization": false,
+  "completion": "independent evidence findings and explicit open H/M/L; no plan/source fixes; Root adjudication after both; next implementation waits final body acceptance + fresh code freeze",
+  "corrective_scope": "CAS-R1 new PREPARED original P1 retention equality only; historical codec/old times unchanged; Root G1-G4 accepted narrow scope"
+}
