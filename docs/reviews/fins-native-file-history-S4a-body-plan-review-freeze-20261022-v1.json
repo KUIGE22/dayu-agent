@@ -1,0 +1,36 @@
+{
+  "schema": "dayu.fins.native-history.body-plan-review-freeze.v1",
+  "at": "2026-10-22T10:20:37.365999+08:00",
+  "gate": "INDEPENDENT_DUAL_PLAN_REVIEW",
+  "items": {
+    "plan": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v1.md",
+      "bytes": 12538,
+      "sha256": "81a22dd686b871f9a05fddf98b0edb45b9c0d9b22250285022df8ae9d1a53a4b"
+    },
+    "journal": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-codegen-strong-20261021/dayu/fins/storage/native_history_journal.py",
+      "bytes": 70263,
+      "sha256": "11ea03625d1ff33bc70b9b8cfe9e792e8e873b85a4c1c9a2b03cd7892e260b1d"
+    },
+    "tests": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-codegen-strong-20261021/tests/fins/test_native_file_history_batch.py",
+      "bytes": 61027,
+      "sha256": "001f3e691e002ceaec45b3a343d23b07487a122254d8388fb7dfbfa04200357a"
+    },
+    "protection_check": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/body-plan-v1/protection-check.json",
+      "sha256": "3292aea4b834abec4f0f290e08545c66be89e668dd6c51071a3c48769df83ddb"
+    }
+  },
+  "HEAD": "2ef42916d3560ac69a4f4c28d3480e3dec407021",
+  "plan_write_forbidden": true,
+  "source_write_allowlist": [],
+  "required_original_absences": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "source_protection": "resume-freeze plus corrective-review-freeze; original dirty50 unchanged; isolated exact two untracked",
+  "review_independence": "A/B read only except own timestamped review; initial findings not cross-shared",
+  "closure": "Root adjudication then accepted local plan commit before author restart"
+}

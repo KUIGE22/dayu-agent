@@ -1,0 +1,42 @@
+{
+  "schema": "dayu.fins.native-history.body-plan-review-freeze.v2",
+  "at": "2026-10-22T10:28:19.351448+08:00",
+  "gate": "INDEPENDENT_DUAL_PLAN_REVIEW",
+  "items": {
+    "plan": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md",
+      "bytes": 16171,
+      "sha256": "572d3021052016f276cc8d7f25a513087fdc83185e563f4a272aa7f563bbc6c8"
+    },
+    "journal": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-codegen-strong-20261021/dayu/fins/storage/native_history_journal.py",
+      "bytes": 70263,
+      "sha256": "11ea03625d1ff33bc70b9b8cfe9e792e8e873b85a4c1c9a2b03cd7892e260b1d"
+    },
+    "tests": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-codegen-strong-20261021/tests/fins/test_native_file_history_batch.py",
+      "bytes": 61027,
+      "sha256": "001f3e691e002ceaec45b3a343d23b07487a122254d8388fb7dfbfa04200357a"
+    },
+    "protection_check": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/body-plan-v1/protection-check-v2.json",
+      "sha256": "fcef29348f81f3ccf016b0979a79ef2a9050edf3775421b8ddc358f7eb63022a"
+    }
+  },
+  "HEAD": "2ef42916d3560ac69a4f4c28d3480e3dec407021",
+  "plan_write_forbidden": true,
+  "source_write_allowlist": [],
+  "required_original_absences": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "source_protection": "resume-freeze plus corrective-review-freeze; original dirty50 unchanged; isolated exact two untracked",
+  "review_independence": "A/B read only except own timestamped review; initial findings not cross-shared",
+  "closure": "Root adjudication then accepted local plan commit before author restart",
+  "corrective_handoff": "docs/reviews/fins-native-file-history-S4a-body-plan-fix-handoff-20261022-v1.json",
+  "open_findings_to_verify": [
+    "BP1=A1/B1 operations parent directory durability",
+    "BP2=A2/B2 cleanup control priority identity"
+  ],
+  "Claude_C": "independent initial v1 advisory still in flight; no cross initial findings"
+}

@@ -1,0 +1,105 @@
+{
+  "schema": "dayu.fins.native-history.body-plan-accepted.v1",
+  "at": "2026-10-22T10:31:52.556604+08:00",
+  "status": "PLAN_ACCEPTED_ONLY",
+  "source_head": "2ef42916d3560ac69a4f4c28d3480e3dec407021",
+  "scope": "freeze_candidate/verify_candidate admission clarification plus BP1/BP2 only; full S4a not accepted",
+  "accepted_plan": {
+    "path": "docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md",
+    "sha256": "572d3021052016f276cc8d7f25a513087fdc83185e563f4a272aa7f563bbc6c8",
+    "bytes": 16171
+  },
+  "independent_A": {
+    "path": "docs/reviews/plan-review-20261022-102955.md",
+    "sha256": "462f15dc1faf3c6af6fa08cf68ccfb457d8be0d40f7ab5fe948779b35a770def",
+    "result": "PASS",
+    "open_HML": [
+      0,
+      0,
+      0
+    ]
+  },
+  "independent_B": {
+    "path": "docs/reviews/plan-review-20261022-103017.md",
+    "sha256": "e8f00a52a8178a415973650f38126ac7639217bfdc62d68ce20cfeb5238434ef",
+    "result": "PASS",
+    "open_HML": [
+      0,
+      0,
+      0
+    ]
+  },
+  "Root": {
+    "result": "PASS",
+    "open_HML": [
+      0,
+      0,
+      0
+    ],
+    "BP1": "已修复: fd-anchored operations parent name fsync/close plus child body durability, including existing dirs",
+    "BP2": "已修复: existing control priority and original exception identity; all cleanup continues",
+    "evidence": "Root full v1/v2 and all A/B reviews, actual helpers/tests read; no new material issue"
+  },
+  "advisory_C": {
+    "runtime": "Claude Opus5",
+    "status": "in flight independent v1 advisory; not counted as a governed pass and not a substitute for A/B",
+    "rule": "adjudicate any new material evidence on arrival; halt/revise implementation if required"
+  },
+  "files_for_docs_only_commit": [
+    {
+      "path": "docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v1.md",
+      "sha256": "81a22dd686b871f9a05fddf98b0edb45b9c0d9b22250285022df8ae9d1a53a4b",
+      "bytes": 12538
+    },
+    {
+      "path": "docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md",
+      "sha256": "572d3021052016f276cc8d7f25a513087fdc83185e563f4a272aa7f563bbc6c8",
+      "bytes": 16171
+    },
+    {
+      "path": "docs/reviews/fins-native-file-history-S4a-body-plan-review-freeze-20261022-v1.json",
+      "sha256": "a44ab63d0b18388e9446d24c4a394acfeb23b04b3e0585395644d9e0769dd1d0",
+      "bytes": 1808
+    },
+    {
+      "path": "docs/reviews/fins-native-file-history-S4a-body-plan-review-freeze-20261022-v2.json",
+      "sha256": "632b54f7eae47bf19c868a0039007baa3a3e4a76c04f87791cab79b60d5c92f7",
+      "bytes": 2153
+    },
+    {
+      "path": "docs/reviews/fins-native-file-history-S4a-body-plan-fix-handoff-20261022-v1.json",
+      "sha256": "c4ebb776d9e796ab1e98394b8c37889eddec22809a84d739dc7ccce451ea1cf5",
+      "bytes": 2888
+    },
+    {
+      "path": "docs/reviews/plan-review-20261022-102419.md",
+      "sha256": "c233195e6ae1ca9dd2ba7eb1cb22177a6ab96e7f421f1036369f8bc40e0c7ae1",
+      "bytes": 10662
+    },
+    {
+      "path": "docs/reviews/plan-review-20261022-102440.md",
+      "sha256": "dca0aa797d92129d1e3311959809090c6ab0ac9038bdf50365cfc9e7be7aab1d",
+      "bytes": 8827
+    },
+    {
+      "path": "docs/reviews/plan-review-20261022-102955.md",
+      "sha256": "462f15dc1faf3c6af6fa08cf68ccfb457d8be0d40f7ab5fe948779b35a770def",
+      "bytes": 7265
+    },
+    {
+      "path": "docs/reviews/plan-review-20261022-103017.md",
+      "sha256": "e8f00a52a8178a415973650f38126ac7639217bfdc62d68ce20cfeb5238434ef",
+      "bytes": 6107
+    }
+  ],
+  "branch_to_create": "codex/fins-s4a-body-20261022",
+  "implementation_requires_new_freeze": true,
+  "implementation_allowlist": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "native_feature_enabled": false,
+  "business_loop_accepted": false,
+  "ten_shape_source_available": false,
+  "original_source_imported": false
+}

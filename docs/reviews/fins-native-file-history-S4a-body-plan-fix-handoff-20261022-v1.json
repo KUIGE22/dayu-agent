@@ -1,0 +1,62 @@
+{
+  "schema": "dayu.fins.native-history.body-plan-fix-handoff.v1",
+  "at": "2026-10-22T10:25:31.050098+08:00",
+  "gate": "PLAN_FIX_ONLY",
+  "inputs": {
+    "plan": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v1.md",
+      "sha256": "81a22dd686b871f9a05fddf98b0edb45b9c0d9b22250285022df8ae9d1a53a4b",
+      "bytes": 12538
+    },
+    "A": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-102419.md",
+      "sha256": "c233195e6ae1ca9dd2ba7eb1cb22177a6ab96e7f421f1036369f8bc40e0c7ae1",
+      "bytes": 10662
+    },
+    "B": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-102440.md",
+      "sha256": "dca0aa797d92129d1e3311959809090c6ab0ac9038bdf50365cfc9e7be7aab1d",
+      "bytes": 8827
+    }
+  },
+  "Root_adjudication": [
+    {
+      "id": "BP1",
+      "from": [
+        "A1",
+        "B1"
+      ],
+      "severity": "M",
+      "decision": "accepted",
+      "evidence": "Root read all reports and native_history_records.py:620-635; operation child directory parent item durability is independent from body directory fsync",
+      "required": "fd-anchored mkdir/open/UID/mode/devino check; operations parent directory fsync and successful close before success/private memo even existing safe operation dir; body child sync/close remains; fail windows no memo/poison/evidence/source cleanup; verify zero writes"
+    },
+    {
+      "id": "BP2",
+      "from": [
+        "A2",
+        "B2"
+      ],
+      "severity": "M",
+      "decision": "accepted",
+      "evidence": "Root read journal _merge_cleanup_error and tests1147-1184; exact control cleanup priority matches accepted subset",
+      "required": "explicit existing primary control retains identity; ordinary primary plus first cleanup control chooses original cleanup object; otherwise preserve ordinary primary; no primary choose cleanup; continue all cleanup; no wrapper converts controls; detailed four-control regression matrix"
+    }
+  ],
+  "open_HML": [
+    0,
+    2,
+    0
+  ],
+  "write_allowlist": [
+    "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-body-candidate-contract-20261022-v2.md"
+  ],
+  "artifact_temp_allowlist": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/body-plan-v1",
+  "forbidden": [
+    "edit v1/history/code/tests/parent plan",
+    "stage/commit/SDK/network",
+    "claim whole S4a accepted"
+  ],
+  "pending_third_opinion": "Claude Opus5 C independent initial review currently in flight; may yield additional Root-adjudicated followup, no findings shared with C",
+  "completion": "create-once v2 preserving matrix/nonfindings; minimal precise modifications and changelog BP1/BP2; SHA/full readback; no product tests; Root will re-freeze and A/B corrective review"
+}
