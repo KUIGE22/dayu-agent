@@ -1,0 +1,68 @@
+{
+  "schema": "dayu.fins.native-history.before-ref-oracle-plan-accepted.v1",
+  "at": "2026-10-22T12:55:09.982214+08:00",
+  "status": "NARROW_PLAN_ACCEPTED_ONLY",
+  "target": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-before-ref-oracle-contract-20261022-v1.md",
+    "bytes": 16286,
+    "sha256": "622867b86a808acadf488ff85d7ce7ef2f5a508c8968964a0cc21372e5b46c31"
+  },
+  "freeze": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S4a-before-ref-oracle-plan-review-freeze-20261022-v1.json",
+    "bytes": 5862,
+    "sha256": "ae11d4e5354109f41e696af967f03e89ee27c2fef2198e9814e340b9821fa1fd"
+  },
+  "Root_verified_freeze_pins": 19,
+  "A": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-125214.md",
+    "bytes": 11046,
+    "sha256": "ca09676775611017f134230438b8d6fcc87310a05ecc319dc455f6bae2370f61",
+    "open_HML": [
+      0,
+      0,
+      0
+    ]
+  },
+  "B": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/plan-review-20261022-125509.md",
+    "bytes": 5998,
+    "sha256": "ee0566fb8bd6c02d6c217f188f6c7e560bd33c2289361bc15406ec7a56ce4b43",
+    "actual_model": "claude-sonnet-5",
+    "open_HML": [
+      0,
+      0,
+      0
+    ],
+    "outcome": {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/s4a-resume-20261022/claude-team-v1/before-oracle-plan-review-B-v1/outcome.json",
+      "bytes": 979,
+      "sha256": "c6d28c9f68dc86c7b7bb2082d99f1cf48eafa3db06fd3d2e1311007389d9d0a4"
+    }
+  },
+  "Root": {
+    "open_HML": [
+      0,
+      0,
+      0
+    ],
+    "scope_decision": "Accept for review conservative fixedcurrenttree only when full actual tree exact matches originalbefore; unavailableoriginalbytes reject, nofallbackstaging/after/callerPath. This doesnotclosefullrecovery/metadataoracles orauthorizecode; broaderbefore sources futureseparatescope.",
+    "checks": [
+      "full plan read; strict metadata actual dict/string layout and codec signatures checked",
+      "S1 read_record authenticates canonical record/policy hash; oracle second read remains required exact historical policy under section3, no policy object from caller",
+      "whole fixed current tree must exactly reproduce original before manifest; second stat-only walk for already scanned files; no arbitrary source paths",
+      "all nonnull occurrences checked, whole final_key and canonical bucket URI compared, same raw for hash and metadata parse",
+      "all fd/scandir resources owned, exact-once cleanup, control identity preserved, poison classification and no writes",
+      "native B actual exit0 completed nonerror exact result, no permission denials or stderr; omitted sources disclosed; Root19pins match and prior unchanged source facts retained"
+    ]
+  },
+  "source_protection": "original HEAD/default status/binary diff/index matched; no original code mutation",
+  "implementation_authorized": false,
+  "current_CAS_gate_unchanged": true,
+  "required_next": [
+    "finish current CAS code acceptance before next source writer",
+    "docs-only local plan commit and new final-code handoff on actual accepted CAS bytes",
+    "only private oracle in journal/tests; budget remains parked; no complete recovery/source or business acceptance"
+  ],
+  "whole_S4a_accepted": false,
+  "business_loop_accepted": false
+}
