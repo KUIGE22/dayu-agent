@@ -420,3 +420,20 @@ audit 仅 SELECT。回退必须通过精确 own catalog、空表、NOWAIT 锁和
 Service/identity/intake 组合，覆盖首结果恢复、并发/跨租户身份冲突、同 SAVEPOINT
 故障回滚和0008回退拒绝。Fins 使用公共协议本地替身；观察 witness 不承诺提交时
 或未来消费时的 source freshness。所有迁移验证针对测试独占随机库。
+
+### AgentAssessmentV1 纯解析边界
+
+直接从 `dayu.investment.domain.agent_assessment` 导入
+`parse_agent_assessment_v1(raw: bytes, expected: AssessmentExpectedContext)`。
+调用方提供不可变 expected 身份、horizon 和 `ExpectedBundleItemV1` 快照；
+解析器只依赖标准库，执行 65,536 bytes 局部上限、严格 JSON、递归禁止键、
+精确 schema／回显、item 全字段与 claim／risk／decision 引用覆盖校验。
+`AgentAssessmentRiskFlagV1` 是风险标志闭集的定义位置；公开 frozen DTO 的
+直接构造和 `dataclasses.replace` 同样验证本地结构与引用约束。
+
+返回的 `ParsedAgentAssessmentV1` 将 assessment、保留数组顺序的规范化
+UTF-8 `normalized_bytes` 与 `parse_replay_sha256` 重新编码绑定；错误仅含
+八个固定 `AssessmentRejectionCode`。该摘要只供局部解析重放，不是 PG seal
+hash。expected 构造、DTO 或 wrapper 均不证明上游授权、sealed bundle、
+生产 horizon 合法性、事实真实性或 parser 曾被调用；当前没有生产接线、
+持久化 seal、研究评估运行证据或端到端 shadow 账本验收。
