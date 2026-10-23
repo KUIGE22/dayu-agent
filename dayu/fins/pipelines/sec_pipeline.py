@@ -196,11 +196,8 @@ from .sec_upload_workflow import (
 from .sec_upload_workflow import (
     run_upload_material_stream as _run_upload_material_stream,
 )
-from .tool_snapshot_export import (
-    TOOL_SNAPSHOT_SCHEMA_VERSION,
-    build_snapshot_file_names,
-    export_tool_snapshot,
-)
+from .tool_snapshot_export import export_tool_snapshot
+from dayu.fins.domain.processed_snapshot import TOOL_SNAPSHOT_SCHEMA_VERSION, build_snapshot_file_names
 from .upload_filing_events import UploadFilingEvent
 from .upload_material_events import UploadMaterialEvent
 
@@ -788,7 +785,9 @@ class SecPipeline(PipelineProtocol):
             # 磁盘缓存：优先读取本地 .dayu/sec_cache/submissions/ 下的缓存
             cache_key = filename.replace(".json", "")
             cached_data = await _read_sec_cache_async(
-                self._workspace_root, "submissions", cache_key,
+                self._workspace_root,
+                "submissions",
+                cache_key,
             )
             if cached_data is not None:
                 history_json = cached_data
@@ -801,7 +800,10 @@ class SecPipeline(PipelineProtocol):
                     continue
                 # 写入缓存供后续 retry / 下次运行复用
                 await _write_sec_cache_async(
-                    self._workspace_root, "submissions", cache_key, history_json,
+                    self._workspace_root,
+                    "submissions",
+                    cache_key,
+                    history_json,
                 )
             collect_filings_from_table(
                 records=records,
@@ -1103,9 +1105,7 @@ class SecPipeline(PipelineProtocol):
             source_kind=source_kind,
         )
 
-    def _safe_get_filing_source_meta(
-        self, ticker: str, document_id: str
-    ) -> Optional[dict[str, Any]]:
+    def _safe_get_filing_source_meta(self, ticker: str, document_id: str) -> Optional[dict[str, Any]]:
         """安全读取 filing source meta。
 
         Args:
@@ -1279,10 +1279,7 @@ class SecPipeline(PipelineProtocol):
         if has_xbrl_instance:
             try:
                 selected_name = _select_6k_target_name(
-                    [
-                        {"name": item.name, "sec_document_type": item.sec_document_type}
-                        for item in remote_files
-                    ],
+                    [{"name": item.name, "sec_document_type": item.sec_document_type} for item in remote_files],
                     primary_document,
                 )
             except ValueError:
@@ -1295,10 +1292,7 @@ class SecPipeline(PipelineProtocol):
         if has_exhibit_candidate:
             try:
                 selected_name = _select_6k_target_name(
-                    [
-                        {"name": item.name, "sec_document_type": item.sec_document_type}
-                        for item in remote_files
-                    ],
+                    [{"name": item.name, "sec_document_type": item.sec_document_type} for item in remote_files],
                     primary_document,
                 )
             except ValueError:
@@ -1948,18 +1942,21 @@ class SecPipeline(PipelineProtocol):
 
         Returns:
             文件集合一致返回 True。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
         """
 
         return _match_snapshot_files_common(
+            processed_repository=self._processed_repository,
             repository=self._blob_repository,
             ticker=ticker,
             document_id=document_id,
             ci=ci,
         )
 
-    def _cleanup_processed_snapshot_dir(
-        self, *, ticker: str, document_id: str, allowed_files: set[str]
-    ) -> None:
+    def _cleanup_processed_snapshot_dir(self, *, ticker: str, document_id: str, allowed_files: set[str]) -> None:
         """清理 processed/{document_id} 中非目标快照文件。
 
         Args:
@@ -1975,9 +1972,7 @@ class SecPipeline(PipelineProtocol):
             allowed_files=allowed_files,
         )
 
-    def _safe_read_snapshot_meta(
-        self, *, ticker: str, document_id: str
-    ) -> Optional[dict[str, Any]]:
+    def _safe_read_snapshot_meta(self, *, ticker: str, document_id: str) -> Optional[dict[str, Any]]:
         """安全读取 tool_snapshot_meta.json。
 
         Args:
@@ -1986,10 +1981,14 @@ class SecPipeline(PipelineProtocol):
 
         Returns:
             快照 meta；不存在时返回 None。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
         """
 
         return _safe_read_snapshot_meta_common(
-            repository=self._blob_repository,
+            repository=self._processed_repository,
             ticker=ticker,
             document_id=document_id,
         )
@@ -2036,11 +2035,7 @@ def _cleanup_stale_filing_dirs(
         被清理的目录数量。
     """
 
-    valid_doc_ids: set[str] = {
-        r["document_id"]
-        for r in filing_results
-        if r.get("status") in {"downloaded", "skipped"}
-    }
+    valid_doc_ids: set[str] = {r["document_id"] for r in filing_results if r.get("status") in {"downloaded", "skipped"}}
     return repository.cleanup_stale_filing_documents(
         ticker,
         active_form_types=set(form_windows.keys()),

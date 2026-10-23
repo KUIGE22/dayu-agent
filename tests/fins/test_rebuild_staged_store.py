@@ -207,6 +207,7 @@ def _file_entry(name: str) -> dict[str, str | int | None]:
     """
 
     return {
+        "native_history": None,
         "name": name,
         "uri": f"s3://bucket/{_TICKER}/filings/{_DOCUMENT_ID}/{name}",
         "etag": f"etag-{name}",

@@ -52,6 +52,13 @@ def apply_all_workspace_migrations(*, base_dir: Path, config_dir: Path) -> None:
         json.JSONDecodeError: JSON 解析失败时由迁移函数原样抛出。
     """
 
+    # Fins 只在实际 init 调度时加载，避免 CLI cold import 提前加载仓储。
+    from dayu.cli.workspace_migrations.fins_native_file_history import migrate_fins_native_file_history
+
+    fins_rewritten = migrate_fins_native_file_history(base_dir)
+    if fins_rewritten > 0:
+        print(f"✓ 工作区迁移: Fins 文件历史格式已升级（共 {fins_rewritten} 个 metadata）")
+
     if migrate_run_json_add_write_chapter_lane(config_dir):
         print("✓ 工作区迁移: run.json 已补齐 host_config.lane.write_chapter=5")
 
@@ -68,10 +75,7 @@ def apply_all_workspace_migrations(*, base_dir: Path, config_dir: Path) -> None:
 
     stripped = migrate_host_store_strip_max_output_tokens(host_db_path)
     if stripped > 0:
-        print(
-            "✓ 工作区迁移: Host SQLite pending turn 快照已剥离 "
-            f"max_output_tokens 字段（共 {stripped} 行）"
-        )
+        print("✓ 工作区迁移: Host SQLite pending turn 快照已剥离 " f"max_output_tokens 字段（共 {stripped} 行）")
 
     archive_rewritten = migrate_conversation_archive_init(base_dir)
     if archive_rewritten > 0:

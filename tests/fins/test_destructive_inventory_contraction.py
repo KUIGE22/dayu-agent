@@ -88,11 +88,7 @@ class _FakeStagedStore:
     def list_objects(self, prefix: str) -> list[FileObjectMeta]:
         """列出对象。"""
 
-        return [
-            FileObjectMeta(uri=self.object_uri(key))
-            for key in sorted(self.objects)
-            if key.startswith(prefix)
-        ]
+        return [FileObjectMeta(uri=self.object_uri(key)) for key in sorted(self.objects) if key.startswith(prefix)]
 
     def stat_object(self, key: str) -> FileObjectMeta:
         """HEAD 返回真实 digest/size；缺失抛 FileNotFoundError。"""
@@ -159,8 +155,7 @@ def test_processed_financials_present_to_none_records_delete_intent(tmp_path: Pa
     )
     journal = core._remote_journal(token)
     assert any(
-        t.final_key == "AAPL/processed/p1/financials.json"
-        and t.delete_state == "pending"
+        t.final_key == "AAPL/processed/p1/financials.json" and t.delete_state == "pending"
         for t in journal.delete_targets
     )
     assert _final_deleted_keys(fake) == []
@@ -211,22 +206,26 @@ def test_processed_delete_records_delete_intent(tmp_path: Path) -> None:
     core, fake = _staged_core(tmp_path)
     _create_processed(core, "AAPL", "p4")
     token = core.begin_batch("AAPL")
-    core.delete_processed(
-        ProcessedDeleteRequest(ticker="AAPL", document_id="p4")
-    )
+    core.delete_processed(ProcessedDeleteRequest(ticker="AAPL", document_id="p4"))
     journal = core._remote_journal(token)
-    assert any(
-        t.final_key.startswith("AAPL/processed/p4/") for t in journal.delete_targets
-    )
+    assert any(t.final_key.startswith("AAPL/processed/p4/") for t in journal.delete_targets)
     assert _final_deleted_keys(fake) == []
     core.commit_batch(token)
-    assert any(
-        key.startswith("AAPL/processed/p4/") for key in _final_deleted_keys(fake)
-    )
+    assert any(key.startswith("AAPL/processed/p4/") for key in _final_deleted_keys(fake))
 
 
 def test_source_file_list_shrink_records_delete_intent(tmp_path: Path) -> None:
-    """source files shrink：removed 文件记 delete intent，未移除不误删。"""
+    """source files shrink：removed 文件记 delete intent，未移除不误删。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     from dayu.fins.domain.document_models import FilingCreateRequest, FilingUpdateRequest
 
@@ -243,8 +242,20 @@ def test_source_file_list_shrink_records_delete_intent(tmp_path: Path) -> None:
             form_type="10-K",
             primary_document="a.pdf",
             file_entries=[
-                {"name": "a.pdf", "uri": meta_a.uri, "size": meta_a.size, "sha256": meta_a.sha256},
-                {"name": "b.pdf", "uri": meta_b.uri, "size": meta_b.size, "sha256": meta_b.sha256},
+                {
+                    "native_history": None,
+                    "name": "a.pdf",
+                    "uri": meta_a.uri,
+                    "size": meta_a.size,
+                    "sha256": meta_a.sha256,
+                },
+                {
+                    "native_history": None,
+                    "name": "b.pdf",
+                    "uri": meta_b.uri,
+                    "size": meta_b.size,
+                    "sha256": meta_b.sha256,
+                },
             ],
         )
     )
@@ -259,18 +270,21 @@ def test_source_file_list_shrink_records_delete_intent(tmp_path: Path) -> None:
             form_type="10-K",
             primary_document="a.pdf",
             file_entries=[
-                {"name": "a.pdf", "uri": meta_a.uri, "size": meta_a.size, "sha256": meta_a.sha256},
+                {
+                    "native_history": None,
+                    "name": "a.pdf",
+                    "uri": meta_a.uri,
+                    "size": meta_a.size,
+                    "sha256": meta_a.sha256,
+                },
             ],
         )
     )
     journal = core._remote_journal(token)
     assert any(
-        t.final_key == "AAPL/filings/fil_1/b.pdf" and t.delete_state == "pending"
-        for t in journal.delete_targets
+        t.final_key == "AAPL/filings/fil_1/b.pdf" and t.delete_state == "pending" for t in journal.delete_targets
     )
-    assert not any(
-        t.final_key == "AAPL/filings/fil_1/a.pdf" for t in journal.delete_targets
-    )
+    assert not any(t.final_key == "AAPL/filings/fil_1/a.pdf" for t in journal.delete_targets)
     assert _final_deleted_keys(fake) == []
     core.commit_batch(token)
     assert "AAPL/filings/fil_1/b.pdf" in _final_deleted_keys(fake)

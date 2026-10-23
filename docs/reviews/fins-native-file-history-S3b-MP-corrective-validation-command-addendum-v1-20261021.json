@@ -1,0 +1,11 @@
+{
+  "schema": "dayu.s3bmp.corrective-validation-command-addendum.v1",
+  "at": "2026-10-21T08:18:11.575572+00:00",
+  "status": "ROOT_BOUND_VARIANT_ACCEPTED_FOR_AUTHOR_RUN_ONLY",
+  "handoff_sha256": "f5d5700194ce21561a8de08371696e89098e2d04a68100ee8c0ad5cf78fc04fb",
+  "decision": "Author current full54 normal-conftest run with cacheprovider and -o cache_dir set to author-owned temp may continue; no interruption/restart needed solely for the cacheprovider flag. The immutable handoff text saying no cacheprovider is met strictly by the independent Root fresh full54 run. Both must execute the same frozen 54 module list and record exact argv/raw stdout/stderr/JUnit/coverage; no pre-existing repository/global cache may be used or written.",
+  "reason": "Accepted MP plan §7 requires complete real conftest, full modified static and full-module coverage; it does not prescribe disabling cacheprovider. Author cache location is owned temp and the Root independently runs -p no:cacheprovider, preserving the safety/evidence purpose without losing a running full validation.",
+  "author_manifest_requirement": "Record actual exact argv, owned cache_dir, deviation from handoff literal, frozen source pins, raw JUnit/coverage and result; do not call author and Root commands identical.",
+  "root_validation_requirement": "Use -p no:cacheprovider with normal conftest, new own coverage file, exact same 54 modules and final frozen code/README/protected pins; publish separate Root validation report.",
+  "unchanged": "All C1-C4 fixes, all81 code pins, README3/other48 protections, 30 whole-production coverage>=80, exact modified static zero, dual final 0/0/0 gates and no acceptance before them."
+}

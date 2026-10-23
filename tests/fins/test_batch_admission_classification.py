@@ -41,6 +41,8 @@ _EXPECTED_CLASSIFICATION = {
         "cleanup_stale_filing_documents": "AUTO_ATOMIC_ALLOWED",
     },
     "_fs_processed_core.py": {
+        "publish_processed_snapshot": "EXPLICIT_REQUIRED",
+        "ensure_processed_snapshot_manifest": "AUTO_ATOMIC_ALLOWED",
         "create_processed": "AUTO_ATOMIC_ALLOWED",
         "update_processed": "AUTO_ATOMIC_ALLOWED",
         "delete_processed": "AUTO_ATOMIC_ALLOWED",
@@ -127,9 +129,7 @@ def _collect_public_writer_methods(tree: ast.Module) -> list[str]:
                 for c in body_calls
             )
             has_write_primitive = any(
-                isinstance(c, ast.Call)
-                and isinstance(c.func, ast.Attribute)
-                and c.func.attr in _WRITE_PRIMITIVES
+                isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in _WRITE_PRIMITIVES
                 for c in body_calls
             )
             if has_auto_batch or has_write_primitive:
@@ -145,9 +145,9 @@ def test_all_auto_batch_call_sites_have_admission(filename: str) -> None:
     sites = _collect_auto_batch_call_sites(tree)
     assert sites, f"{filename} 应存在 auto-batch 调用点"
     for lineno, admission in sites:
-        assert admission in _ALLOWED_ADMISSIONS, (
-            f"{filename}:{lineno} 缺少或含未知 admission 分类: {admission or 'MISSING'}"
-        )
+        assert (
+            admission in _ALLOWED_ADMISSIONS
+        ), f"{filename}:{lineno} 缺少或含未知 admission 分类: {admission or 'MISSING'}"
 
 
 def test_public_writers_match_classification_table() -> None:
@@ -159,9 +159,7 @@ def test_public_writers_match_classification_table() -> None:
         public_writers = set(_collect_public_writer_methods(tree))
         classified = set(expected[filename])
         unclassified = public_writers - classified
-        assert not unclassified, (
-            f"{filename} 存在未分类公开写入口: {sorted(unclassified)}"
-        )
+        assert not unclassified, f"{filename} 存在未分类公开写入口: {sorted(unclassified)}"
 
 
 def test_replace_source_meta_inside_auto_batch() -> None:
@@ -206,13 +204,9 @@ def test_no_direct_write_primitive_outside_auto_batch() -> None:
             direct_writes = [
                 c
                 for c in body_calls
-                if isinstance(c, ast.Call)
-                and isinstance(c.func, ast.Attribute)
-                and c.func.attr in _WRITE_PRIMITIVES
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in _WRITE_PRIMITIVES
             ]
-            assert not direct_writes, (
-                f"{filename}:{node.lineno} 公开方法 {node.name} 在 auto-batch 外直接写原语"
-            )
+            assert not direct_writes, f"{filename}:{node.lineno} 公开方法 {node.name} 在 auto-batch 外直接写原语"
 
 
 def test_enum_members_exact() -> None:

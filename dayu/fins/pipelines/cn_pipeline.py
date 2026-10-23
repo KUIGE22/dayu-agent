@@ -82,11 +82,8 @@ from .processing_helpers import (
 from .processing_helpers import (
     resolve_expected_parser_version as _resolve_expected_parser_version_common,
 )
-from .tool_snapshot_export import (
-    TOOL_SNAPSHOT_SCHEMA_VERSION,
-    build_snapshot_file_names,
-    export_tool_snapshot,
-)
+from .tool_snapshot_export import export_tool_snapshot
+from dayu.fins.domain.processed_snapshot import TOOL_SNAPSHOT_SCHEMA_VERSION, build_snapshot_file_names
 from .upload_company_meta import build_upload_company_id, upsert_company_meta_for_upload
 from .upload_filing_events import UploadFilingEvent, UploadFilingEventType
 from .upload_material_events import UploadMaterialEvent, UploadMaterialEventType
@@ -110,8 +107,7 @@ def _raise_if_cancelled(
     if cancel_checker is None or not cancel_checker():
         return
     Log.info(
-        "单文档预处理收到取消请求，停止执行: "
-        f"ticker={ticker} document_id={document_id}",
+        "单文档预处理收到取消请求，停止执行: " f"ticker={ticker} document_id={document_id}",
         module=module,
     )
     raise CancelledError("操作已被取消")
@@ -199,19 +195,14 @@ class CnPipeline(PipelineProtocol):
             self._workspace_root,
             repository_set=repository_set,
         )
-        self._filing_maintenance_repository = (
-            filing_maintenance_repository
-            or FsFilingMaintenanceRepository(
-                self._workspace_root,
-                repository_set=repository_set,
-            )
+        self._filing_maintenance_repository = filing_maintenance_repository or FsFilingMaintenanceRepository(
+            self._workspace_root,
+            repository_set=repository_set,
         )
         self._cn_discovery_client = cn_discovery_client or CninfoDiscoveryClient()
         self._hk_discovery_client = hk_discovery_client or HkexnewsDiscoveryClient()
         self._pdf_download_gate = pdf_download_gate or NoopCnDownloadPdfGate()
-        self._convert_pdf_to_docling_json = (
-            convert_pdf_to_docling_json or convert_pdf_bytes_to_docling_json_bytes
-        )
+        self._convert_pdf_to_docling_json = convert_pdf_to_docling_json or convert_pdf_bytes_to_docling_json_bytes
         self._user_agent: Optional[str] = None
         self._sleep_seconds = 0.0
         self._max_retries = 3
@@ -1116,7 +1107,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.FILING.value, "reason": "ingest_incomplete", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.FILING.value,
+                        "reason": "ingest_incomplete",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if bool(source_meta.get("is_deleted", False)):
@@ -1226,7 +1221,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.MATERIAL.value, "reason": "missing_meta", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.MATERIAL.value,
+                        "reason": "missing_meta",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if not bool(source_meta.get("ingest_complete", False)):
@@ -1247,7 +1246,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.MATERIAL.value, "reason": "ingest_incomplete", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.MATERIAL.value,
+                        "reason": "ingest_incomplete",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if bool(source_meta.get("is_deleted", False)):
@@ -1518,6 +1521,7 @@ class CnPipeline(PipelineProtocol):
             ticker=normalized_ticker,
             document_id=document_id,
         ):
+            self._processed_repository.ensure_processed_snapshot_manifest(normalized_ticker, document_id)
             return self._build_result(
                 action=action,
                 ticker=normalized_ticker,
@@ -1687,8 +1691,22 @@ class CnPipeline(PipelineProtocol):
         document_id: str,
         ci: bool,
     ) -> bool:
-        """校验快照目录文件集合是否与当前模式严格一致。"""
+        """校验快照目录文件集合是否与当前模式严格一致。
+
+        Args:
+            ticker: 规范股票代码。
+            document_id: 文档身份。
+            ci: 是否使用 CI 模式。
+
+        Returns:
+            当前操作的已验证结果。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
+        """
         return _match_snapshot_files_common(
+            processed_repository=self._processed_repository,
             repository=self._blob_repository,
             ticker=ticker,
             document_id=document_id,
@@ -1716,9 +1734,21 @@ class CnPipeline(PipelineProtocol):
         ticker: str,
         document_id: str,
     ) -> Optional[dict[str, Any]]:
-        """安全读取 `tool_snapshot_meta.json`。"""
+        """安全读取 `tool_snapshot_meta.json`。
+
+        Args:
+            ticker: 规范股票代码。
+            document_id: 文档身份。
+
+        Returns:
+            当前操作的已验证结果。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
+        """
         return _safe_read_snapshot_meta_common(
-            repository=self._blob_repository,
+            repository=self._processed_repository,
             ticker=ticker,
             document_id=document_id,
         )

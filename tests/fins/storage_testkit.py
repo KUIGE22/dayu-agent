@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.document_models import ProcessedManifestItem
+from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.processed_snapshot import (
+    ProcessedSnapshotPublication,
+    SnapshotStoredFile,
+    SnapshotSourceIdentity,
+    SnapshotParserIdentity,
+    SnapshotFinancialFacts,
+    SnapshotQueryPlan,
+    build_snapshot_tool_names,
+)
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,3 +97,38 @@ def build_storage_core(workspace_root: Path) -> Any:
     """
 
     return build_fs_storage_test_context(workspace_root).core
+
+
+def build_snapshot_publication_fixture(
+    *,
+    ticker: str,
+    document_id: str,
+    source_kind: SourceKind,
+    market: str,
+    form_type: str | None,
+    ci: bool,
+    files: tuple[SnapshotStoredFile, ...],
+) -> ProcessedSnapshotPublication:
+    """为显式新建快照提供完整类型化测试请求。
+
+    Args:
+        ticker: 规范股票代码。
+        document_id: 文档身份。
+        source_kind: 文档来源。
+        market: 市场代码。
+        form_type: 表单类型。
+        ci: 是否 CI 工具集合。
+        files: 本次真实 body 写入结果。
+    Returns:
+        完整快照发布请求。
+    Raises:
+        无。
+    """
+    return ProcessedSnapshotPublication(
+        SnapshotSourceIdentity(ticker, document_id, source_kind, market, "v1", "fp", form_type, "annual_report"),
+        SnapshotParserIdentity("ci" if ci else "offline", "sig", "sig", "2026-10-21"),
+        SnapshotFinancialFacts(False, False, "not_available", False, False, False),
+        SnapshotQueryPlan("fixture", "v1", ("query",) if ci else (), (), ("income",), build_snapshot_tool_names(ci=ci)),
+        files,
+        ProcessedManifestItem(document_id, document_id, source_kind.value, form_type=form_type),
+    )

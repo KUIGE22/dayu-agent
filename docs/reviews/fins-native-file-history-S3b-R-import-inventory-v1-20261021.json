@@ -1,0 +1,369 @@
+{
+  "scope": "Static inventory of the 71 already-read local Python source files in the explicit import closure for importing dayu.fins.storage.workspace_migration_fence.",
+  "method": "Read-only source hashing and static AST/import review; no product import or runtime execution, tests, configuration, or credentials.",
+  "conclusion": {
+    "ordinary_init": "Importing the fence through normal package syntax eagerly executes dayu.fins and dayu.fins.storage initializers; dayu.fins also imports dayu.fins.tools, whose service imports dayu.fins.storage. This expands ordinary initialization into Fins tools, filesystem storage, S3 implementation, and supporting local modules.",
+    "observed_import_time_effects": "Static review found declarations and lightweight module initialization (dataclass/regex/constants, a module threading.Lock, a module threading.RLock, os.getpid, and logging.addLevelName). It found no import-time configuration/environment reads, business service/storage/provider instantiation, core/factory invocation, engine connection, or network request in the reviewed local closure.",
+    "deferred_effects": "S3 client construction is inside S3FileStore.__init__; workspace fence lock-file open is inside acquisition helpers. These require later explicit calls and are not import-time effects.",
+    "recommendation": "Keep the fence import lazy in the reset branch so ordinary CLI initialization does not eagerly load the broad Fins tools/storage/S3 closure.",
+    "limits": "This is a bounded static review of local explicit imports only; it does not establish safety of arbitrary dynamic imports or all third-party import-time behavior."
+  },
+  "files": [
+    {
+      "path": "dayu/contracts/agent_types.py",
+      "bytes": 5094,
+      "sha256": "2b8a8c037c126f20c70bc22038f531fc418b1e131b537ba799bd27884cfa82c7"
+    },
+    {
+      "path": "dayu/contracts/cancellation.py",
+      "bytes": 3198,
+      "sha256": "3444ed5354d62451831cc767014a4835ac9d5329098db2b3c515dba24d8c4bc7"
+    },
+    {
+      "path": "dayu/contracts/protocols.py",
+      "bytes": 6217,
+      "sha256": "fc9804b809345c50e23e50f9c5ba4d1f7e41559fd8b4da93ffd94035db233feb"
+    },
+    {
+      "path": "dayu/contracts/tool_configs.py",
+      "bytes": 12815,
+      "sha256": "f07034e1b3145fc879139d61a7dc8fffccc128762737b38b342f7b3c50bd27af"
+    },
+    {
+      "path": "dayu/contracts/toolset_config.py",
+      "bytes": 9276,
+      "sha256": "9a3413fc4f28340e4a07c32bd3660746155edd2eeb1df2dae55b5850c6e6fddb"
+    },
+    {
+      "path": "dayu/engine/argument_validator.py",
+      "bytes": 21434,
+      "sha256": "12958bbb22433f37ae46a94f523404e842baef1afeff6f15479b9fc9ee4c8c10"
+    },
+    {
+      "path": "dayu/engine/exceptions.py",
+      "bytes": 7779,
+      "sha256": "8383c0f47be0e7fbf5d3dbd53740fec089a52f268556fc91f356730e9006f4c5"
+    },
+    {
+      "path": "dayu/engine/processors/base.py",
+      "bytes": 12272,
+      "sha256": "b94037573fe669e6a9bcad9a0aaeca31553cea0538c275162262c8e27be45035"
+    },
+    {
+      "path": "dayu/engine/processors/processor_registry.py",
+      "bytes": 7904,
+      "sha256": "a79dcda0a30a0de564f128df821bca20faa87e6075bceaa33b1042ea1e463d99"
+    },
+    {
+      "path": "dayu/engine/processors/source.py",
+      "bytes": 1506,
+      "sha256": "f127a64ddf15bfeff43715dbf90da72dfece034c3b707f359bad520f6d31f750"
+    },
+    {
+      "path": "dayu/engine/tool_contracts.py",
+      "bytes": 6716,
+      "sha256": "7e57056c1f7597fc21e1ae9324230af4bf4eb68e54459b78dee1358dc26b2e88"
+    },
+    {
+      "path": "dayu/engine/tool_errors.py",
+      "bytes": 1522,
+      "sha256": "9250ee391a820d9ce225b858cd9ac1a21007591cf85729b74d8b9e73e10cd95e"
+    },
+    {
+      "path": "dayu/engine/tool_registry.py",
+      "bytes": 24018,
+      "sha256": "a6c8aef95e4206ca4c9ac17978bf7e3359af4de19eb39f78b05ac534a10272e4"
+    },
+    {
+      "path": "dayu/engine/tool_result.py",
+      "bytes": 10400,
+      "sha256": "9e42e300c61d617b6d9b2ca3597786d846b00888675c76454fa3dfdb1c7f09f4"
+    },
+    {
+      "path": "dayu/engine/tools/base.py",
+      "bytes": 7833,
+      "sha256": "2a333d942ac64e12843ba380d0898ccffba802bde9ea53da984ed3824028508f"
+    },
+    {
+      "path": "dayu/engine/tools/error_contract.py",
+      "bytes": 1582,
+      "sha256": "dd0ab6e824ee4cafe5005a9e144b2594c1fc200d6c09846a751493fd4fea06ef"
+    },
+    {
+      "path": "dayu/engine/truncation_manager.py",
+      "bytes": 30178,
+      "sha256": "6d456292bd29d29e4c3a57f37c53489771c6cdc0e708d87acd22fe4ca0237063"
+    },
+    {
+      "path": "dayu/file_lock.py",
+      "bytes": 6369,
+      "sha256": "8fc5ffd3a21ada04ff201910ceee229166d995bd3b37fa554428c9be5fb02774"
+    },
+    {
+      "path": "dayu/fins/__init__.py",
+      "bytes": 281,
+      "sha256": "18da549fc762ee0784dc890c40226cd4191860a0a56aacc7ca85e50eb15a603c"
+    },
+    {
+      "path": "dayu/fins/_converters.py",
+      "bytes": 2614,
+      "sha256": "532ac529789ac45944b51f52aa1ac0e739c193905cdc28c9e9317bbf00b2b443"
+    },
+    {
+      "path": "dayu/fins/domain/document_models.py",
+      "bytes": 20563,
+      "sha256": "07b85647765e768f4ba525aa4c8f0fd83f77eabdb8c40495ea5127bd66389fa0"
+    },
+    {
+      "path": "dayu/fins/domain/enums.py",
+      "bytes": 302,
+      "sha256": "f6fc3b0e4af204276630d461910081d01465087926b6f05883db465fc90e6cac"
+    },
+    {
+      "path": "dayu/fins/domain/evidence_locator.py",
+      "bytes": 41535,
+      "sha256": "c801cc957117f6bd98857c044830e9338050fffafa746503b1af4be3e441e237"
+    },
+    {
+      "path": "dayu/fins/domain/file_history.py",
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    {
+      "path": "dayu/fins/domain/tool_models.py",
+      "bytes": 6687,
+      "sha256": "1afde1acc770915d5615a19db81798fa35a04b3728f79861e4fee7bda1b5605c"
+    },
+    {
+      "path": "dayu/fins/ingestion/job_manager.py",
+      "bytes": 28289,
+      "sha256": "e068231c2ec25803ccee6b4c49b2e3701e1e661237f3f1d359e410864e905496"
+    },
+    {
+      "path": "dayu/fins/ingestion/process_events.py",
+      "bytes": 1058,
+      "sha256": "c6c1c1ca7e58e8d4cdb81f30b71345406262f9c65c6e4223a6eff7b1aa3c99e1"
+    },
+    {
+      "path": "dayu/fins/ingestion/service.py",
+      "bytes": 8295,
+      "sha256": "06476cea6441e425dcbefe92c5a90b377900aa5ba81dff25ed37f71fcdfa29f8"
+    },
+    {
+      "path": "dayu/fins/pipelines/download_events.py",
+      "bytes": 1345,
+      "sha256": "bb6c830387372941a4283b6a5cdab322830bf7e7de077bf7391865114c7c5ee8"
+    },
+    {
+      "path": "dayu/fins/processors/form_type_utils.py",
+      "bytes": 2533,
+      "sha256": "9538adec770317e3a7b5acd25925e656febdd0c24e033e2dabc016d69403edca"
+    },
+    {
+      "path": "dayu/fins/storage/__init__.py",
+      "bytes": 1587,
+      "sha256": "404c0b58391c751e5ad58ecb73425ca709efc432d5117c6d9dd8dce5e250657d"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_blob_core.py",
+      "bytes": 12975,
+      "sha256": "0596a06276a82ce70d5e4e8ea5dcc09155ec7b14283ba86681b4996a3591655a"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_company_meta_core.py",
+      "bytes": 12934,
+      "sha256": "df6c46e45e1e1f978fa3ffad27dedc08322a6cd2e8aee4922313aaf0889aa7b5"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_maintenance_core.py",
+      "bytes": 18997,
+      "sha256": "b1498ccbef91dafc9e45bdbefb9d8dc3d857e5094f4c31c6f7c4e249d736c000"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_processed_core.py",
+      "bytes": 20719,
+      "sha256": "49d719d899ce0a4ee8de07f54e6ed6fc0a2a7b8cb16b538802d0800b6a342262"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_repository_factory.py",
+      "bytes": 1788,
+      "sha256": "1735d92e9bd3305dc21e81d2a5283abe6628c3af1fc99d203180d3abba00347b"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_source_document_core.py",
+      "bytes": 41089,
+      "sha256": "8add60df568cba792b96e7a9592e24eb2fa0d35f4b595424a3133dc186c1ce82"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_storage_core.py",
+      "bytes": 1236,
+      "sha256": "baf425d42b64e0916a5b282f293104d5f4966ab23587563e3bafd5b5de29a231"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_storage_infra.py",
+      "bytes": 111104,
+      "sha256": "0d9e8082240528098fe51d4d4504f74f1d6491b7e0437ed441e2fb8b66d49a13"
+    },
+    {
+      "path": "dayu/fins/storage/_fs_storage_utils.py",
+      "bytes": 12706,
+      "sha256": "3393ef1272e46bcf6ba7c08f3bb991fe83922b2717943291e03374bd8a8e7f97"
+    },
+    {
+      "path": "dayu/fins/storage/file_store.py",
+      "bytes": 3025,
+      "sha256": "aef16c34fa40a5a145aa842755f8d199067d4c6085d7182ca209bdb061f0da5b"
+    },
+    {
+      "path": "dayu/fins/storage/fs_batching_repository.py",
+      "bytes": 1918,
+      "sha256": "6d98e7edc6ce0469d96fab768e927eaecd497b3365a847a09c46ad4f786f4c2e"
+    },
+    {
+      "path": "dayu/fins/storage/fs_company_meta_repository.py",
+      "bytes": 2535,
+      "sha256": "8163138f6f04df70b023d68708a74fa6764111e490bdb0ee2cd3e0240194f83b"
+    },
+    {
+      "path": "dayu/fins/storage/fs_document_blob_repository.py",
+      "bytes": 2622,
+      "sha256": "cc344240b5c22d956aded67eecf86d77fa6ddf14243e3533b7393839c95fd662"
+    },
+    {
+      "path": "dayu/fins/storage/fs_filing_maintenance_repository.py",
+      "bytes": 4360,
+      "sha256": "21862e8c31ee7d07cd1a1e84221a466f54d25a21cc8d46e0be45125d197b4f04"
+    },
+    {
+      "path": "dayu/fins/storage/fs_processed_document_repository.py",
+      "bytes": 3119,
+      "sha256": "1f4b5095c92018e55551b8d6645fcf856833061121add3d725f832dba7dbdb81"
+    },
+    {
+      "path": "dayu/fins/storage/fs_source_document_repository.py",
+      "bytes": 12309,
+      "sha256": "6d0a270adc43878377a2238256fdf28aa57b6cf01d75c12f3de83c2d3e4dd411"
+    },
+    {
+      "path": "dayu/fins/storage/local_file_source.py",
+      "bytes": 988,
+      "sha256": "a23af54c0ae9d8dd8c597187ece80266f08d139dbaf18f9dd2be63a7921f3b0a"
+    },
+    {
+      "path": "dayu/fins/storage/local_file_store.py",
+      "bytes": 7176,
+      "sha256": "631bd79bb7cbd4dec812daef696c8d7fdfea549b76eb137f80d3bff38ec6f29d"
+    },
+    {
+      "path": "dayu/fins/storage/remote_op_journal.py",
+      "bytes": 18218,
+      "sha256": "dd70f89911820e6f4f21a612f6373c6230e5e333c4747ba558d2ff96b03359a6"
+    },
+    {
+      "path": "dayu/fins/storage/repository_protocols.py",
+      "bytes": 9775,
+      "sha256": "a0385b37033438bdf6521d31b096b55c70142cc21438a82df1e349a49b7c4be0"
+    },
+    {
+      "path": "dayu/fins/storage/s3_file_store.py",
+      "bytes": 50204,
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446"
+    },
+    {
+      "path": "dayu/fins/storage/s3_native_versions.py",
+      "bytes": 27176,
+      "sha256": "60f2b71d00228b3a54a54dc22e3e1b6a0d725cf05eb69a7d9c0ea8950dc23ea7"
+    },
+    {
+      "path": "dayu/fins/storage/s3_settings.py",
+      "bytes": 10840,
+      "sha256": "e3df3c01a707823700aa437c1f8a68cf1c178c9679c591943dfbe8a435ea0101"
+    },
+    {
+      "path": "dayu/fins/storage/store_source.py",
+      "bytes": 3359,
+      "sha256": "f9db5772ffd9d98416b49e8ca14a4f195aacd6ed48bbea12f1e4e22f9e060a55"
+    },
+    {
+      "path": "dayu/fins/storage/workspace_migration_fence.py",
+      "bytes": 27079,
+      "sha256": "87e318011abd0441f15a10bb2aeeb2c318d66a11a87b130c24a3793e7676e9b1"
+    },
+    {
+      "path": "dayu/fins/storage/writer_lease.py",
+      "bytes": 14519,
+      "sha256": "0ef64df17a46c3e11931c88e3ba2df0aa5d0ca4914bd279c0c4385c956c4a830"
+    },
+    {
+      "path": "dayu/fins/ticker_normalization.py",
+      "bytes": 12613,
+      "sha256": "e8ccdd5da1cd257fdafdc9ce2a6efd38419695f7d6c61f433a706d2e65d7d2a2"
+    },
+    {
+      "path": "dayu/fins/tools/__init__.py",
+      "bytes": 335,
+      "sha256": "a5a7d63a2ccb464fbae88a3d0024a419e530fb06c9cec50da992e4ee46fd73cc"
+    },
+    {
+      "path": "dayu/fins/tools/bm25f_scorer.py",
+      "bytes": 8035,
+      "sha256": "e22a984c2a07bbf12317b9fa86589f150fe681b93e9b4ee8205b0d9827ef8118"
+    },
+    {
+      "path": "dayu/fins/tools/cache.py",
+      "bytes": 5481,
+      "sha256": "129ec3cd4f43db4b67351c1ec52168e16b36c31f959ab34dffcefdd71f7ba532"
+    },
+    {
+      "path": "dayu/fins/tools/fins_tools.py",
+      "bytes": 28700,
+      "sha256": "927b6a824c1388f2767da8a60887909b2fd079b5eaf952f0755251c460e83c0a"
+    },
+    {
+      "path": "dayu/fins/tools/ingestion_tools.py",
+      "bytes": 31645,
+      "sha256": "8be269ad5d65063601c09144d1be21755fd5d9ae596a09ca1f1f1267054f3067"
+    },
+    {
+      "path": "dayu/fins/tools/result_types.py",
+      "bytes": 8953,
+      "sha256": "0d3bb1edfc71dd3c9f1dc8455b75972bda7eef4d4906e02690c96de0c9b9ed73"
+    },
+    {
+      "path": "dayu/fins/tools/search_engine.py",
+      "bytes": 43389,
+      "sha256": "1fcec3a60dd53c93c9fb4ffdc182865f3bc444eb29815e75dbc832bb2b707ac3"
+    },
+    {
+      "path": "dayu/fins/tools/search_models.py",
+      "bytes": 13146,
+      "sha256": "4643f90d32e72266d9b512f262d4fe5abe8370011aa8699e6c4117e6b2de1c96"
+    },
+    {
+      "path": "dayu/fins/tools/section_semantic.py",
+      "bytes": 13459,
+      "sha256": "8bd9e0cc59a23d271e9b20f6727164da3cc5ea57be7f0af0b21972385507733a"
+    },
+    {
+      "path": "dayu/fins/tools/service.py",
+      "bytes": 73292,
+      "sha256": "c71f0c7a30909218de49d0a8856c6cee268f5be131866f75c58158cce88a42a9"
+    },
+    {
+      "path": "dayu/fins/tools/service_helpers.py",
+      "bytes": 55752,
+      "sha256": "9b2a93b5d23f59c8aa882d9a1efbc423b6eba7745a419e4470af80be1dc195ff"
+    },
+    {
+      "path": "dayu/fins/xbrl_file_discovery.py",
+      "bytes": 3109,
+      "sha256": "b228ec605638870551226a8b333b03b776b9bee9f8f533c452e13415ef9a9e12"
+    },
+    {
+      "path": "dayu/log.py",
+      "bytes": 7902,
+      "sha256": "65c25e48c1f4368b942311c748d7726cbd15886b019266c44651cee413859503"
+    }
+  ],
+  "Root_note": "Root independently rehashed every listed file; static no-sideeffect conclusion remains bounded advisory evidence, not dynamic thirdparty guarantee."
+}

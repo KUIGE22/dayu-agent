@@ -47,6 +47,7 @@
   - `tests/investment/test_platform_migrations.py` 是**无需数据库的 unit lane**：覆盖既有 ORM metadata、确定性 naming convention、列类型/nullable、`version > 0`、append-only 契约、FK `RESTRICT`、禁止生产代码 `metadata.create_all()`，并冻结 0006 migration-local canonical admission/fingerprint reproducer 与 domain 真源等值；同时负责 Item 8 extended workflow audit，锁定 exact-three pinned pulls、nine independent lanes / nine aggregate ignores 及 non-lane manifest
   - `tests/investment/test_identity_repositories.py` 是**无需数据库的 unit lane**：domain/source 的 frozen DTO/closed enums/canonical UUID、repository 协议签名与五类稳定错误、`InvestmentIdentityService` 窄服务契约（注册名/协议满足/close 幂等/深冻结 JSON，含 nested mutation/tuple mapping/NaN/cycle 反例）
   - `tests/investment/test_evidence_review_auth.py` 验证私有 S31-Auth 的 canonical bearer、租户提示、两条授权 SQL 和脱敏见证，不依赖数据库
+  - `tests/investment/test_candidate_promotion_auth.py` 验证固定 Fact 动作入口、闭合双目的 private guard、旧 SQL 原字节/signature 与 sibling witness 的标准 serializer 边界；unit 不作为真实权限证明
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
@@ -55,6 +56,7 @@
   - `tests/integration/investment/test_identity_repositories_postgres.py` 验证 identity/source repository 真实行为与 production startup black-box，其 production provider mapping 精确为 `investment_identity` / `investment_sources` / `durable_jobs` / `durable_schedules` 四个 Service，并守住 exact-one Source Sync handler 与共享 PostgreSQL session factory
   - `tests/integration/investment/test_postgres_schedules.py` 覆盖 schedule/occurrence outbox、activation PG clock、disable/materialize 竞态、崩溃窗口重放、双 scheduler 并发与 cursor/page fairness
   - `tests/integration/investment/test_postgres_evidence_auth.py` 在当前 head（0008）上验证 active actor 与 reviewer grant 两条 SELECT、RLS/ACL、READ COMMITTED 撤销时点、INFO 参数日志隐藏、非隐藏 Engine 拒绝、异常脱敏和失败事务回滚；授权见证时间用同一 PG session 的前后语句时间界限校验，避免宿主与 PG 的时钟差；使用合成 bearer，不读取实际凭据，不属于既有九个独立 owner lane
+  - `tests/integration/investment/test_postgres_candidate_promotion_auth.py` 复用同一 PG16 owner harness，以各用例独立随机库验证固定 `investment.fact.promote` 与 Claim 权限的四种组合、两租户/RLS/复合 FK、整链确定选择、五类第二连接 bounded 撤销及同事务 fresh snapshot、严格 expiry/active status、原 ACL、auth 七表所有实际列及业务 counts 零写、SQL/projection/context 故障脱敏与 caller 取消。`checked_at` 是 PG statement start；async 取消仅证明同步 helper 外的 caller task/事务传播，不代表异步 SQL I/O
   - `tests/integration/investment/test_postgres_evidence.py` 验证显式 S31-A 0007 schema 与当前 head S31-B 仓储：随机 PG16 库 0007→0006→0007、0007 的33 表/24 mapped、FORCE RLS/ACL、原始参数化 SQL 的 ticker/FK/NULL/Decimal 负例、双 MIC 和五类 locator 正例、外部依赖/业务行回退拒绝，以及跨公司同 series 修订、head 前进后历史 copy 重试、reviewer terminal 转换与重开、普通 append 状态门、版本 CAS、审查/冲突、到期、digest 分类和并发回滚；conflict resolution 重试以完整历史 JSONB 快照证明异主体/请求为稳定冲突、witness/持久指纹配对损坏为存储失败、同主体新 token 零新增行，append/begin/review 的同 operation changed expected 也精确拒绝且 head/Version/Link 不变
   - `tests/integration/investment/test_redis_queue_wakeup.py` 使用真实 PG 与 pinned Redis 8.4 server，验证 redis-py 8.1 RESP2 wire、重复/乱序 hint 不产生重复 job/attempt，以及断线/丢 hint/重启后仍从 PG claim；该 fixture 不隐式 pull
   - **不得用 SQLite / fake 替代**：真实 PostgreSQL 语义（`FORCE RLS`、`SET LOCAL app.tenant_id`、`pg_auth_members` / `pg_stat_activity` / `pg_shdepend` downgrade admission、`DROP SCHEMA RESTRICT`）只能在真实 PG16 上验证
@@ -652,3 +654,99 @@ ID冲突、五个 named 23505 分类与 receipt 故障的完整回滚；0008 精
 revision和完整快照不变。首次同步只阻挡实际 SELECT；named fault 使用owned PG
 trigger产生真实psycopg错误，不声称每个键在自然竞争时首先命中。head fixture在
 独占随机库将receipt与原六表同批清理，显式0007 fixture只清原六表。
+
+## Fins 文件历史记录基础组件测试
+
+`tests/fins/test_native_file_history_models.py` 验证严格编码、JSON 深度、状态与身份闭合，以及读取 reservation 的所属对象和容量边界。`tests/fins/test_native_file_history_records.py` 用隔离临时 workspace 验证 create-once 冲突、完整策略绑定、目录持久化、读取实例、安全路径、真实 FIFO 有界拒绝与清理控制流异常优先级；symlink 用例复用 `tests.conftest.requires_symlink`。
+
+```bash
+source .venv/bin/activate
+python -m pytest tests/fins/test_native_file_history_models.py tests/fins/test_native_file_history_records.py --noconftest -q -o addopts='' -p no:cacheprovider
+pyright --pythonpath .venv/bin/python dayu/fins/domain/file_history.py dayu/fins/storage/native_history_settings.py dayu/fins/storage/native_history_records.py tests/fins/test_native_file_history_models.py tests/fins/test_native_file_history_records.py
+```
+
+覆盖率使用 `--cov=dayu/fins/domain --cov=dayu/fins/storage --cov-branch`，把 `COVERAGE_FILE` 和 JSON report 显式指向本次独占的 `workspace/tmp/` 子目录。逐生产文件保留语句、分支及综合覆盖率原始计数，门槛采用完整模块的语句与分支综合值 >=80%。这里的单元验证覆盖基础组件，原生 S3 全链验证由独立 integration lane 执行。
+
+
+## Fins S3 原生版本能力测试
+
+`tests/fins/test_native_file_history_s3.py` 使用 typed fake、本地实际文件和 loopback HTTP server 验证 native client 准入、原始 body 身份、PUT checksum/COMPLIANCE、COPY 精确源版本、GET 的单 reservation 与紧预算、EOF/hash/关闭，以及资源出生和成功移交阶段的控制流。`tests/fins/test_s3_file_store.py` 保留普通 S3 路径回归。
+
+真实 boto loopback 按全部 HTTP 方法计数，覆盖带/不带 region 的重定向、授权区域错误、COPY HTTP 200 内嵌错误、503 和读取 timeout；同时检查无隐式 HEAD、无区域重签名。生命周期用例覆盖 KeyboardInterrupt、SystemExit 和取消，并检查原异常对象与实际流关闭状态。
+
+```bash
+source .venv/bin/activate
+PYTHONDONTWRITEBYTECODE=1 python -m pytest tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py --noconftest -q -o addopts='' -p no:cacheprovider
+pyright --pythonpath .venv/bin/python dayu/fins/storage/s3_file_store.py dayu/fins/storage/s3_native_versions.py tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py
+```
+
+覆盖率按完整生产模块记录语句、分支与综合值，`COVERAGE_FILE` 和 JSON report 使用本次独占的 `workspace/tmp/` 路径。源码审查还核新增函数的完整类型签名及中文参数/返回/异常说明；默认 pyright 零诊断不能代替该检查。Loopback 证明当前 SDK 的传输行为；真实 MinIO 的版本保留与完整仓储发布另由 integration lane 验证。
+
+
+## Fins 工作区 fence 与生命周期测试
+
+`tests/fins/test_native_file_history_lifecycle.py` 以真实本地 fd、共享句柄、线程交错、owned fork 与独立 exec 进程验证 schema fence。覆盖首读前 SH、已有共享引用的失败准入撤销、generation 切换、捕获/分类/交接中断、最早控制流异常实例保持，以及 local/ticker/schema 清理顺序。独立进程在活动写者期间 EX 必须忙，在确认释放之后 EX 必须可取得；未知清理结果保留 poisoned owner，并验证本进程不重试 OS 操作。
+
+原有 batch、cross-process recovery、writer lease、普通 S3 与 pipeline 回归共同构成本片的 37 模块验证范围。2026-10-21 的最终 fresh nonappend run 为 **1090 passed**，精确 12 文件 pyright 为 **0 errors, 0 warnings, 0 informations**。八个完整生产模块的语句与分支综合覆盖率如下：
+
+| 模块 | 综合覆盖率 |
+| --- | ---: |
+| `dayu/file_lock.py` | 83.96% |
+| `_fs_storage_infra.py` | 81.63% |
+| `_fs_company_meta_core.py` | 82.97% |
+| `_fs_source_document_core.py` | 83.58% |
+| `_fs_processed_core.py` | 82.56% |
+| `_fs_blob_core.py` | 83.75% |
+| `_fs_maintenance_core.py` | 85.29% |
+| `workspace_migration_fence.py` | 85.75% |
+
+精确 pytest/pyright argv、当前源码摘要、原始报告及两次运行的区分见 [Root 验证记录](../docs/reviews/fins-native-file-history-S3a-Root-validation-fix-v6-final-20261021.json)。首次 full run 的 1080 项虽全绿，infra 综合覆盖率 77.14% 未达门槛；保留该失败证据，仅追加 10 个具有实际行为断言的测试后重新完整运行。最终覆盖率使用独占 `COVERAGE_FILE`、`--cov=dayu.file_lock --cov=dayu/fins/storage/ --cov-config=/dev/null --cov-branch`，没有追加或复用旧 coverage 数据，默认 `.coverage` 保持原样。
+
+上述结果对应当前冻结工作区的本片增量。原有未提交改动保留；native schema、迁移、真实 MinIO 保留证明与业务闭环继续由各自阶段验证。
+
+
+## CLI reset 与文件身份测试
+
+`tests/cli/test_fins_state_reset.py` 验证真实进程的 schema 锁竞争、闲置 writer lease 的 inode 保留、大小写与 Unicode 物理别名、保护符号链接和 hardlink 的删除前拒绝，以及恢复目录、失败传播和局部 EX 范围。普通符号链接只删除链接，保护路径的符号链接会拒绝整次 reset。`test_init_command.py` 使用每例独立的 owned home，只替换 `Path.home`，使真实 shell profile 持久化留在临时目录；原本地迁移与 provider 测试继续执行。
+
+完整回归从新建的非敏感环境启动，不继承 provider、平台库或代理配置，不覆盖 `HOME` / `CODEX_HOME`。例如在仓库根目录运行：
+
+```bash
+reset_test_dir=$(mktemp -d "$PWD/workspace/tmp/cli-reset-XXXXXX")
+env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  LC_ALL=C PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 \
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools DAYU_PLATFORM_PROFILE=development \
+  COVERAGE_FILE="$reset_test_dir/.coverage" \
+  .venv/bin/python -m pytest tests/cli/test_fins_state_reset.py \
+  tests/cli/test_init_command.py tests/cli/test_init_workspace_lock.py \
+  --noconftest -q -o addopts='' -p no:cacheprovider \
+  --cov=dayu/cli/ --cov-config=/dev/null --cov-branch \
+  --cov-report="json:$reset_test_dir/coverage.json" \
+  --junitxml="$reset_test_dir/pytest.xml"
+```
+
+类型门覆盖 helper、init 和上述三个测试文件；运行 Pyright 时还需将已安装 Node 的目录加入这个明确的工具 PATH。两个完整生产模块分别按语句与分支综合覆盖率核对至少 80%，不使用目录平均或新增排除规则。[Root 验证记录](../docs/reviews/fins-native-file-history-S3b-R-Root-validation-v1-20261021.json) 保存精确命令、环境、文件摘要和原始报告。这组测试不代表 Windows 实机支持，也不验证 native schema 或业务闭环。
+
+
+## Fins 文件清单迁移与 snapshot 所有权测试
+
+`test_file_metadata.py` 覆盖显式空值与非空引用、缺失和损坏字段的错误区分、规范文件名、重复键、非有限数字及完整 JSON UTF-8 值域。`test_processed_snapshot_publication.py` 覆盖 header/manifest 发布与复用、实际 body inventory、控制文件不进入 blob 效果，以及 local、注入 LocalFileStore 和显式 batch 的控制别名拒绝。真实 SEC/CN 流程另验证 begin 后 cleanup 仍会检查 committed 原始别名。
+
+`tests/cli/workspace_migrations/test_fins_native_file_history.py` 使用独占临时工作区验证四类目录、普通噪声文件、旧格式与合法非空引用、marker 后新增旧文件、真实进程 SH/EX 互斥，以及写入/fsync/replace/close 和取消失败的原异常传播。fixture 明确创建新格式数据；测试不会通过业务读取或 autouse 补字段兼容旧格式。
+
+可先运行聚焦验证：
+
+```bash
+metadata_test_dir=$(mktemp -d "$PWD/workspace/tmp/fins-metadata-XXXXXX")
+env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  LC_ALL=C PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 \
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools DAYU_PLATFORM_PROFILE=development \
+  COVERAGE_FILE="$metadata_test_dir/.coverage" \
+  .venv/bin/python -m pytest tests/fins/test_file_metadata.py \
+  tests/fins/test_processed_snapshot_publication.py \
+  tests/cli/workspace_migrations/test_fins_native_file_history.py \
+  tests/cli/workspace_migrations/test_runner.py tests/fins/test_sec_safe_meta_access.py \
+  -q -o addopts='' -p no:cacheprovider --junitxml="$metadata_test_dir/pytest.xml"
+```
+
+完整验收还包含既有 batch、跨进程 lifecycle、source/processed、SEC/CN、评分、基线与 CLI 初始化的 54 模块回归；逐个修改 production 完整模块按语句与分支综合计数核对至少 80%，并对所有修改 Python 文件运行 Black、Ruff、Pyright 与函数说明/注解审计。聚焦测试不替代完整门槛，格式迁移验证不代表原生历史发布或模拟交易业务闭环已完成。

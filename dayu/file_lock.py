@@ -35,6 +35,7 @@ class _FcntlLockingModule(Protocol):
     """POSIX `fcntl` 锁接口的最小协议。"""
 
     LOCK_EX: int
+    LOCK_SH: int
     LOCK_NB: int
     LOCK_UN: int
 
@@ -143,6 +144,49 @@ def acquire_text_file_lock(
                 # Windows 的 LK_LOCK 最多重试 10 次，不符合 blocking=True 的语义；
                 # 这里改为显式轮询 LK_NBLCK，直到真正拿到锁。
                 time.sleep(_WINDOWS_LOCK_RETRY_INTERVAL_SEC)
+    raise OSError(f"当前平台不支持 {lock_name}")
+
+
+def acquire_shared_text_file_lock(
+    stream: TextIO,
+    *,
+    blocking: bool,
+    region_bytes: int = 1,
+    lock_name: str,
+) -> None:
+    """获取文本文件流上的共享锁。
+
+    Args:
+        stream: 已打开的锁文件文本流。
+        blocking: 是否阻塞等待锁。
+        region_bytes: Windows 下需要锁定的字节数。
+        lock_name: 锁用途描述，用于错误提示。
+
+    Returns:
+        无。
+
+    Raises:
+        OSError: 当前平台没有可用锁实现，或底层加锁失败时抛出。
+        ValueError: `region_bytes` 非法时抛出。
+    """
+
+    fcntl_backend = _FCNTL
+    if fcntl_backend is not None:
+        lock_flags = fcntl_backend.LOCK_SH
+        if not blocking:
+            lock_flags |= fcntl_backend.LOCK_NB
+        fcntl_backend.flock(stream.fileno(), lock_flags)
+        return
+    msvcrt_backend = _MSVCRT
+    if msvcrt_backend is not None:
+        # Windows byte-range lock没有共享模式，使用原排他锁保守串行。
+        acquire_text_file_lock(
+            stream,
+            blocking=blocking,
+            region_bytes=region_bytes,
+            lock_name=lock_name,
+        )
+        return
     raise OSError(f"当前平台不支持 {lock_name}")
 
 

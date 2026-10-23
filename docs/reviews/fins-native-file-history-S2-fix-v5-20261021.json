@@ -1,0 +1,86 @@
+{
+  "schema": "dayu.slice-fix-artifact",
+  "version": 5,
+  "at": "2026-10-20T23:12:26+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "gate": "re-review",
+  "status": "author claims accepted fix-v5; Root/A/B acceptance pending",
+  "handoff": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S2-fix-handoff-v5-20261021.json",
+    "sha256": "4bf76f2199f3a437d1c4624a4948a44990096bac95e8c65fc86662b413a66eee"
+  },
+  "source_review": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/code-review-20261021-071217.md",
+    "sha256": "c6c0b852519e2da1c93c01733030c598f95319559fd565b16d5217c61f00dc01"
+  },
+  "allowed_files": [
+    "dayu/fins/storage/s3_native_versions.py",
+    "tests/fins/test_native_file_history_s3.py"
+  ],
+  "required_unchanged_files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446",
+      "bytes": 50204
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    }
+  },
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446",
+      "bytes": 50204
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "sha256": "60f2b71d00228b3a54a54dc22e3e1b6a0d725cf05eb69a7d9c0ea8950dc23ea7",
+      "bytes": 27176
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "sha256": "775075c1775b2b24262383b889d9615a2f99e7e639b795fe4a733862f4be436b",
+      "bytes": 120699
+    }
+  },
+  "per_finding_author_claim": {
+    "S2-02": "error-only primary capture in raw-fd and second-stream failure branches is protected; success return paths and first validation finally are preserved",
+    "S2-01": "previously closed and preserved",
+    "S2-03": "previously closed and preserved",
+    "S2-04": "previously closed and preserved",
+    "S2-05": "previously closed and preserved",
+    "S2-06": "previously closed and preserved",
+    "S2-07": "previously closed and preserved",
+    "S2-08": "previously closed and preserved",
+    "S2-09": "previously closed and preserved"
+  },
+  "red_green_evidence": {
+    "fix_v4_red_command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/fins/test_native_file_history_s3.py --noconftest -q -o addopts='' -p no:cacheprovider -k 'error_capture_interrupt'",
+    "fix_v4_red_result": "12 failed: six cases had no raw-fd close attempt and six cases left the owned second stream open; each retained the injected control-flow exception identity",
+    "fix_v5_green_result": "same command: 12 passed, 78 deselected"
+  },
+  "author_validation": {
+    "scope_command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py --noconftest -q -o addopts='' -p no:cacheprovider",
+    "scope_passed": 150,
+    "pyright": "0 errors, 0 warnings, 0 informations across the four scoped files",
+    "Ruff": "pass across the four scoped files",
+    "Black": "pass for both modified files",
+    "AST": "119 functions checked across both modified files; all non-self/cls parameters and returns annotated, Args/Returns/Raises sections complete",
+    "coverage_command": "COVERAGE_FILE=/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-fix-v5-final/.coverage PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/fins/test_s3_file_store.py tests/fins/test_native_file_history_s3.py --noconftest -q -o addopts='' -p no:cacheprovider --cov=dayu/fins/storage/ --cov-branch --cov-report=term-missing --cov-report=json:/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-fix-v5-final/coverage.json",
+    "coverage_json": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-fix-v5-final/coverage.json",
+    "combined_module_coverage_percent": {
+      "s3_file_store": 83.521809,
+      "s3_native_versions": 84.210526
+    }
+  },
+  "scope_and_residuals": {
+    "fix": "In the two operation-error handlers, the primary capture assignment is nested so an injected capture control-flow exception is selected with the existing typed preference; an error-only finally then attempts closure of the raw descriptor/stream. Successful returns do not pass through this finally. Existing first-phase verification finally and successful raw/second return structures are retained.",
+    "provider_and_repository_integration": "S3a/S3b/S4/S5 remain open; no real provider lane was run",
+    "full_native_history_and_business_chain": "full ten-shape behavior, quant authority, and research-to-simulated-ledger/performance loop remain open",
+    "external_writes": "none; no real S3, database, Docker, README, controller, or Git mutation"
+  },
+  "author_stop": "Root owns final review/acceptance and later slices; no S3a advance"
+}

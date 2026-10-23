@@ -676,7 +676,7 @@ def _confirm_workspace_reset(base_dir: Path) -> bool:
     targets = _build_workspace_reset_targets(base_dir)
     target_lines = "\n".join(f"  - {target}" for target in targets)
     prompt = (
-        "\n⚠️  --reset 将删除以下目录并重新初始化：\n"
+        "\n⚠️  --reset 将清理以下目录并重新初始化（保留 Fins 历史与 writer 锁）：\n"
         f"{target_lines}\n"
         "是否继续？(y/N): "
     )
@@ -711,20 +711,27 @@ def _remove_workspace_target(target: Path) -> bool:
 
 
 def _reset_workspace_init_targets(base_dir: Path) -> tuple[Path, ...]:
-    """删除 `init` 管理的工作区初始化产物与运行时状态。
+    """清理初始化产物，原位保留 Fins 历史和 writer 锁。
 
     Args:
         base_dir: 工作区根目录。
 
     Returns:
-        实际被删除的目标路径元组，顺序与删除顺序一致。
+        本次实际清理的目标路径元组；.dayu 根目录始终保留。
 
     Raises:
+        FinsStateResetError: 状态安全预检拒绝清理。
+        WorkspaceFenceError: schema 排他锁不可取得。
         OSError: 当任一目标删除失败时抛出。
     """
 
-    targets = _build_workspace_reset_targets(base_dir)
+    # Fins 包现有初始化链较宽，仅 reset 路径需要加载 schema fence。
+    from dayu.cli.fins_state_reset import clear_resettable_dayu_state
+
+    state_root, *targets = _build_workspace_reset_targets(base_dir)
     removed_targets: list[Path] = []
+    if clear_resettable_dayu_state(workspace_root=base_dir):
+        removed_targets.append(state_root)
     for target in targets:
         if _remove_workspace_target(target):
             removed_targets.append(target)
@@ -1914,15 +1921,23 @@ def run_init_command(args: Namespace) -> int:
         return 1
     try:
         if reset:
-            removed_targets = _reset_workspace_init_targets(base_dir)
+            # 普通 init 不加载 Fins/storage 的现有传递初始化链。
+            from dayu.cli.fins_state_reset import FinsStateResetError
+            from dayu.fins.storage.workspace_migration_fence import WorkspaceFenceError
+
+            try:
+                removed_targets = _reset_workspace_init_targets(base_dir)
+            except (FinsStateResetError, WorkspaceFenceError) as exc:
+                print(f"\n❌ {exc}")
+                return 1
             if removed_targets:
                 removed_names = "、".join(path.name for path in removed_targets)
-                print(f"✓ 已重置工作区初始化目录: {removed_names}")
+                print(f"✓ 已清理工作区初始化目录: {removed_names}（保留 Fins 历史与 writer 锁）")
             else:
                 target_names = "、".join(
                     path.name for path in _build_workspace_reset_targets(base_dir)
                 )
-                print(f"✓ 已执行工作区重置：未发现需要删除的 {target_names}")
+                print(f"✓ 已执行工作区重置：未发现需要清理的 {target_names}（保留 Fins 历史与 writer 锁）")
 
         config_dir = _copy_config(base_dir, overwrite=overwrite)
         print(f"✓ 配置已复制到: {config_dir}")

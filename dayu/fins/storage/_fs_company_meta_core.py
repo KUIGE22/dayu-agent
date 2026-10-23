@@ -139,13 +139,14 @@ class _FsCompanyMetaMixin(_FsStorageInfra):
         Raises:
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            meta.ticker,
-            self._upsert_company_meta_impl,
-            meta,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                meta.ticker,
+                self._upsert_company_meta_impl,
+                meta,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _upsert_company_meta_impl(self, meta: CompanyMeta) -> None:
         """执行公司元数据写入（内部实现）。
@@ -221,9 +222,7 @@ class _FsCompanyMetaMixin(_FsStorageInfra):
         for candidate in normalized_candidates:
             matched_tickers = alias_to_tickers.get(candidate, [])
             if len(matched_tickers) > 1:
-                raise ValueError(
-                    f"ticker alias={candidate} 命中多个公司目录: {matched_tickers}"
-                )
+                raise ValueError(f"ticker alias={candidate} 命中多个公司目录: {matched_tickers}")
             if len(matched_tickers) == 1:
                 return matched_tickers[0]
         return None
@@ -243,19 +242,13 @@ class _FsCompanyMetaMixin(_FsStorageInfra):
         """
 
         if self._alias_index is not None and not self._active_batches:
-            return {
-                alias: tickers.copy()
-                for alias, tickers in self._alias_index.items()
-            }
+            return {alias: tickers.copy() for alias, tickers in self._alias_index.items()}
         company_meta_by_ticker = self._scan_company_meta_by_ticker()
         alias_index = self._build_company_alias_index_from_meta(company_meta_by_ticker)
         if not self._active_batches:
             self._company_meta_by_ticker = company_meta_by_ticker
             self._alias_index = alias_index
-        return {
-            alias: tickers.copy()
-            for alias, tickers in alias_index.items()
-        }
+        return {alias: tickers.copy() for alias, tickers in alias_index.items()}
 
     def _get_cached_company_meta(self, ticker: str) -> Optional[CompanyMeta]:
         """从缓存读取公司级元数据。

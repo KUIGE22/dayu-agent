@@ -458,9 +458,7 @@ async def test_real_sec_producer_identity_flows_through_source_sync_runtime(tmp_
         overwrite=False,
     ):
         skipped_events.append(event)
-    skipped_terminal = next(
-        event for event in skipped_events if event.event_type is DownloadEventType.FILING_COMPLETED
-    )
+    skipped_terminal = next(event for event in skipped_events if event.event_type is DownloadEventType.FILING_COMPLETED)
     assert skipped_terminal.payload["status"] == "skipped"
     skipped_result = await DefaultFinsWorkerSourceSyncRuntime(
         pipeline_factory=_ReplayFactory(_ReplayDownloadPipeline(skipped_events)),
@@ -496,9 +494,7 @@ async def test_real_sec_producer_identity_flows_through_source_sync_runtime(tmp_
         overwrite=False,
     ):
         failed_events.append(event)
-    failed_terminal = next(
-        event for event in failed_events if event.event_type is DownloadEventType.FILING_FAILED
-    )
+    failed_terminal = next(event for event in failed_events if event.event_type is DownloadEventType.FILING_FAILED)
     assert failed_terminal.payload["internal_document_id"] == failed_events[2].payload["accession_number"]
     assert failed_terminal.payload["filing_result"] == failed_events[-1].payload["result"]["filings"][0]
     failed_locator_owner = DefaultFinsRuntime.create(workspace_root=failed_root)
@@ -536,7 +532,17 @@ def test_download_sync_wrapper_aggregates_stream_result(tmp_path: Path) -> None:
 
 
 def test_download_stream_filing_skip_event_exposes_reason_fields(tmp_path: Path) -> None:
-    """验证 filing 跳过事件会同时暴露扁平与嵌套的原因字段。"""
+    """验证 filing 跳过事件会同时暴露扁平与嵌套的原因字段。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     document_dir = tmp_path / "portfolio" / "AAPL" / "filings" / "fil_0000000000-25-000001"
     document_dir.mkdir(parents=True, exist_ok=True)
@@ -545,6 +551,7 @@ def test_download_stream_filing_skip_event_exposes_reason_fields(tmp_path: Path)
             {
                 "document_version": "v1",
                 "source_fingerprint": "fp-ready",
+                "files": [],
                 "download_version": SEC_PIPELINE_DOWNLOAD_VERSION,
                 "ingest_complete": True,
             },
@@ -781,7 +788,9 @@ async def test_sec_filing_workflow_closes_typed_downloader_stream_once_on_mappin
         downloader=downloader,
         processor_registry=build_fins_processor_registry(),
     )
-    monkeypatch.setattr(module, "build_file_result_from_downloader_event", lambda event: (_ for _ in ()).throw(ValueError("map")))
+    monkeypatch.setattr(
+        module, "build_file_result_from_downloader_event", lambda event: (_ for _ in ()).throw(ValueError("map"))
+    )
     with pytest.raises(ValueError, match="map"):
         await _exhaust(pipeline._download_single_filing_stream("AAPL", "320193", _filing(), True, None))
     assert downloader.last_stream is not None

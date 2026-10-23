@@ -120,9 +120,7 @@ def rescue_rejected_6k_filings(
     effective_company_repository = company_repository or FsCompanyMetaRepository(resolved_workspace_root)
     effective_source_repository = source_repository or FsSourceDocumentRepository(resolved_workspace_root)
     effective_blob_repository = blob_repository or FsDocumentBlobRepository(resolved_workspace_root)
-    effective_maintenance_repository = maintenance_repository or FsFilingMaintenanceRepository(
-        resolved_workspace_root
-    )
+    effective_maintenance_repository = maintenance_repository or FsFilingMaintenanceRepository(resolved_workspace_root)
 
     tickers = _resolve_target_tickers(
         company_repository=effective_company_repository,
@@ -370,9 +368,7 @@ def _read_rejected_primary_payload(
             )
         except FileNotFoundError:
             continue
-    raise FileNotFoundError(
-        f"ticker={artifact.ticker} document_id={artifact.document_id} 缺少可读取的主分类文件"
-    )
+    raise FileNotFoundError(f"ticker={artifact.ticker} document_id={artifact.document_id} 缺少可读取的主分类文件")
 
 
 def _resolve_selected_primary_document(artifact: RejectedFilingArtifact) -> str:
@@ -661,6 +657,7 @@ def _build_restored_source_entry(
         size=stored_file_meta.size,
         content_type=stored_file_meta.content_type,
         sha256=stored_file_meta.sha256,
+        native_history=stored_file_meta.native_history,
         source_url=original_entry.source_url,
         http_etag=original_entry.http_etag,
         http_last_modified=original_entry.http_last_modified,

@@ -22,7 +22,21 @@ FS/local 模式行为逐字节不变。
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME, validate_file_metadata
+from dayu.fins.domain.evidence_locator import JsonValue
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError
+from dayu.fins.domain.file_metadata import encode_native_file_reference
+from dayu.fins.domain.processed_snapshot import (
+    ProcessedSnapshotPublication,
+    SNAPSHOT_HEADER_KEYS,
+    encode_snapshot_header,
+    snapshot_manifest_from_metadata,
+)
+from ._fs_storage_utils import _read_file_metadata
+
 import shutil
+import io
+import json
 from pathlib import Path
 from typing import TypeAlias
 
@@ -39,9 +53,7 @@ from dayu.fins.domain.document_models import (
 
 from ._fs_storage_infra import BatchAdmission, _FsStorageInfra
 from ._fs_storage_utils import (
-    _PROCESSED_META_FILENAME,
     _normalize_ticker,
-    _read_json_object,
     _write_json,
 )
 
@@ -56,6 +68,106 @@ _ProcessedJsonPayload: TypeAlias = DocumentMeta | list[DocumentMeta]
 
 class _FsProcessedMixin(_FsStorageInfra):
     """解析产物（processed）操作 mixin。"""
+
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """在现有批处理中发布完整快照 metadata 和 manifest。
+
+        Args:
+            request: 本次真实 body 存储结果与 header 身份。
+        Returns:
+            已发布的文档句柄。
+        Raises:
+            OSError: 读写或格式验证失败。
+            ValueError: header 或 manifest 语义不一致。
+            RuntimeError: S3 未建立显式批处理。
+        """
+        with self._acquire_workspace_fence():
+            return self._execute_with_auto_batch(
+                request.source.ticker,
+                self._publish_processed_snapshot_impl,
+                request,
+                admission=BatchAdmission.EXPLICIT_REQUIRED,
+            )
+
+    def _publish_processed_snapshot_impl(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """写入唯一 control owner 的完整 metadata。
+
+        Args:
+            request: 明确发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 严格读取或写入失败。
+            ValueError: 发布内容不一致。
+        """
+        payload = encode_snapshot_header(request)
+        ticker = _normalize_ticker(request.source.ticker)
+        if ticker != request.source.ticker:
+            raise ValueError("snapshot_ticker_mismatch")
+        path = self._processed_meta_path(ticker, request.source.document_id)
+        previous = _read_file_metadata(path, NativeFileLocationKind.PROCESSED) if path.exists() else {"files": []}
+        inventory = [item.name for item in request.files]
+        payload.update(request.manifest_item.to_dict())
+        payload["source_document_version"] = request.source.source_document_version
+        payload["parser_version"] = request.parser.parser_signature
+        payload["reprocess_required"] = False
+        payload["files"] = inventory
+        payload["file_history"] = {
+            item.name: encode_native_file_reference(item.metadata.native_history) for item in request.files
+        }
+        snapshot_manifest_from_metadata(payload)
+        for name in _extract_processed_files(previous):
+            if name in inventory:
+                continue
+            if self._is_s3_mode():
+                token = self._active_batches[ticker]
+                self._stage_delete_one_key(token, f"{ticker}/processed/{request.source.document_id}/{name}")
+            else:
+                (path.parent / name).unlink(missing_ok=True)
+        _write_json(path, payload)
+        self.upsert_processed_manifest(ticker, [request.manifest_item])
+        return DocumentHandle(ticker=ticker, document_id=request.source.document_id, form_type=request.source.form_type)
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """只从合法快照恢复 manifest，不改 metadata 和 body。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 严格读取或 manifest 写入失败。
+            ValueError: 快照 header 不合法。
+        """
+        with self._acquire_workspace_fence():
+            self._execute_with_auto_batch(
+                ticker,
+                self._ensure_processed_snapshot_manifest_impl,
+                ticker,
+                document_id,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
+
+    def _ensure_processed_snapshot_manifest_impl(self, ticker: str, document_id: str) -> None:
+        """投影已持久快照的 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 严格读取或写入失败。
+            ValueError: 快照格式不合法。
+        """
+        payload = _read_file_metadata(
+            self._processed_meta_path_for_read(ticker, document_id), NativeFileLocationKind.PROCESSED
+        )
+        item = snapshot_manifest_from_metadata(payload)
+        if payload["ticker"] != _normalize_ticker(ticker) or payload["document_id"] != document_id:
+            raise ValueError("snapshot_identity_mismatch")
+        self.upsert_processed_manifest(ticker, [item])
 
     # ========== processed CRUD ==========
 
@@ -72,14 +184,15 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileExistsError: 产物已存在时抛出。
             OSError: 写入失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_processed,
-            req,
-            True,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_processed,
+                req,
+                True,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def update_processed(self, req: ProcessedUpdateRequest) -> DocumentHandle:
         """更新解析产物。
@@ -94,14 +207,15 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileNotFoundError: 产物不存在时抛出。
             OSError: 更新失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            req.ticker,
-            self._upsert_processed,
-            req,
-            False,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                req.ticker,
+                self._upsert_processed,
+                req,
+                False,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def delete_processed(self, req: ProcessedDeleteRequest) -> None:
         """删除解析产物。
@@ -116,13 +230,14 @@ class _FsProcessedMixin(_FsStorageInfra):
             FileNotFoundError: 产物不存在时抛出。
             OSError: 删除失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            req.ticker,
-            self._delete_processed_impl,
-            req,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                req.ticker,
+                self._delete_processed_impl,
+                req,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _delete_processed_impl(self, req: ProcessedDeleteRequest) -> None:
         """执行解析产物删除（内部实现）。
@@ -142,6 +257,9 @@ class _FsProcessedMixin(_FsStorageInfra):
         processed_dir = self._processed_dir_for_write(ticker, req.document_id)
         if not processed_dir.exists():
             raise FileNotFoundError(f"processed 文档不存在: {processed_dir}")
+        _read_file_metadata(
+            self._processed_meta_path_for_read(ticker, req.document_id), NativeFileLocationKind.PROCESSED
+        )
         if self._is_s3_mode():
             self._stage_delete_processed_dir(ticker, req.document_id)
         shutil.rmtree(processed_dir)
@@ -167,7 +285,7 @@ class _FsProcessedMixin(_FsStorageInfra):
         meta_path = self._processed_meta_path_for_read(ticker, document_id)
         if not meta_path.exists():
             return
-        meta = _read_json_object(meta_path)
+        meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED)
         for filename in _iterate_processed_file_keys(meta):
             key = f"{_normalize_ticker(ticker)}/processed/{document_id}/{filename}"
             self._stage_delete_one_key(token, key)
@@ -200,8 +318,7 @@ class _FsProcessedMixin(_FsStorageInfra):
     def get_processed_meta(self, ticker: str, document_id: str) -> DocumentMeta:
         """读取 processed 元数据。
 
-        优先读取 ``meta.json``；若不存在则回退到 ``tool_snapshot_meta.json``
-        （CI 管线产物）。
+        只读取权威 control metadata ``tool_snapshot_meta.json``。
 
         Args:
             ticker: 股票代码。
@@ -211,14 +328,14 @@ class _FsProcessedMixin(_FsStorageInfra):
             processed 元数据字典。
 
         Raises:
-            FileNotFoundError: 两种元数据文件均不存在时抛出。
+            FileNotFoundError: 权威 metadata 不存在时抛出。
             ValueError: 元数据格式非法时抛出。
         """
 
         normalized_ticker = _normalize_ticker(ticker)
         meta_path = self._processed_meta_path_for_read(normalized_ticker, document_id)
         if meta_path.exists():
-            return _read_json_object(meta_path)
+            return _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED)
         raise FileNotFoundError(f"processed 元数据不存在: {meta_path}")
 
     # ========== reprocess ==========
@@ -236,14 +353,15 @@ class _FsProcessedMixin(_FsStorageInfra):
         Raises:
             OSError: 读写失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        return self._execute_with_auto_batch(
-            ticker,
-            self._mark_processed_reprocess_required_impl,
-            ticker,
-            document_id,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            return self._execute_with_auto_batch(
+                ticker,
+                self._mark_processed_reprocess_required_impl,
+                ticker,
+                document_id,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _mark_processed_reprocess_required_impl(self, ticker: str, document_id: str) -> bool:
         """执行重处理标记写入（内部实现）。
@@ -262,7 +380,7 @@ class _FsProcessedMixin(_FsStorageInfra):
         processed_meta_path = self._processed_meta_path(_normalize_ticker(ticker), document_id)
         if not processed_meta_path.exists():
             return False
-        processed_meta = _read_json_object(processed_meta_path)
+        processed_meta: DocumentMeta = _read_file_metadata(processed_meta_path, NativeFileLocationKind.PROCESSED)
         processed_meta["reprocess_required"] = True
         processed_meta["updated_at"] = now_iso8601()
         _write_json(processed_meta_path, processed_meta)
@@ -282,13 +400,14 @@ class _FsProcessedMixin(_FsStorageInfra):
         Raises:
             OSError: 清理失败时抛出。
         """
+        with self._acquire_workspace_fence():
 
-        self._execute_with_auto_batch(
-            ticker,
-            self._clear_processed_documents_impl,
-            ticker,
-            admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
-        )
+            self._execute_with_auto_batch(
+                ticker,
+                self._clear_processed_documents_impl,
+                ticker,
+                admission=BatchAdmission.AUTO_ATOMIC_ALLOWED,
+            )
 
     def _clear_processed_documents_impl(self, ticker: str) -> None:
         """执行 processed 目录清理（内部实现）。
@@ -307,6 +426,9 @@ class _FsProcessedMixin(_FsStorageInfra):
         processed_dir = self._ticker_dir_for_write(normalized_ticker) / "processed"
         if not processed_dir.exists():
             return
+        for child in sorted(processed_dir.iterdir()):
+            if child.is_dir() and (child / PROCESSED_META_FILENAME).exists():
+                _read_file_metadata(child / PROCESSED_META_FILENAME, NativeFileLocationKind.PROCESSED)
         if self._is_s3_mode():
             self._stage_delete_processed_children(normalized_ticker, processed_dir)
         for child in processed_dir.iterdir():
@@ -335,11 +457,13 @@ class _FsProcessedMixin(_FsStorageInfra):
         for child in sorted(processed_dir.iterdir(), key=lambda item: item.name):
             if not child.is_dir():
                 continue
-            meta_path = child / _PROCESSED_META_FILENAME
+            meta_path = child / PROCESSED_META_FILENAME
             if not meta_path.exists():
                 continue
             try:
-                meta = _read_json_object(meta_path)
+                meta: DocumentMeta = _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED)
+            except NativeHistoryError:
+                raise
             except (ValueError, OSError):
                 continue
             for filename in _iterate_processed_file_keys(meta):
@@ -348,7 +472,9 @@ class _FsProcessedMixin(_FsStorageInfra):
 
     # ========== 内部实现 ==========
 
-    def _upsert_processed(self, req: ProcessedCreateRequest | ProcessedUpdateRequest, is_create: bool) -> DocumentHandle:
+    def _upsert_processed(
+        self, req: ProcessedCreateRequest | ProcessedUpdateRequest, is_create: bool
+    ) -> DocumentHandle:
         """创建或更新解析产物。
 
         Args:
@@ -366,7 +492,7 @@ class _FsProcessedMixin(_FsStorageInfra):
 
         ticker = _normalize_ticker(req.ticker)
         processed_dir = self._processed_dir_for_write(ticker, req.document_id)
-        meta_path = processed_dir / _PROCESSED_META_FILENAME
+        meta_path = processed_dir / PROCESSED_META_FILENAME
 
         exists = processed_dir.exists()
         if is_create and exists:
@@ -375,12 +501,15 @@ class _FsProcessedMixin(_FsStorageInfra):
             raise FileNotFoundError(f"processed 文档不存在: {processed_dir}")
 
         processed_dir.mkdir(parents=True, exist_ok=True)
-        previous_meta = _read_json_object(meta_path) if meta_path.exists() else {}
-        previous_files = _extract_processed_files(previous_meta)
+        previous_meta: DocumentMeta = (
+            _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED) if meta_path.exists() else {}
+        )
+        previous_files = _extract_processed_files(previous_meta) if meta_path.exists() else []
         new_files: list[str] = []
+        stored_history: dict[str, JsonValue] = {}
 
         if self._is_s3_mode():
-            _stage_processed_json_entries(
+            stored_history = _stage_processed_json_entries(
                 self,
                 ticker,
                 req.document_id,
@@ -421,20 +550,12 @@ class _FsProcessedMixin(_FsStorageInfra):
         # 计数与是否含 financials 从请求与 previous meta 计算：S3 模式下新写
         # 字节只存在于 staging、尚未发布到 final key，读远端 final 会看到旧值
         # （S14-CTRL-13 inventory contraction，不读未发布对象）。
-        section_count = (
-            len(req.sections)
-            if req.sections is not None
-            else int(previous_meta.get("section_count", 0))
-        )
-        table_count = (
-            len(req.tables)
-            if req.tables is not None
-            else int(previous_meta.get("table_count", 0))
-        )
+        section_count = len(req.sections) if req.sections is not None else int(previous_meta.get("section_count", 0))
+        table_count = len(req.tables) if req.tables is not None else int(previous_meta.get("table_count", 0))
         has_xbrl = financials_present
 
         merged_meta = dict(previous_meta)
-        merged_meta.update(req.meta)
+        merged_meta.update({key: value for key, value in req.meta.items() if key not in {"files", "file_history"}})
         merged_meta["document_id"] = req.document_id
         merged_meta["internal_document_id"] = req.internal_document_id
         merged_meta["source_kind"] = req.source_kind
@@ -448,10 +569,17 @@ class _FsProcessedMixin(_FsStorageInfra):
         merged_meta["has_xbrl"] = has_xbrl
         merged_meta["processed_at"] = now_iso8601()
         # 显式持久化 authoritative files inventory（S14-CTRL-13）。
-        merged_meta["files"] = _merge_processed_files(
-            previous_files, new_files, financials_present=financials_present
-        )
+        merged_meta["files"] = _merge_processed_files(previous_files, new_files, financials_present=financials_present)
 
+        previous_history = previous_meta.get("file_history", {})
+        merged_meta["file_history"] = {
+            name: stored_history.get(name) if name in new_files else previous_history[name]
+            for name in merged_meta["files"]
+        }
+        for key in SNAPSHOT_HEADER_KEYS:
+            merged_meta.pop(key, None)
+        merged_meta["reprocess_required"] = True
+        validate_file_metadata(merged_meta, location_kind=NativeFileLocationKind.PROCESSED)
         _write_json(meta_path, merged_meta)
 
         self.upsert_processed_manifest(
@@ -580,7 +708,7 @@ def _stage_processed_json_entries(
     ticker: str,
     document_id: str,
     entries: tuple[tuple[str, _ProcessedJsonPayload | None], ...],
-) -> None:
+) -> dict[str, JsonValue]:
     """S3 模式：把 processed JSON 逐文件 staging + journal。
 
     Args:
@@ -590,15 +718,14 @@ def _stage_processed_json_entries(
         entries: ``(filename, payload)`` 序列；payload 为 ``None`` 的条目跳过。
 
     Returns:
-        无。
+        本次实际存储结果的历史引用映射。
 
     Raises:
         RuntimeError: 无 active batch 时抛出 ``s3_write_requires_batch``。
         OSError: staging 写入或 journal 追加失败时抛出。
     """
 
-    import io
-    import json
+    history: dict[str, JsonValue] = {}
 
     for filename, payload in entries:
         if payload is None:
@@ -608,9 +735,12 @@ def _stage_processed_json_entries(
             raise RuntimeError("s3_write_requires_batch")
         serialized = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         stream = io.BytesIO(serialized)
-        owner._stage_publish(
+        stored = owner._stage_publish(
             token,
             final_key=f"{ticker}/processed/{document_id}/{filename}",
             data=stream,
             content_type="application/json",
         )
+
+        history[filename] = encode_native_file_reference(stored.native_history)
+    return history

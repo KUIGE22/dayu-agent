@@ -378,6 +378,9 @@ def _seed_staged_cn_download_state(
 
     Returns:
         构造的 document_id。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
     """
 
     from dayu.fins.domain.document_models import FilingCreateRequest
@@ -420,6 +423,7 @@ def _seed_staged_cn_download_state(
     )
     entries: list[dict[str, str | int | None]] = [
         {
+            "native_history": None,
             "name": f"{document_id}.pdf",
             "uri": pdf_meta.uri,
             "etag": pdf_meta.etag,
@@ -440,6 +444,7 @@ def _seed_staged_cn_download_state(
         )
         entries.append(
             {
+                "native_history": None,
                 "name": f"{document_id}_docling.json",
                 "uri": docling_meta.uri,
                 "etag": docling_meta.etag,
@@ -1126,9 +1131,7 @@ def test_real_cn_producer_source_id_flows_through_source_sync_runtime(
         converter=_FakeConverter(),
     )
     missing_events = _collect_events(missing_pipeline)
-    missing_terminal = next(
-        event for event in missing_events if event.event_type is DownloadEventType.FILING_COMPLETED
-    )
+    missing_terminal = next(event for event in missing_events if event.event_type is DownloadEventType.FILING_COMPLETED)
     assert missing_terminal.payload["reason_code"] == "candidate_not_found"
     missing_locator_owner = DefaultFinsRuntime.create(workspace_root=missing_root)
     missing_result = asyncio.run(
@@ -1183,9 +1186,7 @@ def test_real_cn_producer_source_id_flows_through_source_sync_runtime(
         converter=_FakeConverter(),
     )
     failed_events = _collect_events(failed_pipeline)
-    failed_terminal = next(
-        event for event in failed_events if event.event_type is DownloadEventType.FILING_FAILED
-    )
+    failed_terminal = next(event for event in failed_events if event.event_type is DownloadEventType.FILING_FAILED)
     failed_nested = failed_terminal.payload["filing_result"]
     failed_filings = _final_result(failed_events)["filings"]
     assert isinstance(failed_nested, dict)
@@ -1268,8 +1269,7 @@ def test_cn_download_logs_match_sec_download_shape(
 
     assert any("FINS.CN_PIPELINE 进入CN/HK下载流程: ticker=600519" in item for item in info_logs)
     assert any(
-        "FINS.CN_PIPELINE filing 下载完成: ticker=600519 "
-        "document_id=fil_cn_" in item
+        "FINS.CN_PIPELINE filing 下载完成: ticker=600519 " "document_id=fil_cn_" in item
         and "status=downloaded form=FY" in item
         and "downloaded_files=2 skipped_files=0 failed_files=0" in item
         for item in info_logs
@@ -1281,8 +1281,7 @@ def test_cn_download_logs_match_sec_download_shape(
         for item in info_logs
     )
     assert any(
-        "FINS.CN_PIPELINE CN/HK 下载完成: ticker=600519 total=1 downloaded=1 skipped=0 failed=0 elapsed_ms="
-        in item
+        "FINS.CN_PIPELINE CN/HK 下载完成: ticker=600519 total=1 downloaded=1 skipped=0 failed=0 elapsed_ms=" in item
         for item in info_logs
     )
 
@@ -1685,7 +1684,11 @@ def test_cn_download_reuses_unlisted_docling_blob_after_crash(tmp_path: Path) ->
             internal_document_id=str(staged_meta["internal_document_id"]),
             form_type="FY",
             primary_document=f"{document_id}.pdf",
-            file_entries=[item for item in existing_files if isinstance(item, dict) and item.get("name") != f"{document_id}_docling.json"],
+            file_entries=[
+                item
+                for item in existing_files
+                if isinstance(item, dict) and item.get("name") != f"{document_id}_docling.json"
+            ],
             meta={"ingest_complete": False},
         ),
         source_kind=SourceKind.FILING,
@@ -1706,6 +1709,15 @@ def test_cn_download_unlisted_docling_staged_store_atomic_recovery(tmp_path: Pat
     阶段 C 显式 batch 内复用已读 docling bytes 重存（``_find_file_meta`` 仅
     在条目存在时使用），provider/converter 零调用；commit 后 blob 与 meta
     条目一致。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
     """
 
     from dayu.fins.pipelines.cn_download_source_upsert import build_remote_fingerprint
@@ -1791,9 +1803,21 @@ def test_cn_download_unlisted_docling_staged_store_atomic_recovery(tmp_path: Pat
     )
 
     def _entry(name: str, meta: FileObjectMeta) -> dict[str, str | int | None]:
-        """构造 meta.files 条目。"""
+        """构造 meta.files 条目。
+
+        Args:
+            name: 规范直系文件名。
+            meta: 本次实际存储元数据。
+
+        Returns:
+            当前操作的已验证结果。
+
+        Raises:
+            AssertionError: 行为不满足断言时抛出。
+        """
 
         return {
+            "native_history": None,
             "name": name,
             "uri": meta.uri,
             "etag": meta.etag,
@@ -1835,10 +1859,7 @@ def test_cn_download_unlisted_docling_staged_store_atomic_recovery(tmp_path: Pat
     final_meta = source_repository.get_source_meta("600519", document_id, SourceKind.FILING)
     final_files = final_meta.get("files")
     assert isinstance(final_files, list)
-    assert any(
-        isinstance(item, dict) and item.get("name") == f"{document_id}_docling.json"
-        for item in final_files
-    )
+    assert any(isinstance(item, dict) and item.get("name") == f"{document_id}_docling.json" for item in final_files)
     assert final_meta.get("ingest_complete") is True
 
 

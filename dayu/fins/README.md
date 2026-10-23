@@ -587,7 +587,7 @@ python utils/retriage_active_6k_filings.py --base workspace --tickers ALC,ASM,NV
 - `_classify_6k_text()` 的年报排除信号必须继续保持“上下文优先”而不是词面一票否决：像 `annual report`、`annual financial statements`、`annual general meeting` 这类字样若只是中报附注或治理章节里的引用，不能压过同源可见的 `interim report`、`unaudited condensed consolidated statements`、`June quarter financial results` 等强季度财报信号。
 - SEC 规则诊断与 reject 样本读取也必须继续走仓储协议：active source doc 通过 source 仓储读取，`.rejections/` 样本通过 filing maintenance 仓储读取；上层禁止自行拼接 `portfolio/{ticker}/filings` 路径。
 - 源文档读取必须继续经过 `company/source/processed/blob` 窄仓储协作完成；上层只能通过源文档仓储拿 `handle/meta/source`，不能绕过仓储自己拼文件路径。
-- `ground_truth_baseline.py`、`score_sec_ci.py`、`score_docling_ci.py` 这类离线基线/评分工具同样属于这条边界：processed 文档发现必须通过 `ProcessedDocumentRepositoryProtocol`，snapshot 文件枚举与字节读取必须通过 `DocumentBlobRepositoryProtocol`；不能再直接扫描 `workspace/portfolio/{ticker}/processed/*` 或按路径打开 `tool_snapshot_*.json`。
+- `ground_truth_baseline.py`、`score_sec_ci.py`、`score_docling_ci.py` 这类离线基线/评分工具同样属于这条边界：processed 文档发现和 `tool_snapshot_meta.json` 控制 metadata 必须通过 `ProcessedDocumentRepositoryProtocol`，snapshot body 枚举与字节读取必须通过 `DocumentBlobRepositoryProtocol`；不能再直接扫描 `workspace/portfolio/{ticker}/processed/*` 或按路径打开 `tool_snapshot_*.json`。
 - `score_sec_ci.py` 还要继续守住两层评分语义：active source filing 缺少 processed，或 processed 文档缺少/破坏 `tool_snapshot_meta.json` 时，必须记为 completeness hard gate 失败；其它 `tool_snapshot_*.json` 缺失则只能把对应评分维度记 0 分，不能直接把整批评分流程抛异常中断。
 - `score_docling_ci.py` 是 CN/HK Docling 可喂性评分入口，只读取 `process --ci` 产出的现有 `tool_snapshot_*`，支持 active `filing` 与 `material`，按 `annual/semiannual/quarterly/material` profile 评分；profile 可维护中文与繁中文财报标题同义词（如财务报表注释/說明、業務回顧、財務狀況報表、損益及其他全面收入），但 financial profile 只放明确章节或表名，不能仅凭 `淨利息收入`、`手续费及佣金收入`、`营业收入` 这类行项目判定三大表存在；不能通过放松阈值、权重或 hard gate 规则刷分；坏 `tool_snapshot_meta.json` 进入 completeness hard gate，其它工具快照缺失只影响对应维度，不得把 CN/HK 规则塞回 SEC scorer。
 - `financial_enhancer.py` 是 fins 层表格金融语义增强真源；`FinsDoclingProcessor` 可在不修改 engine `DoclingProcessor` 的前提下，从 Docling 表体同源证据推断三大报表语义 caption，例如港股表体里的 `經營活動現金流量 / 投資活動現金流量 / 融資活動現金流量`、`本公司權益持有人應佔權益 / 權益總額 / 負債總額`，让 `list_tables/get_table` 快照暴露可 grounding 的财报表语义。
@@ -601,8 +601,9 @@ python utils/retriage_active_6k_filings.py --base workspace --tickers ALC,ASM,NV
 生产模式（`PlatformDeploymentProfile.PRODUCTION` 且配置 `object_storage_env`）下，Fins
 仓储把 **bytes 与 metadata 分离**：
 
-- **S3 是 authoritative blob bytes 真源**（source / rejected / tool_snapshot /
-  processed JSON 等所有字节），FS 只承载 metadata / manifest / journal 目录结构，
+- **S3 是 authoritative blob bytes 真源**（source / rejected / tool_snapshot body /
+  processed body JSON 等字节）。`tool_snapshot_meta.json` 由 processed repository 本地持有，
+  不属于 body inventory 或普通 blob PUT/GET/DELETE。FS 承载 metadata / manifest / journal 目录结构，
   workspace 内不得出现 blob bytes 副本；禁止本地 bytes fallback 与双写。
 - **字节路径矩阵**：`store_file`/`store_rejected_filing_file` 走 FileStore staging；
   `get_source`/`read_file_bytes`/`list_entries`/`read_rejected_filing_file_bytes` 经
@@ -777,3 +778,50 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 5. [processors/registry.py](processors/registry.py)
 6. [storage/repository_protocols.py](storage/repository_protocols.py)
 7. [storage/fs_source_document_repository.py](storage/fs_source_document_repository.py)
+
+## 文件历史记录基础组件
+
+[domain/file_history.py](domain/file_history.py) 提供文件版本引用、部署策略、版本记录、发布意图和操作状态的严格值类型，以及 policy/record 的 canonical UTF-8 编解码与域分离 SHA-256。文件原始字节、记录和策略分别校验各自的哈希。
+
+`NativeReadBudget` 为一次物理读取预留 `L+1` 字节和一个 attempt，并发行归属于该 budget 的一次性 reservation；`start`、`observe` 校验实际所属对象与累计读取范围。
+
+[storage/native_history_settings.py](storage/native_history_settings.py) 从显式环境映射解析 `DAYU_FINS_NATIVE_HISTORY` 和已解析的 S3 settings，生成 `NativeHistoryPolicy`。策略与记录编码使用固定 schema/version、exact keys、有限嵌套和完整重编码比对。
+
+[storage/native_history_records.py](storage/native_history_records.py) 的 `NativeHistoryRecordStore` 管理 `.dayu/fins_history/v1/<repository_uuid>/` 下的 policy/record。策略持久化后，记录按完整 durable policy 绑定，以同目录临时文件、hard-link create-once、文件和父目录 fsync 发布；相同 canonical bytes 幂等，冲突抛 `NativeHistoryConflict`。`create_directories=False` 构造读取实例；固定 UUID 路径的读取核对 regular file、UID、权限、有界 EOF 及关闭结果。
+
+这些基础 API 由显式 policy 构造的本地 storage 实例使用。当前运行时的 S3 发布、批次恢复与 Source 读取仍按前文的实际流程执行。
+
+
+## S3 原生版本能力
+
+[storage/s3_file_store.py](storage/s3_file_store.py) 的 `NativeVersionedFileStoreProtocol` 提供独立的原生版本能力。`S3FileStore.configure_native_history(policy, *, access_key, secret_key)` 校验 endpoint/region/bucket 和单对象上限，以显式凭据创建独立 client，并只读确认 bucket 已启用 versioning 与 Object Lock。普通 client 的重试配置保持既有行为；native client 使用一次总尝试、显式连接/读取 timeout 与公开 SDK event hook，抑制区域重定向和隐式 HEAD。两个实际 client 由同一个 store 释放。
+
+[storage/s3_native_versions.py](storage/s3_native_versions.py) 验证 operation owner 提供的本地原始 body，关闭验证流后重开并比对实际文件身份；PUT 携带 SHA-256 checksum 与 COMPLIANCE 截止时刻。COPY 固定 staging VersionId，校验实际目标版本和 CopySourceVersionId；版本发行后按确切版本核对保留期限。
+
+`read_publication_candidate` 接收精确 `NativeVersionReadSpec`、调用方已发行的同一 budget/reservation，入口拒绝宽于配置的预算，按更紧 chunk 读取原始 L 字节及一次 EOF probe，核 SHA、版本和 retention。Body 与 spool 清理完成后返回 bytes；失败不退款、不重新 reserve，也不回退 current key。
+
+该能力当前供显式配置的 storage 实例使用。文件 metadata 已显式存储并严格校验历史引用；批次 journal 的原生版本发布、Source 历史读取与生产 startup 尚未接入此能力。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
+
+
+## 工作区 schema fence 与写批次生命周期
+
+[storage/workspace_migration_fence.py](storage/workspace_migration_fence.py) 按 canonical workspace 管理共享句柄，以工作区根目录的 `.dayu-fins-schema.lock` 建立跨进程锁。锁文件以 no-follow、非阻塞 opener 打开，校验 regular file、当前 UID 和 0600；文件位于 `.dayu` 外。进程内共享引用复用同一个实际锁 owner，排他获取非阻塞，拒绝共享升级及活动获取/释放；OS I/O 在 registry/Condition mutex 外执行。
+
+五个 storage mixin 的写入口、三类 manifest upsert 与 recovery 在首次业务读前取得 SH。写 batch 从 begin 持有 SH，直到 journal、local/staging、ticker 和 schema 依次结束；自动批次与 standalone 路径采用同一保护。`create_directories=False` 的 core 构造不创建目录或读取业务 metadata。未知解锁/关闭结果保留 poisoned owner，在本进程固定拒绝新获取及重复 OS 清理。可控的单次捕获、分类或交接中断保留最早控制流异常的原实例，包括 GeneratorExit。
+
+该实现面向 macOS/Linux 的 POSIX 本地文件系统，本次实际跨进程验证在 macOS 执行。Windows Fins 在 bootstrap/业务效果前拒绝。fork 子进程使用继承的 manager、handle 或 active core 时，在继承 mutex/FD/业务访问前固定拒绝；独立 spawn/exec 新导入进程正常参与锁竞争。
+
+此锁保护写者与格式迁移的互斥；普通读操作的整体隔离不由本节提供。文件历史 metadata schema 与 init 的 null-only 迁移已接入；原生版本的批次发布与生产 startup 接入仍待后续阶段。
+
+
+## 文件清单格式与 processed snapshot 所有权
+
+[domain/file_metadata.py](domain/file_metadata.py) 统一验证 source/rejected 的 `files[]` 与 processed 的 `files`/`file_history`。每个源文件条目必须显式含 `native_history`；processed map 的键必须与 body 名单完全相同。空值合法，缺字段要求迁移，非法引用或清单固定拒绝。持久文件名须保持原有规范形式，按 casefold 唯一；读取不会改名或补字段。原有业务 JSON 字段保持原值，重复键、非有限数字及非法 UTF-8 字符串拒绝。
+
+[domain/processed_snapshot.py](domain/processed_snapshot.py) 持有统一的 snapshot header、工具名单与类型化发布请求。`ProcessedDocumentRepositoryProtocol.publish_processed_snapshot` 根据实际写出的 body metadata 发布完整清单，并维护 manifest；`ensure_processed_snapshot_manifest` 只复用已验证 metadata，不改写 body、引用或生成时间。`has_financials` 与 `has_xbrl` 使用同一投影。普通 processed 更新会使 snapshot header 失效并要求重新处理。
+
+`tool_snapshot_meta.json` 是 processed repository 的本地控制文件。导出器、SEC/CN 复用、基线和评分入口均从该仓储获取控制 metadata；body 继续经过 blob 仓储。processed 的控制文件名及其 casefold 等价名保留，local body 的符号链接与硬链接别名在效果前拒绝；显式 batch 同时检查原始 committed 与 staging 视图。source 中的同名普通文件仍按 source 角色处理。
+
+[../cli/workspace_migrations/fins_native_file_history.py](../cli/workspace_migrations/fins_native_file_history.py) 由 `dayu-cli init` 调度，在工作区 EX fence 内扫描 filings、materials、rejected 和 processed 的精确 metadata 路径。恢复目录须为空或缺席；先完成路径类型与 inode 别名预检，再补齐缺失的空引用字段。逐文件原子替换并保留权限，格式 marker 最后发布；已有 marker 不跳过扫描。失败可能留下已完成的文件前缀，重试会继续扫描，既有合法字段与未修改文件字节保持不变。迁移不调用 blob、生成版本 ID 或回填历史记录。
+
+当前非空历史引用的 body 读取以 `NOT_PUBLISHED` 拒绝，先于 current-key GET/stat；完整的历史发布、processed 文件对象水合与生产 startup 仍由后续阶段完成。

@@ -85,8 +85,7 @@ def _build_lock_holder_script() -> str:
         无。
     """
 
-    return textwrap.dedent(
-        """
+    return textwrap.dedent("""
         import json
         import sys
         import time
@@ -117,8 +116,7 @@ def _build_lock_holder_script() -> str:
                 time.sleep(0.05)
         finally:
             core.rollback_batch(token)
-        """
-    )
+        """)
 
 
 def _spawn_lock_holder(
@@ -198,11 +196,7 @@ def _wait_for_lock_holder_state(process: subprocess.Popen[str], ready_path: Path
             }
         if process.poll() is not None:
             stdout, stderr = process.communicate()
-            raise AssertionError(
-                "持锁子进程在写出状态前提前退出:\n"
-                f"stdout={stdout}\n"
-                f"stderr={stderr}"
-            )
+            raise AssertionError("持锁子进程在写出状态前提前退出:\n" f"stdout={stdout}\n" f"stderr={stderr}")
         time.sleep(_LOCK_HOLDER_POLL_INTERVAL_SEC)
     _stop_lock_holder(process, ready_path.parent / "holder-release-on-timeout")
     raise AssertionError(f"等待持锁子进程状态超时: timeout={_LOCK_HOLDER_READY_TIMEOUT_SEC} 秒")
@@ -235,11 +229,7 @@ def _stop_lock_holder(process: subprocess.Popen[str], release_path: Path) -> Non
                 f"stderr={stderr}"
             )
         if process.returncode != 0:
-            raise AssertionError(
-                "持锁子进程异常退出:\n"
-                f"stdout={stdout}\n"
-                f"stderr={stderr}"
-            )
+            raise AssertionError("持锁子进程异常退出:\n" f"stdout={stdout}\n" f"stderr={stderr}")
 
 
 @pytest.mark.unit
@@ -359,9 +349,7 @@ def test_recover_missing_journal_without_ticker_keeps_unknown_token_dir(tmp_path
 
     actions = core.recover_orphan_batches()
 
-    assert actions == (
-        "skip batch token=token-without-journal phase=unknown reason=missing journal",
-    )
+    assert actions == ("skip batch token=token-without-journal phase=unknown reason=missing journal",)
     assert token_dir.exists()
 
 
@@ -423,9 +411,7 @@ def test_recover_orphan_batches_tolerates_token_dir_disappearing_during_scan(
 
     actions = core.recover_orphan_batches()
 
-    assert actions == (
-        f"skip batch token={token.token_id} phase=unknown reason=missing journal",
-    )
+    assert actions == (f"skip batch token={token.token_id} phase=unknown reason=missing journal",)
     assert not token.staging_root_dir.exists()
 
 
@@ -502,7 +488,18 @@ def test_execute_with_auto_batch_preserves_original_error_when_rollback_journal_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 auto batch 回滚失败时仍优先抛出原始写路径异常。"""
+    """验证 auto batch 回滚失败时仍优先抛出原始写路径异常。
+
+    Args:
+        tmp_path: pytest 提供的隔离工作区。
+        monkeypatch: pytest 提供的故障注入与恢复工具。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 原始异常或固定清理说明未被保留时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     core = context.core
@@ -530,7 +527,7 @@ def test_execute_with_auto_batch_preserves_original_error_when_rollback_journal_
         )
 
     notes = getattr(exc_info.value, "__notes__", [])
-    assert any("rollback_batch failed: disk full" in note for note in notes)
+    assert any("workspace schema fence 清理阶段发生异常。" == note for note in notes)
 
     monkeypatch.setattr(core, "_write_batch_journal", original_write_batch_journal)
     next_token = core.begin_batch("AAPL")
@@ -1108,18 +1105,23 @@ def test_remove_manifest_item(tmp_path: Path) -> None:
     # 先创建一个 manifest
     manifest_path = core._filing_manifest_path("AAPL")
     from dayu.fins.storage._fs_storage_utils import _write_json
+
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json(manifest_path, {
-        "ticker": "AAPL",
-        "updated_at": "2024-01-01",
-        "documents": [
-            {"document_id": "fil_1", "name": "one"},
-            {"document_id": "fil_2", "name": "two"},
-        ],
-    })
+    _write_json(
+        manifest_path,
+        {
+            "ticker": "AAPL",
+            "updated_at": "2024-01-01",
+            "documents": [
+                {"document_id": "fil_1", "name": "one"},
+                {"document_id": "fil_2", "name": "two"},
+            ],
+        },
+    )
 
     core._remove_manifest_item(manifest_path, "AAPL", "fil_1")
     from dayu.fins.storage._fs_storage_utils import _read_json_object
+
     result = _read_json_object(manifest_path)
     assert [d["document_id"] for d in result["documents"]] == ["fil_2"]
 
@@ -1133,19 +1135,24 @@ def test_remove_manifest_items(tmp_path: Path) -> None:
 
     manifest_path = core._filing_manifest_path("AAPL")
     from dayu.fins.storage._fs_storage_utils import _write_json
+
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json(manifest_path, {
-        "ticker": "AAPL",
-        "updated_at": "2024-01-01",
-        "documents": [
-            {"document_id": "fil_1", "name": "one"},
-            {"document_id": "fil_2", "name": "two"},
-            {"document_id": "fil_3", "name": "three"},
-        ],
-    })
+    _write_json(
+        manifest_path,
+        {
+            "ticker": "AAPL",
+            "updated_at": "2024-01-01",
+            "documents": [
+                {"document_id": "fil_1", "name": "one"},
+                {"document_id": "fil_2", "name": "two"},
+                {"document_id": "fil_3", "name": "three"},
+            ],
+        },
+    )
 
     core._remove_manifest_items(manifest_path, "AAPL", ["fil_1", "fil_3"])
     from dayu.fins.storage._fs_storage_utils import _read_json_object
+
     result = _read_json_object(manifest_path)
     assert [d["document_id"] for d in result["documents"]] == ["fil_2"]
 
@@ -1510,11 +1517,7 @@ class _FakeStagedStore:
             无。
         """
 
-        return [
-            FileObjectMeta(uri=self.object_uri(key))
-            for key in sorted(self.objects)
-            if key.startswith(prefix)
-        ]
+        return [FileObjectMeta(uri=self.object_uri(key)) for key in sorted(self.objects) if key.startswith(prefix)]
 
     def get_object(self, key: str) -> BytesIO:
         """读取对象字节。

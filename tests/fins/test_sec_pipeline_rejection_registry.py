@@ -304,6 +304,7 @@ async def test_filter_sc13_by_direction_ignores_registry_in_overwrite(
             "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
         }
     }
+
     # mock _should_keep_sc13_direction 使其返回 True（方向匹配）
     async def fake_keep(*args: Any, **kwargs: Any) -> bool:
         return True
@@ -492,15 +493,7 @@ async def test_should_keep_sc13_direction_records_rejection(
     doc_id = f"fil_{filing.accession_number}"
     assert doc_id in registry
     assert registry[doc_id]["reason"] == "sc13_direction_rejected"
-    artifact_path = (
-        tmp_path
-        / "portfolio"
-        / "AAPL"
-        / "filings"
-        / ".rejections"
-        / doc_id
-        / "meta.json"
-    )
+    artifact_path = tmp_path / "portfolio" / "AAPL" / "filings" / ".rejections" / doc_id / "meta.json"
     assert artifact_path.exists()
 
 
@@ -657,9 +650,19 @@ async def test_rejected_artifact_persistence_closes_typed_downloader_stream_once
 
 @pytest.mark.unit
 def test_rejected_persistence_file_entry_and_scalar_normalization_is_fail_closed() -> None:
-    """Persistence helpers preserve known skipped entries and reject malformed typed rows."""
+    """Persistence helpers preserve known skipped entries and reject malformed typed rows.
 
-    previous = {"old.htm": {"name": "old.htm", "uri": "memory://old"}}
+    Args:
+        无。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
+
+    previous = {"old.htm": {"native_history": None, "name": "old.htm", "uri": "memory://old"}}
     entries = sec_download_persistence.build_file_entries(
         file_results=[
             {"status": "downloaded", "name": "missing-meta"},
@@ -670,7 +673,7 @@ def test_rejected_persistence_file_entry_and_scalar_normalization_is_fail_closed
     )
     assert entries == [previous["old.htm"]]
     with pytest.raises(ValueError, match="name/uri"):
-        sec_download_persistence._build_typed_source_file_entries([{"name": "", "uri": ""}])
+        sec_download_persistence._build_typed_source_file_entries([{"native_history": None, "name": "", "uri": ""}])
     assert sec_download_persistence._coerce_optional_int(None) is None
     assert sec_download_persistence._coerce_optional_int(True) is None
     assert sec_download_persistence._coerce_optional_int(3) == 3

@@ -248,7 +248,17 @@ def test_source_document_repository_supports_generic_create_delete_restore(
         FsFilingMaintenanceRepository,
     ],
 ) -> None:
-    """验证源文档窄仓储支持统一的 create/delete/restore 接口。"""
+    """验证源文档窄仓储支持统一的 create/delete/restore 接口。
+
+    Args:
+        fs_repositories: 共享同一 core 的测试仓储集合。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     _, source_repository, _, _, _ = fs_repositories
     source_repository.create_source_document(
@@ -258,7 +268,7 @@ def test_source_document_repository_supports_generic_create_delete_restore(
             internal_document_id="0001",
             form_type="10-K",
             primary_document="main.html",
-            file_entries=[{"name": "main.html", "uri": "local://AAPL/fil_1/main.html"}],
+            file_entries=[{"native_history": None, "name": "main.html", "uri": "local://AAPL/fil_1/main.html"}],
             meta={"fiscal_year": 2024, "fiscal_period": "FY"},
         ),
         source_kind=SourceKind.FILING,
@@ -519,7 +529,13 @@ def test_filing_maintenance_repository_roundtrip_rejected_artifact(
     assert artifact.rejection_reason == "6k_filtered"
     assert artifact.files[0].name == "cover.htm"
     assert [item.document_id for item in listed] == ["fil_rej_1"]
-    manifest_path = company_repository._repository_set.core.workspace_root / "portfolio" / "AAPL" / "filings" / "filing_manifest.json"
+    manifest_path = (
+        company_repository._repository_set.core.workspace_root
+        / "portfolio"
+        / "AAPL"
+        / "filings"
+        / "filing_manifest.json"
+    )
     assert manifest_path.exists() is False
 
 

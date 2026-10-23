@@ -1,0 +1,290 @@
+{
+  "schema": "dayu.root-slice-validation",
+  "at": "2026-10-21T04:34:27.769467+00:00",
+  "slice": "S3b-R",
+  "HEAD": "419b59ffc66d4e83767f16c9fbd76ea54761a5b1",
+  "author_manifest": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3b-R-author-implementation-v1-20261021.json",
+    "bytes": 5885,
+    "sha256": "96eb5c6696f6368f5f9b693b27dafa5fa6111cd472487a212e140a8305568459"
+  },
+  "source": {
+    "dayu/cli/fins_state_reset.py": {
+      "bytes": 5366,
+      "sha256": "7e4c7df1272c8c24adce40d0b369bfe470f8c09f74f7a92234388961d983834e"
+    },
+    "dayu/cli/commands/init.py": {
+      "bytes": 74135,
+      "sha256": "2fceaff04f881d3e003b4fbb81dd039408cdd8f45e85b8b8bf3049adfda30316"
+    },
+    "tests/cli/test_fins_state_reset.py": {
+      "bytes": 24475,
+      "sha256": "a6897bb37a0e2cc73a4f5b4715e8c005c383e483c896aa9fc306f298558df8b8"
+    },
+    "tests/cli/test_init_command.py": {
+      "bytes": 133687,
+      "sha256": "d7344dcf68f2457085bccb8d3506ea8e29b697ed46839eb38c762da3e36824ba"
+    },
+    "tests/cli/test_init_workspace_lock.py": {
+      "bytes": 10116,
+      "sha256": "1086e01de7bb0d23539c4c903ba385d58a8fe087ebe0bd65df0a998f770c8f81"
+    }
+  },
+  "fresh_full_three_modules": {
+    "at": "2026-10-21T04:32:31.656180+00:00",
+    "kind": "pytest",
+    "env": {
+      "PATH": "/Users/wsk/workspace/dayu-agent/.venv/bin:/Users/wsk/.hermes/node/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      "LC_ALL": "C",
+      "PYTHONUTF8": "1",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "DEVELOPER_DIR": "/Library/Developer/CommandLineTools",
+      "DAYU_PLATFORM_PROFILE": "development",
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/.coverage"
+    },
+    "source_unchanged": true,
+    "results": [
+      {
+        "argv": [
+          "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+          "-m",
+          "pytest",
+          "tests/cli/test_fins_state_reset.py",
+          "tests/cli/test_init_command.py",
+          "tests/cli/test_init_workspace_lock.py",
+          "--noconftest",
+          "-q",
+          "-o",
+          "addopts=",
+          "-p",
+          "no:cacheprovider",
+          "--cov=dayu/cli/",
+          "--cov-config=/dev/null",
+          "--cov-branch",
+          "--cov-report=json:/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/coverage.json",
+          "--junitxml=/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest.xml"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 11.239355541001714,
+        "stdout": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest-0.stdout",
+        "stderr": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest-0.stderr"
+      }
+    ]
+  },
+  "JUnit": {
+    "tests": 208,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": 10.259
+  },
+  "exact5_types_and_new_module_style": {
+    "at": "2026-10-21T04:32:22.594282+00:00",
+    "kind": "static",
+    "env": {
+      "PATH": "/Users/wsk/workspace/dayu-agent/.venv/bin:/Users/wsk/.hermes/node/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      "LC_ALL": "C",
+      "PYTHONUTF8": "1",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "DEVELOPER_DIR": "/Library/Developer/CommandLineTools",
+      "DAYU_PLATFORM_PROFILE": "development",
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/.coverage"
+    },
+    "source_unchanged": true,
+    "results": [
+      {
+        "argv": [
+          "/Users/wsk/workspace/dayu-agent/.venv/bin/pyright",
+          "--pythonpath",
+          "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+          "dayu/cli/fins_state_reset.py",
+          "dayu/cli/commands/init.py",
+          "tests/cli/test_fins_state_reset.py",
+          "tests/cli/test_init_command.py",
+          "tests/cli/test_init_workspace_lock.py"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 2.006018167005095,
+        "stdout": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-0.stdout",
+        "stderr": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-0.stderr"
+      },
+      {
+        "argv": [
+          "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+          "-m",
+          "black",
+          "--check",
+          "dayu/cli/fins_state_reset.py",
+          "tests/cli/test_fins_state_reset.py"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 0.10481370799971046,
+        "stdout": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-1.stdout",
+        "stderr": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-1.stderr"
+      },
+      {
+        "argv": [
+          "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+          "-m",
+          "ruff",
+          "check",
+          "dayu/cli/fins_state_reset.py",
+          "tests/cli/test_fins_state_reset.py"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 0.06669216699810931,
+        "stdout": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-2.stdout",
+        "stderr": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-2.stderr"
+      }
+    ]
+  },
+  "whole_production_combined": {
+    "dayu/cli/fins_state_reset.py": {
+      "summary": {
+        "covered_lines": 73,
+        "num_statements": 73,
+        "percent_covered": 100.0,
+        "percent_covered_display": "100",
+        "missing_lines": 0,
+        "excluded_lines": 0,
+        "percent_statements_covered": 100.0,
+        "percent_statements_covered_display": "100",
+        "num_branches": 32,
+        "num_partial_branches": 0,
+        "covered_branches": 32,
+        "missing_branches": 0,
+        "percent_branches_covered": 100.0,
+        "percent_branches_covered_display": "100"
+      },
+      "combined": 100.0,
+      "excluded_lines": []
+    },
+    "dayu/cli/commands/init.py": {
+      "summary": {
+        "covered_lines": 735,
+        "num_statements": 819,
+        "percent_covered": 89.55087076076994,
+        "percent_covered_display": "90",
+        "missing_lines": 84,
+        "excluded_lines": 0,
+        "percent_statements_covered": 89.74358974358974,
+        "percent_statements_covered_display": "90",
+        "num_branches": 272,
+        "num_partial_branches": 18,
+        "covered_branches": 242,
+        "missing_branches": 30,
+        "percent_branches_covered": 88.97058823529412,
+        "percent_branches_covered_display": "89"
+      },
+      "combined": 89.55087076076994,
+      "excluded_lines": []
+    }
+  },
+  "new_exclusions": false,
+  "default_coverage_unchanged": true,
+  "raw_evidence": {
+    "before.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/before.json",
+      "bytes": 1202,
+      "sha256": "b0fd59b8960e4dbd03ff14fe31470d48d3e2d417064a9472ba585e41d3c0bc30"
+    },
+    "static-1.stdout": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-1.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "pytest-results.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest-results.json",
+      "bytes": 1568,
+      "sha256": "4d2d86d8a294a16589b23d9ed06f6f2be54c6e17c60643cd5e5031352b603ec7"
+    },
+    "run.py": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/run.py",
+      "bytes": 2220,
+      "sha256": "2a4e94ed10003d982d21069ddfbd2aee61c27a86326aa7acdadfd849fc6a7b1e"
+    },
+    ".coverage": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/.coverage",
+      "bytes": 155648,
+      "sha256": "dece954fac194a8a68ee9fb77a32b1a97d79a06b080ac80521120f8833c7fe2b"
+    },
+    "static-results.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-results.json",
+      "bytes": 2333,
+      "sha256": "4b7da3cc4493e147b929ecdde7927619562a6bd64778dd9c5ac41e62fd892696"
+    },
+    "static-1.stderr": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-1.stderr",
+      "bytes": 56,
+      "sha256": "b9cf511501d306d2bd8355ccb165c8ddc0a6fdd62d7c72c4a7b1795cf8934c8c"
+    },
+    "coverage-gate.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/coverage-gate.json",
+      "bytes": 1240,
+      "sha256": "3245511dc29cfd29d3116bf78be5ab595148183dae15b0c1bee533e590029423"
+    },
+    "static-0.stdout": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-0.stdout",
+      "bytes": 37,
+      "sha256": "6d88a1b220adb7a3d62092b6e38431f0b3fe8babe9864fab90e5849766260332"
+    },
+    "pytest-0.stderr": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest-0.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "coverage.json": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/coverage.json",
+      "bytes": 663713,
+      "sha256": "382e688f37d5565f855e8e7a79d48460262974f93cded329c292714273c08fd8"
+    },
+    "static-2.stdout": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-2.stdout",
+      "bytes": 19,
+      "sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+    },
+    "pytest.xml": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest.xml",
+      "bytes": 26924,
+      "sha256": "c3a0a981dde5aafe9f1969226ccbe16c0353df09599080ce24ff37b5feb2a92f"
+    },
+    "static-2.stderr": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-2.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "pytest-0.stdout": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/pytest-0.stdout",
+      "bytes": 554,
+      "sha256": "f2207050504938e55c2fee915dc6936bb994fad00431532410a7006103f4e200"
+    },
+    "static-0.stderr": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/static-0.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "readme": {
+    "root_working": {
+      "path": "/Users/wsk/workspace/dayu-agent/README.md",
+      "bytes": 154003,
+      "sha256": "a04bbee3239b655fbc2e1618b954cc5b929b2e7f68a8b038c0ba7fcfa2a72ea2"
+    },
+    "tests_working": {
+      "path": "/Users/wsk/workspace/dayu-agent/tests/README.md",
+      "bytes": 157807,
+      "sha256": "d2abeb7e28a4d9776156132dda955163d896122f1b23e74b28de2e4c0df2e171"
+    },
+    "tests_index_projection": {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3b-R-Root-full-onx2r8mi/tests_README_R_index_projection.md",
+      "bytes": 145495,
+      "sha256": "fdb41df0d5386530d0c1e7019fe6cb81736b502e4d421a8f15063bab0a60b48f"
+    },
+    "original_tests_dirty_prefix_preserved": true
+  },
+  "scope_note": "Source5 unchanged after author freeze and required source readback; Root full gate independent of author69 selected. No real workspace reset/provider/DB/network. Runtime sideeffects only owned tmp.",
+  "review_pending": true,
+  "accepted": false,
+  "parent_S3b_accepted": false,
+  "business_loop_accepted": false
+}

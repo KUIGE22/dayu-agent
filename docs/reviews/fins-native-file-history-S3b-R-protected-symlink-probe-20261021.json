@@ -1,0 +1,16 @@
+{
+  "at": "2026-10-21T04:18:10.496229+00:00",
+  "scope": "stdlib-only owned physical primitive probe; no product import/reset, no user files",
+  "before": {
+    "link_inode": 87567949,
+    "target_inode": 87567948,
+    "open_fd_inode": 87567948
+  },
+  "after": {
+    "link_inode": 87567949,
+    "target_inode": 87567950,
+    "old_fd_inode": 87567948,
+    "new_fd_inode": 87567950,
+    "both_locks_acquired": true
+  }
+}

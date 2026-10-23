@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import BinaryIO, Optional
 
 from dayu.fins.domain.document_models import FileObjectMeta
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
 
 from .file_store import FileStore
+from ._fs_storage_utils import _guard_processed_body_path
 
 
 class LocalFileStore(FileStore):
@@ -174,6 +176,7 @@ class LocalFileStore(FileStore):
 
         Raises:
             OSError: 读取失败时抛出。
+            ValueError: key越界、非法上级组件或processed control及静态别名被拒绝时抛出。
         """
 
         root = self._resolve_key(prefix)
@@ -184,6 +187,13 @@ class LocalFileStore(FileStore):
             if not path.is_file():
                 continue
             key = path.relative_to(self._root).as_posix()
+            parts = key.split("/")
+            if (
+                len(parts) == 4
+                and parts[1].casefold() == "processed"
+                and parts[3].casefold() == PROCESSED_META_FILENAME.casefold()
+            ):
+                continue
             items.append(self.stat_object(key))
         items.sort(key=lambda item: item.uri or "")
         return items
@@ -199,12 +209,19 @@ class LocalFileStore(FileStore):
 
         Raises:
             ValueError: key 非法或路径越界时抛出。
+            OSError: 静态别名预检的lstat或路径解析失败时抛出。
         """
 
         normalized = key.strip().lstrip("/")
         if not normalized:
             raise ValueError("key 不能为空")
-        path = (self._root / Path(*normalized.split("/"))).resolve()
+        if ".." in normalized.split("/"):
+            raise ValueError("key 越界，禁止相对上级组件")
+        parts = Path(normalized).parts
+        unresolved = self._root.joinpath(*parts)
+        if len(parts) == 4 and parts[1].casefold() == "processed":
+            _guard_processed_body_path(unresolved)
+        path = unresolved.resolve()
         if self._root not in path.parents and path != self._root:
             raise ValueError("key 越界，禁止访问根目录外路径")
         return path

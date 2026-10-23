@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+
 from io import BytesIO
 from pathlib import Path
 
@@ -101,6 +103,7 @@ def _create_active_filing(
         )
         file_entries.append(
             {
+                "native_history": None,
                 "name": filename,
                 "uri": file_meta.uri,
                 "etag": file_meta.etag,
@@ -238,8 +241,18 @@ def test_retriage_active_6k_filings_keeps_true_quarterly_results(tmp_path: Path)
 
 
 @pytest.mark.unit
-def test_retriage_active_6k_filings_skips_broken_active_meta(tmp_path: Path) -> None:
-    """验证坏掉的 active filing meta 不会中断整批 retriage。"""
+def test_retriage_active_6k_filings_propagates_broken_active_meta(tmp_path: Path) -> None:
+    """验证损坏 active metadata 必须关闭读取并传播稳定错误。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     _upsert_company(context, "ALC")
@@ -257,12 +270,62 @@ def test_retriage_active_6k_filings_skips_broken_active_meta(tmp_path: Path) -> 
     broken_dir.mkdir(parents=True, exist_ok=True)
     (broken_dir / "meta.json").write_text("{bad json", encoding="utf-8")
 
-    report = retriage_active_6k_filings(
-        workspace_root=tmp_path,
-        apply=False,
-        target_tickers=["ALC"],
+    with pytest.raises(NativeHistoryError) as error:
+        retriage_active_6k_filings(workspace_root=tmp_path, apply=False, target_tickers=["ALC"])
+    assert error.value.code == NativeHistoryErrorCode.INVALID_RECORD
+
+
+def test_missing_source_meta_is_absent(tmp_path: Path) -> None:
+    """真正缺失的源文档仍可作为 absent 处理。
+
+    Args:
+        tmp_path: 隔离工作区。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 缺失状态被错误解释。
+    """
+    from dayu.fins.active_6k_retriage import _get_source_meta_if_present
+
+    context = build_fs_storage_test_context(tmp_path)
+    assert (
+        _get_source_meta_if_present(source_repository=context.source_repository, ticker="ALC", document_id="missing")
+        is None
     )
 
-    assert [candidate.document_id for candidate in report.candidates] == ["fil_alc_good_1"]
-    assert report.outcomes[0].document_id == "fil_alc_good_1"
-    assert report.outcomes[0].reason == "dry_run"
+
+@pytest.mark.unit
+def test_retriage_document_filter_preserves_unselected_filing(tmp_path: Path) -> None:
+    """验证显式文档筛选不会归档未选中的误收文件。
+
+    Args:
+        tmp_path: 隔离的工作区目录。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 未选中文档发生变化或产生复判结果时抛出。
+        OSError: 测试工作区读写失败时抛出。
+    """
+    context = build_fs_storage_test_context(tmp_path)
+    _upsert_company(context, "ALC")
+    _create_active_filing(
+        context,
+        ticker="ALC",
+        document_id="fil_unselected",
+        primary_document="cover.htm",
+        files={"cover.htm": b"Alcon Agrees to Acquire STAAR Surgical in cash transaction."},
+        report_date="2025-07-01",
+    )
+    original = context.source_repository.get_source_meta("ALC", "fil_unselected", SourceKind.FILING)
+    report = retriage_active_6k_filings(
+        workspace_root=tmp_path,
+        apply=True,
+        target_tickers=[" alc ", "ALC", ""],
+        target_document_ids=["fil_selected", "fil_selected", ""],
+    )
+    assert report.candidates == []
+    assert report.outcomes == []
+    assert context.source_repository.get_source_meta("ALC", "fil_unselected", SourceKind.FILING) == original
+    assert context.filing_maintenance_repository.list_rejected_filing_artifacts("ALC") == []

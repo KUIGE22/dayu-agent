@@ -124,12 +124,8 @@ def retriage_active_6k_filings(
     effective_company_repository = company_repository or FsCompanyMetaRepository(resolved_workspace_root)
     effective_source_repository = source_repository or FsSourceDocumentRepository(resolved_workspace_root)
     effective_blob_repository = blob_repository or FsDocumentBlobRepository(resolved_workspace_root)
-    effective_maintenance_repository = maintenance_repository or FsFilingMaintenanceRepository(
-        resolved_workspace_root
-    )
-    effective_processed_repository = processed_repository or FsProcessedDocumentRepository(
-        resolved_workspace_root
-    )
+    effective_maintenance_repository = maintenance_repository or FsFilingMaintenanceRepository(resolved_workspace_root)
+    effective_processed_repository = processed_repository or FsProcessedDocumentRepository(resolved_workspace_root)
 
     tickers = _resolve_target_tickers(
         company_repository=effective_company_repository,
@@ -366,10 +362,7 @@ def _get_source_meta_if_present(
         return None
     except ValueError as exc:
         Log.warn(
-            (
-                "跳过损坏的 active filing meta: "
-                f"ticker={ticker} document_id={document_id} error={exc}"
-            ),
+            ("跳过损坏的 active filing meta: " f"ticker={ticker} document_id={document_id} error={exc}"),
             module=_MODULE,
         )
         return None
@@ -458,6 +451,7 @@ def _archive_active_filing_as_rejected(
                 size=stored_meta.size,
                 content_type=stored_meta.content_type,
                 sha256=stored_meta.sha256,
+                native_history=stored_meta.native_history,
                 source_url=entry.source_url,
                 http_etag=entry.http_etag,
                 http_last_modified=entry.http_last_modified,
@@ -573,9 +567,7 @@ def _delete_processed_if_present(
     """
 
     try:
-        processed_repository.delete_processed(
-            ProcessedDeleteRequest(ticker=ticker, document_id=document_id)
-        )
+        processed_repository.delete_processed(ProcessedDeleteRequest(ticker=ticker, document_id=document_id))
     except FileNotFoundError:
         return
 

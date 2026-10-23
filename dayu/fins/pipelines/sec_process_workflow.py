@@ -16,7 +16,6 @@ from .processing_helpers import (
     extract_process_identity_fields as _extract_process_identity_fields_common,
     filter_requested_document_ids as _filter_requested_document_ids_common,
     log_process_document_result as _log_process_document_result_common,
-    register_processed_snapshot_document as _register_processed_snapshot_document_common,
     resolve_expected_parser_version as _resolve_expected_parser_version_common,
 )
 
@@ -221,15 +220,7 @@ def run_process_single_document(
         ticker=normalized_ticker,
         document_id=document_id,
     ):
-        _register_processed_snapshot_document_common(
-            repository=host._processed_repository,
-            ticker=normalized_ticker,
-            document_id=document_id,
-            source_kind=source_kind,
-            source_meta=source_meta,
-            parser_signature=expected_parser_signature,
-            has_xbrl=bool(snapshot_meta and snapshot_meta.get("has_xbrl", False)),
-        )
+        host._processed_repository.ensure_processed_snapshot_manifest(normalized_ticker, document_id)
         return host._build_result(
             action=action,
             ticker=normalized_ticker,
@@ -285,8 +276,7 @@ def _raise_if_cancelled(
     if cancel_checker is None or not cancel_checker():
         return
     Log.info(
-        "单文档预处理收到取消请求，停止执行: "
-        f"ticker={ticker} document_id={document_id}",
+        "单文档预处理收到取消请求，停止执行: " f"ticker={ticker} document_id={document_id}",
         module=host.MODULE,
     )
     raise CancelledError("操作已被取消")

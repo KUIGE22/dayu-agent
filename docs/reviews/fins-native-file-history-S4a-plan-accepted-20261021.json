@@ -1,0 +1,42 @@
+{
+  "schema": "dayu.fins.native-history.S4a.plan-checkpoint.v1",
+  "at": "2026-10-21T11:01:11Z",
+  "status": "PLAN_ACCEPTED_ONLY",
+  "source_head": "7369acdbdc6f36d74a13c35c2756658823f864e4",
+  "plan_input_freeze": {
+    "path": "docs/reviews/fins-native-file-history-S4a-plan-input-freeze-v1-20261021.json",
+    "sha256": "10225ac7f40609abd6c6b7a99b90c47b721cbf367ad048ab367532d0c5d8d51c"
+  },
+  "accepted_plan": {
+    "path": "docs/reviews/fins-native-file-history-S4a-plan-v8-20261021.md",
+    "sha256": "5d174d83249f34ac3ad1a233b21a1582b98839082b9a02fc2c322a66a8434404"
+  },
+  "independent_review_A": {
+    "path": "workspace/tmp/s4a-review-a4-v8/report-v8.md",
+    "sha256": "48cbb7e8ac6a1c3ec5e8b10b70ac806f07967342d711faf06663ec8140f6c107",
+    "result": "PASS",
+    "open_H_M_L": [0, 0, 0]
+  },
+  "independent_review_B": {
+    "path": "workspace/tmp/s4a-review-b-v8/report.md",
+    "sha256": "10204906e95a689ca0a7f225ba04266df1b498b3528c339966c635a86e8ef763",
+    "result": "PASS",
+    "open_H_M_L": [0, 0, 0]
+  },
+  "root_review": {
+    "path": "docs/reviews/plan-review-20261021-190008.md",
+    "sha256": "6e8e413b8063db76e1063ea17abc3776c53d598d718d0df87c5a912954d97aae",
+    "result": "PASS",
+    "open_H_M_L": [0, 0, 0]
+  },
+  "implementation_allowlist": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "implementation_requires_new_freeze_after_plan_commit": true,
+  "implementation_tested": false,
+  "native_feature_enabled": false,
+  "business_loop_accepted": false,
+  "ten_shape_source_available": false,
+  "ten_shape_rule_status": "DRAFT_REVIEW_ONLY"
+}
