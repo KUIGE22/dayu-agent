@@ -54,6 +54,7 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 | `dayu/investment/domain/workspace_import.py` | 旧 workspace 显式导入（S15-CTRL-06）的 strict DTO / canonical / fingerprint owner：七类稳定错误、UUIDv5 算法、HK/CN/US market consistency gate、fingerprint 计算 |
 | `dayu/investment/domain/jobs.py` | durable job/attempt/lease/receipt/correlation 与 Worker governance 的纯域契约、canonical document 编码/解析与稳定错误；只依赖标准库与 `identifiers` |
 | `dayu/investment/domain/schedules.py` | durable schedule/occurrence 纯域 owner：frozen DTO、closed 状态/动作/错误与 snapshot 不变量 |
+| `dayu/investment/domain/treatment_line.py` | TreatmentLineV1 单行合成 reducer：声明身份/来源矩阵、D01–D10、精确整数 CAP 与结果复算；不创建持久行 |
 | `dayu/investment/config.py` | `PlatformSettings`、`PlatformQueueSettings`、deployment profile→queue mode/admission 严格映射与安全启动快照 |
 | `dayu/investment/composition.py` | `PlatformServiceProtocol`、`PlatformCompositionProviderProtocol`、`PlatformIdentityServiceProtocol`、`PlatformWorkspaceImportServiceProtocol` 窄服务契约、`PlatformOwnedLifecycleProtocol`、`PlatformComposition` 组合根、`PlatformCompositionContractError` |
 | `dayu/investment/storage/db.py` | 隐藏 SQL bind 参数的 engine/session factory、确定性 naming convention、schema/role/tenant 常量、`PlatformMigrationAdmissionError` |
@@ -437,3 +438,36 @@ UTF-8 `normalized_bytes` 与 `parse_replay_sha256` 重新编码绑定；错误�
 hash。expected 构造、DTO 或 wrapper 均不证明上游授权、sealed bundle、
 生产 horizon 合法性、事实真实性或 parser 曾被调用；当前没有生产接线、
 持久化 seal、研究评估运行证据或端到端 shadow 账本验收。
+
+### TreatmentLineV1 单行合成计算
+
+从 `dayu.investment.domain.treatment_line` 导入
+`reduce_treatment_line_v1(value: SyntheticTreatmentInputV1)`，返回
+`TreatmentLineCalculationV1`。输入由独立 `SyntheticUnitAnchorV1`、本臂
+`SyntheticBaselineLineV1`、`SyntheticPolicyV1` 和按资格/臂要求存在的
+`SyntheticOwnSlotV1`、`SyntheticPrimaryBindingV1`、`SyntheticAssessmentV1`
+组成。所有声明使用 frozen、slots 具体 DTO；构造、`dataclasses.replace`
+与 reducer 边界均复验。结果保留不可变 source 和完整身份/来源 echo，直接
+构造或 replace 结果会先验证 source，再复算 quantity、reason、disposition、
+marker 与 closed reason。
+
+数量为独立抽象原子单位的精确 Python `int`：C/B 为 `0..10**38-1`，
+lot 为 `1..10**38-1`，cap 为 `0..1_000_000`。CAP 只将新增量按整手向零
+取整，使用任意精度整数；不接受 `Quantity`、Decimal、bool 或外部
+`delta`/`side`/`risk_direction`。D07 减量为 `RISK_REDUCING`，等量为
+`BASELINE`；fallback 与 audit-only 关闭各自优先于数量关系。
+`TreatmentCalculationError` 按形状、身份、来源矩阵、算术、结果复算顺序
+只暴露固定 `INPUT_INVALID`、`IDENTITY_MISMATCH`、`SOURCE_MATRIX_INVALID`、
+`ARITHMETIC_INVALID`、`RESULT_INVALID` code/message，不新增内部 parser
+异常链节点；调用方正在处理的异常可成为 Python ambient context。
+
+本地检查只证明合成声明的一致性。binding 的唯一 `assessment_ref_sha256`
+只检查形状并原样回显；合法声明可换成另一合法摘要，纯层不判其真实
+AS/NO_AS preimage。证券 canonical 与 UUID、Parsed DTO 自绑定、AS SEALED
+和 own-slot PENDING 均不证明真实主数据或生产来源。本入口没有生产接线、
+数据库/模型/网络/文件/时钟访问，不生成 treatment ID/hash/time，不授予
+订单、模拟成交或账本许可；`ACTIONABLE` 包含零增量。
+
+合成回归入口为 `tests/investment/test_treatment_line.py`，覆盖 D01–D10、
+十二条 D07 字面结果、failure/AS 十六格、CAP 极值、固定首错与 ambient
+异常边界。测试证明局部数学与声明一致性，不证明生产 seal 或端到端交易链。
