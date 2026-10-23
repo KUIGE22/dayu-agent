@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dayu.fins.domain.document_models import DocumentMeta
 
-from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError, NativeHistoryErrorCode
 from dayu.fins.domain.file_metadata import validate_file_metadata
 from ._fs_storage_utils import _read_file_metadata
 
@@ -21,7 +21,7 @@ from dayu.fins.domain.document_models import (
 )
 from dayu.log import Log
 
-from ._fs_storage_infra import BatchAdmission, _FsStorageInfra
+from ._fs_storage_infra import BatchAdmission, _FsStorageInfra, _NATIVE_DOCUMENT_ID
 from ._fs_storage_utils import (
     _REJECTED_FILINGS_DIRNAME,
     _SOURCE_META_FILENAME,
@@ -155,7 +155,11 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             normalized_filename = str(filename).strip()
             if not normalized_filename:
                 raise ValueError("filename 不能为空")
-            key = f"{normalized_ticker}/filings/{_REJECTED_FILINGS_DIRNAME}/{document_id}/{normalized_filename}"
+            key = (
+                self._native_rejected_key(ticker, document_id, filename)
+                if self._native_policy is not None
+                else f"{normalized_ticker}/filings/{_REJECTED_FILINGS_DIRNAME}/{document_id}/{normalized_filename}"
+            )
             if self._is_s3_mode():
                 token = self._active_batches.get(normalized_ticker)
                 if token is None:
@@ -216,7 +220,15 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(req.ticker)
-        meta_path = self._rejected_filing_meta_path(normalized_ticker, req.document_id)
+        if self._native_policy is not None and (
+            req.ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(req.document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+        meta_path = (
+            self._rejected_filing_meta_path_for_read(normalized_ticker, req.document_id)
+            if self._native_policy is not None
+            else self._rejected_filing_meta_path(normalized_ticker, req.document_id)
+        )
         now = now_iso8601()
         previous_meta: DocumentMeta = (
             _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE) if meta_path.exists() else {}
@@ -249,6 +261,19 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         )
         payload = artifact.to_meta_dict()
         validate_file_metadata(payload, location_kind=NativeFileLocationKind.REJECTED)
+        if self._native_policy is not None:
+            token = self._active_batches.get(normalized_ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            retained = {entry.name for entry in req.files}
+            self._native_delete_preflight(
+                token,
+                frozenset(
+                    self._native_rejected_key(normalized_ticker, req.document_id, entry["name"])
+                    for entry in previous_meta.get("files", [])
+                    if entry["name"] not in retained
+                ),
+            )
         _write_json(meta_path, payload)
         return artifact
 
@@ -331,6 +356,8 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             OSError: 读取失败时抛出。
         """
 
+        if self._native_policy is not None:
+            return self._read_native_rejected_bytes(ticker, document_id, filename)
         if self._is_s3_mode():
             return self._read_rejected_filing_file_bytes_s3(ticker, document_id, filename)
         path = self._rejected_filing_file_path_for_read(_normalize_ticker(ticker), document_id, filename)
@@ -411,6 +438,12 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None:
+            token = self._active_batches.get(normalized_ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            # 同一 filings 前缀覆盖 active filing 与 rejected 的五段位置。
+            self._native_delete_prefix_preflight(token, (f"{normalized_ticker}/filings/",))
         filings_dir = self._ticker_dir_for_write(normalized_ticker) / "filings"
         if not filings_dir.exists():
             return
@@ -442,6 +475,8 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         token = self._active_batches.get(ticker)
         if token is None:
             raise RuntimeError("s3_write_requires_batch")
+        if self._native_policy is not None:
+            return
         for child in sorted(filings_dir.iterdir(), key=lambda item: item.name):
             if not child.is_dir():
                 continue
@@ -522,7 +557,11 @@ class _FsMaintenanceMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
-        filings_dir = self._ticker_dir_for_write(normalized_ticker) / "filings"
+        filings_dir = (
+            self._ticker_dir_for_read(normalized_ticker)
+            if self._native_policy is not None
+            else self._ticker_dir_for_write(normalized_ticker)
+        ) / "filings"
         if not filings_dir.exists() or not active_form_types:
             return 0
 
@@ -550,6 +589,15 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             return 0
 
         stale_document_ids.sort()
+        if self._native_policy is not None:
+            if any(not _NATIVE_DOCUMENT_ID.fullmatch(document_id) for document_id in stale_document_ids):
+                raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+            token = self._active_batches.get(normalized_ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            self._native_delete_prefix_preflight(
+                token, tuple(f"{normalized_ticker}/filings/{document_id}/" for document_id in stale_document_ids)
+            )
         self._remove_manifest_items(
             self._filing_manifest_path(normalized_ticker),
             normalized_ticker,
@@ -588,6 +636,8 @@ class _FsMaintenanceMixin(_FsStorageInfra):
             OSError: journal 写入失败时抛出。
         """
 
+        if self._native_policy is not None:
+            return
         filings_dir = self._ticker_dir_for_write(ticker) / "filings"
         meta_path = filings_dir / document_id / _SOURCE_META_FILENAME
         if not meta_path.exists():

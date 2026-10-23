@@ -1,6 +1,6 @@
 """文件系统仓储 — Blob / 文件条目操作 mixin。
 
-S3 模式（注入 ``StagedFileStoreProtocol``）下：
+普通 S3 模式（注入 ``StagedFileStoreProtocol``）下：
 
 - ``list_entries`` / ``read_file_bytes`` 经 ``FileStore.list_objects`` /
   ``get_object`` 访问远端 bytes（S14-CTRL-03 byte-path matrix）；
@@ -14,6 +14,9 @@ S3 模式（注入 ``StagedFileStoreProtocol``）下：
   ``delete_state=pending`` 并只改 staging local，remote delete 只在 commit 的
   post-swap cleanup 或 recovery 收敛（S14-CTRL-13）。
 
+原生历史模式只从 metadata 盘点与选择固定 ref；单文件删除先核整组目标，
+只改本批 metadata 投影，最终删除 intent 由 commit 归一化生成。
+
 FS/local 模式行为逐字节不变。
 """
 
@@ -21,8 +24,9 @@ from __future__ import annotations
 
 import unicodedata
 
-from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
-from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME, validate_file_metadata
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError, NativeHistoryErrorCode
+from dayu.fins.domain.enums import SourceKind
 from ._fs_storage_utils import _guard_processed_body_path
 from .local_file_store import LocalFileStore
 
@@ -36,11 +40,13 @@ from dayu.fins.domain.document_models import (
     SourceHandle,
 )
 
-from ._fs_storage_infra import BatchAdmission, _FsStorageInfra
+from ._fs_storage_infra import BatchAdmission, _FsStorageInfra, _NATIVE_DOCUMENT_ID
 from ._fs_storage_utils import (
     _file_object_meta_from_dict,
     _normalize_entry_name,
     _normalize_ticker,
+    _SOURCE_META_FILENAME,
+    _write_json,
 )
 from .file_store import FileStore
 from .s3_file_store import StagedFileStoreProtocol
@@ -80,6 +86,25 @@ def _get_object(file_store: FileStore, key: str) -> BinaryIO:
     """
 
     return file_store.get_object(key)
+
+
+def _check_native_inventory_handle(handle: SourceHandle | ProcessedHandle) -> None:
+    """在本地 metadata 读取前核规范位置，防止路径或来源切换。
+
+    Args:
+        handle: 待盘点的 source 或 processed 句柄。
+    Returns:
+        无。
+    Raises:
+        NativeHistoryError: ticker、document 或 source_kind 不是规范值。
+    """
+    if handle.ticker != _normalize_ticker(handle.ticker) or not _NATIVE_DOCUMENT_ID.fullmatch(handle.document_id):
+        raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+    if isinstance(handle, SourceHandle) and handle.source_kind not in (
+        SourceKind.FILING.value,
+        SourceKind.MATERIAL.value,
+    ):
+        raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
 
 
 class _FsBlobMixin(_FsStorageInfra):
@@ -159,6 +184,18 @@ class _FsBlobMixin(_FsStorageInfra):
             OSError: 列出失败时抛出。
         """
 
+        if self._native_policy is not None:
+            _check_native_inventory_handle(handle)
+            try:
+                metadata = self._get_handle_meta(handle)
+            except FileNotFoundError:
+                return []
+            names = (
+                metadata["files"]
+                if isinstance(handle, ProcessedHandle)
+                else [entry["name"] for entry in metadata["files"]]
+            )
+            return [DocumentEntry(name=name, is_file=True) for name in sorted(names)]
         file_store = self._file_store
         assert file_store is not None
         prefix = self._build_store_key_prefix(handle)
@@ -199,6 +236,9 @@ class _FsBlobMixin(_FsStorageInfra):
         """
 
         with self._acquire_workspace_fence():
+            if self._native_policy is not None:
+                reference = self._native_current_reference(handle, filename)
+                return self._read_native_source_bytes(handle, filename, reference)
             name = _normalize_entry_name(filename)
             if isinstance(handle, ProcessedHandle) and name.casefold() == PROCESSED_META_FILENAME.casefold():
                 raise ValueError("processed_body_control_or_alias")
@@ -293,6 +333,9 @@ class _FsBlobMixin(_FsStorageInfra):
         """
 
         self._guard_processed_entries(handle, name)
+        if self._native_policy is not None:
+            self._delete_native_entry(handle, name)
+            return
         if self._is_s3_mode():
             self._delete_entry_impl_s3(handle, name)
             return
@@ -330,6 +373,41 @@ class _FsBlobMixin(_FsStorageInfra):
             return
         path.unlink(missing_ok=True)
 
+    def _delete_native_entry(self, handle: SourceHandle | ProcessedHandle, name: str) -> None:
+        """仅修改 native 当前 metadata 的单个文件投影。
+
+        Args:
+            handle: 同实际批次的规范文档句柄。
+            name: 规范文件名。
+        Returns:
+            无；最终删除 intent 由 commit 根据 before 与 prepared 生成。
+        Raises:
+            NativeHistoryError: 冻结、session 或 durable target 冲突时在修改前拒绝。
+            FileNotFoundError: 当前 metadata 没有该文件。
+            OSError: metadata 写入失败。
+        """
+        key = self._native_file_key(handle, name)
+        token = self._active_batches.get(handle.ticker)
+        if token is None:
+            raise RuntimeError("s3_write_requires_batch")
+        self._native_delete_preflight(token, frozenset({key}))
+        meta = self._get_handle_meta(handle)
+        if isinstance(handle, ProcessedHandle):
+            if name not in meta["files"]:
+                raise FileNotFoundError("body_not_found")
+            meta["files"] = [entry for entry in meta["files"] if entry != name]
+            meta["file_history"] = {entry: value for entry, value in meta["file_history"].items() if entry != name}
+            filename = PROCESSED_META_FILENAME
+            kind = NativeFileLocationKind.PROCESSED
+        else:
+            if not any(entry["name"] == name for entry in meta["files"]):
+                raise FileNotFoundError("body_not_found")
+            meta["files"] = [entry for entry in meta["files"] if entry["name"] != name]
+            filename = _SOURCE_META_FILENAME
+            kind = NativeFileLocationKind.SOURCE
+        validate_file_metadata(meta, location_kind=kind)
+        _write_json(self._handle_dir_path(handle) / filename, meta)
+
     def store_file(
         self,
         handle: SourceHandle | ProcessedHandle,
@@ -362,7 +440,11 @@ class _FsBlobMixin(_FsStorageInfra):
             self._guard_processed_entries(handle, filename)
             normalized_filename = _normalize_entry_name(filename)
             normalized_ticker = _normalize_ticker(handle.ticker)
-            key = self._build_store_key(handle, normalized_filename)
+            key = (
+                self._native_file_key(handle, filename)
+                if self._native_policy is not None
+                else self._build_store_key(handle, normalized_filename)
+            )
             if self._is_s3_mode():
                 return self._store_file_s3(
                     normalized_ticker,
@@ -433,8 +515,6 @@ class _FsBlobMixin(_FsStorageInfra):
         normalized_ticker = _normalize_ticker(handle.ticker)
         if isinstance(handle, ProcessedHandle):
             return f"{normalized_ticker}/processed/{handle.document_id}/"
-        from dayu.fins.domain.enums import SourceKind
-
         if handle.source_kind == SourceKind.FILING:
             return f"{normalized_ticker}/filings/{handle.document_id}/"
         return f"{normalized_ticker}/materials/{handle.document_id}/"
@@ -453,11 +533,29 @@ class _FsBlobMixin(_FsStorageInfra):
             ValueError: 元数据格式非法时抛出。
         """
 
+        if self._native_policy is not None:
+            _check_native_inventory_handle(handle)
         meta = self._get_handle_meta(handle)
         files = meta.get("files", [])
         if not isinstance(files, list):
             raise ValueError("meta.files 必须为 list")
         if isinstance(handle, ProcessedHandle):
+            if self._native_policy is not None:
+                result: list[FileObjectMeta] = []
+                for name in files:
+                    reference = self._native_current_reference(handle, name)
+                    key = self._native_file_key(handle, name)
+                    record = self._native_record(key, reference)
+                    result.append(
+                        FileObjectMeta(
+                            uri=self._native_store().object_uri(key),
+                            size=record.byte_length,
+                            sha256=record.raw_sha256,
+                            content_type=record.content_type,
+                            native_history=reference,
+                        )
+                    )
+                return result
             if any(value is not None for value in meta["file_history"].values()):
                 raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
             self._guard_processed_entries(handle)

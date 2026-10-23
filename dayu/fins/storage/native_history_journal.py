@@ -16,7 +16,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO, TypeGuard
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard
+from enum import Enum
 from uuid import UUID, uuid4
 
 from dayu.fins.domain.evidence_locator import JsonValue
@@ -52,6 +53,14 @@ from dayu.fins.domain.file_history import (
 )
 from dayu.fins.storage.native_history_records import NativeHistoryRecordStore
 from dayu.fins.ticker_normalization import try_normalize_ticker
+
+if TYPE_CHECKING:
+    from ._fs_storage_infra import _FsStorageInfra
+    from ._native_history_recovery import _NativeReadRecoveryState
+
+from .s3_native_versions import _NativeReadExecution
+from dayu.fins.domain.file_history import StagedNativeObject, CopiedNativeObject
+from dayu.fins.domain.document_models import BatchToken
 
 _SCHEMA = "dayu.fins.native-history-operation"
 _MAX_I64 = (1 << 63) - 1
@@ -2438,6 +2447,13 @@ def _before_stat_walk(
         raise _invalid()
 
 
+class _ReadIssuanceKind(Enum):
+    """内存发行种类由实际入口决定，不能从 caller budget 反推。"""
+
+    STANDARD = "STANDARD"
+    HISTORICAL_BOUND = "HISTORICAL_BOUND"
+
+
 @dataclass(frozen=True, slots=True)
 class _ReadIssuance:
     """同 store 私有原对象绑定；不代表物理读取或外层 guard 证据。"""
@@ -2446,6 +2462,11 @@ class _ReadIssuance:
     reservation: NativeReadReservation
     attempt: NativeReadAttempt
     spec: NativeVersionReadSpec
+    kind: _ReadIssuanceKind = _ReadIssuanceKind.STANDARD
+    operation_policy_sha256: str | None = None
+    current_policy_sha256: str | None = None
+    history_policy_sha256: str | None = None
+    bound: NativeReadLimits | None = None
 
 
 def _replay_read_budget(operation: NativeHistoryOperationV1, limits: NativeReadLimits) -> NativeReadBudget:
@@ -3887,6 +3908,8 @@ class NativeHistoryJournalStore:
         self._poisoned = False
         self._frozen_candidates: dict[tuple[str, UUID], tuple[UUID, str, int, str, int, int]] = {}
         self._read_issuance: dict[tuple[str, UUID], _ReadIssuance] = {}
+        self._native_core: _FsStorageInfra | None = None
+        self._native_recovery_context: _NativeReadRecoveryState | None = None
 
     def _open_chain_fd(self, end: Path) -> int:
         """从 workspace 句柄逐级 nofollow 打开固定 owner 目录。
@@ -5610,7 +5633,21 @@ class NativeHistoryJournalStore:
                 )
                 self._persist_read_budget(before, after, policy, raw)
                 registered = True
-                self._register_read_issuance(before.operation_id, read_id, _ReadIssuance(budget, token, attempt, spec))
+                self._register_read_issuance(
+                    before.operation_id,
+                    read_id,
+                    _ReadIssuance(
+                        budget,
+                        token,
+                        attempt,
+                        spec,
+                        _ReadIssuanceKind.STANDARD,
+                        native_policy_sha256(policy),
+                        native_policy_sha256(self._current_policy),
+                        None,
+                        budget.limits,
+                    ),
+                )
                 return after, budget, token
             except BaseException as exc:
                 self._read_budget_failure(exc, uncertain=registered)
@@ -5673,10 +5710,9 @@ class NativeHistoryJournalStore:
                     != (attempt.ordinal, attempt.reserved_bytes, attempt.reserved_bytes - 1)
                     or budget.attempts != len(before.read_attempts)
                     or budget.reserved_bytes != sum(item.reserved_bytes for item in before.read_attempts)
-                    or budget.limits != _min_read_limits(policy.read_limits, self._current_policy.read_limits)
                 ):
                     raise NativeHistoryConflict()
-                spec = _read_spec_from_record(self._read_before_reference(before, attempt.file_reference))
+                spec = self._validate_read_issuance_bound(before, read_id, budget, reservation)
                 if spec != issued.spec:
                     raise _invalid()
                 if len(content) != spec.byte_length or hashlib.sha256(content).hexdigest() != spec.raw_sha256:
@@ -5709,6 +5745,551 @@ class NativeHistoryJournalStore:
             KeyError: 私有身份异常丢失；caller 将 poison。
         """
         del self._read_issuance[(operation_id, read_id)]
+
+    def _bind_native_core(self, core: _FsStorageInfra) -> None:
+        """仅 bootstrap 把固定 journal 绑定实际 core，不能替换已发行 owner。
+
+        Args:
+            core: 已交付 set 的真实 core。
+        Returns:
+            无。
+        Raises:
+            NativeHistoryConflict: 已被其它 core 绑定。
+        """
+        if self._native_core is not None and self._native_core is not core:
+            raise NativeHistoryConflict()
+        self._native_core = core
+
+    def _require_native_owner(self) -> _FsStorageInfra:
+        """重核当前连续 guard 与固定 bundle 身份。
+
+        Args:
+            无。
+        Returns:
+            原绑定 core。
+        Raises:
+            NativeHistoryConflict: 尚未绑定或当前执行不拥有 journal。
+        """
+        if self._native_core is None:
+            raise NativeHistoryConflict()
+        self._native_core._require_native_journal_owner(self)
+        return self._native_core
+
+    def _native_spec_for_attempt(
+        self, operation: NativeHistoryOperationV1, attempt: NativeReadAttempt
+    ) -> NativeVersionReadSpec:
+        """从完整before/S1或固定target重算旧项精确spec。参数为原op/attempt；返回spec；上下文错误拒绝。"""
+        self._require_native_owner()
+        if attempt not in operation.read_attempts:
+            raise NativeHistoryConflict()
+        if attempt.file_reference is not None:
+            return _read_spec_from_record(self._read_before_reference(operation, attempt.file_reference))
+        target = next((target for target in operation.targets if target.target_id == attempt.target_id), None)
+        if (
+            target is None
+            or target.final_version_id is None
+            or target.target_state
+            not in {NativeTargetState.COPIED, NativeTargetState.READ_VERIFIED, NativeTargetState.RECORD_DURABLE}
+        ):
+            raise NativeHistoryConflict()
+        if target.target_state is NativeTargetState.RECORD_DURABLE:
+            self._validate_persisted_references(operation, self._records.read_policy(operation.policy_id))
+        return NativeVersionReadSpec(
+            target.final_key, target.final_version_id, target.raw_sha256, target.byte_length, target.retain_until
+        )
+
+    def _validate_read_issuance_bound(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        budget: NativeReadBudget,
+        reservation: NativeReadReservation,
+    ) -> NativeVersionReadSpec:
+        """按受信发行种类精确重算两项或三项 min，核原对象与全列表收费。
+
+        Args:
+            expected: fresh canonical operation。
+            read_id: 原发行身份。
+            budget: 原 budget 对象。
+            reservation: 原 token 对象。
+        Returns:
+            原发行精确版本 spec。
+        Raises:
+            NativeHistoryError: 身份、bound 或真实 S1 依赖不符。
+        """
+        before, policy, _ = self._read_budget_context(expected)
+        issued = self._read_issuance.get((before.operation_id, read_id))
+        attempt = next((v for v in before.read_attempts if v.read_id == read_id), None)
+        if (
+            issued is None
+            or attempt is None
+            or issued.budget is not budget
+            or issued.reservation is not reservation
+            or issued.attempt != attempt
+            or attempt.outcome is not NativeReadOutcome.RESERVED
+            or attempt.actual_received_bytes is not None
+            or budget.attempts != len(before.read_attempts)
+            or budget.reserved_bytes != sum(v.reserved_bytes for v in before.read_attempts)
+            or (reservation.ordinal, reservation.reserved_bytes, reservation.byte_length)
+            != (attempt.ordinal, attempt.reserved_bytes, attempt.reserved_bytes - 1)
+        ):
+            raise NativeHistoryConflict()
+        bound = _min_read_limits(policy.read_limits, self._current_policy.read_limits)
+        history_sha: str | None = None
+        if attempt.file_reference is not None:
+            record = self._read_before_reference(before, attempt.file_reference)
+            spec = _read_spec_from_record(record)
+            if issued.kind is _ReadIssuanceKind.HISTORICAL_BOUND:
+                historical = self._records.read_policy(record.policy_id)
+                history_sha = native_policy_sha256(historical)
+                if record.policy_sha256 != history_sha:
+                    raise _invalid()
+                bound = _min_read_limits(bound, historical.read_limits)
+        else:
+            target = next((v for v in before.targets if v.target_id == attempt.target_id), None)
+            if (
+                issued.kind is not _ReadIssuanceKind.STANDARD
+                or target is None
+                or target.target_state is not NativeTargetState.COPIED
+                or target.final_version_id is None
+            ):
+                raise NativeHistoryConflict()
+            spec = NativeVersionReadSpec(
+                target.final_key, target.final_version_id, target.raw_sha256, target.byte_length, target.retain_until
+            )
+        _replay_read_budget(before, policy.read_limits)
+        _replay_read_budget(before, bound)
+        if (
+            issued.operation_policy_sha256 != native_policy_sha256(policy)
+            or issued.current_policy_sha256 != native_policy_sha256(self._current_policy)
+            or issued.history_policy_sha256 != history_sha
+            or issued.bound != bound
+            or budget.limits != bound
+            or issued.spec != spec
+        ):
+            raise NativeHistoryConflict()
+        return spec
+
+    def _reserve_bound_history_read(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        reference: NativeFileVersionReference,
+    ) -> tuple[NativeHistoryOperationV1, NativeReadBudget, NativeReadReservation]:
+        """从 exact-before 与真实历史 S1 发行三项 min 原预算。
+
+        Args:
+            expected: 完整当前快照。
+            read_id: 新读取身份。
+            reference: before 中实际完整引用。
+        Returns:
+            已耐久 operation、原 budget 和原 token。
+        Raises:
+            BaseException: 依赖、状态、容量或耐久失败。
+        """
+        return self._reserve_private_read(expected, read_id, None, reference, recovering=False)
+
+    def _reserve_recovery_read(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+    ) -> tuple[NativeHistoryOperationV1, NativeReadBudget, NativeReadReservation]:
+        """只消费实际 whole-group 上下文的新 ordinal，旧项不退款。
+
+        Args:
+            expected: 原 pending fresh 全快照。
+            read_id: 新读取身份。
+        Returns:
+            新耐久 operation、budget 和 token。
+        Raises:
+            NativeHistoryConflict: 没有实际恢复组或来源不完整。
+        """
+        context = self._native_recovery_context
+        if context is None or context.group is None or not context.group.members:
+            raise NativeHistoryConflict()
+        attempt = context.group.members[0].attempt
+        return self._reserve_private_read(expected, read_id, attempt.target_id, attempt.file_reference, recovering=True)
+
+    def _reserve_after_retired_reads(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        target_id: UUID | None,
+        file_reference: NativeFileVersionReference | None,
+    ) -> tuple[NativeHistoryOperationV1, NativeReadBudget, NativeReadReservation]:
+        """逐项实际 continuation 准入后的后续新读取；公开 B3 不变。
+
+        Args:
+            expected: 全部旧 charged 项的完整快照。
+            read_id: 新读取身份。
+            target_id: 合法 COPIED 目标或 None。
+            file_reference: exact-before 旧引用或 None。
+        Returns:
+            新耐久 operation 与原预算对象。
+        Raises:
+            BaseException: 任一旧项、selector、容量或耐久失败。
+        """
+        if self._native_recovery_context is None:
+            raise NativeHistoryConflict()
+        return self._reserve_private_read(expected, read_id, target_id, file_reference, recovering=False)
+
+    def _reserve_private_read(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        target_id: UUID | None,
+        reference: NativeFileVersionReference | None,
+        *,
+        recovering: bool,
+    ) -> tuple[NativeHistoryOperationV1, NativeReadBudget, NativeReadReservation]:
+        """私有发行共核：入口决定 selector 种类，实际恢复 owner 决定退役许可。
+
+        Args:
+            expected: 全快照。
+            read_id: 新 UUID。
+            target_id: 目标 selector。
+            reference: 历史 selector。
+            recovering: 仅当前专用恢复入口的内部阶段。
+        Returns:
+            新耐久 operation 与原 budget/token。
+        Raises:
+            BaseException: 身份、上下文、容量或耐久错误。
+        """
+        with self._lock:
+            self._require_native_owner()
+            before, policy, raw = self._s4a_context(expected)
+            if (
+                before.state is not NativeOperationState.OPEN
+                or not isinstance(read_id, UUID)
+                or read_id.int == 0
+                or (target_id is None) == (reference is None)
+                or any(v.read_id == read_id for v in before.read_attempts)
+                or any(
+                    v.target_state in {NativeTargetState.PUT_DISPATCHED, NativeTargetState.COPY_DISPATCHED}
+                    for v in before.targets
+                )
+            ):
+                raise NativeHistoryConflict()
+            context = self._native_recovery_context
+            if context is None:
+                if recovering or any(
+                    v.outcome in {NativeReadOutcome.RESERVED, NativeReadOutcome.FAILED} for v in before.read_attempts
+                ):
+                    raise NativeHistoryConflict()
+            else:
+                context.validate_reserved(before, resuming=recovering)
+            bound = _min_read_limits(policy.read_limits, self._current_policy.read_limits)
+            history_sha: str | None = None
+            kind = _ReadIssuanceKind.STANDARD
+            if reference is not None:
+                record = self._read_before_reference(before, reference)
+                historical = self._records.read_policy(record.policy_id)
+                history_sha = native_policy_sha256(historical)
+                if history_sha != record.policy_sha256:
+                    raise _invalid()
+                bound = _min_read_limits(bound, historical.read_limits)
+                spec = _read_spec_from_record(record)
+                kind = _ReadIssuanceKind.HISTORICAL_BOUND
+            else:
+                target = next((v for v in before.targets if v.target_id == target_id), None)
+                if (
+                    not before.targets_frozen
+                    or target is None
+                    or target.target_state is not NativeTargetState.COPIED
+                    or target.final_version_id is None
+                ):
+                    raise NativeHistoryConflict()
+                spec = NativeVersionReadSpec(
+                    target.final_key,
+                    target.final_version_id,
+                    target.raw_sha256,
+                    target.byte_length,
+                    target.retain_until,
+                )
+            _replay_read_budget(before, policy.read_limits)
+            budget = _replay_read_budget(before, bound)
+            token = budget.reserve(spec.byte_length)
+            attempt = NativeReadAttempt(
+                token.ordinal, read_id, target_id, reference, token.reserved_bytes, NativeReadOutcome.RESERVED, None
+            )
+            after = replace(before, read_attempts=before.read_attempts + (attempt,))
+            self._persist_read_budget(before, after, policy, raw)
+            self._register_read_issuance(
+                before.operation_id,
+                read_id,
+                _ReadIssuance(
+                    budget,
+                    token,
+                    attempt,
+                    spec,
+                    kind,
+                    native_policy_sha256(policy),
+                    native_policy_sha256(self._current_policy),
+                    history_sha,
+                    bound,
+                ),
+            )
+            return after, budget, token
+
+    def _record_native_staged(
+        self,
+        expected: NativeHistoryOperationV1,
+        target_id: UUID,
+        result: StagedNativeObject,
+    ) -> NativeHistoryOperationV1:
+        """实际 PUT 正常返回后唯一登记 STAGED，公开 CAS 仍无此权限。
+
+        Args:
+            expected: 原 durable PUT_DISPATCHED。
+            target_id: 唯一执行目标。
+            result: 同 owner 当前唯一实际结果。
+        Returns:
+            耐久 STAGED 快照。
+        Raises:
+            BaseException: 实际 owner、字段或耐久不符。
+        """
+        with self._lock:
+            core = self._require_native_owner()
+            core._require_native_publication_result(expected, target_id, result)
+            before, policy, raw = self._s4a_context(expected)
+            target = next((v for v in before.targets if v.target_id == target_id), None)
+            if (
+                target is None
+                or target.target_state is not NativeTargetState.PUT_DISPATCHED
+                or (result.staging_key, result.raw_sha256, result.byte_length)
+                != (target.staging_key, target.raw_sha256, target.byte_length)
+            ):
+                raise NativeHistoryConflict()
+            after = replace(
+                before,
+                targets=tuple(
+                    (
+                        replace(v, target_state=NativeTargetState.STAGED, staging_version_id=result.version_id)
+                        if v.target_id == target_id
+                        else v
+                    )
+                    for v in before.targets
+                ),
+            )
+            self._persist_s4a_change(before, after, policy, raw)
+            return after
+
+    def _record_native_copied(
+        self,
+        expected: NativeHistoryOperationV1,
+        target_id: UUID,
+        result: CopiedNativeObject,
+    ) -> NativeHistoryOperationV1:
+        """实际 COPY 正常返回后唯一登记 COPIED。
+
+        Args:
+            expected: 原 durable COPY_DISPATCHED。
+            target_id: 唯一目标。
+            result: 当前实际 COPY 结果。
+        Returns:
+            耐久 COPIED 快照。
+        Raises:
+            BaseException: owner、版本字段或耐久不符。
+        """
+        with self._lock:
+            core = self._require_native_owner()
+            core._require_native_publication_result(expected, target_id, result)
+            before, policy, raw = self._s4a_context(expected)
+            target = next((v for v in before.targets if v.target_id == target_id), None)
+            if (
+                target is None
+                or target.target_state is not NativeTargetState.COPY_DISPATCHED
+                or result.final_key != target.final_key
+                or result.copy_source_version_id != target.staging_version_id
+            ):
+                raise NativeHistoryConflict()
+            after = replace(
+                before,
+                targets=tuple(
+                    (
+                        replace(v, target_state=NativeTargetState.COPIED, final_version_id=result.version_id)
+                        if v.target_id == target_id
+                        else v
+                    )
+                    for v in before.targets
+                ),
+            )
+            self._persist_s4a_change(before, after, policy, raw)
+            return after
+
+    def _complete_publication_read(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        budget: NativeReadBudget,
+        reservation: NativeReadReservation,
+        content: bytes,
+    ) -> NativeHistoryOperationV1:
+        """同实际执行链原子写 COMPLETE 与 READ_VERIFIED/candidate。
+
+        Args:
+            expected: reserve 后全快照。
+            read_id: 当前实际读取。
+            budget: 原发行预算。
+            reservation: 原 token。
+            content: 实际 owner 返回的同一 bytes 对象。
+        Returns:
+            单次 CAS 后完整快照。
+        Raises:
+            BaseException: 绑定、配对、内容、截止或耐久错误。
+        """
+        with self._lock:
+            core = self._require_native_owner()
+            core._require_native_read_result(expected, read_id, content)
+            before, policy, raw = self._s4a_context(expected)
+            spec = self._validate_read_issuance_bound(before, read_id, budget, reservation)
+            attempt = next(v for v in before.read_attempts if v.read_id == read_id)
+            target = next((v for v in before.targets if v.target_id == attempt.target_id), None)
+            if (
+                target is None
+                or attempt.file_reference is not None
+                or target.staging_version_id is None
+                or target.final_version_id is None
+                or type(content) is not bytes
+                or len(content) != spec.byte_length
+                or hashlib.sha256(content).hexdigest() != spec.raw_sha256
+            ):
+                raise NativeHistoryConflict()
+            self._issuance_deadline((target,))
+            record = NativeFileVersionRecordV1(
+                before.repository_id,
+                before.store_id,
+                before.policy_id,
+                before.policy_sha256,
+                target.file_version_id,
+                before.operation_id,
+                target.final_key,
+                target.staging_key,
+                target.staging_version_id,
+                target.final_version_id,
+                target.raw_sha256,
+                target.byte_length,
+                target.content_type,
+                target.recorded_at,
+                target.retain_until,
+            )
+            completed = replace(attempt, outcome=NativeReadOutcome.COMPLETE, actual_received_bytes=spec.byte_length)
+            after = replace(
+                before,
+                read_attempts=tuple(completed if v.read_id == read_id else v for v in before.read_attempts),
+                targets=tuple(
+                    (
+                        replace(v, target_state=NativeTargetState.READ_VERIFIED, record_candidate=record)
+                        if v.target_id == target.target_id
+                        else v
+                    )
+                    for v in before.targets
+                ),
+            )
+            self._persist_s4a_change(before, after, policy, raw)
+            self._retire_read_issuance(before.operation_id, read_id)
+            return after
+
+    def _finish_failed_read(
+        self,
+        expected: NativeHistoryOperationV1,
+        read_id: UUID,
+        execution: _NativeReadExecution,
+    ) -> NativeHistoryOperationV1:
+        """实际退出、精确计量与全关闭时唯一原子 FAILED+HALTED。
+
+        Args:
+            expected: 本次 reserve 全快照。
+            read_id: 原实际读取。
+            execution: 同 core 当前实际 owner。
+        Returns:
+            FAILED+HALTED；计量未知时只 HALTED/RESERVED。
+        Raises:
+            BaseException: owner 不符、窄 pending 或耐久失败。
+        """
+        with self._lock:
+            core = self._require_native_owner()
+            core._require_native_failed_execution(expected, read_id, execution)
+            before, policy, raw = self._s4a_context(expected)
+            self._validate_read_issuance_bound(before, read_id, execution.budget, execution.reservation)
+            if execution.recoverable_no_response or not execution.exited or not execution.failed:
+                raise NativeHistoryConflict()
+            actual = execution.failed_actual
+            after = replace(
+                before,
+                state=NativeOperationState.HALTED,
+                read_attempts=tuple(
+                    (
+                        replace(v, outcome=NativeReadOutcome.FAILED, actual_received_bytes=actual)
+                        if v.read_id == read_id and actual is not None
+                        else v
+                    )
+                    for v in before.read_attempts
+                ),
+            )
+            self._persist_s4a_change(before, after, policy, raw)
+            self._retire_read_issuance(before.operation_id, read_id)
+            return after
+
+    def _mark_metadata_committed(
+        self,
+        expected: NativeHistoryOperationV1,
+        token: BatchToken,
+    ) -> NativeHistoryOperationV1:
+        """仅原 active token 的实际 FSswap 可进入 MC。
+
+        Args:
+            expected: OPEN after 已冻结全值。
+            token: 原真实 active token。
+        Returns:
+            耐久 MC。
+        Raises:
+            BaseException: 实际 token/FSswap 或耐久失败。
+        """
+        core = self._require_native_owner()
+        if core._active_batches.get(token.ticker) is not token or token.token_id != expected.operation_id:
+            raise NativeHistoryConflict()
+        return self._mark_native_metadata_committed(expected)
+
+    def _mark_recovered_metadata_committed(self, expected: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """仅受锁 scheduler 实际恢复 owner 可进入 MC。
+
+        Args:
+            expected: 原 OPEN after 全值。
+        Returns:
+            耐久 MC。
+        Raises:
+            BaseException: 恢复上下文或物理状态不符。
+        """
+        context = self._native_recovery_context
+        if context is None or context.token is not None or context.operation_id != expected.operation_id:
+            raise NativeHistoryConflict()
+        return self._mark_native_metadata_committed(expected)
+
+    def _mark_native_metadata_committed(self, expected: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """同时核实际固定 FSjournal、完整 after 与全部记录，再写唯一 MC。
+
+        Args:
+            expected: 旧全值。
+        Returns:
+            MC 全值。
+        Raises:
+            BaseException: 物理证据、终态或耐久不符。
+        """
+        with self._lock:
+            core = self._require_native_owner()
+            before, policy, raw = self._s4a_context(expected)
+            self._metadata_state(before)
+            if before.after_manifest is None:
+                raise NativeHistoryConflict()
+            core._verify_native_swap(before)
+            self._validate_persisted_references(before, policy)
+            self._observe_fixed_tree(
+                replace(before, before_target_exists=True), policy, "before", before.after_manifest
+            )
+            after = replace(before, state=NativeOperationState.METADATA_COMMITTED)
+            self._persist_s4a_change(before, after, policy, raw)
+            return after
 
     def _s4a_parts(self, operation: NativeHistoryOperationV1, source: str) -> tuple[tuple[str, ...], int | None]:
         """只从 owner 与冻结 operation 推导三树路径，拒绝任意 callerPath。

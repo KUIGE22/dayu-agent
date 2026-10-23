@@ -11,12 +11,19 @@ from dayu.fins.domain.file_history import NativeFileLocationKind
 from ._fs_storage_utils import _read_file_metadata
 
 import os
+import json
+import re
+import threading
+import stat
+import hashlib
+import io
+from uuid import UUID
 import asyncio
 import shutil
 import socket
 import typing
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional, TextIO, TypeVar
@@ -33,10 +40,12 @@ from dayu.fins.domain.document_models import (
     SourceHandle,
     now_iso8601,
 )
+from dayu.fins.domain.evidence_locator import JsonValue
 from dayu.fins.domain.enums import SourceKind
 from dayu.log import Log
 
 from ._fs_storage_utils import (
+    _file_object_meta_from_dict,
     _DOWNLOAD_REJECTIONS_FILENAME,
     _REJECTED_FILINGS_DIRNAME,
     _SOURCE_META_FILENAME,
@@ -64,7 +73,80 @@ from .workspace_migration_fence import (
     ensure_workspace_fence_supported,
 )
 
+from dataclasses import replace
+from contextlib import contextmanager
+from collections.abc import Iterator
+from ._fs_native_history import (
+    _NativeRecoveryAdmission,
+    _NativeWriterBootstrap,
+    _NativeWriterBundle,
+    _NativePublicationOwner,
+    _NativePreDispatchRetentionRejected,
+    _NativeFsOwner,
+    _native_tree_manifest,
+    _remove_native_tree,
+)
+from ._native_history_recovery import (
+    _NativeReadRecoveryState,
+    _NativeReadRecoveryGroup,
+    _OSRetiredReadMember,
+    _NativeRetiredLink,
+    _PendingPhase,
+)
+from .native_history_journal import (
+    NativeHistoryJournalStore,
+    _min_read_limits,
+    _read_spec_from_record,
+    _inventory_key,
+    _target_metadata_position,
+    _patch_metadata_reference_values,
+)
+from .native_history_records import NativeHistoryRecordStore
+from .s3_native_versions import _NativeReadExecution, _open_and_verify_body
+from .writer_lease import WriterLease, WriterLeaseError
+from .s3_file_store import S3FileStore
+from .native_history_source import NativeHistorySource, _NativeSourceOutput
+from .native_batch_candidate_source import _NativeBatchCandidateReader, _NativeCandidateInfo
+from .repository_protocols import BatchCandidateSourceReaderProtocol
+from ._native_history_private_storage import (
+    _IngestOwner,
+    _SessionOutputOwner,
+    _LocalOutputLedger,
+    _PrivateCleanupOwner,
+    _scan_private_storage,
+    _cleanup_private_storage,
+)
+from dayu.fins.domain.file_history import (
+    NativeHistoryPolicy,
+    NativeHistoryOperationV1,
+    NativeHistoryConflict,
+    NativeHistoryError,
+    NativeHistoryErrorCode,
+    NativeFileVersionReference,
+    NativeFileVersionRecordV1,
+    NativePublishIntent,
+    NativeDeleteIntent,
+    NativeOperationState,
+    NativeTargetState,
+    NativeReadOutcome,
+    NativeReadBudget,
+    NativeVersionReadSpec,
+    NativeMetadataAssignment,
+    NativeMetadataManifestEntry,
+    StagedNativeObject,
+    CopiedNativeObject,
+    native_policy_sha256,
+    native_record_sha256,
+)
+from dayu.fins.domain.file_metadata import decode_native_file_reference
+
+if typing.TYPE_CHECKING:
+    from mypy_boto3_s3 import S3Client
+
 _T = TypeVar("_T")
+_MAX_NATIVE_OPERATION_ENTRIES = 4096
+_NATIVE_DOCUMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_NATIVE_OPERATION_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 _DAYU_DIRNAME = ".dayu"
 _BATCH_ROOT_DIRNAME = "repo_batches"
@@ -92,6 +174,16 @@ _DELETE_STATE_REMOTE_DELETED = "remote_deleted"
 _STAGING_PREFIX = ".dayu-staging/"
 
 _S3_WRITE_REQUIRES_BATCH = "s3_write_requires_batch"
+
+
+def _native_fs_unique_fields(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    """拒绝FSjournal重复key。参数为JSON键值列表；返回唯一映射；重复抛冲突。"""
+    result: dict[str, JsonValue] = {}
+    for key, value in pairs:
+        if key in result:
+            raise NativeHistoryConflict()
+        result[key] = value
+    return result
 
 
 def _is_control_flow_error(error: BaseException) -> bool:
@@ -246,6 +338,8 @@ class _FsStorageInfra:
         file_store: Optional[FileStore] = None,
         *,
         create_directories: bool = True,
+        native_history_policy: NativeHistoryPolicy | None = None,
+        native_writer_lease: WriterLease | None = None,
     ) -> None:
         """初始化仓储基础设施。
 
@@ -253,6 +347,8 @@ class _FsStorageInfra:
             workspace_root: 工作区根目录。
             file_store: 可选文件存储实现（默认本地文件系统）。
             create_directories: 是否在初始化时创建仓储根目录。
+            native_history_policy: 显式当前原生历史策略。
+            native_writer_lease: 实际排他 writer acquisition。
 
         Returns:
             无。
@@ -279,7 +375,53 @@ class _FsStorageInfra:
         self._company_meta_by_ticker: Optional[dict[str, CompanyMeta]] = None
         self._alias_index: Optional[dict[str, list[str]]] = None
         self._file_store = file_store
-        if create_directories:
+        self._native_policy = native_history_policy
+        self._native_lease = native_writer_lease
+        self._native_read_records: NativeHistoryRecordStore | None = None
+        self._native_writer_bundle: _NativeWriterBundle | None = None
+        self._native_writer_bootstrap: _NativeWriterBootstrap | None = None
+        self._native_publication_owner: _NativePublicationOwner | None = None
+        self._native_admission = _NativeRecoveryAdmission.REQUIRED
+        self._native_poisoned = False
+        self._native_states: dict[str, _NativeReadRecoveryState] = {}
+        self._native_recovery_owner: _NativeReadRecoveryState | None = None
+        self._native_scheduler_lock = threading.Lock()
+        self._native_scheduler_owner: object | None = None
+        self._native_begin_claims: set[object] = set()
+        self._native_sessions: dict[str, _SessionOutputOwner] = {}
+        self._native_ingest: _IngestOwner | None = None
+        self._native_source_outputs: list[_NativeSourceOutput] = []
+        self._native_read_owner: _NativeReadExecution | None = None
+        self._native_independent_read_lock = threading.Lock()
+        self._native_bound_client: S3Client | None = None
+        self._native_source_retiring: _NativeSourceOutput | None = None
+        self._native_fs_owner: _NativeFsOwner | None = None
+        self._native_private_cleanup_owner: _PrivateCleanupOwner | None = None
+        self._native_body_stream: typing.BinaryIO | None = None
+        self._native_lock_retiring: list[TextIO | WorkspaceFenceHandle] = []
+        self._native_recovery_fence: WorkspaceFenceHandle | None = None
+        self._native_recovery_lock_stream: TextIO | None = None
+        self._native_operation_ids: frozenset[str] = frozenset()
+        if native_history_policy is not None:
+            if not isinstance(file_store, S3FileStore):
+                raise NativeHistoryConflict()
+            actual_client, actual_policy = file_store._require_native_history()
+            self._native_bound_client = actual_client
+            if actual_policy != native_history_policy:
+                raise NativeHistoryConflict()
+            if create_directories:
+                if native_writer_lease is None:
+                    raise NativeHistoryConflict()
+                native_writer_lease._require_native_acquisition(self.workspace_root)
+            elif native_writer_lease is not None:
+                native_writer_lease._require_native_acquisition(self.workspace_root)
+            self._native_read_records = NativeHistoryRecordStore(
+                self.workspace_root, native_history_policy, create_directories=False
+            )
+        elif native_writer_lease is not None:
+            raise NativeHistoryConflict()
+        if create_directories and native_history_policy is None:
+            self._reject_ordinary_native_takeover()
             ensure_workspace_fence_supported()
             self.workspace_root.mkdir(parents=True, exist_ok=True)
             with acquire_workspace_shared_fence(self.workspace_root):
@@ -578,6 +720,10 @@ class _FsStorageInfra:
             OSError: staging 写入或 journal 追加失败时抛出。
         """
 
+        if self._native_policy is not None:
+            return self._stage_native_publish(
+                token, final_key=final_key, data=data, content_type=content_type, metadata=metadata
+            )
         assert isinstance(self._file_store, StagedFileStoreProtocol)
         staged_meta = self._file_store.stage_publish(
             operation_id=token.token_id,
@@ -688,6 +834,9 @@ class _FsStorageInfra:
             OSError: journal 写入失败时抛出。
         """
 
+        if self._native_policy is not None:
+            self._native_delete_preflight(token, frozenset({final_key}))
+            return
         from .s3_file_store import validate_s3_key
 
         validate_s3_key(final_key)
@@ -736,6 +885,12 @@ class _FsStorageInfra:
         Raises:
             OSError: 恢复过程访问文件系统失败时抛出。
         """
+        if self._native_policy is not None:
+            if self._native_admission is _NativeRecoveryAdmission.READY:
+                self._require_native_ready()
+                return ()
+            return self._run_native_recovery(dry_run=False)
+        self._reject_ordinary_native_takeover()
         with self._acquire_workspace_fence():
 
             if self._batch_recovery_completed:
@@ -761,6 +916,8 @@ class _FsStorageInfra:
             BaseException: 取消或中断时完成已出生资源清理后透传。
         """
 
+        if self._native_policy is not None:
+            return self._begin_native_batch(ticker)
         self._ensure_batch_process()
         token_id = ""
         normalized_ticker = ""
@@ -902,6 +1059,9 @@ class _FsStorageInfra:
             BaseException: 控制流异常在完成 cleanup 后透传。
         """
 
+        if self._native_policy is not None:
+            self._commit_native_batch(token)
+            return
         self._ensure_batch_process()
         current = self._active_batches.get(token.ticker)
         if current is None or current.token_id != token.token_id:
@@ -1251,6 +1411,9 @@ class _FsStorageInfra:
             BaseException: 控制流异常在完成 cleanup 后透传。
         """
 
+        if self._native_policy is not None:
+            self._rollback_native_batch(token)
+            return
         self._ensure_batch_process()
         current = self._active_batches.get(token.ticker)
         if current is None or current.token_id != token.token_id:
@@ -1441,6 +1604,29 @@ class _FsStorageInfra:
         """
 
         self._ensure_batch_process()
+        if self._native_policy is not None:
+            self._require_native_ready()
+            bundle = self._require_native_writer_bundle()
+            active = self._active_batches.get(_normalize_ticker(ticker))
+            if active is not None:
+                with bundle.lease.native_operation():
+                    self._native_mutation_admission(active)
+                    return operation(*args, **kwargs)
+            if admission is BatchAdmission.EXPLICIT_REQUIRED:
+                raise RuntimeError(_S3_WRITE_REQUIRES_BATCH)
+            native_token = self.begin_batch(_normalize_ticker(ticker))
+            try:
+                with bundle.lease.native_operation():
+                    self._native_mutation_admission(native_token)
+                    result = operation(*args, **kwargs)
+            except BaseException as primary:
+                try:
+                    self.rollback_batch(native_token)
+                except BaseException as cleanup:
+                    primary = _preserve_primary_error(primary, cleanup)
+                raise primary
+            self.commit_batch(native_token)
+            return result
         normalized_ticker = _normalize_ticker(ticker)
         if normalized_ticker in self._active_batches:
             return operation(*args, **kwargs)
@@ -1514,6 +1700,9 @@ class _FsStorageInfra:
         Raises:
             OSError: 文件系统访问失败时抛出。
         """
+        if self._native_policy is not None:
+            return self._run_native_recovery(dry_run=dry_run)
+        self._reject_ordinary_native_takeover()
         with self._acquire_workspace_fence():
 
             if not self._should_manage_batch_state():
@@ -1552,6 +1741,8 @@ class _FsStorageInfra:
         from .remote_op_journal import list_journal_ids, read_journal
 
         for operation_id in list_journal_ids(self.dayu_root):
+            if operation_id in self._native_operation_ids:
+                raise NativeHistoryConflict()
             # journal 是 recovery 唯一真源：存在但损坏/非法必须稳定 fail
             # closed（保留 journal、FS staging 与远端 objects），绝不允许把
             # 损坏 journal 当作“无 remote operation”继续 FS orphan cleanup
@@ -1948,7 +2139,11 @@ class _FsStorageInfra:
             "journal_path": str(token.journal_path),
             "ticker_lock_path": str(token.ticker_lock_path),
         }
-        _write_json(token.journal_path, payload)
+        if self._native_policy is not None:
+            with self._native_filesystem_operation() as owner:
+                owner.write(token.journal_path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+        else:
+            _write_json(token.journal_path, payload)
 
     def _current_pid(self) -> int:
         """返回当前进程 PID。
@@ -1981,6 +2176,8 @@ class _FsStorageInfra:
         if not self.batch_root.exists():
             return actions
         for token_dir in sorted(self.batch_root.iterdir(), key=lambda item: item.name):
+            if token_dir.name in self._native_operation_ids:
+                continue
             if not token_dir.is_dir():
                 continue
             actions.extend(self._recover_single_batch_dir(token_dir, dry_run=dry_run))
@@ -2075,6 +2272,8 @@ class _FsStorageInfra:
             if parsed is None:
                 continue
             ticker, token_id = parsed
+            if token_id in self._native_operation_ids:
+                continue
             token_dir = self.batch_root / token_id
             if token_dir.exists():
                 continue
@@ -2991,6 +3190,1837 @@ class _FsStorageInfra:
         except ValueError as exc:
             raise ValueError("条目名称越界，禁止访问文档目录外路径") from exc
         return candidate
+
+    @contextmanager
+    def _native_filesystem_operation(self) -> Iterator[_NativeFsOwner]:
+        """任何新FS资源出生前强持owner。无参数；返回固定FD锚；未知不撤强槽。"""
+        if self._native_fs_owner is not None:
+            raise NativeHistoryConflict()
+        owner = _NativeFsOwner(self.workspace_root)
+        self._native_fs_owner = owner
+        primary: BaseException | None = None
+        try:
+            yield owner
+        except BaseException as error:
+            primary = error
+            owner.blocked = True
+        try:
+            owner.finish()
+        except BaseException as cleanup:
+            primary = cleanup if primary is None else _preserve_primary_error(primary, cleanup)
+        if primary is not None:
+            self._native_poisoned = True
+            raise primary
+        self._native_fs_owner = None
+
+    def _native_sync_directory(self, path: Path) -> None:
+        """固定FD锚下fsync并全close。参数为固定目录；无返回；任何未知强持阻断。"""
+        with self._native_filesystem_operation() as owner:
+            owner.sync(path)
+
+    def _native_manifest(
+        self, root: Path, *, max_files: int, max_bytes: int
+    ) -> tuple[NativeMetadataManifestEntry, ...]:
+        """有界固定根完整观察。参数为根和额度；返回manifest；未知不回退。"""
+        with self._native_filesystem_operation() as owner:
+            return _native_tree_manifest(root, max_files=max_files, max_bytes=max_bytes, owner=owner)
+
+    def _native_remove_tree(
+        self,
+        root: Path,
+        expected: tuple[NativeMetadataManifestEntry, ...],
+        *,
+        max_nodes: int,
+        max_bytes: int,
+        partial: bool = False,
+    ) -> None:
+        """只清固定已知根。参数为根/完整允许manifest/额度/子集许可；无返回；未知保存。"""
+        with self._native_filesystem_operation() as owner:
+            _remove_native_tree(root, expected, max_nodes=max_nodes, max_bytes=max_bytes, partial=partial, owner=owner)
+
+    def _native_rename(self, source: Path, destination: Path) -> None:
+        """固定FD锚下rename并确认方向耐久。参数为两固定路径；无返回；漂移拒绝。"""
+        with self._native_filesystem_operation() as owner:
+            owner.rename(source, destination)
+
+    def _native_release_stream(self, stream: TextIO) -> None:
+        """先强持再释放实际锁流，未知不重试。参数为原stream；无返回；失败阻断且保留。"""
+        if any(item is stream for item in self._native_lock_retiring):
+            raise NativeHistoryConflict()
+        self._native_lock_retiring.append(stream)
+        try:
+            self._release_lock_stream(stream)
+        except BaseException:
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise
+        self._native_lock_retiring[:] = [item for item in self._native_lock_retiring if item is not stream]
+
+    def _native_release_ticker(self, ticker: str, *, stream: TextIO | None = None) -> None:
+        """原ticker锁关闭确认后才撤缓存。参数为ticker/原stream；无返回；未知强持。"""
+        actual = self._ticker_lock_streams.get(ticker) if stream is None else stream
+        if actual is None:
+            return
+        self._native_release_stream(actual)
+        if self._ticker_lock_streams.get(ticker) is actual:
+            del self._ticker_lock_streams[ticker]
+
+    def _native_release_fence(self, fence: WorkspaceFenceHandle) -> None:
+        """先强持再release实际fence。参数为原fence；无返回；失败不撤槽。"""
+        if any(item is fence for item in self._native_lock_retiring):
+            raise NativeHistoryConflict()
+        self._native_lock_retiring.append(fence)
+        try:
+            fence.release()
+        except BaseException:
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise
+        self._native_lock_retiring[:] = [item for item in self._native_lock_retiring if item is not fence]
+
+    def _native_cleanup_private(
+        self, root: Path, *, target_ids: frozenset[UUID], max_files: int, max_bytes: int
+    ) -> None:
+        """首次扫描前登记强owner，未知不撤槽。参数为固定根/target全集/额度；无返回；异常阻断。"""
+        if self._native_private_cleanup_owner is not None:
+            raise NativeHistoryConflict()
+        owner = _PrivateCleanupOwner()
+        self._native_private_cleanup_owner = owner
+        primary: BaseException | None = None
+        try:
+            snapshot = _scan_private_storage(
+                root, target_ids=target_ids, max_files=max_files, max_bytes=max_bytes, owner=owner
+            )
+            _cleanup_private_storage(snapshot, owner=owner)
+        except BaseException as error:
+            primary = error
+        try:
+            owner.finish()
+        except BaseException as cleanup:
+            primary = cleanup if primary is None else _preserve_primary_error(primary, cleanup)
+        if primary is not None or not owner.clean:
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            if primary is not None:
+                raise primary
+            raise NativeHistoryConflict()
+        self._native_private_cleanup_owner = None
+
+    def _native_store(self) -> S3FileStore:
+        """取固定 native store。无参数；返回同对象；未配置抛冲突。"""
+        if self._native_policy is None or not isinstance(self._file_store, S3FileStore):
+            raise NativeHistoryConflict()
+        client, policy = self._file_store._require_native_history()
+        if policy != self._native_policy or client is not self._native_bound_client:
+            raise NativeHistoryConflict()
+        return self._file_store
+
+    def _require_native_writer_bundle(self) -> _NativeWriterBundle:
+        """取原固定 writer bundle。无参数；返回同对象；缺失或未知抛冲突。"""
+        bundle = self._native_writer_bundle
+        if bundle is None or bundle.core is not self or self._native_poisoned:
+            raise NativeHistoryConflict()
+        try:
+            bundle.lease._current_native_outer_frame()
+        except WriterLeaseError:
+            bundle.lease._require_native_acquisition(self.workspace_root)
+        if bundle.store is not self._native_store() or bundle.policy != self._native_policy:
+            raise NativeHistoryConflict()
+        return bundle
+
+    def _require_native_journal_owner(self, journal: NativeHistoryJournalStore) -> None:
+        """核固定 bundle 与实际 guard。参数为 journal；无返回；不符抛冲突。"""
+        bundle = self._require_native_writer_bundle()
+        if bundle.journal is not journal:
+            raise NativeHistoryConflict()
+        bundle.lease._current_native_outer_frame()
+
+    def _native_read_admission(self) -> None:
+        """独立读只核本 core owner。无参数和返回；本身未知/pending抛冲突。"""
+        self._ensure_batch_process()
+        if (
+            self._native_poisoned
+            or self._native_read_owner is not None
+            or self._native_body_stream is not None
+            or self._native_fs_owner is not None
+            or self._native_private_cleanup_owner is not None
+            or self._native_lock_retiring
+            or self._native_source_outputs
+            or self._native_source_retiring is not None
+            or self._native_ingest is not None
+            or (self._native_publication_owner is not None and self._native_publication_owner.expected is not None)
+            or any(
+                state.blocked or state.group is not None or state.active is not None
+                for state in self._native_states.values()
+            )
+            or self._native_admission in {_NativeRecoveryAdmission.PENDING, _NativeRecoveryAdmission.BLOCKED}
+        ):
+            raise NativeHistoryConflict()
+
+    def _require_native_ready(self) -> None:
+        """业务副作用前核真实可写状态。无参数和返回；未ready或阻断抛冲突。"""
+        self._native_read_admission()
+        if (
+            not self._create_directories
+            or self._native_recovery_running
+            or self._native_admission is not _NativeRecoveryAdmission.READY
+        ):
+            raise NativeHistoryConflict()
+        self._require_native_writer_bundle()
+
+    @property
+    def _native_recovery_running(self) -> bool:
+        """只由唯一调度 owner 的实际存在推导 running。无参数；返回布尔；无异常。"""
+        return self._native_scheduler_owner is not None
+
+    def _register_native_source_output(self, owner: _NativeSourceOutput) -> None:
+        """在本地 Source 输出资源出生前强持。参数为原owner；无返回；重入抛冲突。"""
+        self._native_read_admission()
+        if any(item is owner for item in self._native_source_outputs):
+            raise NativeHistoryConflict()
+        self._native_source_outputs.append(owner)
+
+    def _release_native_source_output(self, owner: _NativeSourceOutput) -> None:
+        """实际退役后撤槽，方法异常仍保留retiring强锚。参数为原owner；无返回；未知拒绝。"""
+        index = next((index for index, item in enumerate(self._native_source_outputs) if item is owner), None)
+        if index is None or owner.blocked or not owner.retired:
+            raise NativeHistoryConflict()
+        self._native_source_retiring = owner
+        try:
+            del self._native_source_outputs[index]
+            self._native_source_retiring = None
+            return None
+        except BaseException:
+            self._native_source_retiring = owner
+            self._native_poisoned = True
+            raise
+
+    def _reject_ordinary_native_takeover(self) -> None:
+        """普通 writer 不接管原生根。无参数和返回；原生持久证据存在抛迁移错误。"""
+        root = self.dayu_root / "fins_history" / "v1"
+        if root.exists() and any(root.iterdir()):
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+
+    def _native_history_root(self) -> Path:
+        """推导固定历史根。无参数；返回Path；未配置抛冲突。"""
+        if self._native_policy is None:
+            raise NativeHistoryConflict()
+        return self.dayu_root / "fins_history" / "v1" / str(self._native_policy.repository_id)
+
+    def _scan_native_operation_ids(self) -> frozenset[str]:
+        """有界只读分类全部 native ID。无参数；返回ID集合；未知内容拒绝且不修改。"""
+        root = self._native_history_root() / "operations"
+        if not root.exists():
+            return frozenset()
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise NativeHistoryConflict()
+        ids: set[str] = set()
+        names: list[Path] = []
+        for path in root.iterdir():
+            if len(names) >= _MAX_NATIVE_OPERATION_ENTRIES:
+                raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+            names.append(path)
+        for path in names:
+            value = path.lstat()
+            if path.name.endswith(".json") and _NATIVE_OPERATION_ID.fullmatch(path.name[:-5]):
+                if not stat.S_ISREG(value.st_mode) or value.st_uid != os.getuid() or value.st_nlink != 1:
+                    raise NativeHistoryConflict()
+                ids.add(path.name[:-5])
+            elif _NATIVE_OPERATION_ID.fullmatch(path.name) and stat.S_ISDIR(value.st_mode):
+                ids.add(path.name)
+            else:
+                raise NativeHistoryConflict()
+        for operation_id in ids:
+            if (
+                not (root / f"{operation_id}.json").is_file()
+                or (self._remote_ops_dir / f"{operation_id}.json").exists()
+            ):
+                raise NativeHistoryConflict()
+        return frozenset(ids)
+
+    def _initialize_native_writers(self) -> _NativeWriterBundle:
+        """首个non-dry scheduler一次出生writer。无参数；返回固定bundle；任何未知强持阻断。"""
+        if self._native_writer_bundle is not None:
+            return self._require_native_writer_bundle()
+        policy, lease = self._native_policy, self._native_lease
+        if (
+            policy is None
+            or lease is None
+            or not self._create_directories
+            or self._native_writer_bootstrap is not None
+            or self._native_poisoned
+        ):
+            raise NativeHistoryConflict()
+        lease._require_native_acquisition(self.workspace_root)
+        lease._current_native_outer_frame()
+        bootstrap = _NativeWriterBootstrap(self, lease, policy, self._native_store())
+        self._native_writer_bootstrap = bootstrap
+        self._native_admission = _NativeRecoveryAdmission.INITIALIZING_WRITERS
+        try:
+            bootstrap.phase = "RECORDS"
+            bootstrap.records_slot = NativeHistoryRecordStore(self.workspace_root, policy, create_directories=True)
+            bootstrap.phase = "JOURNAL"
+            bootstrap.journal_slot = NativeHistoryJournalStore(self.workspace_root, policy, create_directories=True)
+            bootstrap.phase = "POLICY"
+            if (
+                bootstrap.records_slot.publish_policy_once(policy) != native_policy_sha256(policy)
+                or bootstrap.records_slot.read_policy(policy.policy_id) != policy
+            ):
+                raise NativeHistoryConflict()
+            bootstrap.phase = "PUBLISHING"
+            bundle = _NativeWriterBundle(
+                self, lease, policy, bootstrap.store, bootstrap.records_slot, bootstrap.journal_slot
+            )
+            bootstrap.candidate_bundle = bundle
+            bundle.journal._bind_native_core(self)
+            self._native_writer_bundle = bundle
+            self._native_publication_owner = _NativePublicationOwner(bundle)
+            self.portfolio_root.mkdir(parents=True, exist_ok=True)
+            self._ensure_batch_storage_dirs()
+            bootstrap.phase = "COMPLETE"
+            self._native_writer_bootstrap = None
+            self._native_admission = _NativeRecoveryAdmission.RUNNING
+            return bundle
+        except BaseException:
+            self._native_writer_bootstrap = bootstrap
+            bootstrap.phase = "BLOCKED"
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            self._batch_recovery_completed = False
+            raise
+
+    def _native_token(self, ticker: str, operation_id: str, created_at: str) -> BatchToken:
+        """仅推导固定FS绑定。参数为ticker/ID/时间；返回token；非法ID拒绝。"""
+        if not _NATIVE_OPERATION_ID.fullmatch(operation_id) or _normalize_ticker(ticker) != ticker:
+            raise NativeHistoryConflict()
+        root = self.batch_root / operation_id
+        return BatchToken(
+            operation_id,
+            ticker,
+            self._target_ticker_dir(ticker),
+            root,
+            root / ticker,
+            self.backup_root / f"{ticker}.bak.{operation_id}",
+            root / _JOURNAL_FILENAME,
+            self._ticker_lock_path(ticker),
+            created_at,
+        )
+
+    def _begin_native_batch(self, ticker: str) -> BatchToken:
+        """ready gate先于UUID/cleanupslot。参数为ticker；返回原active token；失败保留证据。"""
+        self._ensure_batch_process()
+        normalized = _normalize_ticker(ticker)
+        if normalized != ticker:
+            raise NativeHistoryConflict()
+        self.ensure_batch_recovery()
+        self._require_native_ready()
+        claim = object()
+        try:
+            # 从业务开始至 active token 登记全程占用 claim；锁内只核内存状态。
+            with self._native_scheduler_lock:
+                if (
+                    self._native_recovery_running
+                    or self._native_poisoned
+                    or self._native_admission is not _NativeRecoveryAdmission.READY
+                ):
+                    raise NativeHistoryConflict()
+                self._native_begin_claims.add(claim)
+            return self._begin_native_batch_claimed(ticker)
+        finally:
+            with self._native_scheduler_lock:
+                self._native_begin_claims.discard(claim)
+
+    def _begin_native_batch_claimed(self, ticker: str) -> BatchToken:
+        """已有短准入声明后出生实际batch资源。参数为ticker；返回token；失败保留证据。"""
+        bundle = self._require_native_writer_bundle()
+        fence = self._acquire_workspace_fence()
+        stream: TextIO | None = None
+        token: BatchToken | None = None
+        try:
+            stream = self._acquire_ticker_lock(ticker)
+            with bundle.lease.native_operation():
+                self._require_native_ready()
+                if ticker in self._active_batches:
+                    raise NativeHistoryConflict()
+                operation_id = uuid.uuid4().hex
+                token = self._native_token(ticker, operation_id, now_iso8601())
+                for path in (
+                    bundle.journal._operation_path(operation_id),
+                    self._native_history_root() / "operations" / operation_id,
+                    token.staging_root_dir,
+                    token.backup_dir,
+                    self._remote_ops_dir / f"{operation_id}.json",
+                ):
+                    if path.exists() or path.is_symlink():
+                        raise NativeHistoryConflict()
+                existed, manifest = bundle.journal._scan_initial_before(ticker)
+                initial = NativeHistoryOperationV1(
+                    operation_id,
+                    ticker,
+                    bundle.policy.repository_id,
+                    bundle.policy.store_id,
+                    bundle.policy.policy_id,
+                    native_policy_sha256(bundle.policy),
+                    datetime.fromisoformat(token.created_at),
+                    NativeOperationState.OPEN,
+                    False,
+                    (),
+                    (),
+                    (),
+                    existed,
+                    manifest,
+                    None,
+                    None,
+                    (),
+                )
+                self._active_batch_cleanup_progress[operation_id] = _BatchCleanupProgress()
+                self._active_batch_fence_handles[operation_id] = fence
+                bundle.journal.create_operation_once(initial)
+                operation_root = self._native_history_root() / "operations" / operation_id
+                with self._native_filesystem_operation() as owner:
+                    owner.directory(operation_root, create=True, mode=0o700)
+                    owner.sync(operation_root.parent)
+                self._write_batch_journal(token, _PHASE_STARTED)
+                if existed:
+                    shutil.copytree(token.target_ticker_dir, token.staging_ticker_dir)
+                else:
+                    self._ensure_ticker_structure(token.staging_ticker_dir)
+                self._active_batches[ticker] = token
+                self._native_states[operation_id] = _NativeReadRecoveryState(
+                    self, token, operation_id, bundle.journal, bundle.lease, bundle.store
+                )
+                self._native_operation_ids = self._native_operation_ids | {operation_id}
+                return token
+        except BaseException as primary:
+            if token is not None and token.token_id in self._active_batch_fence_handles:
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            try:
+                if stream is not None:
+                    self._native_release_ticker(ticker, stream=stream)
+            except BaseException as cleanup:
+                primary = _preserve_primary_error(primary, cleanup)
+            try:
+                self._native_release_fence(fence)
+            except BaseException as cleanup:
+                primary = _preserve_primary_error(primary, cleanup)
+            raise primary
+
+    def _native_mutation_admission(self, token: BatchToken) -> NativeHistoryOperationV1:
+        """核原token及未冻业务期。参数为token；返回实际operation；越界拒绝。"""
+        self._require_native_ready()
+        if self._active_batches.get(token.ticker) is not token:
+            raise NativeHistoryConflict()
+        operation = self._require_native_writer_bundle().journal.read_operation(token.token_id)
+        if (
+            operation.state is not NativeOperationState.OPEN
+            or operation.targets_frozen
+            or token.token_id in self._native_sessions
+            or self._native_ingest is not None
+        ):
+            raise NativeHistoryConflict()
+        return operation
+
+    def _native_delete_preflight(self, token: BatchToken, keys: frozenset[str]) -> None:
+        """整次受影响key先核durable targets。参数为token/key全集；无返回；命中整体拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            operation = self._native_mutation_admission(token)
+            for key in keys:
+                parts = key.split("/")
+                if len(parts) == 5 and parts[1:3] == ["filings", _REJECTED_FILINGS_DIRNAME]:
+                    canonical = self._native_rejected_key(parts[0], parts[3], parts[4])
+                elif len(parts) == 4 and parts[1] in {"filings", "materials", "processed"}:
+                    handle = (
+                        ProcessedHandle(parts[0], parts[2])
+                        if parts[1] == "processed"
+                        else SourceHandle(
+                            parts[0], parts[2], SourceKind.FILING if parts[1] == "filings" else SourceKind.MATERIAL
+                        )
+                    )
+                    canonical = self._native_file_key(handle, parts[3])
+                else:
+                    raise NativeHistoryConflict()
+                if canonical != key or parts[0] != token.ticker:
+                    raise NativeHistoryConflict()
+            if any(target.final_key in keys for target in operation.targets):
+                raise NativeHistoryConflict()
+
+    def _stage_native_publish(
+        self,
+        token: BatchToken,
+        *,
+        final_key: str,
+        data: typing.BinaryIO,
+        content_type: str | None,
+        metadata: dict[str, str] | None,
+    ) -> FileObjectMeta:
+        """单次有界ingest→freeze→PUT。参数为原token/key/输入及metadata；返回未发布meta；未知阻断。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            operation = self._native_mutation_admission(token)
+            if any(target.final_key == final_key for target in operation.targets):
+                raise NativeHistoryConflict()
+            target_id = uuid.uuid4()
+            root = self._native_history_root() / "operations" / token.token_id
+            owner = _IngestOwner(root, target_id, bundle.policy.read_limits.max_object_bytes)
+            self._native_ingest = owner
+            try:
+                path = owner.capture(data)
+                timestamp = datetime.now(timezone.utc).replace(microsecond=0)
+                parts = final_key.split("/")
+                kind = (
+                    NativeFileLocationKind.REJECTED
+                    if len(parts) == 5 and parts[2] == _REJECTED_FILINGS_DIRNAME
+                    else NativeFileLocationKind.PROCESSED if parts[1] == "processed" else NativeFileLocationKind.SOURCE
+                )
+                intent = NativePublishIntent(
+                    target_id,
+                    uuid.uuid4(),
+                    final_key,
+                    f".dayu-staging/native/{token.token_id}/{target_id}/{owner.raw_sha256}",
+                    owner.raw_sha256,
+                    owner.byte_length,
+                    content_type,
+                    metadata or {},
+                    timestamp,
+                    timestamp + timedelta(seconds=bundle.policy.retention_seconds),
+                    kind,
+                )
+                source = path.open("rb")
+                bundle.journal.freeze_candidate(
+                    token.token_id, target_id, source, intent.byte_length, intent.raw_sha256
+                )
+                updated = replace(
+                    operation,
+                    targets=tuple(sorted(operation.targets + (intent,), key=lambda v: v.final_key.encode("utf-8"))),
+                )
+                bundle.journal.replace_operation(operation, updated)
+                owner.close()
+                self._native_ingest = None
+                self._prepare_native_target(updated, target_id)
+                dispatched_target = replace(intent, target_state=NativeTargetState.PUT_DISPATCHED)
+                dispatched = replace(
+                    updated,
+                    targets=tuple(dispatched_target if v.target_id == target_id else v for v in updated.targets),
+                )
+                bundle.journal.replace_operation(updated, dispatched)
+                result = self._put_native_staging(dispatched)
+                bundle.journal._record_native_staged(dispatched, target_id, result)
+                self._native_publication_owner = _NativePublicationOwner(bundle)
+                return FileObjectMeta(
+                    uri=bundle.store.object_uri(final_key),
+                    etag="",
+                    size=intent.byte_length,
+                    sha256=intent.raw_sha256,
+                    content_type=content_type,
+                    last_modified=timestamp.isoformat(),
+                )
+            except BaseException:
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                raise
+
+    def _prepare_native_target(self, expected: NativeHistoryOperationV1, target_id: UUID) -> None:
+        """实际P1准备先于marker。参数为全值和目标；无返回；不合法零RPC拒绝。"""
+        owner = self._native_publication_owner
+        if owner is None:
+            raise NativeHistoryConflict()
+        owner.prepare(expected, target_id)
+
+    def _put_native_staging(self, dispatched: NativeHistoryOperationV1) -> StagedNativeObject:
+        """只执行准备槽的唯一PUT。参数为durable marker；返回真实结果；其它转移拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        owner = self._native_publication_owner
+        if owner is None or owner.expected is None or owner.target is None or owner.original_policy is None:
+            raise NativeHistoryConflict()
+        target = replace(owner.target, target_state=NativeTargetState.PUT_DISPATCHED)
+        if dispatched != replace(
+            owner.expected,
+            targets=tuple(target if v.target_id == target.target_id else v for v in owner.expected.targets),
+        ):
+            raise NativeHistoryConflict()
+        bundle.journal._read_budget_context(dispatched)
+        result = bundle.store._put_native_staging_bound(
+            target,
+            self._native_history_root() / "operations" / dispatched.operation_id / f"{target.target_id}.body",
+            original_policy=owner.original_policy,
+        )
+        owner.result = result
+        return result
+
+    def _copy_native_final(self, dispatched: NativeHistoryOperationV1) -> CopiedNativeObject:
+        """只执行原STAGED版本的唯一COPY。参数为durable marker；返回真实结果；错绑拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        owner = self._native_publication_owner
+        if owner is None or owner.expected is None or owner.target is None or owner.original_policy is None:
+            raise NativeHistoryConflict()
+        target = replace(owner.target, target_state=NativeTargetState.COPY_DISPATCHED)
+        if target.staging_version_id is None or dispatched != replace(
+            owner.expected,
+            targets=tuple(target if v.target_id == target.target_id else v for v in owner.expected.targets),
+        ):
+            raise NativeHistoryConflict()
+        bundle.journal._read_budget_context(dispatched)
+        result = bundle.store._copy_native_final_bound(
+            target,
+            StagedNativeObject(target.staging_key, target.staging_version_id, target.raw_sha256, target.byte_length),
+            original_policy=owner.original_policy,
+        )
+        owner.result = result
+        return result
+
+    def _require_native_publication_result(
+        self, expected: NativeHistoryOperationV1, target_id: UUID, result: StagedNativeObject | CopiedNativeObject
+    ) -> None:
+        """核真实返回槽，不把typed结果当证明。参数为全值/目标/结果；无返回；不同对象拒绝。"""
+        owner = self._native_publication_owner
+        if owner is None or owner.target is None or owner.target.target_id != target_id or owner.result is not result:
+            raise NativeHistoryConflict()
+        self._require_native_journal_owner(owner.bundle.journal)
+        owner.bundle.journal._read_budget_context(expected)
+
+    def _native_file_key(self, handle: SourceHandle | ProcessedHandle, name: str) -> str:
+        """严格规范context再推导key。参数为句柄/名字；返回唯一key；任何归一化差异拒绝。"""
+        if (
+            _normalize_ticker(handle.ticker) != handle.ticker
+            or _normalize_entry_name(name) != name
+            or not _NATIVE_DOCUMENT_ID.fullmatch(handle.document_id)
+        ):
+            raise NativeHistoryConflict()
+        if isinstance(handle, ProcessedHandle):
+            if name.casefold() == PROCESSED_META_FILENAME.casefold():
+                raise NativeHistoryConflict()
+        elif _normalize_source_kind(handle.source_kind) != handle.source_kind:
+            raise NativeHistoryConflict()
+        return self._build_store_key(handle, name)
+
+    def _native_record(self, key: str, reference: NativeFileVersionReference) -> NativeFileVersionRecordV1:
+        """独立S1链，不触operation。参数为固定key/ref；返回已校record；依赖或截止错误拒绝。"""
+        records, policy = self._native_read_records, self._native_policy
+        if records is None or policy is None:
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+        self._native_store()
+        record = records.read_record(reference)
+        if record.final_key != key or record.retain_until <= datetime.now(timezone.utc):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+        return record
+
+    def _native_history_budget(self, record: NativeFileVersionRecordV1) -> NativeReadBudget:
+        """生成本次独立三方已校后的min预算。参数为record；返回新预算；S1错误传播。"""
+        records, policy = self._native_read_records, self._native_policy
+        if records is None or policy is None:
+            raise NativeHistoryConflict()
+        historical = records.read_policy(record.policy_id)
+        return NativeReadBudget(_min_read_limits(historical.read_limits, policy.read_limits))
+
+    def _read_independent_native_key(
+        self, key: str, reference: NativeFileVersionReference, budget: NativeReadBudget
+    ) -> bytes:
+        """独立历史实际GET。参数为contextkey/ref/原caller预算；返回原bytes；未知owner强持。"""
+        self._ensure_batch_process()
+        if not self._native_independent_read_lock.acquire(blocking=False):
+            raise NativeHistoryConflict()
+        try:
+            self._native_read_admission()
+            if self._active_batches:
+                raise NativeHistoryConflict()
+            record = self._native_record(key, reference)
+            bound = self._native_history_budget(record).limits
+            if any(actual > limit for actual, limit in zip(budget.limits.as_tuple(), bound.as_tuple())):
+                raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+            reservation = budget.reserve(record.byte_length)
+            execution = _NativeReadExecution(self._native_store(), _read_spec_from_record(record), budget, reservation)
+            self._native_read_owner = execution
+            try:
+                return self._native_store()._execute_native_read(execution)
+            finally:
+                if execution.exited and execution.resources_closed:
+                    self._native_read_owner = None
+                    if execution.failed and not execution.recoverable_no_response:
+                        self._native_poisoned = True
+                else:
+                    self._native_poisoned = True
+
+        finally:
+            self._native_independent_read_lock.release()
+
+    def read_historical_file_bytes(
+        self,
+        handle: SourceHandle | ProcessedHandle,
+        name: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """按显式固定ref读历史。参数为句柄/名/ref/原budget；返回原bytes；active必须原slot。"""
+        key = self._native_file_key(handle, name)
+        token = self._active_batches.get(handle.ticker)
+        if token is None:
+            return self._read_independent_native_key(key, reference, budget)
+        state = self._native_states[token.token_id]
+        active = state.active
+        if (
+            active is None
+            or active.budget is not budget
+            or active.entered
+            or active.issuance.attempt.file_reference != reference
+            or active.execution.spec.final_key != key
+        ):
+            raise NativeHistoryConflict()
+        active.entered = True
+        return self._execute_native_registered_read(state)
+
+    def read_historical_rejected_filing_file_bytes(
+        self,
+        ticker: str,
+        document_id: str,
+        filename: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """按rejected五段固定context读历史。参数为ticker/doc/name/ref/预算；返回bytes；错绑拒绝。"""
+        key = self._native_rejected_key(ticker, document_id, filename)
+        token = self._active_batches.get(ticker)
+        if token is None:
+            return self._read_independent_native_key(key, reference, budget)
+        state = self._native_states[token.token_id]
+        active = state.active
+        if (
+            active is None
+            or active.budget is not budget
+            or active.entered
+            or active.issuance.attempt.file_reference != reference
+            or active.execution.spec.final_key != key
+        ):
+            raise NativeHistoryConflict()
+        active.entered = True
+        return self._execute_native_registered_read(state)
+
+    def _native_rejected_key(self, ticker: str, document_id: str, filename: str) -> str:
+        """严格推导rejected五段key。参数为ticker/doc/name；返回key；非规范拒绝。"""
+        if (
+            _normalize_ticker(ticker) != ticker
+            or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+            or _normalize_entry_name(filename) != filename
+        ):
+            raise NativeHistoryConflict()
+        return f"{ticker}/filings/{_REJECTED_FILINGS_DIRNAME}/{document_id}/{filename}"
+
+    def _native_current_reference(
+        self, handle: SourceHandle | ProcessedHandle, name: str
+    ) -> NativeFileVersionReference:
+        """当前metadata只负责选择ref。参数为句柄/名字；返回非空ref；缺失不fallback。"""
+        self._native_file_key(handle, name)
+        meta = self._get_handle_meta(handle)
+        if isinstance(handle, ProcessedHandle):
+            history = meta["file_history"]
+            if name not in meta["files"] or name not in history:
+                raise FileNotFoundError("body_not_found")
+            reference = decode_native_file_reference(history[name])
+        else:
+            entry = next((entry for entry in meta["files"] if entry["name"] == name), None)
+            if entry is None:
+                raise FileNotFoundError("body_not_found")
+            reference = decode_native_file_reference(entry["native_history"])
+            if reference is not None:
+                self._native_validate_source_meta(handle, _file_object_meta_from_dict(entry))
+        if reference is None:
+            token = self._active_batches.get(handle.ticker)
+            if token is not None:
+                operation = self._require_native_writer_bundle().journal.read_operation(token.token_id)
+                key = self._native_file_key(handle, name)
+                if any(target.final_key == key for target in operation.targets):
+                    raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+        return reference
+
+    def _read_native_source_bytes(
+        self, handle: SourceHandle | ProcessedHandle, name: str, reference: NativeFileVersionReference
+    ) -> bytes:
+        """Source每次重做真实S1与实际active分流。参数为固定context/ref；返回完整bytes。"""
+        key = self._native_file_key(handle, name)
+        token = self._active_batches.get(handle.ticker)
+        if token is not None:
+            return self._read_active_native_key(token, key, reference, handle, name)
+        self._native_read_admission()
+        record = self._native_record(key, reference)
+        return self.read_historical_file_bytes(handle, name, reference, budget=self._native_history_budget(record))
+
+    def _native_validate_source_meta(
+        self, handle: SourceHandle, file_meta: FileObjectMeta
+    ) -> tuple[str, NativeFileVersionRecordV1, str]:
+        """只核固定metadata完整绑定。参数为handle/meta；返回name/record/uri；URI/L/H/MIME不符拒绝。"""
+        if file_meta.native_history is None:
+            token = self._active_batches.get(handle.ticker)
+            if token is not None:
+                name = file_meta.uri.rsplit("/", 1)[-1]
+                key = self._native_file_key(handle, name)
+                operation = self._require_native_writer_bundle().journal.read_operation(token.token_id)
+                if any(target.final_key == key for target in operation.targets):
+                    raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+        name = file_meta.uri.rsplit("/", 1)[-1]
+        key = self._native_file_key(handle, name)
+        record = self._native_record(key, file_meta.native_history)
+        uri = self._native_store().object_uri(key)
+        if (
+            file_meta.uri != uri
+            or (file_meta.size is not None and file_meta.size != record.byte_length)
+            or (file_meta.sha256 is not None and file_meta.sha256 != record.raw_sha256)
+            or (file_meta.content_type is not None and file_meta.content_type != record.content_type)
+        ):
+            raise NativeHistoryConflict()
+        return name, record, uri
+
+    def _native_source(self, handle: SourceHandle, file_meta: FileObjectMeta) -> NativeHistorySource:
+        """准入后构造固定Source。参数为handle/meta；返回Source；pending或未知资源拒绝。"""
+        self._native_read_admission()
+        name, record, uri = self._native_validate_source_meta(handle, file_meta)
+        if file_meta.native_history is None:
+            raise NativeHistoryConflict()
+        return NativeHistorySource(self, handle, name, file_meta.native_history, record, uri)
+
+    def _native_read_reserve(
+        self,
+        state: _NativeReadRecoveryState,
+        operation: NativeHistoryOperationV1,
+        target_id: UUID | None,
+        reference: NativeFileVersionReference | None,
+        *,
+        resume: bool = False,
+    ) -> tuple[NativeHistoryOperationV1, UUID, NativeReadBudget]:
+        """同固定journal发行并登记actual slot。参数为state/op/selector及恢复阶段；返回原预算。"""
+        journal = state.journal
+        read_id = uuid.uuid4()
+        journal._native_recovery_context = state if resume or state.continuation else None
+        durable = False
+        try:
+            if resume:
+                state.prepare_resume(operation)
+                after, budget, reservation = journal._reserve_recovery_read(operation, read_id)
+                state.reserved(after)
+            elif state.continuation:
+                after, budget, reservation = journal._reserve_after_retired_reads(
+                    operation, read_id, target_id, reference
+                )
+            elif reference is not None:
+                after, budget, reservation = journal._reserve_bound_history_read(operation, read_id, reference)
+            else:
+                target = next(v for v in operation.targets if v.target_id == target_id)
+                after, budget, reservation = journal.reserve_read(
+                    operation, read_id, target_id, None, target.byte_length
+                )
+            durable = True
+            issuance = journal._read_issuance[(operation.operation_id, read_id)]
+            execution = _NativeReadExecution(state.store, issuance.spec, budget, reservation)
+            state.begin_read(after, read_id, budget, reservation, execution, issuance)
+            return after, read_id, budget
+        except BaseException:
+            if durable or (resume and state.group is not None and state.group.phase is _PendingPhase.RESERVING):
+                state.blocked = True
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise
+        finally:
+            journal._native_recovery_context = None
+
+    def _execute_native_registered_read(self, state: _NativeReadRecoveryState) -> bytes:
+        """实际S2到唯一journal终结。参数为原state；返回原bytes；窄无响应强转交累计组。"""
+        active = state.active
+        if active is None:
+            raise NativeHistoryConflict()
+        try:
+            content = state.store._execute_native_read(active.execution)
+        except BaseException as primary:
+            if active.execution.recoverable_no_response:
+                try:
+                    state.park(active.expected, active.read_id, active.execution)
+                except BaseException as transfer_error:
+                    state.blocked = True
+                    self._native_poisoned = True
+                    self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                    raise _preserve_primary_error(primary, transfer_error)
+                raise
+            try:
+                state.journal._finish_failed_read(active.expected, active.read_id, active.execution)
+            except BaseException as cleanup:
+                primary = _preserve_primary_error(primary, cleanup)
+            state.blocked = True
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise primary
+        try:
+            if active.issuance.attempt.target_id is not None:
+                completed = state.journal._complete_publication_read(
+                    active.expected, active.read_id, active.budget, active.reservation, content
+                )
+            else:
+                completed = state.journal.complete_read_after_success(
+                    active.expected, active.read_id, active.budget, active.reservation, content
+                )
+            state.complete(completed, active.read_id, active.execution)
+        except BaseException:
+            state.blocked = True
+            self._native_poisoned = True
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise
+        return content
+
+    def _require_native_read_result(self, expected: NativeHistoryOperationV1, read_id: UUID, content: bytes) -> None:
+        """确认原bytes来自本次真实已关闭execution。参数为op/id/bytes；无返回；合成结果拒绝。"""
+        state = self._native_states.get(expected.operation_id)
+        active = None if state is None else state.active
+        if (
+            active is None
+            or active.expected != expected
+            or active.read_id != read_id
+            or active.execution.content is not content
+            or not active.execution.exited
+            or active.execution.failed
+            or not active.execution.resources_closed
+        ):
+            raise NativeHistoryConflict()
+
+    def _require_native_failed_execution(
+        self, expected: NativeHistoryOperationV1, read_id: UUID, execution: _NativeReadExecution
+    ) -> None:
+        """失败终结只消费同slot实际owner。参数为op/id/execution；无返回；错绑拒绝。"""
+        state = self._native_states.get(expected.operation_id)
+        active = None if state is None else state.active
+        if (
+            active is None
+            or active.expected != expected
+            or active.read_id != read_id
+            or active.execution is not execution
+        ):
+            raise NativeHistoryConflict()
+
+    def _read_active_native_key(
+        self,
+        token: BatchToken,
+        key: str,
+        reference: NativeFileVersionReference,
+        handle: SourceHandle | ProcessedHandle | None,
+        name: str,
+    ) -> bytes:
+        """现有bytes入口的真实累计读取。参数为原token/context/ref；返回bytes；pending只能同context恢复。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            state = self._native_states[token.token_id]
+            operation = bundle.journal.read_operation(token.token_id)
+            if state.group is not None:
+                group = state.group
+                if (
+                    token.token_id in self._native_sessions
+                    or group.spec.final_key != key
+                    or group.members[0].attempt.file_reference != reference
+                ):
+                    raise NativeHistoryConflict()
+                _, _, budget = self._native_read_reserve(state, operation, None, reference, resume=True)
+            else:
+                self._require_native_ready()
+                _, _, budget = self._native_read_reserve(state, operation, None, reference)
+            if handle is not None:
+                return self.read_historical_file_bytes(handle, name, reference, budget=budget)
+            parts = key.split("/")
+            return self.read_historical_rejected_filing_file_bytes(
+                parts[0], parts[3], parts[4], reference, budget=budget
+            )
+
+    @contextmanager
+    def _native_candidate_operation(self, token: BatchToken, owner: _SessionOutputOwner) -> Iterator[None]:
+        """一次候选输出持续持guard至资源出生。参数为原token/session；返回上下文；错绑拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            self._require_native_ready()
+            if (
+                self._active_batches.get(token.ticker) is not token
+                or self._native_sessions.get(token.token_id) is not owner
+                or owner.closed
+            ):
+                raise NativeHistoryConflict()
+            yield
+
+    def _native_candidate_info(
+        self, token: BatchToken, handle: SourceHandle, name: str, owner: _SessionOutputOwner
+    ) -> _NativeCandidateInfo:
+        """候选view准入不收费。参数为原token/context/session；返回固定info；过期拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            self._require_native_ready()
+            if (
+                self._active_batches.get(token.ticker) is not token
+                or handle.ticker != token.ticker
+                or self._native_sessions.get(token.token_id) is not owner
+                or owner.closed
+            ):
+                raise NativeHistoryConflict()
+            key = self._native_file_key(handle, name)
+            operation = bundle.journal.read_operation(token.token_id)
+            if operation.targets_frozen or operation.state is not NativeOperationState.OPEN:
+                raise NativeHistoryConflict()
+            target = next((v for v in operation.targets if v.final_key == key), None)
+            if target is not None:
+                if target.target_state not in {NativeTargetState.PREPARED, NativeTargetState.STAGED}:
+                    raise NativeHistoryConflict()
+                return _NativeCandidateInfo(bundle.store.object_uri(key), target.content_type, target.byte_length, None)
+            evidence = bundle.journal._observe_fixed_tree(operation, bundle.policy, "before", operation.before_manifest)
+            position = next((v for k, v in evidence.positions.items() if _inventory_key(token.ticker, k) == key), None)
+            if position is None or position.reference is None or position.record is None:
+                raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+            return _NativeCandidateInfo(
+                bundle.store.object_uri(key), position.record.content_type, position.record.byte_length, None
+            )
+
+    def _read_native_candidate_bytes(
+        self, token: BatchToken, handle: SourceHandle, name: str, owner: _SessionOutputOwner
+    ) -> bytes:
+        """本地新body或原before ref输入。参数为实际token/context/session；返回已关闭bytes。"""
+        self._native_candidate_info(token, handle, name, owner)
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            key = self._native_file_key(handle, name)
+            operation = bundle.journal.read_operation(token.token_id)
+            target = next((v for v in operation.targets if v.final_key == key), None)
+            if target is not None:
+                bundle.journal.verify_candidate(token.token_id, target.target_id, target.byte_length, target.raw_sha256)
+                path = self._native_history_root() / "operations" / token.token_id / f"{target.target_id}.body"
+                # 第二次本地输入也由 core 强持实际 FD，关闭未知不能被输出预留的退款掩盖。
+                with self._native_filesystem_operation() as fs_owner:
+                    content = fs_owner.read(path, target.byte_length)
+                if len(content) != target.byte_length or hashlib.sha256(content).hexdigest() != target.raw_sha256:
+                    raise NativeHistoryConflict()
+                return content
+            evidence = bundle.journal._observe_fixed_tree(operation, bundle.policy, "before", operation.before_manifest)
+            position = next((v for k, v in evidence.positions.items() if _inventory_key(token.ticker, k) == key), None)
+            if position is None or position.reference is None:
+                raise NativeHistoryConflict()
+            return self._read_active_native_key(token, key, position.reference, handle, name)
+
+    @contextmanager
+    def open_batch_candidate_reader(self, token: BatchToken) -> Iterator[BatchCandidateSourceReaderProtocol]:
+        """唯一candidate session。参数为actual token；返回上下文reader；退出全清理后才注销。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            operation = self._native_mutation_admission(token)
+            original = bundle.records.read_policy(operation.policy_id)
+            limits = _min_read_limits(original.read_limits, bundle.policy.read_limits)
+            owner = _SessionOutputOwner(
+                self._native_history_root() / "operations" / token.token_id,
+                uuid.uuid4(),
+                _LocalOutputLedger(
+                    limits.max_backend_attempts, limits.max_native_read_reservation_bytes, limits.max_object_bytes
+                ),
+            )
+            self._native_sessions[token.token_id] = owner
+        primary: BaseException | None = None
+        try:
+            yield _NativeBatchCandidateReader(self, token, owner)
+        except BaseException as caught:
+            primary = caught
+        cleaning = False
+        try:
+            with bundle.lease.native_operation():
+                cleaning = True
+                owner.close()
+        except BaseException as cleanup:
+            # 已出生资源的必要退出不依赖新的读取/lease准入；新guard被拒时仍清自己owner。
+            if not cleaning:
+                try:
+                    owner.close()
+                except BaseException as later:
+                    cleanup = _preserve_primary_error(cleanup, later)
+            self._native_poisoned = True
+            primary = cleanup if primary is None else _preserve_primary_error(primary, cleanup)
+        finally:
+            if owner.clean and self._native_sessions.get(token.token_id) is owner:
+                del self._native_sessions[token.token_id]
+        if primary is not None:
+            raise primary
+
+    def _native_inventory_keys(self, prefix: str) -> tuple[str, ...]:
+        """从实际本地metadata唯一盘点。参数为规范prefix；返回完整keys；零远端盘点。"""
+        bundle = self._require_native_writer_bundle()
+        ticker = prefix.split("/", 1)[0]
+        token = self._active_batches.get(ticker)
+        if token is None:
+            raise NativeHistoryConflict()
+        operation = bundle.journal.read_operation(token.token_id)
+        evidence = bundle.journal._observe_fixed_tree(operation, bundle.policy, "prepared", None)
+        return tuple(
+            sorted(
+                key
+                for position in evidence.positions
+                for key in (_inventory_key(ticker, position),)
+                if key.startswith(prefix)
+            )
+        )
+
+    def _native_delete_prefix_preflight(self, token: BatchToken, prefixes: tuple[str, ...]) -> None:
+        """整个删除范围先核所有durable targets。参数为token/prefix全集；无返回；命中零变更拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            operation = self._native_mutation_admission(token)
+            for prefix in prefixes:
+                parts = prefix.removesuffix("/").split("/")
+                valid = (
+                    prefix.endswith("/")
+                    and len(parts) >= 2
+                    and parts[0] == token.ticker
+                    and parts[1] in {"filings", "materials", "processed"}
+                )
+                if len(parts) == 3:
+                    valid = valid and (
+                        bool(_NATIVE_DOCUMENT_ID.fullmatch(parts[2]))
+                        or (parts[1] == "filings" and parts[2] == _REJECTED_FILINGS_DIRNAME)
+                    )
+                elif len(parts) == 4:
+                    valid = (
+                        valid
+                        and parts[1:3] == ["filings", _REJECTED_FILINGS_DIRNAME]
+                        and bool(_NATIVE_DOCUMENT_ID.fullmatch(parts[3]))
+                    )
+                elif len(parts) != 2:
+                    valid = False
+                if not valid:
+                    raise NativeHistoryConflict()
+            if any(any(target.final_key.startswith(prefix) for prefix in prefixes) for target in operation.targets):
+                raise NativeHistoryConflict()
+
+    def _read_native_rejected_bytes(self, ticker: str, document_id: str, filename: str) -> bytes:
+        """当前rejected严格metadata选择ref。参数为五段context；返回bytes；缺失/空ref不fallback。"""
+        key = self._native_rejected_key(ticker, document_id, filename)
+        path = self._rejected_filing_meta_path_for_read(ticker, document_id)
+        meta = _read_file_metadata(path, NativeFileLocationKind.REJECTED)
+        files = meta["files"]
+        if not isinstance(files, list):
+            raise NativeHistoryConflict()
+        entry = next((v for v in files if isinstance(v, dict) and v["name"] == filename), None)
+        if entry is None or not isinstance(entry, dict):
+            raise FileNotFoundError("body_not_found")
+        reference = decode_native_file_reference(entry["native_history"])
+        if reference is None:
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+        record = self._native_record(key, reference)
+        if (
+            entry["uri"] != self._native_store().object_uri(key)
+            or (entry.get("size") is not None and entry["size"] != record.byte_length)
+            or (entry.get("sha256") is not None and entry["sha256"] != record.raw_sha256)
+            or (entry.get("content_type") is not None and entry["content_type"] != record.content_type)
+        ):
+            raise NativeHistoryConflict()
+        token = self._active_batches.get(ticker)
+        if token is not None:
+            return self._read_active_native_key(token, key, reference, None, filename)
+        return self.read_historical_rejected_filing_file_bytes(
+            ticker, document_id, filename, reference, budget=self._native_history_budget(record)
+        )
+
+    def _freeze_native_business(self, operation: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """最终before→prepared删除差异和完整冻结。参数为未冻op；返回已冻op；任何未退役读拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        journal = bundle.journal
+        state = self._native_states[operation.operation_id]
+        state.validate_reserved(operation, resuming=False)
+        # 先由实际本地读取 owner 核 body；已知内容损坏时 journal 自身仍可可靠写 HALTED。
+        for target in operation.targets:
+            self._native_body_stream = _open_and_verify_body(
+                self._native_history_root() / "operations" / operation.operation_id / f"{target.target_id}.body",
+                target,
+                bundle.policy.read_limits.max_object_bytes,
+            )
+            self._native_body_stream.close()
+            self._native_body_stream = None
+        before = journal._observe_fixed_tree(operation, bundle.policy, "before", operation.before_manifest)
+        prepared = journal._observe_fixed_tree(
+            operation, journal._effective_metadata_policy(bundle.policy), "prepared", None
+        )
+        old = {_inventory_key(operation.ticker, key): value for key, value in before.positions.items()}
+        current = {_inventory_key(operation.ticker, key) for key in prepared.positions}
+        published = {target.final_key for target in operation.targets}
+        missing = sorted(set(old) - current - published)
+        for key in missing:
+            deleted = NativeDeleteIntent(key, old[key].reference)
+            updated = replace(
+                operation,
+                delete_targets=tuple(
+                    sorted(operation.delete_targets + (deleted,), key=lambda v: v.final_key.encode("utf-8"))
+                ),
+            )
+            journal.replace_operation(operation, updated)
+            operation = updated
+        manifest = tuple(sorted(prepared.observation.manifest, key=lambda entry: entry.relative_path.encode("utf-8")))
+        updated = replace(operation, targets_frozen=True, prepared_manifest=manifest)
+        journal.replace_operation(operation, updated)
+        return updated
+
+    def _complete_native_publications(self, operation: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """固定顺序完成全部COPY/实际读回/record。参数为已冻op；返回全record耐久op；未知不重发。"""
+        bundle = self._require_native_writer_bundle()
+        journal = bundle.journal
+        state = self._native_states[operation.operation_id]
+        if state.group is not None:
+            self._native_read_reserve(state, operation, None, None, resume=True)
+            if state.active is None:
+                raise NativeHistoryConflict()
+            state.active.entered = True
+            self._execute_native_registered_read(state)
+            operation = journal.read_operation(operation.operation_id)
+        for original in operation.targets:
+            target = next(v for v in operation.targets if v.target_id == original.target_id)
+            if target.target_state is NativeTargetState.STAGED:
+                try:
+                    self._prepare_native_target(operation, target.target_id)
+                except NativeHistoryError as error:
+                    if error.code is NativeHistoryErrorCode.RETENTION_UNAVAILABLE:
+                        raise _NativePreDispatchRetentionRejected(error) from error
+                    raise
+                dispatched = replace(
+                    operation,
+                    targets=tuple(
+                        (
+                            replace(v, target_state=NativeTargetState.COPY_DISPATCHED)
+                            if v.target_id == target.target_id
+                            else v
+                        )
+                        for v in operation.targets
+                    ),
+                )
+                journal.replace_operation(operation, dispatched)
+                result = self._copy_native_final(dispatched)
+                operation = journal._record_native_copied(dispatched, target.target_id, result)
+                self._native_publication_owner = _NativePublicationOwner(bundle)
+                target = next(v for v in operation.targets if v.target_id == target.target_id)
+            if target.target_state in {NativeTargetState.PUT_DISPATCHED, NativeTargetState.COPY_DISPATCHED}:
+                raise NativeHistoryError(NativeHistoryErrorCode.OUTCOME_UNKNOWN)
+            if target.target_state is NativeTargetState.COPIED:
+                self._native_read_reserve(state, operation, target.target_id, None)
+                if state.active is None:
+                    raise NativeHistoryConflict()
+                state.active.entered = True
+                self._execute_native_registered_read(state)
+                operation = journal.read_operation(operation.operation_id)
+                target = next(v for v in operation.targets if v.target_id == target.target_id)
+            if target.target_state is NativeTargetState.READ_VERIFIED:
+                operation = journal.publish_record_and_advance(operation, target.target_id)
+            elif target.target_state is not NativeTargetState.RECORD_DURABLE:
+                raise NativeHistoryConflict()
+        return operation
+
+    def _build_native_metadata(self, operation: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """完整prepared raw按token-span发行candidate，再单次after。参数为op；返回after已冻op。"""
+        bundle = self._require_native_writer_bundle()
+        journal = bundle.journal
+        if operation.after_manifest is not None:
+            return operation
+        if operation.prepared_manifest is None:
+            raise NativeHistoryConflict()
+        assignments: list[NativeMetadataAssignment] = []
+        kinds: dict[str, NativeFileLocationKind] = {}
+        for target in operation.targets:
+            if target.record_candidate is None or target.target_state is not NativeTargetState.RECORD_DURABLE:
+                raise NativeHistoryConflict()
+            relative, name = _target_metadata_position(target)
+            kinds[relative] = target.location_kind
+            assignments.append(
+                NativeMetadataAssignment(
+                    target.target_id,
+                    relative,
+                    name,
+                    NativeFileVersionReference(
+                        operation.repository_id, target.file_version_id, native_record_sha256(target.record_candidate)
+                    ),
+                )
+            )
+        frozen_assignments = tuple(assignments)
+        after: list[NativeMetadataManifestEntry] = []
+        total = 0
+        policy = journal._effective_metadata_policy(bundle.records.read_policy(operation.policy_id))
+        staging = self.batch_root / operation.operation_id / operation.ticker
+        for entry in operation.prepared_manifest:
+            path = staging / entry.relative_path
+            with self._native_filesystem_operation() as owner:
+                raw = owner.read(path, entry.byte_length + 1)
+            if len(raw) != entry.byte_length or hashlib.sha256(raw).hexdigest() != entry.raw_sha256:
+                raise NativeHistoryConflict()
+            local = tuple(
+                assignment for assignment in assignments if assignment.metadata_relative_path == entry.relative_path
+            )
+            if local:
+                raw = _patch_metadata_reference_values(
+                    raw, kinds[entry.relative_path], local, byte_cap=policy.max_metadata_bytes - total
+                )
+            total += len(raw)
+            if total > policy.max_metadata_bytes:
+                raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+            candidate = NativeMetadataManifestEntry(entry.relative_path, len(raw), hashlib.sha256(raw).hexdigest())
+            journal.write_metadata_candidate_file(operation.operation_id, candidate, io.BytesIO(raw))
+            after.append(candidate)
+        frozen_after = tuple(after)
+        journal.verify_metadata_candidate_tree(operation.operation_id, frozen_after)
+        updated = replace(operation, after_manifest=frozen_after, assignments=frozen_assignments)
+        journal.replace_operation(operation, updated)
+        return updated
+
+    def _apply_native_after(self, operation: NativeHistoryOperationV1) -> None:
+        """after先耐久再逐文件重写staging。参数为已冻after op；无返回；第三bytes拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        if operation.prepared_manifest is None or operation.after_manifest is None:
+            raise NativeHistoryConflict()
+        bundle.journal.verify_metadata_candidate_tree(operation.operation_id, operation.after_manifest)
+        staging = self.batch_root / operation.operation_id / operation.ticker
+        observed = self._native_manifest(
+            staging, max_files=bundle.policy.max_metadata_files * 8, max_bytes=bundle.policy.max_metadata_bytes
+        )
+        prepared = {entry.relative_path: entry for entry in operation.prepared_manifest}
+        after = {entry.relative_path: entry for entry in operation.after_manifest}
+        if {entry.relative_path for entry in observed} != set(after) or any(
+            entry not in (prepared[entry.relative_path], after[entry.relative_path]) for entry in observed
+        ):
+            raise NativeHistoryConflict()
+        candidate_root = self._native_history_root() / "operations" / operation.operation_id / "metadata"
+        for entry in observed:
+            final = after[entry.relative_path]
+            if entry == final:
+                continue
+            path = staging / entry.relative_path
+            with self._native_filesystem_operation() as owner:
+                content = owner.read(candidate_root / entry.relative_path, final.byte_length + 1)
+            if len(content) != final.byte_length or hashlib.sha256(content).hexdigest() != final.raw_sha256:
+                raise NativeHistoryConflict()
+            with self._native_filesystem_operation() as owner:
+                actual = owner.read(path, max(entry.byte_length, final.byte_length) + 1)
+                actual_entry = NativeMetadataManifestEntry(
+                    entry.relative_path, len(actual), hashlib.sha256(actual).hexdigest()
+                )
+                if actual_entry not in (entry, final):
+                    raise NativeHistoryConflict()
+                owner.write(path, content, mode=stat.S_IMODE(path.lstat().st_mode))
+        final_manifest = self._native_manifest(
+            staging, max_files=bundle.policy.max_metadata_files * 8, max_bytes=bundle.policy.max_metadata_bytes
+        )
+        if final_manifest != operation.after_manifest:
+            raise NativeHistoryConflict()
+
+    def _native_fs_journal(self, operation: NativeHistoryOperationV1) -> tuple[BatchToken, str]:
+        """有界读固定FSjournal并核所有路径绑定。参数为op；返回固定token/phase；未知拒绝。"""
+        token = self._native_token(operation.ticker, operation.operation_id, operation.created_at.isoformat())
+        with self._native_filesystem_operation() as owner:
+            raw = owner.read(token.journal_path, 65536)
+        value: JsonValue = json.loads(raw, object_pairs_hook=_native_fs_unique_fields)
+        if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+            raise NativeHistoryConflict()
+        expected = {
+            "token_id": token.token_id,
+            "ticker": token.ticker,
+            "created_at": token.created_at,
+            "target_dir": str(token.target_ticker_dir),
+            "staging_root_dir": str(token.staging_root_dir),
+            "staging_ticker_dir": str(token.staging_ticker_dir),
+            "backup_dir": str(token.backup_dir),
+            "journal_path": str(token.journal_path),
+            "ticker_lock_path": str(token.ticker_lock_path),
+        }
+        if (
+            set(value) != set(expected) | {"owner_pid", "hostname", "phase"}
+            or any(value[key] != expected_value for key, expected_value in expected.items())
+            or not str(value["owner_pid"]).isdigit()
+            or not value["hostname"]
+        ):
+            raise NativeHistoryConflict()
+        phase = str(value["phase"])
+        if phase not in {_PHASE_STARTED, _PHASE_BACKED_UP_TARGET, _PHASE_SWAPPED_TARGET}:
+            raise NativeHistoryConflict()
+        return token, phase
+
+    def _verify_native_swap(self, operation: NativeHistoryOperationV1, *, allow_phase_lag: bool = False) -> None:
+        """MC前核固定FSjournal和完整after/before备份。参数为op；无返回；不完整拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        token, phase = self._native_fs_journal(operation)
+        if (
+            operation.after_manifest is None
+            or (not allow_phase_lag and phase != _PHASE_SWAPPED_TARGET)
+            or token.staging_ticker_dir.exists()
+        ):
+            raise NativeHistoryConflict()
+        if (
+            self._native_manifest(
+                token.target_ticker_dir,
+                max_files=bundle.policy.max_metadata_files * 8,
+                max_bytes=bundle.policy.max_metadata_bytes,
+            )
+            != operation.after_manifest
+        ):
+            raise NativeHistoryConflict()
+        if operation.before_target_exists:
+            if (
+                self._native_manifest(
+                    token.backup_dir,
+                    max_files=bundle.policy.max_metadata_files * 8,
+                    max_bytes=bundle.policy.max_metadata_bytes,
+                )
+                != operation.before_manifest
+            ):
+                raise NativeHistoryConflict()
+        elif token.backup_dir.exists():
+            raise NativeHistoryConflict()
+
+    def _swap_native_metadata(self, operation: NativeHistoryOperationV1) -> None:
+        """只接受before/prepared/after闭合布局并耐久rename。参数为op；无返回；第三状态拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        token, phase = self._native_fs_journal(operation)
+        if operation.after_manifest is None:
+            raise NativeHistoryConflict()
+        if not token.staging_ticker_dir.exists():
+            self._verify_native_swap(operation, allow_phase_lag=True)
+            # rename 已生效而进程未同步两侧 parent 就退出时，目录存在不等于安装耐久。
+            with self._native_filesystem_operation() as owner:
+                owner.sync(token.staging_ticker_dir.parent)
+                owner.sync(token.target_ticker_dir.parent)
+            if phase != _PHASE_SWAPPED_TARGET:
+                self._write_batch_journal(token, _PHASE_SWAPPED_TARGET)
+            self._verify_native_swap(operation)
+            return
+        self._apply_native_after(operation)
+        if token.target_ticker_dir.exists():
+            if phase != _PHASE_STARTED or not operation.before_target_exists or token.backup_dir.exists():
+                raise NativeHistoryConflict()
+            if (
+                self._native_manifest(
+                    token.target_ticker_dir,
+                    max_files=bundle.policy.max_metadata_files * 8,
+                    max_bytes=bundle.policy.max_metadata_bytes,
+                )
+                != operation.before_manifest
+            ):
+                raise NativeHistoryConflict()
+            self._native_rename(token.target_ticker_dir, token.backup_dir)
+            self._write_batch_journal(token, _PHASE_BACKED_UP_TARGET)
+        elif operation.before_target_exists:
+            if self._native_manifest(
+                token.backup_dir,
+                max_files=bundle.policy.max_metadata_files * 8,
+                max_bytes=bundle.policy.max_metadata_bytes,
+            ) != operation.before_manifest or phase not in {_PHASE_STARTED, _PHASE_BACKED_UP_TARGET}:
+                raise NativeHistoryConflict()
+            # backup rename 已可见但原进程可能尚未同步任一 parent；先确认两侧耐久和全部关闭再安装。
+            with self._native_filesystem_operation() as owner:
+                owner.sync(token.target_ticker_dir.parent)
+                owner.sync(token.backup_dir.parent)
+        elif token.backup_dir.exists():
+            raise NativeHistoryConflict()
+        self._native_rename(token.staging_ticker_dir, token.target_ticker_dir)
+        self._write_batch_journal(token, _PHASE_SWAPPED_TARGET)
+        self._verify_native_swap(operation)
+
+    def _cleanup_native_operation(self, operation: NativeHistoryOperationV1) -> NativeHistoryOperationV1:
+        """MC后仅清三个固定根。参数为MC/CP op；返回DONE或CP；零远端删除/当前比较。"""
+        bundle = self._require_native_writer_bundle()
+        journal = bundle.journal
+        policy = bundle.records.read_policy(operation.policy_id)
+        journal._validate_persisted_references(operation, policy)
+        if operation.state not in {NativeOperationState.METADATA_COMMITTED, NativeOperationState.CLEANUP_PENDING}:
+            raise NativeHistoryConflict()
+        root = self._native_history_root() / "operations" / operation.operation_id
+        nodes = (policy.max_metadata_files + len(operation.targets) + policy.read_limits.max_backend_attempts + 1) * 16
+        cap = (
+            sum(target.byte_length for target in operation.targets)
+            + policy.max_metadata_bytes
+            + policy.read_limits.max_native_read_reservation_bytes
+        )
+        try:
+            if root.exists():
+                self._native_cleanup_private(
+                    root,
+                    target_ids=frozenset(target.target_id for target in operation.targets),
+                    max_files=nodes,
+                    max_bytes=max(1, cap),
+                )
+                entries = tuple(
+                    NativeMetadataManifestEntry(f"{target.target_id}.body", target.byte_length, target.raw_sha256)
+                    for target in operation.targets
+                )
+                entries += tuple(
+                    NativeMetadataManifestEntry(f"metadata/{entry.relative_path}", entry.byte_length, entry.raw_sha256)
+                    for entry in operation.after_manifest or ()
+                )
+                self._native_remove_tree(
+                    root,
+                    tuple(sorted(entries, key=lambda entry: entry.relative_path.encode("utf-8"))),
+                    max_nodes=nodes,
+                    max_bytes=max(1, cap),
+                    partial=True,
+                )
+            batch = self.batch_root / operation.operation_id
+            if batch.exists():
+                transaction = batch / _JOURNAL_FILENAME
+                entries = ()
+                if transaction.exists():
+                    token, _ = self._native_fs_journal(operation)
+                    with self._native_filesystem_operation() as owner:
+                        raw = owner.read(token.journal_path, 65536)
+                    entries = (
+                        NativeMetadataManifestEntry(_JOURNAL_FILENAME, len(raw), hashlib.sha256(raw).hexdigest()),
+                    )
+                self._native_remove_tree(
+                    batch, entries, max_nodes=nodes, max_bytes=policy.max_metadata_bytes, partial=True
+                )
+            backup = self.backup_root / f"{operation.ticker}.bak.{operation.operation_id}"
+            if backup.exists():
+                self._native_remove_tree(
+                    backup,
+                    operation.before_manifest,
+                    max_nodes=nodes,
+                    max_bytes=policy.max_metadata_bytes,
+                    partial=True,
+                )
+        except BaseException as primary:
+            if operation.state is NativeOperationState.METADATA_COMMITTED:
+                try:
+                    journal.replace_operation(operation, replace(operation, state=NativeOperationState.CLEANUP_PENDING))
+                except BaseException as cleanup:
+                    primary = _preserve_primary_error(primary, cleanup)
+            raise primary
+        updated = replace(operation, state=NativeOperationState.DONE)
+        journal.replace_operation(operation, updated)
+        return updated
+
+    def _commit_native_batch(self, token: BatchToken) -> None:
+        """真实native完整commit，窄pending保留原token/fences。参数为原token；无返回；失败保全证据。"""
+        bundle = self._require_native_writer_bundle()
+        if self._active_batches.get(token.ticker) is not token or token.token_id in self._native_sessions:
+            raise NativeHistoryConflict()
+        state = self._native_states[token.token_id]
+        with bundle.lease.native_operation():
+            operation = bundle.journal.read_operation(token.token_id)
+            if state.group is None:
+                self._require_native_ready()
+            try:
+                if not operation.targets_frozen:
+                    operation = self._freeze_native_business(operation)
+                operation = self._complete_native_publications(operation)
+                operation = self._build_native_metadata(operation)
+                self._swap_native_metadata(operation)
+                operation = bundle.journal._mark_metadata_committed(operation, token)
+                operation = self._cleanup_native_operation(operation)
+            except _NativePreDispatchRetentionRejected as rejected:
+                # 新 marker 尚未写，原 STAGED 已知证据保持原样，向 caller 透传原拒绝。
+                raise rejected.error from rejected
+            except BaseException as primary:
+                if state.group is not None and not state.blocked:
+                    raise
+                try:
+                    current = bundle.journal.read_operation(token.token_id)
+                    if current.state is NativeOperationState.OPEN:
+                        bundle.journal.replace_operation(current, replace(current, state=NativeOperationState.HALTED))
+                except BaseException as cleanup:
+                    primary = _preserve_primary_error(primary, cleanup)
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                raise primary
+        self._active_batches.pop(token.ticker)
+        self._native_states.pop(token.token_id)
+        self._invalidate_company_meta_caches()
+        self._native_release_ticker(token.ticker)
+        fence = self._active_batch_fence_handles[token.token_id]
+        self._native_release_fence(fence)
+        del self._active_batch_fence_handles[token.token_id]
+        self._active_batch_cleanup_progress.pop(token.token_id, None)
+
+    def _rollback_native_batch(self, token: BatchToken) -> None:
+        """仅known未冻批可ABORTED，远端WORM保留。参数为actual token；无返回；pending/frozen拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        with bundle.lease.native_operation():
+            operation = self._native_mutation_admission(token)
+            state = self._native_states[token.token_id]
+            if state.group is not None or state.active is not None or state.blocked:
+                raise NativeHistoryConflict()
+            bundle.journal.replace_operation(operation, replace(operation, state=NativeOperationState.ABORTED))
+        self._active_batches.pop(token.ticker)
+        self._native_states.pop(token.token_id)
+        self._native_release_ticker(token.ticker)
+        self._native_release_fence(self._active_batch_fence_handles[token.token_id])
+        del self._active_batch_fence_handles[token.token_id]
+        self._active_batch_cleanup_progress.pop(token.token_id, None)
+
+    def _build_os_retired_backlog(self, state: _NativeReadRecoveryState, operation: NativeHistoryOperationV1) -> None:
+        """真实新OS acquisition与完整固定证据下重建旧项来源。参数为新state/op；无返回；坏项拒绝。"""
+        bundle = self._require_native_writer_bundle()
+        if state.token is not None or state.group is not None or state.continuation or state.os_retired_backlog:
+            raise NativeHistoryConflict()
+        groups: dict[tuple[UUID | None, NativeFileVersionReference | None], list[_OSRetiredReadMember]] = {}
+        specs: dict[tuple[UUID | None, NativeFileVersionReference | None], NativeVersionReadSpec] = {}
+        for attempt in operation.read_attempts:
+            if attempt.outcome is NativeReadOutcome.FAILED:
+                raise NativeHistoryConflict()
+            if attempt.outcome is not NativeReadOutcome.RESERVED:
+                continue
+            selector = attempt.target_id, attempt.file_reference
+            if attempt.file_reference is not None:
+                spec = _read_spec_from_record(bundle.journal._read_before_reference(operation, attempt.file_reference))
+            else:
+                target = next((v for v in operation.targets if v.target_id == attempt.target_id), None)
+                if (
+                    target is None
+                    or target.final_version_id is None
+                    or target.target_state
+                    not in {NativeTargetState.COPIED, NativeTargetState.READ_VERIFIED, NativeTargetState.RECORD_DURABLE}
+                ):
+                    raise NativeHistoryConflict()
+                spec = NativeVersionReadSpec(
+                    target.final_key,
+                    target.final_version_id,
+                    target.raw_sha256,
+                    target.byte_length,
+                    target.retain_until,
+                )
+            member = _OSRetiredReadMember(attempt, spec, bundle.lease, state)
+            success = next(
+                (
+                    v
+                    for v in operation.read_attempts
+                    if v.ordinal > attempt.ordinal
+                    and v.outcome is NativeReadOutcome.COMPLETE
+                    and (v.target_id, v.file_reference) == selector
+                ),
+                None,
+            )
+            if success is not None:
+                if success.actual_received_bytes != spec.byte_length:
+                    raise NativeHistoryConflict()
+                state.continuation[attempt.read_id] = _NativeRetiredLink(member, success.read_id, spec)
+                continue
+            if selector in specs and specs[selector] != spec:
+                raise NativeHistoryConflict()
+            specs[selector] = spec
+            groups.setdefault(selector, []).append(member)
+        state.os_retired_backlog = sorted(
+            (_NativeReadRecoveryGroup(tuple(members), specs[selector]) for selector, members in groups.items()),
+            key=lambda group: group.members[0].attempt.ordinal,
+        )
+        state.expected = operation
+        if state.os_retired_backlog:
+            state.group = state.os_retired_backlog.pop(0)
+
+    def _recover_native_operation(self, operation: NativeHistoryOperationV1) -> None:
+        """统一scheduler受锁恢复一个固定operation。参数为完整op；无返回；无while重试同selector。"""
+        bundle = self._require_native_writer_bundle()
+        journal = bundle.journal
+        policy = bundle.records.read_policy(operation.policy_id)
+        journal._validate_persisted_references(operation, policy)
+        if operation.state is NativeOperationState.HALTED:
+            raise NativeHistoryError(NativeHistoryErrorCode.MIGRATION_REQUIRED)
+        if operation.state in {NativeOperationState.DONE, NativeOperationState.ABORTED}:
+            return
+        state = self._native_states.get(operation.operation_id)
+        if state is None:
+            state = _NativeReadRecoveryState(self, None, operation.operation_id, journal, bundle.lease, bundle.store)
+            self._native_states[operation.operation_id] = state
+            self._native_recovery_owner = state
+            new_state = True
+        else:
+            new_state = False
+            if state.token is not None or state.blocked:
+                raise NativeHistoryConflict()
+            self._native_recovery_owner = state
+        journal._native_recovery_context = state
+        try:
+            if operation.state in {NativeOperationState.METADATA_COMMITTED, NativeOperationState.CLEANUP_PENDING}:
+                self._cleanup_native_operation(operation)
+                self._native_states.pop(operation.operation_id, None)
+                self._native_recovery_owner = None
+                return
+            if any(
+                target.target_state in {NativeTargetState.PUT_DISPATCHED, NativeTargetState.COPY_DISPATCHED}
+                for target in operation.targets
+            ):
+                journal.replace_operation(operation, replace(operation, state=NativeOperationState.HALTED))
+                raise NativeHistoryError(NativeHistoryErrorCode.OUTCOME_UNKNOWN)
+            token, _ = self._native_fs_journal(operation)
+            if operation.after_manifest is not None and not token.staging_ticker_dir.exists():
+                self._swap_native_metadata(operation)
+                operation = journal._mark_recovered_metadata_committed(operation)
+                self._cleanup_native_operation(operation)
+                self._native_states.pop(operation.operation_id, None)
+                self._native_recovery_owner = None
+                return
+            journal._validate_recovery_evidence(operation, policy)
+            if operation.targets_frozen and operation.after_manifest is None:
+                # 新OS恢复先验证全组的context与完整prepared，不能只核本轮最早selector。
+                before_tree = journal._observe_fixed_tree(operation, policy, "before", operation.before_manifest)
+                prepared_tree = journal._observe_fixed_tree(
+                    operation, journal._effective_metadata_policy(policy), "prepared", operation.prepared_manifest
+                )
+                journal._validate_position_evolution(operation, before_tree, prepared_tree)
+                for target in operation.targets:
+                    position = prepared_tree.positions[_target_metadata_position(target)]
+                    if target.location_kind is not NativeFileLocationKind.PROCESSED and (
+                        position.uri != bundle.store.object_uri(target.final_key)
+                        or (position.length is not None and position.length != target.byte_length)
+                        or (position.digest is not None and position.digest != target.raw_sha256)
+                        or (position.mime is not None and position.mime != target.content_type)
+                    ):
+                        raise NativeHistoryConflict()
+            if new_state:
+                root = self._native_history_root() / "operations" / operation.operation_id
+                if root.exists():
+                    self._native_cleanup_private(
+                        root,
+                        target_ids=frozenset(v.target_id for v in operation.targets),
+                        max_files=(policy.max_operation_targets + policy.read_limits.max_backend_attempts + 1) * 16,
+                        max_bytes=max(
+                            1,
+                            policy.read_limits.max_native_read_reservation_bytes + policy.read_limits.max_object_bytes,
+                        ),
+                    )
+                self._build_os_retired_backlog(state, operation)
+            # 一次公开调用最多处理一个恢复组；余下backlog保持同owner到下次显式调用。
+            if state.group is not None:
+                group = state.group
+                self._native_read_reserve(state, operation, None, None, resume=True)
+                if state.active is None:
+                    raise NativeHistoryConflict()
+                state.active.entered = True
+                self._execute_native_registered_read(state)
+                operation = journal.read_operation(operation.operation_id)
+                if state.group is group:
+                    raise NativeHistoryConflict()
+                if state.os_retired_backlog:
+                    state.group = state.os_retired_backlog.pop(0)
+                    state.expected = operation
+                    self._native_admission = _NativeRecoveryAdmission.PENDING
+                    return
+            if not operation.targets_frozen:
+                journal.replace_operation(operation, replace(operation, state=NativeOperationState.ABORTED))
+                self._native_states.pop(operation.operation_id, None)
+                self._native_recovery_owner = None
+                return
+            operation = self._complete_native_publications(operation)
+            operation = self._build_native_metadata(operation)
+            self._swap_native_metadata(operation)
+            journal._native_recovery_context = state
+            operation = journal._mark_recovered_metadata_committed(operation)
+            self._cleanup_native_operation(operation)
+            self._native_states.pop(operation.operation_id, None)
+            self._native_recovery_owner = None
+        finally:
+            journal._native_recovery_context = None
+
+    def _run_native_recovery(self, *, dry_run: bool) -> tuple[str, ...]:
+        """唯一公开/ensure调度内核。参数为dry_run；返回动作；pending先于缓存且set强持owner。"""
+        self._ensure_batch_process()
+        claim = object()
+        try:
+            # 无 active/无旧 scheduler 与本次 owner 登记是一次短原子转换。
+            with self._native_scheduler_lock:
+                if (
+                    self._native_policy is None
+                    or self._native_recovery_running
+                    or self._native_begin_claims
+                    or self._active_batches
+                    or self._native_poisoned
+                    or self._native_admission is _NativeRecoveryAdmission.BLOCKED
+                ):
+                    raise NativeHistoryConflict()
+                self._native_scheduler_owner = claim
+            return self._run_native_recovery_claimed(dry_run=dry_run)
+        finally:
+            with self._native_scheduler_lock:
+                if self._native_scheduler_owner is claim:
+                    self._native_scheduler_owner = None
+
+    def _run_native_recovery_claimed(self, *, dry_run: bool) -> tuple[str, ...]:
+        """唯一 scheduler 已登记时执行实际恢复。参数为dry_run；返回动作；错误传播。"""
+        if dry_run:
+            if self._native_policy is None:
+                raise NativeHistoryConflict()
+            ids = self._scan_native_operation_ids()
+            reader = NativeHistoryJournalStore(self.workspace_root, self._native_policy, create_directories=False)
+            actions: list[str] = []
+            for operation_id in sorted(ids):
+                operation = reader.read_operation(operation_id)
+                actions.append(f"native:{operation_id}:{operation.state.value}")
+            return tuple(actions)
+        lease = self._native_lease
+        if lease is None or not self._create_directories:
+            raise NativeHistoryConflict()
+        lease._require_native_acquisition(self.workspace_root)
+        actions = []
+        primary: BaseException | None = None
+        fence: WorkspaceFenceHandle | None = None
+        recovery_lock: TextIO | None = None
+        try:
+            fence = self._acquire_workspace_fence()
+            self._native_recovery_fence = fence
+            recovery_lock = self._acquire_recovery_lock()
+            self._native_recovery_lock_stream = recovery_lock
+            with lease.native_operation():
+                self._initialize_native_writers()
+                self._native_admission = _NativeRecoveryAdmission.RUNNING
+                ids = self._scan_native_operation_ids()
+                self._native_operation_ids = ids
+            bundle = self._require_native_writer_bundle()
+            for operation_id in sorted(ids):
+                operation = bundle.journal.read_operation(operation_id)
+                stream = self._acquire_ticker_lock(operation.ticker)
+                try:
+                    with lease.native_operation():
+                        self._recover_native_operation(operation)
+                        actions.append(
+                            f"native:{operation_id}:{bundle.journal.read_operation(operation_id).state.value}"
+                        )
+                finally:
+                    self._native_release_ticker(operation.ticker, stream=stream)
+                if self._native_recovery_owner is not None:
+                    self._native_admission = _NativeRecoveryAdmission.PENDING
+                    break
+            # backlog未空不进入普通清理；同一scheduler内三扫描仍先排除全部native ID。
+            if self._native_recovery_owner is None:
+                actions.extend(self._recover_remote_ops(dry_run=False))
+                actions.extend(self._recover_orphan_batch_dirs(dry_run=False))
+                actions.extend(self._recover_orphan_backup_dirs(dry_run=False))
+        except BaseException as caught:
+            # 恢复没有活动 public token 可继续，但公开 ABI 仍透传原 typed 截止拒绝。
+            primary = caught.error if isinstance(caught, _NativePreDispatchRetentionRejected) else caught
+            pending = self._native_recovery_owner
+            if pending is not None and pending.group is not None and not pending.blocked:
+                self._native_admission = _NativeRecoveryAdmission.PENDING
+            else:
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                self._native_poisoned = True
+            self._batch_recovery_completed = False
+        finally:
+            try:
+                if recovery_lock is not None:
+                    self._native_release_stream(recovery_lock)
+                    self._native_recovery_lock_stream = None
+            except BaseException as cleanup:
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                primary = cleanup if primary is None else _preserve_primary_error(primary, cleanup)
+            try:
+                if fence is not None:
+                    self._native_release_fence(fence)
+                    self._native_recovery_fence = None
+            except BaseException as cleanup:
+                self._native_poisoned = True
+                self._native_admission = _NativeRecoveryAdmission.BLOCKED
+                primary = cleanup if primary is None else _preserve_primary_error(primary, cleanup)
+        if primary is not None:
+            raise primary
+        if self._native_recovery_owner is not None and self._native_recovery_owner.group is not None:
+            self._native_admission = _NativeRecoveryAdmission.PENDING
+            self._batch_recovery_completed = False
+            return tuple(actions)
+        if self._native_states:
+            self._native_admission = _NativeRecoveryAdmission.BLOCKED
+            raise NativeHistoryConflict()
+        self._native_admission = _NativeRecoveryAdmission.READY
+        self._batch_recovery_completed = True
+        return tuple(actions)
 
 
 def _update_publish_state(journal: RemoteOpJournal, final_key: str, state: str) -> None:

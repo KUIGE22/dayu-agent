@@ -1,6 +1,6 @@
 """文件系统仓储 — 解析产物操作 mixin。
 
-S3 模式（注入 ``StagedFileStoreProtocol``）下：
+普通 S3 模式（注入 ``StagedFileStoreProtocol``）下：
 - ``_upsert_processed`` 的 sections/tables/financials JSON 走 FileStore
   （final key ``{TICKER}/processed/{document_id}/{filename}``），
   计数/是否含 financials 从请求与 previous meta 计算，绝不读尚未发布的
@@ -17,6 +17,9 @@ S3 模式（注入 ``StagedFileStoreProtocol``）下：
 - admission 分类：create/update/delete/mark/clear 均
   ``AUTO_ATOMIC_ALLOWED``（单-repository 完整原子语义单元）。
 
+原生历史模式在本地变化和新 PUT 前先核完整删除范围，删除只改当前
+metadata 投影，最终 intent 由同 core 的 commit 根据 before/prepared 生成。
+
 FS/local 模式行为逐字节不变。
 """
 
@@ -24,7 +27,7 @@ from __future__ import annotations
 
 from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME, validate_file_metadata
 from dayu.fins.domain.evidence_locator import JsonValue
-from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError
+from dayu.fins.domain.file_history import NativeFileLocationKind, NativeHistoryError, NativeHistoryErrorCode
 from dayu.fins.domain.file_metadata import encode_native_file_reference
 from dayu.fins.domain.processed_snapshot import (
     ProcessedSnapshotPublication,
@@ -51,7 +54,7 @@ from dayu.fins.domain.document_models import (
     now_iso8601,
 )
 
-from ._fs_storage_infra import BatchAdmission, _FsStorageInfra
+from ._fs_storage_infra import BatchAdmission, _FsStorageInfra, _NATIVE_DOCUMENT_ID
 from ._fs_storage_utils import (
     _normalize_ticker,
     _write_json,
@@ -104,7 +107,11 @@ class _FsProcessedMixin(_FsStorageInfra):
         ticker = _normalize_ticker(request.source.ticker)
         if ticker != request.source.ticker:
             raise ValueError("snapshot_ticker_mismatch")
-        path = self._processed_meta_path(ticker, request.source.document_id)
+        path = (
+            self._processed_meta_path_for_read(ticker, request.source.document_id)
+            if self._native_policy is not None
+            else self._processed_meta_path(ticker, request.source.document_id)
+        )
         previous = _read_file_metadata(path, NativeFileLocationKind.PROCESSED) if path.exists() else {"files": []}
         inventory = [item.name for item in request.files]
         payload.update(request.manifest_item.to_dict())
@@ -116,6 +123,18 @@ class _FsProcessedMixin(_FsStorageInfra):
             item.name: encode_native_file_reference(item.metadata.native_history) for item in request.files
         }
         snapshot_manifest_from_metadata(payload)
+        if self._native_policy is not None:
+            token = self._active_batches.get(ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            self._native_delete_preflight(
+                token,
+                frozenset(
+                    self._native_file_key(ProcessedHandle(ticker, request.source.document_id), name)
+                    for name in _extract_processed_files(previous)
+                    if name not in inventory
+                ),
+            )
         for name in _extract_processed_files(previous):
             if name in inventory:
                 continue
@@ -254,6 +273,15 @@ class _FsProcessedMixin(_FsStorageInfra):
         """
 
         ticker = _normalize_ticker(req.ticker)
+        if self._native_policy is not None and (
+            ticker != req.ticker or not _NATIVE_DOCUMENT_ID.fullmatch(req.document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+        if self._native_policy is not None:
+            token = self._active_batches.get(ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            self._native_delete_prefix_preflight(token, (f"{ticker}/processed/{req.document_id}/",))
         processed_dir = self._processed_dir_for_write(ticker, req.document_id)
         if not processed_dir.exists():
             raise FileNotFoundError(f"processed 文档不存在: {processed_dir}")
@@ -282,6 +310,8 @@ class _FsProcessedMixin(_FsStorageInfra):
         token = self._active_batches.get(_normalize_ticker(ticker))
         if token is None:
             raise RuntimeError("s3_write_requires_batch")
+        if self._native_policy is not None:
+            return
         meta_path = self._processed_meta_path_for_read(ticker, document_id)
         if not meta_path.exists():
             return
@@ -423,6 +453,11 @@ class _FsProcessedMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None:
+            token = self._active_batches.get(normalized_ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            self._native_delete_prefix_preflight(token, (f"{normalized_ticker}/processed/",))
         processed_dir = self._ticker_dir_for_write(normalized_ticker) / "processed"
         if not processed_dir.exists():
             return
@@ -454,6 +489,8 @@ class _FsProcessedMixin(_FsStorageInfra):
         token = self._active_batches.get(ticker)
         if token is None:
             raise RuntimeError("s3_write_requires_batch")
+        if self._native_policy is not None:
+            return
         for child in sorted(processed_dir.iterdir(), key=lambda item: item.name):
             if not child.is_dir():
                 continue
@@ -491,7 +528,15 @@ class _FsProcessedMixin(_FsStorageInfra):
         """
 
         ticker = _normalize_ticker(req.ticker)
-        processed_dir = self._processed_dir_for_write(ticker, req.document_id)
+        if self._native_policy is not None and (
+            ticker != req.ticker or not _NATIVE_DOCUMENT_ID.fullmatch(req.document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+        processed_dir = (
+            self._processed_dir_for_read(ticker, req.document_id)
+            if self._native_policy is not None
+            else self._processed_dir_for_write(ticker, req.document_id)
+        )
         meta_path = processed_dir / PROCESSED_META_FILENAME
 
         exists = processed_dir.exists()
@@ -500,6 +545,17 @@ class _FsProcessedMixin(_FsStorageInfra):
         if not is_create and not exists:
             raise FileNotFoundError(f"processed 文档不存在: {processed_dir}")
 
+        if self._native_policy is not None:
+            token = self._active_batches.get(ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            before_meta = _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED) if meta_path.exists() else {}
+            removed = (
+                frozenset({self._native_file_key(ProcessedHandle(ticker, req.document_id), "financials.json")})
+                if req.financials is None and "financials.json" in _extract_processed_files(before_meta)
+                else frozenset()
+            )
+            self._native_delete_preflight(token, removed)
         processed_dir.mkdir(parents=True, exist_ok=True)
         previous_meta: DocumentMeta = (
             _read_file_metadata(meta_path, NativeFileLocationKind.PROCESSED) if meta_path.exists() else {}

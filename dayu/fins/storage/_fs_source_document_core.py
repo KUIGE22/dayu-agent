@@ -35,7 +35,7 @@ from dayu.fins.domain.document_models import (
 from dayu.fins.domain.enums import SourceKind
 from dayu.fins.xbrl_file_discovery import has_xbrl_instance
 
-from ._fs_storage_infra import BatchAdmission, _FsStorageInfra
+from ._fs_storage_infra import BatchAdmission, _FsStorageInfra, _NATIVE_DOCUMENT_ID
 from ._fs_storage_utils import (
     _SOURCE_META_FILENAME,
     _build_file_payloads,
@@ -402,6 +402,10 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         normalized_source_kind = _normalize_source_kind(source_kind)
         meta_path = self._source_meta_path_for_read(normalized_ticker, document_id, normalized_source_kind)
         if not meta_path.exists():
@@ -471,8 +475,16 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         normalized_source_kind = _normalize_source_kind(source_kind)
-        meta_path = self._source_meta_path(normalized_ticker, document_id, normalized_source_kind)
+        meta_path = (
+            self._source_meta_path_for_read(normalized_ticker, document_id, normalized_source_kind)
+            if self._native_policy is not None
+            else self._source_meta_path(normalized_ticker, document_id, normalized_source_kind)
+        )
         if not meta_path.exists():
             raise FileNotFoundError(f"document_id={document_id} 的 {normalized_source_kind.value} meta.json 不存在")
         normalized_meta = dict(meta)
@@ -487,7 +499,13 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             new_files = _extract_file_payloads(normalized_meta)
             token = self._active_batches.get(normalized_ticker)
             if token is not None:
-                for removed in _diff_removed_files(previous_files, new_files):
+                removed_names = _diff_removed_files(previous_files, new_files)
+                if self._native_policy is not None:
+                    handle = SourceHandle(normalized_ticker, document_id, normalized_source_kind.value)
+                    self._native_delete_preflight(
+                        token, frozenset(self._native_file_key(handle, name) for name in removed_names)
+                    )
+                for removed in removed_names:
                     self._stage_delete_one_key(
                         token,
                         self._build_store_key(
@@ -643,6 +661,10 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         if self._is_s3_mode():
             return self._has_filing_xbrl_instance_s3(normalized_ticker, document_id)
         filing_dir = self._source_root_for_read(normalized_ticker, SourceKind.FILING) / document_id
@@ -667,6 +689,12 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         prefix = f"{ticker}/filings/{document_id}/"
+        if self._native_policy is not None:
+            try:
+                metadata = self._get_handle_meta(SourceHandle(ticker, document_id, SourceKind.FILING.value))
+            except FileNotFoundError:
+                return False
+            return any(_has_filing_xbrl_instance_s3_key(entry["name"]) for entry in metadata["files"])
         file_store = self._file_store
         assert isinstance(file_store, StagedFileStoreProtocol)
         for meta in file_store.list_objects(prefix):
@@ -713,7 +741,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         normalized_source_kind = _normalize_source_kind(source_kind)
+        if self._native_policy is not None:
+            token = self._active_batches.get(normalized_ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            branch = "filings" if normalized_source_kind is SourceKind.FILING else "materials"
+            self._native_delete_prefix_preflight(token, (f"{normalized_ticker}/{branch}/{document_id}/",))
         document_dir = self._source_root(normalized_ticker, normalized_source_kind) / document_id
         existing_meta = document_dir / _SOURCE_META_FILENAME
         if existing_meta.exists():
@@ -755,6 +793,8 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         token = self._active_batches.get(ticker)
         if token is None:
             raise RuntimeError("s3_write_requires_batch")
+        if self._native_policy is not None:
+            return
         meta_path = self._source_meta_path_for_read(ticker, document_id, source_kind)
         if not meta_path.exists():
             return
@@ -793,6 +833,10 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         normalized_source_kind = _normalize_source_kind(source_kind)
         meta_path = self._source_meta_path_for_read(normalized_ticker, document_id, normalized_source_kind)
         if not meta_path.exists():
@@ -851,6 +895,8 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
             OSError: 构建 Source 失败时抛出。
         """
 
+        if self._native_policy is not None:
+            return self._native_source(handle, file_meta)
         if file_meta.native_history is not None:
             raise NativeHistoryError(NativeHistoryErrorCode.NOT_PUBLISHED)
         uri = str(file_meta.uri or "").strip()
@@ -920,8 +966,17 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         ticker = _normalize_ticker(req.ticker)
-        source_root = self._source_root(ticker, source_kind)
-        source_root.mkdir(parents=True, exist_ok=True)
+        if self._native_policy is not None and (
+            ticker != req.ticker or not _NATIVE_DOCUMENT_ID.fullmatch(req.document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+        source_root = (
+            self._source_root_for_read(ticker, source_kind)
+            if self._native_policy is not None
+            else self._source_root(ticker, source_kind)
+        )
+        if self._native_policy is None:
+            source_root.mkdir(parents=True, exist_ok=True)
         document_dir = source_root / req.document_id
         meta_path = document_dir / _SOURCE_META_FILENAME
 
@@ -931,7 +986,8 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         if not is_create and not meta_exists:
             raise FileNotFoundError(f"文档不存在: {meta_path}")
 
-        document_dir.mkdir(parents=True, exist_ok=True)
+        if self._native_policy is None:
+            document_dir.mkdir(parents=True, exist_ok=True)
         previous_meta: DocumentMeta = (
             _read_file_metadata(meta_path, NativeFileLocationKind.SOURCE) if meta_path.exists() else {}
         )
@@ -971,6 +1027,18 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         merged_meta["files"] = file_payloads
 
         validate_file_metadata(merged_meta, location_kind=NativeFileLocationKind.SOURCE)
+        if self._native_policy is not None:
+            token = self._active_batches.get(ticker)
+            if token is None:
+                raise RuntimeError("s3_write_requires_batch")
+            handle = SourceHandle(ticker, req.document_id, source_kind.value)
+            self._native_delete_preflight(
+                token,
+                frozenset(
+                    self._native_file_key(handle, name) for name in _diff_removed_files(previous_files, file_payloads)
+                ),
+            )
+            document_dir.mkdir(parents=True, exist_ok=True)
 
         if self._is_s3_mode():
             # inventory contraction：source file-list shrink 时把 removed 文件
@@ -1068,6 +1136,10 @@ class _FsSourceDocumentMixin(_FsStorageInfra):
         """
 
         normalized_ticker = _normalize_ticker(ticker)
+        if self._native_policy is not None and (
+            ticker != normalized_ticker or not _NATIVE_DOCUMENT_ID.fullmatch(document_id)
+        ):
+            raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
         meta_path = self._source_meta_path(normalized_ticker, document_id, source_kind)
         if not meta_path.exists():
             raise FileNotFoundError(f"文档不存在: {meta_path}")

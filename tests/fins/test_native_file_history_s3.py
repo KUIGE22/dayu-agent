@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, BinaryIO, Callable, IO, TypedDict
 from uuid import UUID
 from urllib.parse import parse_qs, urlsplit
 
+import botocore.exceptions as s4b_sdk_errors
 import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -3521,3 +3522,354 @@ def test_native_put_transmits_checksum_and_retention_headers_to_loopback(tmp_pat
         server.shutdown()
         server.server_close()
         server_thread.join()
+
+
+# S4b 新增测试：原 S4a 测试及其辅助定义保持逐字不变。
+class _S4bScriptedBody(StreamingBody):
+    """仅在 fake SDK Body 边界返回指定真实 bytes 或原异常。"""
+
+    def __init__(self, raw: _TrackedBytesIO, steps: list[bytes | BaseException]) -> None:
+        """绑定真实可关闭 raw。参数为 raw 与读取步骤；无返回；不抛异常。"""
+        super().__init__(raw, len(raw.getvalue()))
+        self.steps = list(steps)
+        self.requested: list[int | None] = []
+
+    def read(self, amt: int | None = None) -> bytes:
+        """返回下一个 fake SDK chunk。参数为请求长度；返回 bytes；原步骤异常直接传播。"""
+        self.requested.append(amt)
+        step = self.steps.pop(0) if self.steps else b""
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+class _S4bExecutionClient(_FakeNativeS3Client):
+    """在唯一 get_object 边界注入故障，保留已有真实 Body/close fake。"""
+
+    def __init__(self) -> None:
+        """建立 SDK fake。无参数、无返回；不抛异常。"""
+        super().__init__()
+        self.get_failure: BaseException | None = None
+        self.steps: list[bytes | BaseException] | None = None
+        self.scripted_body: _S4bScriptedBody | None = None
+
+    def get_object(self, *, Bucket: str, Key: str, VersionId: str) -> _GetResponse:
+        """模拟一次真实 SDK 调用。参数为精确版本；返回 response；配置故障原样传播。"""
+        if self.get_failure is not None:
+            self.get_calls.append((Bucket, Key, VersionId))
+            raise self.get_failure
+        response = super().get_object(Bucket=Bucket, Key=Key, VersionId=VersionId)
+        if self.steps is not None:
+            assert self.raw_body is not None
+            self.scripted_body = _S4bScriptedBody(self.raw_body, self.steps)
+            response["Body"] = self.scripted_body
+        return response
+
+
+class _S4bEndpointSubclass(s4b_sdk_errors.EndpointConnectionError):
+    """精确异常类型白名单的子类反例。"""
+
+
+def _s4b_execution(store: S3FileStore | None, content: bytes) -> native_module._NativeReadExecution:
+    """发行一次真实 budget/token owner。参数为 store 和内容；返回 owner；预算错误传播。"""
+    budget = NativeReadBudget(_policy().read_limits)
+    return native_module._NativeReadExecution(store, _expected(_intent(content)), budget, budget.reserve(len(content)))
+
+
+def _s4b_store(
+    monkeypatch: pytest.MonkeyPatch, native: _S4bExecutionClient, policy: NativeHistoryPolicy | None = None
+) -> S3FileStore:
+    """复用已有 two-client 安装。参数为补丁器、fake 和 P2；返回 store；准入异常传播。"""
+    store, _ = _install_clients(monkeypatch, _FakeNativeS3Client(), native)
+    _configure(store, policy)
+    return store
+
+
+@pytest.mark.parametrize("content", [b"", b"abcdefg"])
+def test_s4b_execution_success_is_actual_bytes_and_once(monkeypatch: pytest.MonkeyPatch, content: bytes) -> None:
+    """成功 owner 保存原 bytes 且不能再次执行。参数为补丁器和内容；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = content
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, content)
+    assert not execution.exited and not execution.started and execution.content is None
+    result = store._execute_native_read(execution)
+    assert type(result) is bytes and result == content and execution.content is result
+    assert execution.exited and not execution.failed and execution.resources_closed
+    assert execution.actual_received_bytes == len(content) and execution.failed_actual is None
+    assert not execution.recoverable_no_response
+    assert execution.body is not None and execution.spool is not None
+    assert execution.budget.attempts == 1 and execution.budget.reserved_bytes == len(content) + 1
+    assert native.raw_body is not None and native.raw_body.closed
+    with pytest.raises(NativeHistoryError) as caught:
+        store._execute_native_read(execution)
+    assert caught.value.code is NativeHistoryErrorCode.CONFLICT and len(native.get_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        s4b_sdk_errors.EndpointConnectionError(endpoint_url=_ENDPOINT),
+        s4b_sdk_errors.ConnectionClosedError(endpoint_url=_ENDPOINT),
+        s4b_sdk_errors.ReadTimeoutError(endpoint_url=_ENDPOINT),
+        s4b_sdk_errors.ConnectTimeoutError(endpoint_url=_ENDPOINT),
+    ],
+)
+def test_s4b_execution_exact_get_no_response_unknown(monkeypatch: pytest.MonkeyPatch, failure: BaseException) -> None:
+    """仅四种精确未响应 GET 进入 pending。参数为补丁器和故障；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_failure = failure
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, b"abc")
+    with pytest.raises(NativeHistoryError) as caught:
+        store._execute_native_read(execution)
+    assert caught.value.code is NativeHistoryErrorCode.OUTCOME_UNKNOWN and caught.value.__cause__ is failure
+    assert execution.exited and execution.failed and execution.recoverable_no_response
+    assert execution.actual_received_bytes == 0 and execution.failed_actual is None
+    assert execution.resources_closed and execution.body is None and execution.spool is None
+    assert execution.budget.attempts == 1 and execution.budget.reserved_bytes == 4
+    assert len(native.get_calls) == 1
+    with pytest.raises(NativeHistoryError):
+        store._execute_native_read(execution)
+    assert len(native.get_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _S4bEndpointSubclass(endpoint_url=_ENDPOINT),
+        s4b_sdk_errors.SSLError(endpoint_url=_ENDPOINT, error=OSError("controlled")),
+        s4b_sdk_errors.BotoCoreError(),
+        OSError("controlled"),
+        _client_error("AccessDenied"),
+    ],
+)
+def test_s4b_execution_other_get_errors_do_not_qualify(monkeypatch: pytest.MonkeyPatch, failure: BaseException) -> None:
+    """子类、SSL、普通及 SDK 认证错误不升级窄 pending。参数为补丁器和故障；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_failure = failure
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, b"abc")
+    with pytest.raises(OSError):
+        store._execute_native_read(execution)
+    assert execution.exited and execution.failed and not execution.recoverable_no_response
+    assert execution.failed_actual == 0 and execution.actual_received_bytes == 0 and execution.resources_closed
+    assert execution.budget.reserved_bytes == 4 and len(native.get_calls) == 1
+
+
+def test_s4b_ordinary_public_read_keeps_oserror_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧公开 S2 读取不因异常类型新增 pending 合同。参数为补丁器；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_failure = s4b_sdk_errors.EndpointConnectionError(endpoint_url=_ENDPOINT)
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, b"abc")
+    with pytest.raises(OSError) as caught:
+        store.read_publication_candidate(execution.spec, budget=execution.budget, reservation=execution.reservation)
+    assert type(caught.value) is OSError and len(native.get_calls) == 1
+    assert execution.budget.reserved_bytes == 4
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_s4b_execution_wrong_store_rejects_before_start(monkeypatch: pytest.MonkeyPatch, bound: bool) -> None:
+    """错 store 或无绑定 owner 均不调用 SDK。参数为补丁器及绑定选项；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    store = _s4b_store(monkeypatch, native)
+    other = _s4b_store(monkeypatch, _S4bExecutionClient()) if bound else None
+    execution = _s4b_execution(other, b"abc")
+    with pytest.raises(NativeHistoryError) as caught:
+        store._execute_native_read(execution)
+    assert caught.value.code is NativeHistoryErrorCode.CONFLICT
+    assert not execution.started and not execution.exited and native.get_calls == []
+    assert execution.budget.reserved_bytes == 4
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_s4b_body_transport_never_qualifies_as_no_response(monkeypatch: pytest.MonkeyPatch, partial: bool) -> None:
+    """Body 内同类 transport 只记录实际已返回字节。参数为补丁器及部分读取选项；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = b"abcdef"
+    failure = s4b_sdk_errors.ReadTimeoutError(endpoint_url=_ENDPOINT)
+    native.steps = [b"abc", failure] if partial else [failure]
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, native.get_content)
+    with pytest.raises(OSError):
+        store._execute_native_read(execution)
+    assert not execution.recoverable_no_response and execution.exited and execution.failed
+    assert execution.actual_received_bytes == (3 if partial else 0)
+    assert execution.failed_actual == execution.actual_received_bytes and execution.resources_closed
+    assert execution.budget.reserved_bytes == 7 and native.raw_body is not None and native.raw_body.closed
+
+
+@pytest.mark.parametrize(
+    "content,steps,actual,failed_actual",
+    [
+        (b"abcdef", [b"abcd"], 4, 4),
+        (b"abc", [b"abc", b"x"], 4, 4),
+        (b"abc", [b"abcdef"], 6, None),
+        (b"abc", [b"ab", b""], 2, 2),
+        (b"abc", [b"xyz", b""], 3, 3),
+    ],
+)
+def test_s4b_execution_counts_before_oversize_eof_and_hash_checks(
+    monkeypatch: pytest.MonkeyPatch, content: bytes, steps: list[bytes], actual: int, failed_actual: int | None
+) -> None:
+    """先精确计量再校验，超过 L+1 不能构造 FAILED 数。参数为故障矩阵；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = content
+    native.steps = list(steps)
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, content)
+    with pytest.raises(NativeHistoryError):
+        store._execute_native_read(execution)
+    assert execution.actual_received_bytes == actual and execution.failed_actual == failed_actual
+    assert (
+        execution.exited and execution.failed and execution.resources_closed and not execution.recoverable_no_response
+    )
+    assert execution.budget.attempts == 1 and execution.budget.reserved_bytes == len(content) + 1
+
+
+def test_s4b_nonbytes_body_marks_meter_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """非 bytes 返回不猜计量。参数为补丁器；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = b"abc"
+    native.steps = []
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, b"abc")
+    monkeypatch.setattr(_S4bScriptedBody, "read", lambda self, amt: bytearray(b"abc"))
+    with pytest.raises(NativeHistoryError) as caught:
+        store._execute_native_read(execution)
+    assert caught.value.code is NativeHistoryErrorCode.INVALID_RECORD
+    assert not execution.metered and execution.actual_received_bytes == 0 and execution.failed_actual is None
+    assert execution.resources_closed and not execution.recoverable_no_response
+
+
+@pytest.mark.parametrize("failure", [OSError("body close"), asyncio.CancelledError(), GeneratorExit()])
+def test_s4b_close_failure_retains_actual_owner_without_failed_receipt(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    """关闭失败即使 closed 真也不能发 FAILED。参数为补丁器及故障；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = b"abc"
+    native.get_body_close_failure = failure
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, native.get_content)
+    with pytest.raises(type(failure)) as caught:
+        store._execute_native_read(execution)
+    assert caught.value is failure and execution.body is not None and execution.spool is not None
+    assert native.raw_body is not None and native.raw_body.closed
+    assert execution.failed_actual is None and not execution.resources_closed and not execution.recoverable_no_response
+    assert execution.actual_received_bytes == 3 and execution.budget.reserved_bytes == 4
+    assert execution.exited and execution.failed and execution.content is None
+
+
+@pytest.mark.parametrize("seconds", [1800, 3600])
+def test_s4b_bound_publication_uses_original_deadline_and_stage_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seconds: int
+) -> None:
+    """P2 较短或相等仍保留 P1 截止及原 staging 版本。参数为补丁器、根和保留秒；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    original = _policy()
+    current = replace(original, retention_seconds=seconds)
+    store = _s4b_store(monkeypatch, native, current)
+    intent = _intent(b"abc")
+    body = tmp_path / "body"
+    body.write_bytes(b"abc")
+    staged = store._put_native_staging_bound(intent, body, original_policy=original)
+    copied = store._copy_native_final_bound(intent, staged, original_policy=original)
+    assert len(native.put_calls) == 1 and native.put_calls[0][4] == intent.retain_until
+    assert native.copy_calls == [
+        (intent.staging_key, staged.version_id, intent.final_key, "COMPLIANCE", intent.retain_until)
+    ]
+    assert copied.copy_source_version_id == staged.version_id
+    assert store._native_policy is current and current.retention_seconds == seconds
+
+
+@pytest.mark.parametrize("operation", ["put", "copy"])
+@pytest.mark.parametrize("invalid", ["longer", "backend", "cap"])
+def test_s4b_bound_publication_rejects_before_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str, invalid: str
+) -> None:
+    """P2 更长、原 backend 错绑及较紧 cap 在任何 RPC 前拒。参数为故障矩阵；无返回；断言失败抛异常。"""
+    original = _policy()
+    current = original
+    if invalid == "longer":
+        current = replace(current, retention_seconds=7200)
+    elif invalid == "backend":
+        original = replace(original, bucket="another-bucket")
+    else:
+        current = replace(current, read_limits=replace(current.read_limits, max_object_bytes=2))
+    native = _S4bExecutionClient()
+    store = _s4b_store(monkeypatch, native, current)
+    intent = _intent(b"abc")
+    body = tmp_path / "body"
+    body.write_bytes(b"abc")
+    staged = StagedNativeObject(intent.staging_key, "original-stage", intent.raw_sha256, intent.byte_length)
+    with pytest.raises(NativeHistoryError) as caught:
+        if operation == "put":
+            store._put_native_staging_bound(intent, body, original_policy=original)
+        else:
+            store._copy_native_final_bound(intent, staged, original_policy=original)
+    expected = {
+        "longer": NativeHistoryErrorCode.RETENTION_UNAVAILABLE,
+        "backend": NativeHistoryErrorCode.INVALID_RECORD,
+        "cap": NativeHistoryErrorCode.CAPACITY,
+    }[invalid]
+    assert caught.value.code is expected
+    assert native.put_calls == [] and native.copy_calls == [] and native.retention_calls == []
+
+
+class _S4bDiskSpool(io.FileIO):
+    """真实磁盘 spool，在实际 close 返回后注入关闭报告失败。"""
+
+    def __init__(self, path: Path, failure: BaseException) -> None:
+        """打开实际 fd。参数为固定临时路径及关闭故障；无返回；OS 错误传播。"""
+        super().__init__(path, "w+b")
+        self.failure: BaseException | None = failure
+
+    def close(self) -> None:
+        """关闭实际 fd 后抛原故障。无参数、无返回；配置故障仅抛一次。"""
+        super().close()
+        failure = self.failure
+        self.failure = None
+        if failure is not None:
+            raise failure
+
+
+class _S4bDiskSpoolFactory:
+    """以真实磁盘资源替代 spool factory，核验实际 owner 的关闭事实。"""
+
+    def __init__(self, path: Path, failure: BaseException) -> None:
+        """配置工厂。参数为实际路径和故障；无返回；不出生文件。"""
+        self.path = path
+        self.failure = failure
+        self.spool: _S4bDiskSpool | None = None
+
+    def __call__(self, *, max_size: int) -> IO[bytes]:
+        """在真实调用时出生磁盘流。参数为 spool 上限；返回实际流；OS 错误传播。"""
+        assert max_size > 0
+        self.spool = _S4bDiskSpool(self.path, self.failure)
+        return self.spool
+
+
+@pytest.mark.parametrize("body_failed", [False, True])
+def test_s4b_real_disk_spool_close_failure_blocks_failed_actual(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body_failed: bool
+) -> None:
+    """真实 spool close 未正常返回时保留 owner 与控制身份。参数为补丁器、根和读取故障；无返回；断言失败抛异常。"""
+    native = _S4bExecutionClient()
+    native.get_content = b"abc"
+    if body_failed:
+        native.get_read_failure = OSError("controlled body read")
+    store = _s4b_store(monkeypatch, native)
+    execution = _s4b_execution(store, b"abc")
+    marker = GeneratorExit()
+    factory = _S4bDiskSpoolFactory(tmp_path / "actual-spool", marker)
+    monkeypatch.setattr(native_module.tempfile, "SpooledTemporaryFile", factory)
+    with pytest.raises(GeneratorExit) as caught:
+        store._execute_native_read(execution)
+    assert caught.value is marker and execution.spool is factory.spool
+    assert factory.spool is not None and factory.spool.closed and factory.path.is_file()
+    assert execution.body_closed and not execution.spool_closed and not execution.resources_closed
+    assert execution.failed_actual is None and not execution.recoverable_no_response
+    assert execution.actual_received_bytes == (0 if body_failed else 3)
+    assert execution.budget.reserved_bytes == 4 and execution.exited and execution.failed

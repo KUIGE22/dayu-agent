@@ -10,6 +10,7 @@ from dayu.fins.domain.document_models import (
     RejectedFilingArtifactUpsertRequest,
 )
 from dayu.fins.domain.document_models import FileObjectMeta
+from dayu.fins.domain.file_history import NativeFileVersionReference, NativeReadBudget
 from ._fs_repository_factory import _FsRepositorySet, build_fs_repository_set
 from .file_store import FileStore
 from .repository_protocols import FilingMaintenanceRepositoryProtocol
@@ -43,6 +44,36 @@ class FsFilingMaintenanceRepository(FilingMaintenanceRepositoryProtocol):
             workspace_root=workspace_root,
             file_store=file_store,
             repository_set=repository_set,
+        )
+
+    def read_historical_rejected_filing_file_bytes(
+        self,
+        ticker: str,
+        document_id: str,
+        filename: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """由同 core 验证 rejected 的固定五段历史位置并读取。
+
+        Args:
+            ticker: 规范股票代码。
+            document_id: 规范 rejected 文档 ID。
+            filename: 规范文件名。
+            reference: 完整固定历史引用。
+            budget: 本次调用者预算；active 路径使用真实发行对象。
+        Returns:
+            已验证且实际资源完全退出后的 bytes。
+        Raises:
+            BaseException: 身份、预算、读取或清理错误原样传播。
+        """
+        return self._repository_set.core.read_historical_rejected_filing_file_bytes(
+            ticker,
+            document_id,
+            filename,
+            reference,
+            budget=budget,
         )
 
     def clear_filing_documents(self, ticker: str) -> None:

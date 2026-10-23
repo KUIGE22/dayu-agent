@@ -50,6 +50,7 @@ from dayu.fins.storage.native_history_journal import (
     encode_native_operation,
 )
 from dayu.fins.storage.native_history_records import NativeHistoryRecordStore
+from dayu.fins.storage._fs_native_history import _NativeFsOwner, _native_tree_manifest, _remove_native_tree
 
 _NOW = datetime(2026, 10, 21, 3, 0, tzinfo=timezone.utc)
 _LATER = datetime(2027, 10, 21, 3, 0, tzinfo=timezone.utc)
@@ -11872,3 +11873,445 @@ def test_fix_r10_clean_wrong_source_preserves_real_issuance(tmp_path: Path, surf
     reserved, read_id, budget, token = reservation
     completed = store.complete_read_after_success(reserved, read_id, budget, token, b"abc")
     assert store.read_operation(reserved.operation_id) == completed and not store._read_issuance
+
+
+def test_s4b_fs_owner_constructor_is_zero_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """构造仅绑定workspace，尚未出生FD或目录。参数：独立根与替换器。返回：无。异常：断言失败。"""
+    calls: list[str] = []
+
+    def forbidden_open(path: Path | str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        """拒绝构造阶段IO。参数：原open参数。返回：无。异常：断言错误。"""
+        calls.append(str(path))
+        raise AssertionError("constructor performed IO")
+
+    monkeypatch.setattr(os, "open", forbidden_open)
+    root = tmp_path / "not-created"
+    owner = _NativeFsOwner(root)
+    assert owner.workspace == root and owner.clean and not owner.blocked
+    assert not calls and not root.exists()
+    owner.finish()
+    assert not calls
+
+
+def test_s4b_fs_owner_actual_write_read_sync_and_unanchored_rename(tmp_path: Path) -> None:
+    """实际相对FD写读同步和未扫描目录rename正常完成。参数：独立根。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "source").mkdir()
+    (root / "source" / "before").write_bytes(b"before")
+    owner = _NativeFsOwner(root)
+    try:
+        owner.rename(root / "source", root / "destination")
+        owner.write(root / "destination" / "nested" / "meta.json", b'{"a":1}')
+        assert owner.read(root / "destination" / "nested" / "meta.json", 7) == b'{"a":1}'
+        owner.sync(root / "destination")
+        assert not (root / "source").exists()
+        assert (root / "destination" / "before").read_bytes() == b"before"
+        assert not owner.clean
+    finally:
+        owner.finish()
+    assert owner.clean and not owner.blocked
+    owner.finish()
+
+
+def test_s4b_fs_owner_manifest_then_rename_keeps_actual_directory_anchors(tmp_path: Path) -> None:
+    """已扫描的真实树rename后仍以新名字验证固定目录。参数：独立根。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    source, destination = root / "source", root / "destination"
+    (source / "nested").mkdir(parents=True)
+    (source / "nested" / "meta.json").write_bytes(b"metadata")
+    owner = _NativeFsOwner(root)
+    try:
+        before = _native_tree_manifest(source, max_files=8, max_bytes=100, owner=owner)
+        owner.rename(source, destination)
+        assert _native_tree_manifest(destination, max_files=8, max_bytes=100, owner=owner) == before
+        owner.write(destination / "nested" / "next.json", b"next")
+        assert owner.read(destination / "nested" / "next.json", 4) == b"next"
+    finally:
+        owner.finish()
+    assert owner.clean and not source.exists()
+
+
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError])
+def test_s4b_fs_owner_real_close_then_error_is_never_retried_and_other_fds_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException]
+) -> None:
+    """真实close成功后抛错只尝试一次，其余bornFD仍实际关闭。参数：根、替换器及错误。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    (root / "parent" / "child").mkdir(parents=True)
+    owner = _NativeFsOwner(root)
+    owner.directory(root / "parent" / "child")
+    descriptors = tuple(slot.descriptor for slot in owner._slots if slot.descriptor is not None)
+    calls: list[int] = []
+    original_close = os.close
+    failure = error_type("real close returned then failed")
+    target = descriptors[-1]
+
+    def close_then_fail(descriptor: int) -> None:
+        """先真实close，目标FD再抛原错误。参数：实际FD。返回：无。异常：原注入对象。"""
+        calls.append(descriptor)
+        original_close(descriptor)
+        if descriptor == target:
+            raise failure
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "close", close_then_fail)
+        with pytest.raises(error_type) as caught:
+            owner.finish()
+        assert caught.value is failure and owner.blocked and not owner.clean
+        assert set(calls) == set(descriptors) and len(calls) == len(descriptors)
+        for descriptor in descriptors:
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
+        before = tuple(calls)
+        with pytest.raises(NativeHistoryError):
+            owner.finish()
+        assert tuple(calls) == before
+    assert all(slot.attempted for slot in owner._slots)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError])
+def test_s4b_fs_owner_finish_preserves_first_control_and_closes_all_real_fds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException]
+) -> None:
+    """普通关闭错不能覆盖首个control原实例，后续FD继续收口。参数：根、替换器及control。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    (root / "parent" / "child").mkdir(parents=True)
+    owner = _NativeFsOwner(root)
+    owner.directory(root / "parent" / "child")
+    descriptors = tuple(slot.descriptor for slot in owner._slots if slot.descriptor is not None)
+    ordinary, control = OSError("first ordinary"), error_type("first control")
+    original_close = os.close
+    calls: list[int] = []
+
+    def close_with_errors(descriptor: int) -> None:
+        """实际close后按出生次序注入错误。参数：FD。返回：无。异常：普通或control原实例。"""
+        calls.append(descriptor)
+        original_close(descriptor)
+        if descriptor == descriptors[-1]:
+            raise ordinary
+        if descriptor == descriptors[-2]:
+            raise control
+        raise OSError("later ordinary")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "close", close_with_errors)
+        with pytest.raises(error_type) as caught:
+            owner.finish()
+        assert caught.value is control
+    assert tuple(calls) == tuple(reversed(descriptors)) and owner.blocked and not owner.clean
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("replacement", ["root", "ancestor"])
+@pytest.mark.parametrize("action", ["read", "write", "sync", "rename"])
+def test_s4b_fs_owner_rejects_root_or_ancestor_symlink_replacement_before_mutation(
+    tmp_path: Path, replacement: str, action: str
+) -> None:
+    """已锚定根或祖先换成symlink时拒绝后续IO且不改外部树。参数：根、替换点和入口。返回：无。异常：断言失败。"""
+    root, outside = tmp_path / "workspace", tmp_path / "outside"
+    leaf = root / "ancestor" / "leaf"
+    leaf.mkdir(parents=True)
+    (outside / "ancestor" / "leaf").mkdir(parents=True)
+    (leaf / "meta.json").write_bytes(b"original")
+    (outside / "ancestor" / "leaf" / "meta.json").write_bytes(b"external")
+    owner = _NativeFsOwner(root)
+    owner.directory(leaf)
+    moved = tmp_path / "moved"
+    if replacement == "root":
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        actual = moved / "ancestor" / "leaf"
+    else:
+        (root / "ancestor").rename(moved)
+        (root / "ancestor").symlink_to(outside / "ancestor", target_is_directory=True)
+        actual = moved / "leaf"
+    try:
+        with pytest.raises(NativeHistoryError):
+            if action == "read":
+                owner.read(leaf / "meta.json", 100)
+            elif action == "write":
+                owner.write(leaf / "meta.json", b"forbidden")
+            elif action == "sync":
+                owner.sync(leaf)
+            else:
+                owner.rename(leaf, leaf.parent / "renamed")
+        assert (outside / "ancestor" / "leaf" / "meta.json").read_bytes() == b"external"
+        assert (actual / "meta.json").read_bytes() == b"original"
+        assert not (outside / "ancestor" / "renamed").exists()
+        assert not list(actual.glob("*.tmp"))
+    finally:
+        owner.finish()
+    assert owner.clean
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_s4b_fs_owner_manifest_and_known_cleanup_full_or_partial(tmp_path: Path, partial: bool) -> None:
+    """真实manifest确定排序hash，完整或已删子集的已知树安全清除。参数：根及子集许可。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    tree = root / "tree"
+    (tree / "metadata" / "filings" / "doc").mkdir(parents=True)
+    (tree / "processed").mkdir()
+    first, second = tree / "metadata" / "filings" / "doc" / "a.json", tree / "z.json"
+    first.write_bytes(b"a")
+    second.write_bytes(b"zz")
+    owner = _NativeFsOwner(root)
+    try:
+        expected = _native_tree_manifest(tree, max_files=12, max_bytes=10, owner=owner)
+        assert expected == (
+            NativeMetadataManifestEntry("metadata/filings/doc/a.json", 1, hashlib.sha256(b"a").hexdigest()),
+            NativeMetadataManifestEntry("z.json", 2, hashlib.sha256(b"zz").hexdigest()),
+        )
+        if partial:
+            first.unlink()
+        _remove_native_tree(tree, expected, max_nodes=16, max_bytes=10, owner=owner, partial=partial)
+        assert not tree.exists()
+        _remove_native_tree(tree, expected, max_nodes=16, max_bytes=10, owner=owner, partial=partial)
+    finally:
+        owner.finish()
+    assert owner.clean
+
+
+@pytest.mark.parametrize("unknown", ["file", "directory", "symlink", "changed", "missing"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_s4b_fs_owner_cleanup_unknown_nodes_or_bytes_are_rejected_before_any_delete(
+    tmp_path: Path, unknown: str, partial: bool
+) -> None:
+    """清理先核整树，unknown节点或第三bytes均零删除拒绝。参数：根、未知形态及子集许可。返回：无。异常：断言失败。"""
+    root, tree = tmp_path / "workspace", tmp_path / "workspace" / "tree"
+    tree.mkdir(parents=True)
+    known = tree / "meta.json"
+    known.write_bytes(b"known")
+    expected = (NativeMetadataManifestEntry("meta.json", 5, hashlib.sha256(b"known").hexdigest()),)
+    if unknown == "file":
+        (tree / "unexpected").write_bytes(b"new")
+    elif unknown == "directory":
+        (tree / "unexpected").mkdir()
+    elif unknown == "symlink":
+        (tree / "unexpected").symlink_to(tmp_path)
+    elif unknown == "changed":
+        known.write_bytes(b"other")
+    else:
+        known.unlink()
+    owner = _NativeFsOwner(root)
+    try:
+        if unknown == "missing" and partial:
+            _remove_native_tree(tree, expected, max_nodes=8, max_bytes=20, owner=owner, partial=True)
+            assert not tree.exists()
+        else:
+            with pytest.raises(NativeHistoryError):
+                _remove_native_tree(tree, expected, max_nodes=8, max_bytes=20, owner=owner, partial=partial)
+            assert tree.is_dir()
+            if unknown != "missing":
+                assert known.read_bytes() == (b"other" if unknown == "changed" else b"known")
+            if unknown in {"file", "directory", "symlink"}:
+                assert (tree / "unexpected").lstat()
+    finally:
+        owner.finish()
+    assert owner.clean
+
+
+@pytest.mark.parametrize("bound", ["nodes", "bytes"])
+def test_s4b_fs_owner_manifest_and_cleanup_capacity_reject_without_deletion(tmp_path: Path, bound: str) -> None:
+    """实际manifest及清理容量不足均在删除前拒绝。参数：根与额度类别。返回：无。异常：断言失败。"""
+    root, tree = tmp_path / "workspace", tmp_path / "workspace" / "tree"
+    tree.mkdir(parents=True)
+    (tree / "a").write_bytes(b"aa")
+    (tree / "b").write_bytes(b"bb")
+    expected = tuple(
+        NativeMetadataManifestEntry(name, 2, hashlib.sha256(name.encode() * 2).hexdigest()) for name in ("a", "b")
+    )
+    owner = _NativeFsOwner(root)
+    try:
+        for operation in ("manifest", "cleanup"):
+            with pytest.raises(NativeHistoryError) as caught:
+                if operation == "manifest":
+                    _native_tree_manifest(
+                        tree,
+                        max_files=1 if bound == "nodes" else 8,
+                        max_bytes=3 if bound == "bytes" else 8,
+                        owner=owner,
+                    )
+                else:
+                    _remove_native_tree(
+                        tree,
+                        expected,
+                        max_nodes=1 if bound == "nodes" else 8,
+                        max_bytes=3 if bound == "bytes" else 8,
+                        owner=owner,
+                    )
+            assert caught.value.code is NativeHistoryErrorCode.CAPACITY
+            assert (tree / "a").read_bytes() == b"aa" and (tree / "b").read_bytes() == b"bb"
+    finally:
+        owner.finish()
+    assert owner.clean
+
+
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError])
+@pytest.mark.parametrize("site", ["write", "sync", "rename"])
+def test_s4b_fs_owner_mutation_fault_keeps_real_fds_until_finish_and_primary_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException], site: str
+) -> None:
+    """真实FS效果后故障保留原对象和bornFD供唯一owner最终收口。参数：根、替换器、错误与窗口。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    (root / "source").mkdir(parents=True)
+    owner = _NativeFsOwner(root)
+    failure = error_type("after actual filesystem mutation")
+    original_write, original_fsync, original_rename = os.write, os.fsync, os.rename
+
+    def write_fault(descriptor: int, data: bytes) -> int:
+        """真实write后抛原对象。参数：FD及bytes。返回：无。异常：注入对象。"""
+        original_write(descriptor, data)
+        raise failure
+
+    def sync_fault(descriptor: int) -> None:
+        """真实fsync后抛原对象。参数：FD。返回：无。异常：注入对象。"""
+        original_fsync(descriptor)
+        raise failure
+
+    def rename_fault(
+        source: str, destination: str, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+    ) -> None:
+        """真实rename后抛原对象。参数：原名字与parentFD。返回：无。异常：注入对象。"""
+        original_rename(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        raise failure
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            os,
+            site if site != "sync" else "fsync",
+            write_fault if site == "write" else sync_fault if site == "sync" else rename_fault,
+        )
+        with pytest.raises(error_type) as caught:
+            if site == "write":
+                owner.write(root / "meta.json", b"bytes")
+            elif site == "sync":
+                owner.sync(root)
+            else:
+                owner.rename(root / "source", root / "destination")
+        assert caught.value is failure
+    descriptors = tuple(slot.descriptor for slot in owner._slots if slot.descriptor is not None and not slot.closed)
+    assert descriptors and not owner.clean
+    for descriptor in descriptors:
+        assert os.fstat(descriptor).st_ino > 0
+    owner.finish()
+    assert owner.clean
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+@pytest.mark.parametrize(
+    "primary_type", [None, OSError, KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError]
+)
+@pytest.mark.parametrize(
+    "cleanup_type", [OSError, KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError]
+)
+def test_s4b_fs_owner_actual_scandir_close_unknown_keeps_slot_and_preserves_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_type: type[BaseException] | None,
+    cleanup_type: type[BaseException],
+) -> None:
+    """实际scandir关闭后抛错强留原槽且不重试，主control身份保留。参数：根、替换器及两类错误。返回：无。异常：断言失败。"""
+    from dayu.fins.storage._fs_native_history import _NativeFsIterator
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "meta.json").write_bytes(b"metadata")
+    owner = _NativeFsOwner(root)
+    descriptor = owner.directory(root)
+    original_scan = os.scandir
+    primary = primary_type("scan body") if primary_type is not None else None
+    cleanup = cleanup_type("scan actual close returned")
+    calls: list[str] = []
+
+    class ActualScan:
+        """仅包裹真实scandir以记录真实close后的异常。"""
+
+        def __init__(self, iterator: _NativeFsIterator) -> None:
+            """保存实际iterator。参数：真实资源。返回：无。异常：无。"""
+            self.iterator = iterator
+
+        def __iter__(self) -> Iterator[os.DirEntry[str]]:
+            """遍历实际条目。参数：无。返回：原迭代器。异常：原错误。"""
+            return iter(self.iterator)
+
+        def close(self) -> None:
+            """先真实close再抛固定对象。参数：无。返回：无。异常：原cleanup。"""
+            calls.append("close")
+            self.iterator.close()
+            raise cleanup
+
+    def scan_with_close_fault(fd: int) -> ActualScan:
+        """出生真实scan后加入故障壳。参数：实际FD。返回：实际资源包装。异常：原错误。"""
+        return ActualScan(original_scan(fd))
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "scandir", scan_with_close_fault)
+        with pytest.raises(BaseException) as caught:
+            with owner.scan(descriptor) as scan:
+                assert [entry.name for entry in scan] == ["meta.json"]
+                if primary is not None:
+                    raise primary
+    controls = (KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError)
+    expected = (
+        primary
+        if isinstance(primary, controls)
+        else cleanup if primary is None or isinstance(cleanup, controls) else primary
+    )
+    assert caught.value is expected and calls == ["close"]
+    assert owner.blocked and not owner.clean
+    assert owner._scans[-1].iterator is not None and owner._scans[-1].attempted and not owner._scans[-1].closed
+    with pytest.raises(NativeHistoryError):
+        owner.finish()
+    assert calls == ["close"] and all(slot.closed for slot in owner._slots)
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+    with pytest.raises(NativeHistoryError):
+        owner.directory(root)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["outside", "parent_component", "oversize", "hardlink", "rename_file", "rename_existing", "write_zero"]
+)
+def test_s4b_fs_owner_invalid_path_file_or_zero_progress_is_rejected_with_real_fd_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    """实际路径、文件约束或write零进度失败后FD仍可唯一收口。参数：根、替换器及无效形态。返回：无。异常：断言失败。"""
+    root = tmp_path / "workspace"
+    (root / "source").mkdir(parents=True)
+    (root / "existing").mkdir()
+    path = root / "file"
+    path.write_bytes(b"original")
+    if invalid == "hardlink":
+        os.link(path, root / "alias")
+    owner = _NativeFsOwner(root)
+
+    def zero_write(descriptor: int, raw: bytes) -> int:
+        """明确零进度写入。参数：实际FD和待写bytes。返回：零。异常：无。"""
+        assert os.fstat(descriptor).st_ino > 0 and raw == b"next"
+        return 0
+
+    try:
+        with pytest.raises((NativeHistoryError, OSError)):
+            if invalid == "outside":
+                owner.directory(tmp_path)
+            elif invalid == "parent_component":
+                owner.directory(root / "source" / "..")
+            elif invalid in {"oversize", "hardlink"}:
+                owner.read(path, 1 if invalid == "oversize" else 100)
+            elif invalid == "rename_file":
+                owner.rename(path, root / "new")
+            elif invalid == "rename_existing":
+                owner.rename(root / "source", root / "existing")
+            else:
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(os, "write", zero_write)
+                    owner.write(path, b"next")
+        assert path.read_bytes() == b"original" and (root / "source").is_dir() and (root / "existing").is_dir()
+    finally:
+        owner.finish()
+    assert owner.clean

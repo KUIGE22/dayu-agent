@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
@@ -12,7 +13,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, IO
 
-from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    EndpointConnectionError,
+    ConnectionClosedError,
+    ReadTimeoutError,
+    ConnectTimeoutError,
+)
 from botocore.response import StreamingBody
 
 from dayu.fins.domain.file_history import (
@@ -28,6 +36,7 @@ from dayu.fins.domain.file_history import (
 )
 
 if TYPE_CHECKING:
+    from .s3_file_store import S3FileStore
     from mypy_boto3_s3 import S3Client
     from mypy_boto3_s3.type_defs import (
         CopyObjectOutputTypeDef,
@@ -45,6 +54,125 @@ _NATIVE_SPOOL_CLOSE_NOTE = "S3 native read cleanup failed: spool close"
 _NATIVE_FILE_CLOSE_NOTE = "S3 native body cleanup failed: local file close"
 _NATIVE_ERROR_CAPTURE_NOTE = "S3 native body error capture interrupted by control-flow"
 _NATIVE_PRIMARY_SUPERSEDED_NOTE = "S3 native read earlier failure superseded by control-flow cleanup"
+
+
+_MAX_NATIVE_COUNTER = (1 << 63) - 1
+_NO_RESPONSE_TYPES = (EndpointConnectionError, ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError)
+
+
+class _NativeReadExecution:
+    """一次真实读取的资源和计量 owner，不能序列化或复用执行许可。"""
+
+    def __init__(
+        self,
+        store: S3FileStore | None,
+        spec: NativeVersionReadSpec,
+        budget: NativeReadBudget,
+        reservation: NativeReadReservation,
+    ) -> None:
+        """在资源出生前绑定本次读取。
+
+        Args:
+            store: 实际仓储绑定的 store；直接 S2 调用不绑定仓储。
+            spec: 不可变版本读取预期。
+            budget: 原发行预算。
+            reservation: 原发行预留。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.store = store
+        self.spec = spec
+        self.budget = budget
+        self.reservation = reservation
+        self.client: S3Client | None = None
+        self.body: StreamingBody | None = None
+        self.spool: IO[bytes] | None = None
+        self.started = False
+        self.exited = False
+        self.failed = False
+        self.metered = True
+        self.actual_received_bytes = 0
+        self.body_closed = False
+        self.spool_closed = False
+        self.no_response_transport = False
+        self.control_interrupted = False
+        self.content: bytes | None = None
+
+    def _observe(self, chunk: bytes) -> None:
+        """在任何长度、摘要或写入校验前登记实际返回的 bytes。
+
+        Args:
+            chunk: 本次 Body.read 真正返回的原 bytes。
+        Returns:
+            无。
+        Raises:
+            NativeHistoryError: 计数溢出或实际累计超过预算。
+        """
+        if len(chunk) > _MAX_NATIVE_COUNTER - self.actual_received_bytes:
+            self.metered = False
+            raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+        self.actual_received_bytes += len(chunk)
+        self.budget.observe(self.reservation, len(chunk))
+
+    @property
+    def resources_closed(self) -> bool:
+        """返回所有实际出生资源是否均正常完成关闭。
+
+        Args:
+            无。
+        Returns:
+            每个已出生资源的 close 都已正常返回时为真。
+        Raises:
+            无。
+        """
+        return (self.body is None or self.body_closed) and (self.spool is None or self.spool_closed)
+
+    @property
+    def recoverable_no_response(self) -> bool:
+        """查询真实 GET 栈登记且已完整退出的唯一窄恢复终点。
+
+        Args:
+            无。
+        Returns:
+            无 response、无资源出生、无次生失败且真实退栈时为真。
+        Raises:
+            无。
+        """
+        return (
+            self.exited
+            and self.failed
+            and self.no_response_transport
+            and self.body is None
+            and self.spool is None
+            and self.metered
+            and self.actual_received_bytes == 0
+            and not self.control_interrupted
+        )
+
+    @property
+    def failed_actual(self) -> int | None:
+        """返回可耐久的失败计数；未知资源或计量保留 RESERVED。
+
+        Args:
+            无。
+        Returns:
+            真实退出且全部关闭的精确计数，不能确认时为 None。
+        Raises:
+            无。
+        """
+        if (
+            self.exited
+            and self.failed
+            and self.metered
+            and self.resources_closed
+            and not self.control_interrupted
+            and not self.recoverable_no_response
+            and self.actual_received_bytes <= self.reservation.reserved_bytes
+        ):
+            return self.actual_received_bytes
+        return None
 
 
 def validate_native_bucket(client: S3Client, bucket: str) -> None:
@@ -83,6 +211,7 @@ def put_native_staging(
     client: S3Client,
     bucket: str,
     policy: NativeHistoryPolicy,
+    current_policy: NativeHistoryPolicy,
     intent: NativePublishIntent,
     body_path: Path,
 ) -> StagedNativeObject:
@@ -91,7 +220,8 @@ def put_native_staging(
     Args:
         client: 已通过只读准入的native S3 client。
         bucket: 与策略绑定的桶名。
-        policy: 已配置原生历史策略。
+        policy: 发布原策略 P1。
+        current_policy: 实际当前策略 P2，用于较紧容量与 backend 绑定。
         intent: 本次发布的不可变目标快照。
         body_path: operation owner提供的固定本地body路径。
 
@@ -104,7 +234,8 @@ def put_native_staging(
         BaseException: 控制流中断时在关闭本地流后传播。
     """
 
-    if intent.byte_length > policy.read_limits.max_object_bytes:
+    _validate_publication_policies(policy, current_policy, intent)
+    if intent.byte_length > current_policy.read_limits.max_object_bytes:
         raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
     if bucket != policy.bucket:
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
@@ -116,7 +247,9 @@ def put_native_staging(
     verified: BinaryIO | None = None
     try:
         try:
-            verified = _open_and_verify_body(body_path, intent, policy.read_limits.max_object_bytes)
+            verified = _open_and_verify_body(
+                body_path, intent, min(policy.read_limits.max_object_bytes, current_policy.read_limits.max_object_bytes)
+            )
         except NativeHistoryError:
             raise
         except OSError as exc:
@@ -171,6 +304,7 @@ def copy_native_final(
     client: S3Client,
     bucket: str,
     policy: NativeHistoryPolicy,
+    current_policy: NativeHistoryPolicy,
     intent: NativePublishIntent,
     staged: StagedNativeObject,
 ) -> CopiedNativeObject:
@@ -179,7 +313,8 @@ def copy_native_final(
     Args:
         client: 已通过只读准入的native S3 client。
         bucket: 与策略绑定的桶名。
-        policy: 已配置原生历史策略。
+        policy: 发布原策略 P1。
+        current_policy: 实际当前策略 P2，用于较紧容量与 backend 绑定。
         intent: 本次发布的不可变目标快照。
         staged: PUT已实际返回的暂存版本身份。
 
@@ -191,9 +326,10 @@ def copy_native_final(
         OSError: S3 transport失败时抛出固定错误。
     """
 
+    _validate_publication_policies(policy, current_policy, intent)
     if bucket != policy.bucket or staged.staging_key != intent.staging_key:
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
-    if intent.byte_length > policy.read_limits.max_object_bytes:
+    if intent.byte_length > min(policy.read_limits.max_object_bytes, current_policy.read_limits.max_object_bytes):
         raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
     if staged.raw_sha256 != intent.raw_sha256 or staged.byte_length != intent.byte_length:
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
@@ -237,6 +373,8 @@ def read_native_version(
     expected: NativeVersionReadSpec,
     budget: NativeReadBudget,
     reservation: NativeReadReservation,
+    *,
+    _execution: _NativeReadExecution | None = None,
 ) -> bytes:
     """读取精确对象版本并核实长度、摘要、retention与EOF。
 
@@ -247,6 +385,7 @@ def read_native_version(
         expected: 精确版本、字节长度、摘要和保留截止时刻。
         budget: operation的物理读取预算。
         reservation: 调用方已持久化的一次性L+1预留。
+        _execution: 仓储内部实际 owner；独立 S2 调用不提供。
 
     Returns:
         所有远端与临时资源关闭后返回的原始不可变bytes。
@@ -257,6 +396,7 @@ def read_native_version(
         BaseException: 控制流中断时尽力关闭所有已取得资源后传播。
     """
 
+    execution = _execution if _execution is not None else _NativeReadExecution(None, expected, budget, reservation)
     if bucket != policy.bucket or not isinstance(budget, NativeReadBudget):
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
     limits = budget.limits
@@ -291,13 +431,18 @@ def read_native_version(
                 if _error_code(exc) in {"NoSuchKey", "NoSuchVersion", "NotFound", "404"}:
                     raise NativeHistoryError(NativeHistoryErrorCode.NOT_FOUND) from exc
                 raise OSError("native S3 object read failed") from exc
-            except (BotoCoreError, EndpointConnectionError) as exc:
+            except BotoCoreError as exc:
+                if execution.store is not None and type(exc) in _NO_RESPONSE_TYPES:
+                    execution.no_response_transport = True
+                    raise NativeHistoryError(NativeHistoryErrorCode.OUTCOME_UNKNOWN) from exc
                 raise OSError("native S3 object read failed") from exc
-            body = response.get("Body")
+            execution.body = response.get("Body")
+            body = execution.body
             if body is None:
                 raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
             _validate_read_headers(response, expected)
-            spool = tempfile.SpooledTemporaryFile(max_size=_NATIVE_SPOOL_MAX_BYTES)
+            execution.spool = tempfile.SpooledTemporaryFile(max_size=_NATIVE_SPOOL_MAX_BYTES)
+            spool = execution.spool
             remaining = expected.byte_length
             digest = hashlib.sha256()
             while remaining:
@@ -306,12 +451,16 @@ def read_native_version(
                     chunk = body.read(requested)
                 except Exception as exc:
                     raise OSError("native S3 body read failed") from exc
-                if not isinstance(chunk, bytes) or not chunk:
+                if not isinstance(chunk, bytes):
+                    execution.metered = False
+                    raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+                execution._observe(chunk)
+                if not chunk:
                     raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
                 if len(chunk) > requested:
                     raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
-                budget.observe(reservation, len(chunk))
-                spool.write(chunk)
+                if spool.write(chunk) != len(chunk):
+                    raise OSError("native S3 spool write failed")
                 digest.update(chunk)
                 remaining -= len(chunk)
             try:
@@ -319,8 +468,9 @@ def read_native_version(
             except Exception as exc:
                 raise OSError("native S3 body read failed") from exc
             if not isinstance(probe, bytes):
+                execution.metered = False
                 raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
-            budget.observe(reservation, len(probe))
+            execution._observe(probe)
             if probe:
                 raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
             if digest.hexdigest() != expected.raw_sha256:
@@ -337,9 +487,11 @@ def read_native_version(
                 response_body = response.get("Body")
                 if isinstance(response_body, StreamingBody):
                     body = response_body
+                    execution.body = body
             if body is not None:
                 try:
                     body.close()
+                    execution.body_closed = True
                 except BaseException as exc:
                     primary = _prefer_native_cleanup(primary, exc, _NATIVE_BODY_CLOSE_NOTE, notes)
                 finally:
@@ -347,9 +499,12 @@ def read_native_version(
     except BaseException as exc:
         primary = exc
     finally:
+        if spool is None:
+            spool = execution.spool
         if spool is not None:
             try:
                 spool.close()
+                execution.spool_closed = True
             except BaseException as exc:
                 try:
                     primary = _prefer_native_cleanup(primary, exc, _NATIVE_SPOOL_CLOSE_NOTE, notes)
@@ -364,6 +519,45 @@ def read_native_version(
     if result is None:
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
     return result
+
+
+def _execute_native_read(
+    client: S3Client,
+    bucket: str,
+    policy: NativeHistoryPolicy,
+    execution: _NativeReadExecution,
+) -> bytes:
+    """执行同 owner 唯一的 GET，保存计量、资源与真实退出事实。
+
+    Args:
+        client: 当前已准入 client。
+        bucket: 当前固定桶。
+        policy: 当前 P2。
+        execution: 原绑定且从未运行的实际 owner。
+    Returns:
+        所有资源正常关闭后的原始 bytes。
+    Raises:
+        BaseException: 参数、SDK、内容和清理错误；控制对象原样传播。
+    """
+    if execution.started or execution.exited:
+        raise NativeHistoryError(NativeHistoryErrorCode.CONFLICT)
+    execution.started = True
+    execution.client = client
+    try:
+        result = read_native_version(
+            client, bucket, policy, execution.spec, execution.budget, execution.reservation, _execution=execution
+        )
+    except BaseException as exc:
+        execution.failed = True
+        execution.control_interrupted = isinstance(
+            exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
+        )
+        raise
+    else:
+        execution.content = result
+        return result
+    finally:
+        execution.exited = True
 
 
 def _open_and_verify_body(path: Path, intent: NativePublishIntent, max_bytes: int) -> BinaryIO:
@@ -530,6 +724,37 @@ def _validate_body_stat(file_stat: os.stat_result, expected_length: int, max_byt
         raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
     if file_stat.st_size != expected_length:
         raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+
+
+def _validate_publication_policies(
+    original: NativeHistoryPolicy,
+    current: NativeHistoryPolicy,
+    intent: NativePublishIntent,
+) -> None:
+    """共享 dispatch 前与实际 transport 的原 P1/当前 P2 准入。
+
+    Args:
+        original: 从 S1 读回的原 operation 策略。
+        current: 实际 client 绑定的当前策略。
+        intent: 原固定发布目标。
+    Returns:
+        无。
+    Raises:
+        NativeHistoryError: backend、容量或原截止不匹配。
+    """
+    if (original.repository_id, original.store_id, original.endpoint_url, original.region, original.bucket) != (
+        current.repository_id,
+        current.store_id,
+        current.endpoint_url,
+        current.region,
+        current.bucket,
+    ):
+        raise NativeHistoryError(NativeHistoryErrorCode.INVALID_RECORD)
+    if current.retention_seconds > original.retention_seconds:
+        raise NativeHistoryError(NativeHistoryErrorCode.RETENTION_UNAVAILABLE)
+    if intent.byte_length > min(original.read_limits.max_object_bytes, current.read_limits.max_object_bytes):
+        raise NativeHistoryError(NativeHistoryErrorCode.CAPACITY)
+    _validate_intent_retention(original, intent)
 
 
 def _validate_intent_retention(policy: NativeHistoryPolicy, intent: NativePublishIntent) -> None:

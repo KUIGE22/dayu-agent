@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import BinaryIO, Optional
 
-from dayu.fins.domain.document_models import DocumentEntry, FileObjectMeta, ProcessedHandle, SourceHandle
+from dayu.fins.domain.document_models import BatchToken, DocumentEntry, FileObjectMeta, ProcessedHandle, SourceHandle
+from dayu.fins.domain.file_history import NativeFileVersionReference, NativeReadBudget
 
 from ._fs_repository_factory import _FsRepositorySet, build_fs_repository_set
 from .file_store import FileStore
-from .repository_protocols import DocumentBlobRepositoryProtocol
+from .repository_protocols import BatchCandidateSourceReaderProtocol, DocumentBlobRepositoryProtocol
 
 
 class FsDocumentBlobRepository(DocumentBlobRepositoryProtocol):
@@ -41,6 +43,42 @@ class FsDocumentBlobRepository(DocumentBlobRepositoryProtocol):
             file_store=file_store,
             repository_set=repository_set,
         )
+
+    def open_batch_candidate_reader(
+        self, token: BatchToken
+    ) -> AbstractContextManager[BatchCandidateSourceReaderProtocol]:
+        """开启同 core 的唯一候选 session。
+
+        Args:
+            token: 原 begin 返回且仍实际活动的 token。
+        Returns:
+            核验 session、guard 与共享输出额度的 reader 上下文。
+        Raises:
+            BaseException: core 的准入、读取或关闭错误原样传播。
+        """
+        return self._repository_set.core.open_batch_candidate_reader(token)
+
+    def read_historical_file_bytes(
+        self,
+        handle: SourceHandle | ProcessedHandle,
+        name: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """从同 core 读取固定历史位置，不依赖当前 metadata 是否存在。
+
+        Args:
+            handle: 规范原位置句柄。
+            name: 规范文件名。
+            reference: 完整固定历史引用。
+            budget: 本次调用者预算；active 路径必须是实际发行的原对象。
+        Returns:
+            已核验且全部远端资源关闭后的 bytes。
+        Raises:
+            BaseException: 身份、预算、存储或清理错误原样传播。
+        """
+        return self._repository_set.core.read_historical_file_bytes(handle, name, reference, budget=budget)
 
     def list_entries(self, handle: SourceHandle | ProcessedHandle) -> list[DocumentEntry]:
         """列出文档目录直系条目。"""

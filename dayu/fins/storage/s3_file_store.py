@@ -60,6 +60,8 @@ from dayu.fins.domain.file_history import (
 
 from .file_store import FileStore
 from .s3_native_versions import (
+    _NativeReadExecution,
+    _execute_native_read,
     copy_native_final as _copy_native_final,
     put_native_staging as _put_native_staging,
     read_native_version as _read_native_version,
@@ -88,25 +90,30 @@ _S3_CLOSE_NATIVE_NOTE = "S3FileStore.close cleanup failed: native client"
 
 _NATIVE_S3_RETRY_SUPPRESSION_HANDLER_ID = "dayu.native.s3.single-attempt"
 
+
 class _S3RedirectContext(TypedDict, total=False):
     """botocore S3 region redirect context中本模块读取的字段。"""
 
     redirected: bool
+
 
 class _S3RequestContext(TypedDict, total=False):
     """botocore request context中的S3 redirect局部字段。"""
 
     s3_redirect: _S3RedirectContext
 
+
 class _S3RequestDict(TypedDict, total=False):
     """botocore needs-retry事件中的请求切片。"""
 
     context: _S3RequestContext
 
+
 class _NativeRetryEvent(TypedDict):
     """native S3 retry suppression需要的唯一事件参数。"""
 
     request_dict: _S3RequestDict
+
 
 def _suppress_native_region_redirect(**event: Unpack[_NativeRetryEvent]) -> None:
     """在native client事件链中阻止SDK区域重定向和隐式HEAD探测。
@@ -134,7 +141,6 @@ def _suppress_native_region_redirect(**event: Unpack[_NativeRetryEvent]) -> None
     # botocore的内置redirector随后检查此标记并在get_bucket_region/HEAD前退出。
     redirect["redirected"] = True
     return None
-
 
 
 def _prefer_store_close_exception(
@@ -907,7 +913,7 @@ class S3FileStore(FileStore, StagedFileStoreProtocol, NativeVersionedFileStorePr
         """
 
         client, policy = self._require_native_history()
-        return _put_native_staging(client, self._bucket, policy, intent, body_path)
+        return _put_native_staging(client, self._bucket, policy, policy, intent, body_path)
 
     def copy_native_final(
         self,
@@ -929,7 +935,7 @@ class S3FileStore(FileStore, StagedFileStoreProtocol, NativeVersionedFileStorePr
         """
 
         client, policy = self._require_native_history()
-        return _copy_native_final(client, self._bucket, policy, intent, staged)
+        return _copy_native_final(client, self._bucket, policy, policy, intent, staged)
 
     def read_publication_candidate(
         self,
@@ -956,6 +962,63 @@ class S3FileStore(FileStore, StagedFileStoreProtocol, NativeVersionedFileStorePr
 
         client, policy = self._require_native_history()
         return _read_native_version(client, self._bucket, policy, expected, budget, reservation)
+
+    def _execute_native_read(self, execution: _NativeReadExecution) -> bytes:
+        """只执行绑定本 store 的实际 owner，不接受外部成功证明。
+
+        Args:
+            execution: 同 core 登记的唯一读取 owner。
+        Returns:
+            全部关闭后的原始 bytes。
+        Raises:
+            BaseException: 绑定、读取或关闭失败。
+        """
+        if execution.store is not self:
+            raise NativeHistoryError(NativeHistoryErrorCode.CONFLICT)
+        client, policy = self._require_native_history()
+        return _execute_native_read(client, self._bucket, policy, execution)
+
+    def _put_native_staging_bound(
+        self,
+        intent: NativePublishIntent,
+        body_path: Path,
+        *,
+        original_policy: NativeHistoryPolicy,
+    ) -> StagedNativeObject:
+        """使用原 P1 截止与当前 client 发布暂存版本。
+
+        Args:
+            intent: 原固定目标。
+            body_path: 原 operation body。
+            original_policy: 本次 S1 读回的原策略。
+        Returns:
+            实际暂存身份。
+        Raises:
+            BaseException: 准入、SDK 或关闭失败。
+        """
+        client, current = self._require_native_history()
+        return _put_native_staging(client, self._bucket, original_policy, current, intent, body_path)
+
+    def _copy_native_final_bound(
+        self,
+        intent: NativePublishIntent,
+        staged: StagedNativeObject,
+        *,
+        original_policy: NativeHistoryPolicy,
+    ) -> CopiedNativeObject:
+        """按原截止和原暂存版本发布 final。
+
+        Args:
+            intent: 原目标。
+            staged: 已耐久暂存身份。
+            original_policy: 本次 S1 原策略。
+        Returns:
+            实际 COPY 版本身份。
+        Raises:
+            BaseException: 准入或 SDK 失败。
+        """
+        client, current = self._require_native_history()
+        return _copy_native_final(client, self._bucket, original_policy, current, intent, staged)
 
     def _require_native_history(self) -> tuple[S3Client, NativeHistoryPolicy]:
         """返回已完成bucket准入的native client及其精确policy。

@@ -14,6 +14,8 @@ from __future__ import annotations
 from dayu.fins.domain.processed_snapshot import ProcessedSnapshotPublication
 
 from typing import BinaryIO, Optional, Protocol
+from contextlib import AbstractContextManager
+from dayu.fins.domain.file_history import NativeFileVersionReference, NativeReadBudget
 
 from dayu.engine.processors.source import Source
 from dayu.fins.domain.document_models import (
@@ -250,8 +252,33 @@ class ProcessedDocumentRepositoryProtocol(Protocol):
         ...
 
 
+class BatchCandidateSourceReaderProtocol(Protocol):
+    """storage 候选计算的窄 Source reader。"""
+
+    def get_source(self, handle: SourceHandle, name: str) -> Source:
+        """取得会话view。参数为规范handle/name；返回Source；过期或错绑拒绝。"""
+        ...
+
+
 class DocumentBlobRepositoryProtocol(Protocol):
     """文档文件对象仓储协议。"""
+
+    def open_batch_candidate_reader(
+        self, token: BatchToken
+    ) -> AbstractContextManager[BatchCandidateSourceReaderProtocol]:
+        """开启唯一候选session。参数为actual token；返回reader上下文；非native或错绑拒绝。"""
+        ...
+
+    def read_historical_file_bytes(
+        self,
+        handle: SourceHandle | ProcessedHandle,
+        name: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """读取固定历史ref。参数为context/ref/预算；返回bytes；身份或容量不符拒绝。"""
+        ...
 
     def list_entries(self, handle: SourceHandle | ProcessedHandle) -> list[DocumentEntry]:
         """列出文档目录直系条目。"""
@@ -284,6 +311,18 @@ class DocumentBlobRepositoryProtocol(Protocol):
 
 class FilingMaintenanceRepositoryProtocol(Protocol):
     """filing 维护治理仓储协议。"""
+
+    def read_historical_rejected_filing_file_bytes(
+        self,
+        ticker: str,
+        document_id: str,
+        filename: str,
+        reference: NativeFileVersionReference,
+        *,
+        budget: NativeReadBudget,
+    ) -> bytes:
+        """读取rejected历史。参数为context/ref/预算；返回bytes；错绑或容量不符拒绝。"""
+        ...
 
     def clear_filing_documents(self, ticker: str) -> None:
         """清空某个 ticker 下的全部 filing 文档。"""

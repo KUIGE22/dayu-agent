@@ -789,7 +789,7 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 
 [storage/native_history_records.py](storage/native_history_records.py) 的 `NativeHistoryRecordStore` 管理 `.dayu/fins_history/v1/<repository_uuid>/` 下的 policy/record。策略持久化后，记录按完整 durable policy 绑定，以同目录临时文件、hard-link create-once、文件和父目录 fsync 发布；相同 canonical bytes 幂等，冲突抛 `NativeHistoryConflict`。`create_directories=False` 构造读取实例；固定 UUID 路径的读取核对 regular file、UID、权限、有界 EOF 及关闭结果。
 
-这些基础 API 由显式 policy 构造的本地 storage 实例使用。当前运行时的 S3 发布、批次恢复与 Source 读取仍按前文的实际流程执行。
+这些基础 API 已由显式 policy 配置的本地 storage 与仓储级 native history 集成使用，支持 native batch 发布、恢复及历史 Source 读取。真实 SEC/CN/HK/rescue 调用者和生产 startup 接线仍待 S4c；真实 backend 部署验证仍待 S5。
 
 
 ## S3 原生版本能力
@@ -800,7 +800,7 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 
 `read_publication_candidate` 接收精确 `NativeVersionReadSpec`、调用方已发行的同一 budget/reservation，入口拒绝宽于配置的预算，按更紧 chunk 读取原始 L 字节及一次 EOF probe，核 SHA、版本和 retention。Body 与 spool 清理完成后返回 bytes；失败不退款、不重新 reserve，也不回退 current key。
 
-该能力当前供显式配置的 storage 实例使用。文件 metadata 已显式存储并严格校验历史引用；批次 journal 的原生版本发布、Source 历史读取与生产 startup 尚未接入此能力。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
+该能力由显式配置的 storage 实例使用，并已接入仓储级 native batch 发布、恢复与历史 Source 读取。真实 SEC/CN/HK/rescue 调用者和生产 startup 接线仍待 S4c；真实 backend 部署验证仍待 S5。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
 
 
 ## 工作区 schema fence 与写批次生命周期
@@ -811,7 +811,7 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 
 该实现面向 macOS/Linux 的 POSIX 本地文件系统，本次实际跨进程验证在 macOS 执行。Windows Fins 在 bootstrap/业务效果前拒绝。fork 子进程使用继承的 manager、handle 或 active core 时，在继承 mutex/FD/业务访问前固定拒绝；独立 spawn/exec 新导入进程正常参与锁竞争。
 
-此锁保护写者与格式迁移的互斥；普通读操作的整体隔离不由本节提供。文件历史 metadata schema 与 init 的 null-only 迁移已接入；原生版本的批次发布与生产 startup 接入仍待后续阶段。
+此锁保护写者与格式迁移的互斥；普通读操作的整体隔离不由本节提供。文件历史 metadata schema 与 init 的 null-only 迁移已接入；原生版本批次发布已接入仓储，生产 startup 接入仍待 S4c。
 
 
 ## 文件清单格式与 processed snapshot 所有权
@@ -824,7 +824,7 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 
 [../cli/workspace_migrations/fins_native_file_history.py](../cli/workspace_migrations/fins_native_file_history.py) 由 `dayu-cli init` 调度，在工作区 EX fence 内扫描 filings、materials、rejected 和 processed 的精确 metadata 路径。恢复目录须为空或缺席；先完成路径类型与 inode 别名预检，再补齐缺失的空引用字段。逐文件原子替换并保留权限，格式 marker 最后发布；已有 marker 不跳过扫描。失败可能留下已完成的文件前缀，重试会继续扫描，既有合法字段与未修改文件字节保持不变。迁移不调用 blob、生成版本 ID 或回填历史记录。
 
-当前非空历史引用的 body 读取以 `NOT_PUBLISHED` 拒绝，先于 current-key GET/stat；完整的历史发布、processed 文件对象水合与生产 startup 仍由后续阶段完成。
+已发布且通过身份、policy、record 与位置校验的非空历史引用，可由仓储历史读取路径按精确 VersionId 读取；尚未发布或校验失败的引用在访问 current key 前拒绝。真实 SEC/CN/HK/rescue 调用者和生产 startup 接线仍待 S4c；真实 backend 部署验证仍待 S5。
 
 ## 原生历史 journal 本地组件
 
@@ -840,4 +840,4 @@ global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
 
 G3 检查三个完整根：本 operation 的 native 私有根、`repo_batches/<operation_id>`（包含其事务文件）和 `repo_backups/<ticker>.bak.<operation_id>`。任一残留（含空根）阻止 DONE；已 METADATA_COMMITTED 且有残留时可进入 CLEANUP_PENDING，三根确认缺席、父目录耐久和全部关闭成功后才允许对应 DONE 窄转换。这里不执行物理提交或清理，也不提供跨进程提交许可。
 
-这些本地组件尚未接入仓储原生批次发布、Source 历史读取或生产 startup。现有上层非空历史 body 读取仍按其 NOT_PUBLISHED 边界拒绝；单元级状态和候选文件证据不等于实际对象存储、完整仓储或投资业务闭环已启用。
+这些组件已接入仓储级 native batch 发布、恢复与历史 Source 读取。真实 SEC/CN/HK/rescue 调用者和生产 startup 接线仍待 S4c；真实 backend 部署验证仍待 S5。仓储集成不代表完整投资业务闭环已启用。
