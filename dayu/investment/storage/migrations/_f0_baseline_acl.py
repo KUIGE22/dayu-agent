@@ -38,21 +38,8 @@ pg_catalog.jsonb_build_array(
 )
 """
 
-SCHEMA_ACL_SQL = """
-pg_catalog.jsonb_build_array(
-    n.oid::bigint, n.nspowner::bigint, n.nspacl IS NULL,
-    COALESCE((
-        SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
-            g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
-        ))
-        FROM pg_catalog.aclexplode(n.nspacl) AS g
-    ), '[]'::jsonb),
-    NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_default_acl AS d
-        WHERE d.defaclnamespace = n.oid
-           OR (d.defaclnamespace = 0::oid AND d.defaclrole = bootstrap.oid)
-    ),
-    COALESCE((
+RUNTIME_ROLES_SQL = """
+COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
             r.rolname::text, r.oid::bigint,
             NOT (r.rolsuper OR r.rolcanlogin OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
@@ -67,7 +54,24 @@ pg_catalog.jsonb_build_array(
         ) ORDER BY r.rolname COLLATE pg_catalog."C")
         FROM pg_catalog.pg_roles AS r
         WHERE r.rolname IN ('dayu_platform_app', 'dayu_platform_audit')
-    ), '[]'::jsonb)
+), '[]'::jsonb)
+"""
+
+SCHEMA_ACL_SQL = f"""
+pg_catalog.jsonb_build_array(
+    n.oid::bigint, n.nspowner::bigint, n.nspacl IS NULL,
+    COALESCE((
+        SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+            g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
+        ))
+        FROM pg_catalog.aclexplode(n.nspacl) AS g
+    ), '[]'::jsonb),
+    NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_default_acl AS d
+        WHERE d.defaclnamespace = n.oid
+           OR (d.defaclnamespace = 0::oid AND d.defaclrole = bootstrap.oid)
+    ),
+    {RUNTIME_ROLES_SQL}
 )
 """
 
@@ -159,6 +163,17 @@ def read_f0_baseline_schema_acl(raw: JsonValue, owner_oid: int) -> F0BaselineSch
     oid, owner, uses_default, grants, defaults_absent, roles = raw
     if _oid(owner) != owner_oid or uses_default is not False or defaults_absent is not True:
         raise PlatformMigrationAdmissionError(_DRIFT)
+    app, audit = read_f0_baseline_runtime_roles(roles)
+    if len({owner_oid, app, audit}) != 3:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    expected = tuple((owner_oid, privilege) for privilege in _OWNER_SCHEMA_PRIVILEGES) + (
+        (app, "USAGE"), (audit, "USAGE"),
+    )
+    return F0BaselineSchemaACL(_oid(oid), owner_oid, app, audit, _grants(grants, owner_oid, expected))
+
+
+def read_f0_baseline_runtime_roles(roles: JsonValue) -> tuple[int, int]:
+    """核对未配置外部成员的原 app/audit 角色。返回两个实际 OID，漂移时拒绝。"""
     if not isinstance(roles, list) or len(roles) != 2:
         raise PlatformMigrationAdmissionError(_DRIFT)
     role_oids: list[int] = []
@@ -170,12 +185,9 @@ def read_f0_baseline_schema_acl(raw: JsonValue, owner_oid: int) -> F0BaselineSch
             raise PlatformMigrationAdmissionError(_DRIFT)
         role_oids.append(_oid(role_oid))
     app, audit = role_oids
-    if len({owner_oid, app, audit}) != 3:
+    if app == audit:
         raise PlatformMigrationAdmissionError(_DRIFT)
-    expected = tuple((owner_oid, privilege) for privilege in _OWNER_SCHEMA_PRIVILEGES) + (
-        (app, "USAGE"), (audit, "USAGE"),
-    )
-    return F0BaselineSchemaACL(_oid(oid), owner_oid, app, audit, _grants(grants, owner_oid, expected))
+    return app, audit
 
 
 def read_f0_baseline_table_acl(

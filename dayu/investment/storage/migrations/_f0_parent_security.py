@@ -165,14 +165,23 @@ _OWNER_ACL = {
     for table in _OWNER_SELECT_COLUMNS
 }
 _POLICY_TEMPLATE = "((NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid = {})"
+_ARC_COLUMNS = (
+    "id", "tenant_id", "job_run_id", "attempt_id", "idempotency_key", "reserved_host_run_id",
+    "state", "observed_at", "last_observation_sha256", "created_at", "updated_at", "version",
+    "original_invocation_attempt_id", "original_invocation_attempt_fence", "original_invocation_attempt_token_sha256",
+    "send_authority_id", "send_authority_fence", "send_authority_issued_at", "send_authority_expires_at",
+    "send_authority_request_fingerprint", "send_authority_state", "send_authority_fingerprint", "sink_key_sha256",
+    "start_dispatch_version", "invocation_authority_slot_active", "invocation_authority_slot_fingerprint",
+)
 
 
-def _assert_security_catalog(connection: Connection, *, installed: bool) -> None:
+def _assert_security_catalog(connection: Connection, *, installed: bool, arc_cutover: bool = False) -> None:
     """比对五张表的 owner、租户策略和精确非 owner 授权。
 
     Args:
         connection: 持有原四表锁及全局迁移锁的迁移根事务。
         installed: 是否核验迁移写入后的目录。
+        arc_cutover: 四个 v2 入口已切换 ARC 表和列授权。
 
     Returns:
         无。
@@ -192,6 +201,16 @@ def _assert_security_catalog(connection: Connection, *, installed: bool) -> None
     policies = connection.exec_driver_sql(_POLICY_CATALOG).all()
     grants = connection.exec_driver_sql(_ACL_CATALOG).all()
     expected_grants = _ORIGINAL_ACL | _OWNER_ACL if installed else _ORIGINAL_ACL
+    if arc_cutover:
+        arc = "agent_run_correlations"
+        expected_grants = {grant for grant in expected_grants if grant[0] != arc} | {
+            (arc, None, role, "SELECT", False, True) for role in (_APP, _AUDIT)
+        } | {
+            (arc, column, _OWNER, privilege, False, True)
+            for column in _ARC_COLUMNS for privilege in ("SELECT", "INSERT")
+        } | {
+            (arc, column, _OWNER, "UPDATE", False, True) for column in _APP_UPDATE_COLUMNS[arc]
+        }
     if (
         [tuple(row) for row in policies] != expected_policies
         or len(grants) != len(expected_grants)
