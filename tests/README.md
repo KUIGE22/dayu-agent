@@ -60,6 +60,7 @@
   - `test_b0_sealed_outcome_views.py` 在独占 PG16.14 核对六个结果视图的完整边界、原列顺序、所有者权限和 SEALED 可见性。Q55 修订在原第十九列恢复 `cost_set_state`。测试夹具复用原表列、RLS 和授权，合成行用于覆盖连接键漂移。
   - `test_b0_snapshot_storage_guards.py` 在独占 PG16.14 验证 Q03–Q06 的四个封存守卫、完整 11 条夹具外键、一次封存、坏摘要、写后回读和并发提交／回滚。Q02 作为合成父行。
   - `test_b0_source_guard_chain.py` 在同一隔离事务串联 Q02 生命周期、Q03–Q06 快照和 Q07／Q08 证据包。检查完整 15 条原外键和独立提交后读回。跨租户工件引用失败后，核对本次写入的七张表全部回滚。
+  - `test_b0_policy_snapshot_storage_guard.py` 在隔离 PG16.14 验证 Q09 一次封存、完整行回滚、原列保护和应用／审计权限。Q10／Q12 的外键核验策略身份，Q10 另核验币种。O08 负责规范解码、摘要重算和 SEALED 准入。
   - `test_b0_experiment_phase_guards.py` 在隔离 PG16.14 验证 Q11 实验臂、Q12 实验单元和 Q14 决策槽的父键、相位和锁。Q12／Q14 要求实验为 ADMITTED 或 RUNNING，批次为 MATERIALIZING。Q14 在锁定完整单元键后核对 ELIGIBLE 状态和持久化资格字段。资格签发、成员清单和业务写入入口仍需验证。
   - `test_b0_experiment_population_guards.py` 在同一隔离目录加载 Q10／Q12／Q13 群体冻结守卫。核对 37 字段根、空群体、成员顺序、合法后续评价、冻结与插入的锁竞争及延迟约束提交回滚。Q13 批次单元根、槽根和业务 owner 单独验收。
     两连接验证 Q13 先写时延迟约束等待 Q10 行锁，以及 Q10 先锁时提交、竞争事务读回和旧版本 CAS 拒绝。逐字段比较 Q10／Q12／Q13，并核对人口根。
