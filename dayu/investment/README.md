@@ -224,6 +224,15 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   SQL 参数回显。程序调用也可通过 `Config.attributes["connection"]`
   提供空闲且非自动提交的 SQLAlchemy／psycopg 连接，连接仍由调用方持有。
   超级用户预检、全局事务锁、全部迁移和提交前锁复核使用同一物理连接。
+- 在获准的独立 shadow 目标上，迁移 operator 使用
+  `python -m utils.provision_platform_migration_authority` 显式建立技术回执。
+  `DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH` 指向绝对路径下的新文件。
+  直属目录由同一 operator UID 持有，权限为 `0700`。工具确认数据库提交后才
+  独占发布 `0600` 文件。Alembic 发现技术回执表或显式配置了锚路径时，
+  要求在迁移前核对锚与数据库。提交确认丢失或文件发布失败时，保留实际数据库状态
+  和现有文件，供 operator 独立核对。若文件名已发布但同步或回读失败，工具报告
+  `MIGRATION_AUTHORITY_ANCHOR_PUBLICATION_UNCONFIRMED`。普通读取可核对完整锚
+  和数据库回执，无法补证原发布的同步结果。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from psycopg import Connection as PsycopgConnection
@@ -30,8 +31,14 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import ArgumentError
 
-from dayu.investment.config import DAYU_PLATFORM_POSTGRES_DSN_ENV
+from dayu.investment.config import (
+    DAYU_PLATFORM_POSTGRES_DSN_ENV,
+    DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV,
+)
 from dayu.investment.storage.db import PlatformBase, PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._migration_authority_provision import (
+    read_migration_authority_anchor,
+)
 from dayu.investment.storage.migrations._migration_lock import (
     acquire_migration_lock,
     assert_migration_lock,
@@ -150,6 +157,14 @@ def _run_migrations_on_connection(connection: Connection) -> None:
         if connection.invalidated or connection.connection.driver_connection is not driver:
             raise PlatformMigrationAdmissionError("MIGRATION_LOCK_IDENTITY_INVALID")
         lock = acquire_migration_lock(connection)
+        anchor_path = os.environ.get(DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV)
+        carrier_exists = connection.exec_driver_sql(
+            "SELECT pg_catalog.to_regclass('public.dayu_migration_authority_receipts_v1') IS NOT NULL"
+        ).scalar_one()
+        if carrier_exists or anchor_path is not None:
+            if not anchor_path:
+                raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_ANCHOR_REQUIRED")
+            read_migration_authority_anchor(connection, lock, Path(anchor_path))
         context.run_migrations()
         assert_migration_lock(connection, lock)
 
