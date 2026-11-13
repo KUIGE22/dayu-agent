@@ -18,6 +18,7 @@ from dayu.investment.storage.migrations._f0_baseline import (
 
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 _FIRST = "0001_platform_foundation.py"
+_CANDIDATE_INTAKE = "0008_candidate_intake"
 _QUALIFIED_0005 = "dayu.investment.storage.migrations.versions.0005_source_connectors_health"
 
 
@@ -82,7 +83,7 @@ def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
     """
     script = ScriptDirectory(str(_VERSIONS.parent))
     assert_historical_migration_scripts(script)
-    node = script.get_revision("0008_candidate_intake")
+    node = script.get_revision(_CANDIDATE_INTAKE)
     namespace = vars(node.module)
     if change in {"entry", "helper"}:
         name = "upgrade" if change == "entry" else "_baseline"
@@ -107,7 +108,7 @@ def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
     (
         ("0001_platform_foundation", "PLATFORM_APP_ROLE", "wrong_app_role"),
         ("0007_strict_evidence", "PlatformMigrationAdmissionError", RuntimeError),
-        ("0008_candidate_intake", "_SCHEMA", "wrong_schema"),
+        (_CANDIDATE_INTAKE, "_SCHEMA", "wrong_schema"),
         ("0006_job_request_identity", "importlib", None),
     ),
 )
@@ -118,6 +119,58 @@ def test_historical_scripts_reject_local_binding_drift(
     script = ScriptDirectory(str(_VERSIONS.parent))
     assert_historical_migration_scripts(script)
     vars(script.get_revision(revision).module)[name] = replacement
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize("name", (
+    "_TABLE", "_TRIGGER", "_GUARD_BODY", "_OWN_NAMES", "_BASELINE_TABLES", "_PUBLIC_TABLES",
+    "_TABLE_DDL", "_EXPECTED_CATALOG_SHA256", "_CATALOG_QUERIES",
+))
+def test_historical_scripts_reject_changed_0008_runtime_value(name: str) -> None:
+    """参数为保留类型与长度的单项运行时偏离。未拒绝或触及冻结源码时抛断言。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    node = script.get_revision(_CANDIDATE_INTAKE)
+    namespace = vars(node.module)
+    source_path = Path(node.path)
+    source = source_path.read_bytes()
+    original = namespace[name]
+    if type(original) is str:
+        replacement = "?" if original[-1] != "?" else "!"
+        namespace[name] = original[:-1] + replacement
+    elif type(original) is tuple:
+        namespace[name] = (original[1], original[0], *original[2:])
+    else:
+        assert type(original) is frozenset
+        namespace[name] = (original - {min(original)}) | {"altered-runtime-value"}
+    assert type(namespace[name]) is type(original) and len(namespace[name]) == len(original)
+    assert source_path.read_bytes() == source
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize(("name", "fault"), (
+    ("_TABLE_DDL", "non-text"), ("_CATALOG_QUERIES", "list"), ("_CATALOG_QUERIES", "member"),
+    ("_PUBLIC_TABLES", "mutable-set"), ("_CATALOG_QUERIES", "missing"),
+))
+def test_historical_scripts_reject_changed_0008_runtime_type(name: str, fault: str) -> None:
+    """参数为运行时绑定名和类型偏离。未拒绝等内容异类型或缺失值时抛断言。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    namespace = vars(script.get_revision(_CANDIDATE_INTAKE).module)
+    original = namespace[name]
+    if fault == "non-text":
+        assert type(original) is str
+        namespace[name] = original.encode("utf-8")
+    elif fault == "mutable-set":
+        assert type(original) is frozenset
+        namespace[name] = set(original)
+    elif fault == "missing":
+        del namespace[name]
+    else:
+        assert type(original) is tuple
+        namespace[name] = list(original) if fault == "list" else (original[0].encode("utf-8"), *original[1:])
     with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
         assert_historical_migration_scripts(script)
 

@@ -51,7 +51,7 @@
   - `test_agent_execution_outcome_contract.py` 和 `test_agent_run_outcome_storage_contract.py` 核对 C0–C2 原字节、F0 类型契约、同 Session 的 O01 参数与十九列解码，以及提交确认、独立读回和错误映射。此组使用 CPU 夹具。
   - `test_invocation_authority_slot.py` 用冻结向量核对槽位编码、摘要原文和指纹，覆盖精确类型、非 NFC 原字节和超 64 KiB 文本。架构测试只允许该精确模块绝对导入中立的 C0 编解码器。
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
-  - `test_f0_baseline_sources.py` 核对原八份迁移及版本包初始化文件的字节、已加载本地函数、固定 schema／角色绑定，以及 0006 实际使用的包内 0005 函数。其余模块初始化值和外部依赖仍需验证。
+  - `test_f0_baseline_sources.py` 核对原八份迁移及版本包初始化文件的字节、已加载本地函数、固定 schema／角色绑定，以及 0006 实际使用的包内 0005 函数。另核对 0008 实际加载的九项全局值，包括 DDL、守卫文本、目录查询及顺序、目录预期摘要。其他初始化值和外部依赖仍需验证。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
@@ -70,6 +70,8 @@
   - `test_b0_portfolio_genesis_foreign_keys.py` 核对 Q15／Q74 原双向延迟外键及目标索引。两种创世插入顺序均可提交，单边写入或完整键失配在提交时回滚。四条引用 Q17／Q18 的后续经济外键留待完整目录验证。
     经济提交链用例以完整旧头和版本推进 Q15，沿 Q74 精确前驱回读旧操作，覆盖同序号分支、过期 CAS、前驱摘要错误和回滚。
   - `test_b0_portfolio_opening_artifact_identity.py` 核对 Q15 的资金与开户工件外键。隔离测试使用同一资金工件和三条独立开户工件，分别验证摘要、模式、版本和状态失配。
+  - `test_b0_opening_cash_lot_identity.py` 在独占 PG16 使用 71 条逐记录核验的原 P1 SQL。两个合成实验臂在同一事务中写入 Q15／Q74 创世、Q16 现金、Q17 开仓持仓及 Q74 LOT 回执。独立连接在提交后按完整键读回。原外键拒绝跨臂组合摘要和批次身份替换，第二臂零数量触发 Q17 检查，回滚后四表均无本次写入。
+    夹具包含 Q74 对 Q17 的 LOT 外键。后续执行与预约外键、资金来源、摘要重算、业务 owner 入口和首次模拟成交需独立验收。
   - `test_b0_q71_physical_guard.py` 在原 0008 的独占 PG16.14 上安装 94 条逐字节核验的 P1 记录和封存 Q71 守卫，覆盖子行先插后封、原 23 列延迟外键的真实提交失败与回滚、两种持锁顺序及应用和审计登录。
     夹具保留两个组织外键、Q70 父键和 Q71 对应外键，其余九条指向未安装表的外键留在完整目录验证范围。合成写入由测试 bootstrap 会话执行。
   - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码及原始目录，包括 34 张表、475 列、395 条约束和 137 个物理索引。

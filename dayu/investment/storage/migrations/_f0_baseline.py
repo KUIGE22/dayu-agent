@@ -6,6 +6,7 @@ import importlib
 from importlib import import_module, util as import_util
 from importlib.machinery import SourceFileLoader
 from inspect import CO_OPTIMIZED
+import json
 import os
 from pathlib import Path
 import stat
@@ -33,15 +34,33 @@ _VERSIONS_INIT_SIZE = 176
 _VERSIONS_INIT_SHA256 = "746c54a73aee60a2dc34010c799f49f5b6913ecbb12709cd5cf0a16dd134e313"
 _SOURCE_HEALTH_REVISION = "0005_source_connectors_health"
 _JOB_IDENTITY_REVISION = "0006_job_request_identity"
+_CANDIDATE_INTAKE_REVISION = "0008_candidate_intake"
 _DB_LITERAL_BINDINGS = (
     ("PLATFORM_SCHEMA_NAME", "dayu_platform"),
     ("PLATFORM_APP_ROLE", "dayu_platform_app"),
     ("PLATFORM_AUDIT_ROLE", "dayu_platform_audit"),
 )
 _SCHEMA_ALIAS_REVISIONS = frozenset((
-    _SOURCE_HEALTH_REVISION, _JOB_IDENTITY_REVISION, "0007_strict_evidence", "0008_candidate_intake",
+    _SOURCE_HEALTH_REVISION, _JOB_IDENTITY_REVISION, "0007_strict_evidence", _CANDIDATE_INTAKE_REVISION,
 ))
-_ADMISSION_ERROR_REVISIONS = frozenset(("0007_strict_evidence", "0008_candidate_intake"))
+_ADMISSION_ERROR_REVISIONS = frozenset(("0007_strict_evidence", _CANDIDATE_INTAKE_REVISION))
+# 取自原 Main 2ef42916 的 0008 源码赋值。文本直接取 UTF-8 字节，集合排序，元组保持原序。
+_0008_TEXT_BINDINGS = (
+    ("_TABLE", "candidate_intake_receipts"),
+    ("_TRIGGER", "candidate_intake_receipts_append_only_trigger"),
+    ("_EXPECTED_CATALOG_SHA256", "06a30f5fbef25ae3c438cbb897eeacb5a75c07723daa49e6358528ef939327bc"),
+)
+_0008_TEXT_DIGESTS = (
+    ("_GUARD_BODY", 109, "154bd2f3896ec0c1fcc8962acc9bbf5bcece90beab55d2a226b26b3c4f29a8a5"),
+    ("_TABLE_DDL", 3106, "20f7db4cfd02fd0da387fe4552b9108d82272665d2f8b24ba54fffa18dc1afc5"),
+)
+_0008_COLLECTION_DIGESTS = (
+    ("_OWN_NAMES", 17, False, "0eba4d26a60723c0948027169e4f9a76084564de95d9f63b5d5c940f124139d5"),
+    ("_BASELINE_TABLES", 33, True, "1a0f774aa6df654e8a2eba22867f3aee82856adba76cd8f4a8d7af31bd1cd142"),
+    ("_PUBLIC_TABLES", 3, True, "3fe779cac20f9d3568f4021a50119a220b0cde6fc835d54c4a2909196b06ff9a"),
+    ("_CATALOG_QUERIES", 6, False, "2c9ab2e861e0e443cc549077d9d61660569fd7fd4ac27a23dd55f220bd8723f8"),
+)
+_0008_MAX_COLLECTION_MEMBER_CHARS = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +251,35 @@ def _assert_db_bindings(module: ModuleType, revision: str | None) -> None:
         raise PlatformMigrationAdmissionError(_DRIFT)
 
 
+def _assert_candidate_intake_bindings(module: ModuleType) -> None:
+    """参数为 Alembic 实际加载的 0008 模块。核对九项 DDL 和目录全局值，失配抛准入错误。"""
+    namespace = vars(module)
+    try:
+        for name, expected in _0008_TEXT_BINDINGS:
+            value = namespace.get(name)
+            if type(value) is not str or value != expected:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+        for name, length, expected in _0008_TEXT_DIGESTS:
+            value = namespace.get(name)
+            if type(value) is not str or len(value) != length or sha256(value.encode("utf-8")).hexdigest() != expected:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+        for name, count, unordered, expected in _0008_COLLECTION_DIGESTS:
+            items = namespace.get(name)
+            if not (type(items) is tuple or type(items) is frozenset):
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            if (
+                (type(items) is frozenset) != unordered or len(items) != count
+                or any(type(item) is not str or len(item) > _0008_MAX_COLLECTION_MEMBER_CHARS for item in items)
+            ):
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            ordered = sorted(items) if type(items) is frozenset else items
+            wire = json.dumps(ordered, separators=(",", ":")).encode("utf-8")
+            if sha256(wire).hexdigest() != expected:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+    except UnicodeError:
+        raise PlatformMigrationAdmissionError(_DRIFT) from None
+
+
 def _import_historical_dependency(name: str, path: Path) -> ModuleType:
     """按通常的包名导入依赖，核对导入解析与实际模块的文件来源。"""
     try:
@@ -270,7 +318,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验磁盘源码、Alembic 图头、所载顶层函数代码及有限的本地依赖绑定。
+        无。校验源码、图头、顶层函数代码、有限本地依赖及 0008 的九项迁移全局值。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -305,6 +353,8 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if node.revision == _SOURCE_HEALTH_REVISION:
             _assert_source_health_dependency(source)
+        if node.revision == _CANDIDATE_INTAKE_REVISION:
+            _assert_candidate_intake_bindings(node.module)
     _check_historical_sources(_VERSIONS)
 
 
