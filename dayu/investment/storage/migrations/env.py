@@ -2,9 +2,10 @@
 
 职责：
 
-- 只从环境变量 ``DAYU_PLATFORM_POSTGRES_DSN`` 读取 bootstrap DSN，
-  ``alembic.ini`` 不保存任何 DSN/credential；engine 显式关闭 SQL
-  参数回显，失败诊断不打印 DSN/password；
+- 接收调用方提供的空闲 psycopg 连接，或从
+  ``DAYU_PLATFORM_POSTGRES_DSN`` 建立本次专用连接；
+- 同一连接完成准入与迁移，在同一根事务持有全局排他锁；
+  本入口不接管调用方连接，受管 engine 关闭 SQL 参数回显；
 - 在任何 DDL 之前，以 bootstrap connection 查询 ``pg_roles`` 并要求
   ``current_user`` 的 ``rolsuper IS TRUE``；``CREATEROLE``、
   ``BYPASSRLS`` membership、object ownership 或同名预置 role 均不能
@@ -24,11 +25,18 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
+from psycopg import Connection as PsycopgConnection
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.exc import ArgumentError
 
 from dayu.investment.config import DAYU_PLATFORM_POSTGRES_DSN_ENV
 from dayu.investment.storage.db import PlatformBase, PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._migration_lock import (
+    acquire_migration_lock,
+    assert_migration_lock,
+    require_idle_migration_connection,
+)
 
 config = context.config
 
@@ -60,7 +68,7 @@ def _load_bootstrap_dsn() -> str:
     return dsn
 
 
-def _admission_preflight(engine: Engine) -> None:
+def _admission_preflight(connection: Connection) -> PsycopgConnection:
     """以 bootstrap connection 完成 superuser admission 预检。
 
     在构造 metadata 之后、执行任何 DDL 之前调用：查询 ``pg_roles``，
@@ -69,26 +77,29 @@ def _admission_preflight(engine: Engine) -> None:
     role 也不构成通过条件。
 
     Args:
-        engine: bootstrap engine。
+        connection: 将执行迁移的同一空闲连接。
 
     Returns:
-        无。
+        已完成准入的物理 psycopg 连接。
 
     Raises:
         PlatformMigrationAdmissionError: 当前连接角色不是 superuser
             时抛出；消息不包含 DSN 或 credential。
     """
 
-    with engine.connect() as conn:
-        row = conn.execute(
-            text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-        ).fetchone()
-        conn.rollback()
+    driver = require_idle_migration_connection(connection)
+    with connection.begin() as preflight:
+        row = connection.execute(text("""
+            SELECT rolsuper AND current_user = session_user
+            FROM pg_catalog.pg_roles WHERE rolname = current_user
+        """)).fetchone()
+        preflight.rollback()
     if row is None or row[0] is not True:
         raise PlatformMigrationAdmissionError(
             "平台迁移要求 bootstrap 连接使用 PostgreSQL SUPERUSER，"
             "拒绝在非 superuser 下执行任何 DDL"
         )
+    return driver
 
 
 def run_migrations_offline() -> None:
@@ -117,30 +128,36 @@ def _run_migrations_on_connection(connection: Connection) -> None:
     """在给定连接上运行迁移。
 
     Args:
-        connection: 已通过 admission 预检的 bootstrap 连接。
+        connection: 将执行准入及迁移的同一 bootstrap 连接。
 
     Returns:
         无。
 
     Raises:
-        无（迁移失败由 Alembic 传播并回滚事务）。
+        PlatformMigrationAdmissionError: 连接、迁移角色或锁身份不符。
+        DBAPIError: Alembic 或 PostgreSQL 失败时传播并回滚。
     """
 
+    driver = _admission_preflight(connection)
     context.configure(
         connection=connection,
+        transaction_per_migration=False,
         target_metadata=target_metadata,
         compare_type=True,
         compare_server_default=True,
     )
     with context.begin_transaction():
+        if connection.invalidated or connection.connection.driver_connection is not driver:
+            raise PlatformMigrationAdmissionError("MIGRATION_LOCK_IDENTITY_INVALID")
+        lock = acquire_migration_lock(connection)
         context.run_migrations()
+        assert_migration_lock(connection, lock)
 
 
 def run_migrations_online() -> None:
     """在线迁移模式入口。
 
-    读取 bootstrap DSN -> 创建关闭回显的 engine -> superuser admission
-    预检 -> 单事务运行全部迁移。
+    复用调用方空闲连接或建立受控连接，随后进行准入和单事务迁移。
 
     Args:
         无。
@@ -153,12 +170,26 @@ def run_migrations_online() -> None:
             通过时抛出。
     """
 
-    dsn = _load_bootstrap_dsn()
-    engine = create_engine(dsn, echo=False)
-    _admission_preflight(engine)
-    with engine.connect() as connection:
-        _run_migrations_on_connection(connection)
-    engine.dispose()
+    if "connection" in config.attributes:
+        supplied = config.attributes["connection"]
+        if not isinstance(supplied, Connection):
+            raise PlatformMigrationAdmissionError("MIGRATION_DRIVER_UNSUPPORTED")
+        _run_migrations_on_connection(supplied)
+        return
+
+    try:
+        url = make_url(_load_bootstrap_dsn())
+    except (ArgumentError, ValueError):
+        raise PlatformMigrationAdmissionError("MIGRATION_DRIVER_UNSUPPORTED") from None
+    if url.drivername != "postgresql+psycopg":
+        raise PlatformMigrationAdmissionError("MIGRATION_DRIVER_UNSUPPORTED")
+
+    engine = create_engine(url, echo=False, hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            _run_migrations_on_connection(connection)
+    finally:
+        engine.dispose()
 
 
 if context.is_offline_mode():

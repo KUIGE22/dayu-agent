@@ -57,6 +57,7 @@
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_outcome_schema.py` 在原 0008 的独占 PG16.14 上核对 Q01 的列、约束、五条外键的父索引、RLS、审计读取和不可变守卫，并验证安装事务回滚。
   - `test_b0_f0_parent_security.py` 在独占 PG16.14 验证 F0 五表租户策略和四表列级授权、实际租户过滤、目录偏离拒绝及回滚。
+  - `test_b0_f0_migration_lock.py` 在独占 PG16.14 核对全局迁移锁的真实争用、同物理连接和事务身份、失败后的释放及 Alembic 调用方连接的所有权。
   - `tests/integration/investment/test_postgres_jobs.py` 覆盖 `PostgresJobStore` 的 PG16 fault matrix，并证明新 enqueue 在 session/fingerprint/SQL/publish 前 strict canonical admission、持久化三列原请求 identity，以及 retry 只改 current `available_at`
   - `tests/integration/investment/test_postgres_sources.py` 是 Source repository owner；新增 manual/scheduled hostile retry 覆盖，证明跨 UTC 日界、首次 acquire 前 retry 与 generation takeover 均以 `original_available_at` 构造 provenance
   - `tests/integration/investment/test_identity_repositories_postgres.py` 验证 identity/source repository 真实行为与 production startup black-box，其 production provider mapping 精确为 `investment_identity` / `investment_sources` / `durable_jobs` / `durable_schedules` 四个 Service，并守住 exact-one Source Sync handler 与共享 PostgreSQL session factory

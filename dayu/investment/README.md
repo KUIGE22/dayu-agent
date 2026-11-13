@@ -219,10 +219,11 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   ownership。受审计 operator LOGIN 自身 NOBYPASSRLS，只能经 audit
   group membership + 显式 `SET ROLE dayu_platform_audit` 获得受控
   bypass，不能把高权限直接扩散到 operator。
-- `alembic.ini` 不保存 DSN；Alembic env 只从
-  `DAYU_PLATFORM_POSTGRES_DSN` 读取 bootstrap DSN、关闭 SQL/secret
-  回显，并在任何 DDL 前以 `pg_roles` 完成 `rolsuper IS TRUE` 准入
-  预检（`PlatformMigrationAdmissionError`，事务中零 side effect）。
+- `alembic.ini` 不保存 DSN。自建连接时，Alembic 从
+  `DAYU_PLATFORM_POSTGRES_DSN` 读取 `postgresql+psycopg` DSN 并关闭
+  SQL 参数回显。程序调用也可通过 `Config.attributes["connection"]`
+  提供空闲且非自动提交的 SQLAlchemy／psycopg 连接，连接仍由调用方持有。
+  超级用户预检、全局事务锁、全部迁移和提交前锁复核使用同一物理连接。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema
