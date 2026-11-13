@@ -1,0 +1,132 @@
+"""在隔离 PG16 核对原 Main 0008 平台表与行类型集合。"""
+
+import pytest
+from sqlalchemy import Engine
+
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline import read_f0_baseline
+from dayu.investment.storage.migrations._f0_baseline_relations import read_f0_baseline_relations
+from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock
+from tests.integration.investment.conftest import query_all
+from tests.integration.investment.test_b0_f0_predecessor_lineage import original_pg as original_pg
+
+pytestmark = pytest.mark.integration
+
+_TABLES = (
+    "agent_run_correlations", "api_tokens", "candidate_intake_receipts", "claim_conflicts", "claim_versions",
+    "claims", "companies", "evidence_links", "facts", "job_attempt_receipts", "job_attempts", "job_definitions",
+    "job_events", "job_leases", "job_runs", "job_schedule_occurrences", "job_schedules", "organizations",
+    "permissions", "research_bundle_locators", "research_candidates", "role_permissions", "roles", "securities",
+    "source_definitions", "source_health_alert_outbox", "source_health_snapshots", "source_health_states",
+    "source_subscriptions", "source_sync_operations", "source_sync_runs", "user_roles", "users",
+    "workspace_import_markers",
+)
+_PUBLIC = {"companies", "securities", "source_definitions"}
+_DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
+
+
+def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(original_pg: Engine) -> None:
+    """确认 34 张固定名称的表、精确 RLS 以及本库实际 OID。
+
+    Args:
+        original_pg: 处于原 Main 0008 的独占 PostgreSQL engine。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 关系集合、角色、RLS 或目录身份不同。
+    """
+
+    with original_pg.connect() as connection, connection.begin():
+        witness = acquire_migration_lock(connection)
+        baseline = read_f0_baseline(connection, witness)
+        tables = baseline.relations
+        assert len(baseline.sources) == 8
+        assert baseline.sources[0].down_revision is None
+        assert tuple(item.down_revision for item in baseline.sources[1:]) == tuple(
+            item.revision for item in baseline.sources[:-1]
+        )
+        assert baseline.sources[-1].revision == "0008_candidate_intake"
+        assert tuple(table.name for table in tables) == _TABLES
+        assert len({table.relation_oid for table in tables}) == len(tables) == 34
+        assert len({table.rowtype_oid for table in tables}) == len(tables)
+        assert {table.name for table in tables if not table.rls_enabled and not table.rls_forced} == _PUBLIC
+        assert sum(table.rls_enabled and table.rls_forced for table in tables) == 31
+        assert query_all(connection, """
+            SELECT c.relname::text, c.oid::bigint, t.oid::bigint, c.relowner::bigint, c.relrowsecurity,
+                   c.relforcerowsecurity, t.typrelid = c.oid, t.typowner = c.relowner, t.typname = c.relname
+            FROM pg_catalog.pg_type AS t JOIN pg_catalog.pg_class AS c ON t.typrelid = c.oid
+            WHERE t.typnamespace = 'dayu_platform'::regnamespace AND t.typtype = 'c'
+            ORDER BY t.typname COLLATE pg_catalog."C"
+        """) == [
+            (table.name, table.relation_oid, table.rowtype_oid, table.owner_oid, table.rls_enabled, table.rls_forced,
+             True, True, True)
+            for table in tables
+        ]
+
+
+@pytest.mark.parametrize("statements", (
+    pytest.param(("CREATE TABLE dayu_platform.unexpected (id int)",), id="extra-table"),
+    pytest.param(("DROP TABLE dayu_platform.candidate_intake_receipts",), id="missing-table"),
+    pytest.param((
+        "DROP TABLE dayu_platform.candidate_intake_receipts",
+        "CREATE VIEW dayu_platform.candidate_intake_receipts AS SELECT 1 AS id",
+    ), id="same-name-view"),
+    pytest.param((
+        "DROP TABLE dayu_platform.candidate_intake_receipts",
+        "CREATE UNLOGGED TABLE dayu_platform.candidate_intake_receipts (id int)",
+        "ALTER TABLE dayu_platform.candidate_intake_receipts ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE dayu_platform.candidate_intake_receipts FORCE ROW LEVEL SECURITY",
+    ), id="same-name-unlogged"),
+    pytest.param(("CREATE SEQUENCE dayu_platform.unexpected",), id="extra-sequence"),
+    pytest.param(("ALTER TABLE dayu_platform.organizations NO FORCE ROW LEVEL SECURITY",), id="private-no-force"),
+    pytest.param(("ALTER TABLE dayu_platform.companies ENABLE ROW LEVEL SECURITY",), id="public-rls-enabled"),
+    pytest.param(("ALTER TABLE dayu_platform.candidate_intake_receipts OWNER TO dayu_platform_audit",), id="owner"),
+    pytest.param(("UPDATE public.alembic_version SET version_num = '0007_strict_evidence'",), id="head"),
+    pytest.param(("INSERT INTO public.alembic_version VALUES ('0007_strict_evidence')",), id="two-heads"),
+))
+def test_baseline_relation_population_rejects_drift(original_pg: Engine, statements: tuple[str, ...]) -> None:
+    """对单项合成目录或版本偏离返回固定拒绝。
+
+    Args:
+        original_pg: 处于原 Main 0008 的独占 PostgreSQL engine。
+        statements: 在当前测试事务内制造偏离的固定 SQL。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 漂移被接受或诊断错误。
+    """
+
+    with original_pg.connect() as connection, connection.begin() as transaction:
+        witness = acquire_migration_lock(connection)
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+        with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+            read_f0_baseline_relations(connection, witness)
+        transaction.rollback()
+
+
+def test_baseline_relation_population_rejects_other_transaction_witness(original_pg: Engine) -> None:
+    """在物理连接复用时拒绝上一根事务的迁移锁见证。
+
+    Args:
+        original_pg: 处于原 Main 0008 的独占 PostgreSQL engine。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 旧事务见证被接受或诊断错误。
+    """
+
+    with original_pg.connect() as connection:
+        with connection.begin():
+            old = acquire_migration_lock(connection)
+        with connection.begin():
+            current = acquire_migration_lock(connection)
+            assert old.top_xid8 != current.top_xid8
+            with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_LOCK_IDENTITY_INVALID$"):
+                read_f0_baseline_relations(connection, old)

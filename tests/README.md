@@ -49,11 +49,14 @@
   - `tests/investment/test_evidence_review_auth.py` 验证私有 S31-Auth 的 canonical bearer、租户提示、两条授权 SQL 和脱敏见证，不依赖数据库
   - `tests/investment/test_candidate_promotion_auth.py` 验证固定 Fact 动作入口、闭合双目的 private guard、旧 SQL 原字节/signature 与 sibling witness 的标准 serializer 边界；unit 不作为真实权限证明
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
+  - `test_f0_baseline_sources.py` 核对原八份迁移的源码字节和文件身份，覆盖同长度改写、额外迁移和软链接。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
   - `tests/integration/investment/test_b0_f0_predecessor_catalog.py` 在独占 PG16.14 集群安装原 Main 0001–0008 后，用只读事务核对 F0 五张前驱表的角色、策略、权限及原有主键／唯一键，并验证 F0 待创建的三组权限键和两张待安装表缺席。
   - `tests/integration/investment/test_b0_f0_predecessor_lineage.py` 在原 0008 的独占 PG16.14 上执行 F0 行谱系检查，覆盖历史 lease、跨 Job、fence/token、非终态歧义、四表锁寿命及等待旧写者后的快照。
+  - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码和 34 张表的实际关系与行类型 OID、所有者和 RLS。
+  - `test_b0_f0_lease_release_guard.py` 在原 0008 的独占 PG16.14 上验证租约只释放一次、释放字段成对、守卫替换前后函数和触发器 OID 及 ACL 一致，并核对事务回滚。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_outcome_schema.py` 在原 0008 的独占 PG16.14 上核对 Q01 的列、约束、五条外键的父索引、RLS、审计读取和不可变守卫，并验证安装事务回滚。
