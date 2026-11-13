@@ -60,7 +60,7 @@
   - `test_b0_sealed_outcome_views.py` 在独占 PG16.14 核对六个结果视图的完整边界、原列顺序、所有者权限和 SEALED 可见性。Q55 修订在原第十九列恢复 `cost_set_state`。测试夹具复用原表列、RLS 和授权，合成行用于覆盖连接键漂移。
   - `test_b0_snapshot_storage_guards.py` 在独占 PG16.14 验证 Q03–Q06 的四个封存守卫、完整 11 条夹具外键、一次封存、坏摘要、写后回读和并发提交／回滚。Q02 作为合成父行。
   - `test_b0_source_guard_chain.py` 在同一隔离事务串联 Q02 生命周期、Q03–Q06 快照和 Q07／Q08 证据包。检查完整 15 条原外键和独立提交后读回。跨租户工件引用失败后，核对本次写入的七张表全部回滚。
-  - `test_b0_experiment_phase_guards.py` 在隔离 PG16.14 验证 Q11 实验臂、Q12 实验单元和 Q14 决策槽的父键、相位和锁。Q12／Q14 的候选守卫要求实验为 ADMITTED 或 RUNNING，批次为 MATERIALIZING。完整资格凭证、成员清单和业务写入入口仍需验证。
+  - `test_b0_experiment_phase_guards.py` 在隔离 PG16.14 验证 Q11 实验臂、Q12 实验单元和 Q14 决策槽的父键、相位和锁。Q12／Q14 要求实验为 ADMITTED 或 RUNNING，批次为 MATERIALIZING。Q14 在锁定完整单元键后核对 ELIGIBLE 状态和持久化资格字段。资格签发、成员清单和业务写入入口仍需验证。
   - `test_b0_q71_physical_guard.py` 在原 0008 的独占 PG16.14 上安装 94 条逐字节核验的 P1 记录和封存 Q71 守卫，覆盖子行先插后封、原 23 列延迟外键的真实提交失败与回滚、两种持锁顺序及应用和审计登录。
     夹具保留两个组织外键、Q70 父键和 Q71 对应外键，其余九条指向未安装表的外键留在完整目录验证范围。合成写入由测试 bootstrap 会话执行。
   - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码及原始目录，包括 34 张表、475 列、395 条约束和 137 个物理索引。

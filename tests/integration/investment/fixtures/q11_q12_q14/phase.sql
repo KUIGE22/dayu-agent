@@ -92,7 +92,7 @@ DECLARE
   v_parent_phase pg_catalog.text;
   v_experiment_state pg_catalog.text;
   v_experiment_config_sha256 pg_catalog.bpchar(64);
-  v_unit_id pg_catalog.uuid;
+  v_unit_eligible pg_catalog.bool;
 BEGIN
   -- 参数：固定 child 的 NEW/OLD；返回：父相位及完整身份匹配的 NEW。
   -- 异常：固定23514；仅按字面量父键读取并取得行锁，不修改关系。
@@ -123,7 +123,17 @@ BEGIN
   IF NOT FOUND OR v_parent_phase IS DISTINCT FROM 'MATERIALIZING' THEN
     RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'QUANT_PARENT_PHASE_INVALID';
   END IF;
-  SELECT u.unit_id INTO v_unit_id
+  SELECT (
+      u."unit_state" = 'ELIGIBLE'
+      AND u."eligibility_result" = 'ELIGIBLE'
+      AND u."ineligible_reason" IS NULL
+      AND u."eligibility_policy_version" > 0
+      AND u."eligibility_policy_sha256" IS NOT NULL
+      AND u."eligibility_input_sha256" IS NOT NULL
+      AND u."eligibility_receipt_id" IS NOT NULL
+      AND u."eligibility_receipt_version" = 1
+      AND u."eligibility_receipt_sha256" IS NOT NULL
+    ) INTO v_unit_eligible
     FROM "dayu_platform"."quant_experiment_units" AS u
     WHERE u."tenant_id" = NEW."tenant_id"
       AND u."experiment_id" = NEW."experiment_id"
@@ -138,7 +148,7 @@ BEGIN
       AND u."candidate_id" = NEW."candidate_id"
       AND u."security_id" = NEW."security_id"
     FOR UPDATE;
-  IF NOT FOUND THEN
+  IF NOT FOUND OR v_unit_eligible IS NOT TRUE THEN
     RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'QUANT_PARENT_PHASE_INVALID';
   END IF;
   RETURN NEW;
@@ -201,7 +211,10 @@ GRANT SELECT ("tenant_id","experiment_id","experiment_version","experiment_confi
 
 GRANT UPDATE ("input_row_version") ON TABLE "dayu_platform"."quant_decision_batches" TO "dayu_platform_function_owner";
 
-GRANT SELECT ("tenant_id","experiment_id","experiment_version","experiment_config_sha256","decision_batch_id","decision_batch_version","decision_batch_sha256","unit_id","unit_version","unit_sha256","candidate_id","security_id") ON TABLE "dayu_platform"."quant_experiment_units" TO "dayu_platform_function_owner";
+GRANT SELECT ("tenant_id","experiment_id","experiment_version","experiment_config_sha256","decision_batch_id","decision_batch_version","decision_batch_sha256","unit_id","unit_version","unit_sha256","candidate_id","security_id",
+    "unit_state","eligibility_result","ineligible_reason","eligibility_policy_version","eligibility_policy_sha256",
+    "eligibility_input_sha256","eligibility_receipt_id","eligibility_receipt_version","eligibility_receipt_sha256")
+    ON TABLE "dayu_platform"."quant_experiment_units" TO "dayu_platform_function_owner";
 
 GRANT UPDATE ("row_version") ON TABLE "dayu_platform"."quant_experiment_units" TO "dayu_platform_function_owner";
 

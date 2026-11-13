@@ -1,7 +1,9 @@
 """在原 0008 的独占 PG16 验证实验臂、单元和槽的物理相位守卫。
 
 原冻结相位片段 SHA-256 为 c7dc38e2336e01619a9b7c6ab0911ffd1302cacf9584cae5b70f7bab39e7eb87。
-夹具候选仅将 Q12/Q14 的实验相位收紧为 ADMITTED/RUNNING，保留原 Q11、父键及 ACL。
+前一夹具候选 SHA-256 为 9d0a138e67a77553fd1e3947db304e10782df91a7a1134388f18d7704d7d477f。
+当前候选保留 Q12/Q14 的 ADMITTED/RUNNING 准入，并让 Q14 锁定原 Q12 后核对已持久化资格。
+仅扩充函数 owner 读取这九列所需的权限。原 Q11/Q12、锁顺序及完整外键保留。
 此夹具用于隔离验证，业务 owner、完整迁移及部署验收另行完成。
 """
 
@@ -36,7 +38,7 @@ _FIXTURE = Path(__file__).with_name("fixtures") / "q11_q12_q14"
 _SQL_FILES = (
     (snapshots._FIXTURE / "p1.sql", "eef51a3313248f653421a878996038146eb9a88ac89b147bcbfe431646313c0e"),
     (_FIXTURE / "p1.sql", "1d20303a7261be1eb4ca7178864311b117b562b1fe68ddcd9bb6bdfb88d843d1"),
-    (_FIXTURE / "phase.sql", "9d0a138e67a77553fd1e3947db304e10782df91a7a1134388f18d7704d7d477f"),
+    (_FIXTURE / "phase.sql", "867bef14f122d5f0b4a64c3ae5c164c4012e31c53a7f0ec70709a1b0695e7975"),
 )
 _SCHEMA = "dayu_platform"
 _OWNER = "dayu_platform_function_owner"
@@ -90,7 +92,7 @@ _CHILDREN = (
         _SLOTS,
         "decision_slot_id",
         "q014_parent_phase_v1",
-        "f5139181e29315853c77e242e09265f35b7c10cdd082889df321bdc15d12197d",
+        "9f6009ea3a3e974e91f5c6b50fe595fe201d9f8b5b96456db258f8ae71bc135b",
         "UPDATE dayu_platform.quant_decision_batches SET input_state='INPUT_COMPLETE', input_row_version=1 "
         "WHERE tenant_id=:tenant_id",
     ),
@@ -282,13 +284,43 @@ def _insert_evidence(connection: Connection, tenant: SqlScalar) -> dict[str, Sql
     return keys
 
 
+def _seed_unit_eligibility(connection: Connection, unit: dict[str, SqlScalar], eligibility: str) -> None:
+    """参数为连接、完整单元键及合成资格。用测试 bootstrap 写入，数据库失败时传播异常。"""
+    assert eligibility in {"ELIGIBLE", "INELIGIBLE"}
+    unit_key = " AND ".join(f"{name}=:{name}" for name in _UNIT_KEY)
+    updated = connection.execute(
+        text(f"""
+            UPDATE dayu_platform.quant_experiment_units
+            SET unit_state=:eligibility, eligibility_result=:eligibility, ineligible_reason=:reason,
+                eligibility_policy_version=1, eligibility_policy_sha256=:policy,
+                eligibility_input_sha256=:input, eligibility_receipt_id=:receipt_id,
+                eligibility_receipt_version=1, eligibility_receipt_sha256=:receipt,
+                last_transition_source_kind='ELIGIBILITY_RESOLUTION',
+                transition_source_manifest_sha256=:transition, row_version=1
+            WHERE {unit_key} AND unit_state='MATERIALIZED'
+        """),
+        {
+            **unit,
+            "eligibility": eligibility,
+            "reason": "MARK_QUOTE_MISSING" if eligibility == "INELIGIBLE" else None,
+            "policy": _named_digest("eligibility-policy"),
+            "input": _named_digest("eligibility-input"),
+            "receipt_id": uuid4(),
+            "receipt": _named_digest("eligibility-receipt"),
+            "transition": _named_digest("eligibility-transition"),
+        },
+    )
+    assert updated.rowcount == 1
+
+
 def _seed(
     engine: Engine,
     child: _Child,
     *,
     experiment_phase: str = "RUNNING",
+    unit_state: str = "ELIGIBLE",
 ) -> dict[str, SqlScalar]:
-    """参数为独占引擎、目标子表及实验相位。提交原外键父行，返回待插行，数据库失败时传播异常。"""
+    """参数为引擎、目标子表、实验相位及合成单元状态。提交父行，失败时传播数据库异常。"""
     valuation_table = snapshots._TABLES[-1]
     valuation = snapshots._seed(engine, valuation_table)
     tenant = valuation["tenant_id"]
@@ -340,6 +372,8 @@ def _seed(
         if child.table == _UNITS:
             return unit
         _insert(connection, _UNITS, unit)
+        if unit_state != "MATERIALIZED":
+            _seed_unit_eligibility(connection, unit, unit_state)
         return {
             **{key: unit[key] for key in _UNIT_KEY},
             "arm_id": arm["arm_id"],
@@ -479,6 +513,70 @@ def test_experiment_phase_guard_rejects_draft_before_membership(
             == "DRAFT"
         )
         assert _select_child(connection, child, row) == []
+
+
+@pytest.mark.parametrize("state", ["MATERIALIZED", "INELIGIBLE", "ELIGIBLE"])
+def test_decision_slot_checks_exact_persisted_unit_eligibility(
+    experiment_phase_pg: tuple[PlatformCluster, Engine],
+    state: str,
+) -> None:
+    """参数为隔离集群和单位状态。验证完整已持久化资格、原父键及实际子行，失配时抛断言。"""
+    _, engine = experiment_phase_pg
+    child = _CHILDREN[-1]
+    row = _seed(engine, child, unit_state=state)
+    unit_key = " AND ".join(f"{name}=:{name}" for name in _UNIT_KEY)
+    with engine.begin() as connection:
+        snapshots._set_tenant(connection, row["tenant_id"])
+        actual = connection.execute(
+            text(f"""
+                SELECT unit_state, eligibility_result, ineligible_reason, eligibility_policy_version,
+                       eligibility_policy_sha256, eligibility_input_sha256, eligibility_receipt_id,
+                       eligibility_receipt_version, eligibility_receipt_sha256
+                FROM dayu_platform.quant_experiment_units WHERE {unit_key}
+            """),
+            row,
+        ).one()
+        assert actual.unit_state == state
+        if state == "MATERIALIZED":
+            assert tuple(actual)[1:] == (None,) * 8
+        else:
+            assert actual.eligibility_result == state
+            assert actual.ineligible_reason == ("MARK_QUOTE_MISSING" if state == "INELIGIBLE" else None)
+            assert actual.eligibility_policy_version == actual.eligibility_receipt_version == 1
+            assert actual.eligibility_policy_sha256 == _named_digest("eligibility-policy")
+            assert actual.eligibility_input_sha256 == _named_digest("eligibility-input")
+            assert actual.eligibility_receipt_id is not None
+            assert actual.eligibility_receipt_sha256 == _named_digest("eligibility-receipt")
+
+        if state == "ELIGIBLE":
+            _insert(connection, child.table, row)
+        else:
+            with pytest.raises(DBAPIError) as error, connection.begin_nested():
+                _insert(connection, child.table, row)
+            _assert_check(error.value, _PHASE_ERROR)
+    with engine.connect() as connection:
+        assert _select_child(connection, child, row) == ([row] if state == "ELIGIBLE" else [])
+
+
+def test_decision_slot_remains_readable_after_input_closes(
+    experiment_phase_pg: tuple[PlatformCluster, Engine],
+) -> None:
+    """参数为隔离集群。独立回读已提交槽，确认关闭后拒绝再次插入，失配时抛断言。"""
+    _, engine = experiment_phase_pg
+    child = _CHILDREN[-1]
+    row = _seed(engine, child)
+    with engine.begin() as connection:
+        snapshots._set_tenant(connection, row["tenant_id"])
+        _insert(connection, child.table, row)
+        _close(connection, child, row)
+
+    with engine.begin() as connection:
+        snapshots._set_tenant(connection, row["tenant_id"])
+        assert _select_child(connection, child, row) == [row]
+        with pytest.raises(DBAPIError) as error, connection.begin_nested():
+            _insert(connection, child.table, row)
+        _assert_check(error.value, _PHASE_ERROR)
+        assert _select_child(connection, child, row) == [row]
 
 
 def test_decision_slot_retains_exact_arm_foreign_key(experiment_phase_pg: tuple[PlatformCluster, Engine]) -> None:
