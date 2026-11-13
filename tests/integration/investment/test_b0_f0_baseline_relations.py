@@ -40,7 +40,9 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
 
     with original_pg.connect() as connection, connection.begin():
         witness = acquire_migration_lock(connection)
+        connection.exec_driver_sql("SET LOCAL search_path = public, pg_catalog")
         baseline = read_f0_baseline(connection, witness)
+        assert connection.exec_driver_sql("SHOW search_path").scalar_one() == "public, pg_catalog"
         tables = baseline.relations
         assert len(baseline.sources) == 8
         assert baseline.sources[0].down_revision is None
@@ -53,6 +55,12 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
         assert len({table.rowtype_oid for table in tables}) == len(tables)
         assert {table.name for table in tables if not table.rls_enabled and not table.rls_forced} == _PUBLIC
         assert sum(table.rls_enabled and table.rls_forced for table in tables) == 31
+        assert sum(len(table.columns) for table in tables) == 475
+        assert [(column.number, column.name) for table in tables if table.name == "job_runs"
+                for column in table.columns[-3:]] == [
+            (20, "original_available_at"), (21, "request_payload_schema_name"),
+            (22, "request_payload_schema_version"),
+        ]
         assert query_all(connection, """
             SELECT c.relname::text, c.oid::bigint, t.oid::bigint, c.relowner::bigint, c.relrowsecurity,
                    c.relforcerowsecurity, t.typrelid = c.oid, t.typowner = c.relowner, t.typname = c.relname
@@ -85,6 +93,47 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
     pytest.param(("ALTER TABLE dayu_platform.candidate_intake_receipts OWNER TO dayu_platform_audit",), id="owner"),
     pytest.param(("UPDATE public.alembic_version SET version_num = '0007_strict_evidence'",), id="head"),
     pytest.param(("INSERT INTO public.alembic_version VALUES ('0007_strict_evidence')",), id="two-heads"),
+    pytest.param(("ALTER TABLE dayu_platform.organizations ADD COLUMN unexpected text",), id="extra-column"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.organizations ADD COLUMN unexpected text",
+        "ALTER TABLE dayu_platform.organizations DROP COLUMN unexpected",
+    ), id="unproved-dropped-slot"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.organizations ALTER COLUMN display_name DROP NOT NULL",
+    ), id="nullability"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.organizations ALTER COLUMN version SET DEFAULT 2",
+    ), id="default"),
+    pytest.param((
+        "CREATE FUNCTION public.transaction_timestamp() RETURNS timestamptz "
+        "LANGUAGE sql AS 'SELECT pg_catalog.transaction_timestamp()'",
+        "ALTER TABLE dayu_platform.organizations ALTER COLUMN created_at SET DEFAULT public.transaction_timestamp()",
+        "SET LOCAL search_path = public, pg_catalog",
+    ), id="same-name-default-function"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.companies ALTER COLUMN country_code TYPE character varying(3)",
+    ), id="typmod"),
+    pytest.param((
+        'ALTER TABLE dayu_platform.companies ALTER COLUMN legal_name TYPE text COLLATE "C"',
+    ), id="collation"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.companies ALTER COLUMN legal_name SET STORAGE PLAIN",
+    ), id="storage"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.organizations RENAME TO previous_organizations",
+        """CREATE TABLE dayu_platform.organizations (
+               id uuid NOT NULL, slug text NOT NULL, display_name text NOT NULL, status text NOT NULL,
+               created_at timestamptz NOT NULL DEFAULT transaction_timestamp(),
+               updated_at timestamptz NOT NULL DEFAULT transaction_timestamp()
+           )""",
+        """INSERT INTO dayu_platform.organizations (id, slug, display_name, status)
+           VALUES ('b65727fd-5970-45de-8c0f-b170cf51a9b4', 'fixture', 'Fixture', 'active')""",
+        "ALTER TABLE dayu_platform.organizations ADD COLUMN version integer NOT NULL DEFAULT 2",
+        "ALTER TABLE dayu_platform.organizations ALTER COLUMN version SET DEFAULT 1",
+        "ALTER TABLE dayu_platform.organizations ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE dayu_platform.organizations FORCE ROW LEVEL SECURITY",
+        "ALTER TABLE dayu_platform.previous_organizations SET SCHEMA public",
+    ), id="fast-default-historical-value"),
 ))
 def test_baseline_relation_population_rejects_drift(original_pg: Engine, statements: tuple[str, ...]) -> None:
     """对单项合成目录或版本偏离返回固定拒绝。

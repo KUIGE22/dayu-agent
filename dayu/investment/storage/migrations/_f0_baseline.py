@@ -1,4 +1,4 @@
-"""在同一迁移事务绑定原八份迁移源码与 0008 关系身份。"""
+"""在同一迁移事务绑定原八份迁移源码与 0008 关系及列身份。"""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -146,7 +146,7 @@ def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F
         witness: 绑定同一物理连接和顶层事务的锁见证。
 
     Returns:
-        原八份源码身份及 34 张平台表的实际表、行类型和 owner OID。
+        原八份源码身份及 34 张平台表的实际关系、行类型、owner 和列身份。
 
     Raises:
         PlatformMigrationAdmissionError: 连接、源码、head 或平台关系目录不符。

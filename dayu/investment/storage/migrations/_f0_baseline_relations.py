@@ -5,12 +5,16 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_columns import _EXPECTED_COLUMNS
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
 _UINT32_MAX = 2**32 - 1
+_SEARCH_PATH = "SELECT pg_catalog.current_setting('search_path')"
+_SET_SEARCH_PATH = text("SELECT pg_catalog.set_config('search_path', :path, true)")
 
 # 原 Main 2ef42916 的 0001–0008 CREATE TABLE 与 RLS 声明，按迁移分组固定。
 _TABLES_BY_REVISION = (
@@ -71,7 +75,23 @@ SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
          WHEN 'i' THEN c.relpersistence = 'p' AND c.relowner = bootstrap.oid
             AND index_parent.relnamespace = n.oid AND index_parent.relkind = 'r'
          ELSE false
-       END AS admissible
+       END AS admissible,
+       CASE WHEN c.relkind = 'r' THEN (
+           SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+               a.attnum, a.attname::text, a.atttypid::bigint, a.atttypmod, a.attcollation::bigint,
+               pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull,
+               pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+               NOT (a.attisdropped OR a.atthasmissing) AND a.attislocal AND a.attinhcount = 0
+               AND col_type.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
+               AND a.attcollation = col_type.typcollation AND a.attstorage = col_type.typstorage
+               AND a.attcompression = '' AND a.attidentity = '' AND a.attgenerated = ''
+               AND a.atthasdef = (d.oid IS NOT NULL)
+           ) ORDER BY a.attnum)
+           FROM pg_catalog.pg_attribute AS a
+           LEFT JOIN pg_catalog.pg_type AS col_type ON col_type.oid = a.atttypid
+           LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+           WHERE a.attrelid = c.oid AND a.attnum > 0
+       ) END AS columns
 FROM pg_catalog.pg_namespace AS n
 JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid
 JOIN pg_catalog.pg_roles AS bootstrap ON bootstrap.rolname = current_user
@@ -84,6 +104,20 @@ ORDER BY c.relname COLLATE pg_catalog."C"
 
 
 @dataclass(frozen=True, slots=True)
+class F0BaselineColumn:
+    """通过字面定义校验的实际列身份，保留物理列号。"""
+
+    number: int
+    name: str
+    type_oid: int
+    type_modifier: int
+    collation_oid: int
+    formatted_type: str
+    not_null: bool
+    default_sql: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class F0BaselineRelation:
     """本库已核关系、行类型及所有者身份。"""
 
@@ -93,6 +127,37 @@ class F0BaselineRelation:
     owner_oid: int
     rls_enabled: bool
     rls_forced: bool
+    columns: tuple[F0BaselineColumn, ...]
+
+
+def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
+    """逐列核对 table 的目录数组 raw 并保留实际物理槽位。
+
+    Returns:
+        原始可见列，依物理列号排序。回退留下的删除槽须由退休回执另行核对。
+
+    Raises:
+        PlatformMigrationAdmissionError: 列定义、目录类型或槽位不符。
+    """
+    expected = _EXPECTED_COLUMNS.get(table)
+    if expected is None or not isinstance(raw, list) or len(raw) != len(expected):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    columns: list[F0BaselineColumn] = []
+    for slot, (row, definition) in enumerate(zip(raw, expected, strict=True), 1):
+        if not isinstance(row, list) or len(row) != 9:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        number, name, oid, modifier, collation, formatted, required, default, exact = row
+        if (
+            type(number) is not int or number != slot or exact is not True
+            or type(name) is not str or type(formatted) is not str or type(required) is not bool
+            or type(oid) is not int or not 0 < oid <= _UINT32_MAX or type(modifier) is not int
+            or type(collation) is not int or not 0 <= collation <= _UINT32_MAX
+            or (default is not None and type(default) is not str)
+            or (name, formatted, required, default) != definition
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        columns.append(F0BaselineColumn(number, name, oid, modifier, collation, formatted, required, default))
+    return tuple(columns)
 
 
 def read_f0_baseline_relations(
@@ -105,7 +170,7 @@ def read_f0_baseline_relations(
         witness: 同一物理连接和顶层事务的实际锁见证。
 
     Returns:
-        34 张表及其行类型的实际 OID。索引、列、约束及 ACL 另行核对。
+        34 张表、行类型及通过校验的列。索引、约束及 ACL 另行核对。
 
     Raises:
         PlatformMigrationAdmissionError: 事务、版本或平台关系目录不符。
@@ -116,11 +181,15 @@ def read_f0_baseline_relations(
     if connection.exec_driver_sql(_ADMISSION).scalar_one_or_none() is not True:
         raise PlatformMigrationAdmissionError(_DRIFT)
 
+    # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
+    search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog"})
+    rows = connection.execute(_RELATIONS, {"head": _PREDECESSOR}).all()
+    connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
-    for name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced, exact_head, admissible in connection.execute(
-        _RELATIONS, {"head": _PREDECESSOR},
-    ):
+    for row in rows:
+        name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced, exact_head, admissible, raw = row
         if exact_head is not True or admissible is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if kind == "i":
@@ -130,7 +199,8 @@ def read_f0_baseline_relations(
             or not all(type(oid) is int and 0 < oid <= _UINT32_MAX for oid in (relation_oid, rowtype_oid, owner_oid))
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
-        tables.append(F0BaselineRelation(name, relation_oid, rowtype_oid, owner_oid, enabled, forced))
+        columns = _read_columns(name, raw)
+        tables.append(F0BaselineRelation(name, relation_oid, rowtype_oid, owner_oid, enabled, forced, columns))
     if tuple((t.name, t.rls_enabled, t.rls_forced) for t in tables) != tuple(
         (name, private, private) for name, private in _EXPECTED
     ):
