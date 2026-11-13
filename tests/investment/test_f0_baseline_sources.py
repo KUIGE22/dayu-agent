@@ -1,5 +1,6 @@
 """验证 F0 原迁移的固定源码集合与文件身份。"""
 
+from importlib import import_module
 from pathlib import Path
 import shutil
 from types import CodeType, FunctionType
@@ -7,6 +8,7 @@ from types import CodeType, FunctionType
 import pytest
 from alembic.script import ScriptDirectory
 
+from dayu.investment.storage import db as storage_db
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline import (
     _VERSIONS,
@@ -16,9 +18,12 @@ from dayu.investment.storage.migrations._f0_baseline import (
 
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 _FIRST = "0001_platform_foundation.py"
+_QUALIFIED_0005 = "dayu.investment.storage.migrations.versions.0005_source_connectors_health"
 
 
-@pytest.mark.parametrize("change", ("same-length", "missing", "extra", "bytecode", "symlink", "directory-symlink"))
+@pytest.mark.parametrize(
+    "change", ("same-length", "missing", "extra", "bytecode", "symlink", "directory-symlink", "package-init")
+)
 def test_historical_sources_reject_drift(tmp_path: Path, change: str) -> None:
     """拒绝源码字节、集合和路径类型漂移。
 
@@ -36,6 +41,8 @@ def test_historical_sources_reject_drift(tmp_path: Path, change: str) -> None:
     versions.mkdir()
     for path in _VERSIONS.glob("000*.py"):
         shutil.copyfile(path, versions / path.name)
+    initializer = versions / "__init__.py"
+    shutil.copyfile(_VERSIONS / initializer.name, initializer)
     _check_historical_sources(versions)
     first = versions / _FIRST
     if change == "same-length":
@@ -50,6 +57,8 @@ def test_historical_sources_reject_drift(tmp_path: Path, change: str) -> None:
     elif change == "symlink":
         first.unlink()
         first.symlink_to(_VERSIONS / _FIRST)
+    elif change == "package-init":
+        initializer.write_bytes(initializer.read_bytes()[:-1] + b"#")
     else:
         alias = tmp_path / "alias"
         alias.symlink_to(versions, target_is_directory=True)
@@ -89,5 +98,52 @@ def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
             original.__code__ = original.__code__.replace(co_stacksize=original.__code__.co_stacksize + 1)
         else:
             namespace["upgrade"] = FunctionType(original.__code__, dict(namespace))
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize(
+    ("revision", "name", "replacement"),
+    (
+        ("0001_platform_foundation", "PLATFORM_APP_ROLE", "wrong_app_role"),
+        ("0007_strict_evidence", "PlatformMigrationAdmissionError", RuntimeError),
+        ("0008_candidate_intake", "_SCHEMA", "wrong_schema"),
+        ("0006_job_request_identity", "importlib", None),
+    ),
+)
+def test_historical_scripts_reject_local_binding_drift(
+    revision: str, name: str, replacement: str | type[RuntimeError] | None,
+) -> None:
+    """参数为冻结 revision 与待替换绑定。保持函数代码，核对本地绑定偏离被拒绝。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    vars(script.get_revision(revision).module)[name] = replacement
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+def test_historical_scripts_reject_changed_db_constant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """参数为测试替换器。原加载函数保持不变时仍拒绝 db.py 常量漂移。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    monkeypatch.setattr(storage_db, "PLATFORM_AUDIT_ROLE", "wrong_audit_role")
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize("change", ("helper", "origin"))
+def test_historical_scripts_reject_qualified_source_health_drift(
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    """参数为测试替换器和偏离类别。保持 Alembic 的 0005 副本，拒绝包名副本偏离。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    qualified = import_module(_QUALIFIED_0005)
+    assert script.get_revision("0005_source_connectors_health").module is not qualified
+    if change == "helper":
+        monkeypatch.setattr(qualified, "_assert_0005_catalog", None)
+    else:
+        assert qualified.__spec__ is not None
+        monkeypatch.setattr(qualified.__spec__, "origin", str(_VERSIONS / _FIRST))
     with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
         assert_historical_migration_scripts(script)

@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import importlib
+from importlib import import_module, util as import_util
+from importlib.machinery import SourceFileLoader
 from inspect import CO_OPTIMIZED
 import os
 from pathlib import Path
@@ -13,6 +16,7 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy.engine import Connection
 
+from dayu.investment.storage import db as storage_db
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineSchemaACL
 from dayu.investment.storage.migrations._f0_baseline_relations import F0BaselineRelation, read_f0_baseline_relations
@@ -24,6 +28,20 @@ _VERSIONS = Path(__file__).resolve().with_name("versions")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _SOURCE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _INIT = "__init__.py"
+_VERSIONS_PACKAGE = "dayu.investment.storage.migrations.versions"
+_VERSIONS_INIT_SIZE = 176
+_VERSIONS_INIT_SHA256 = "746c54a73aee60a2dc34010c799f49f5b6913ecbb12709cd5cf0a16dd134e313"
+_SOURCE_HEALTH_REVISION = "0005_source_connectors_health"
+_JOB_IDENTITY_REVISION = "0006_job_request_identity"
+_DB_LITERAL_BINDINGS = (
+    ("PLATFORM_SCHEMA_NAME", "dayu_platform"),
+    ("PLATFORM_APP_ROLE", "dayu_platform_app"),
+    ("PLATFORM_AUDIT_ROLE", "dayu_platform_audit"),
+)
+_SCHEMA_ALIAS_REVISIONS = frozenset((
+    _SOURCE_HEALTH_REVISION, _JOB_IDENTITY_REVISION, "0007_strict_evidence", "0008_candidate_intake",
+))
+_ADMISSION_ERROR_REVISIONS = frozenset(("0007_strict_evidence", "0008_candidate_intake"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +109,8 @@ def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode
 
 
-def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> bytes:
-    """从已打开的 directory 读取 source 并核对完整摘要及实际名称身份。
+def _read_frozen_source(directory: int, name: str, size: int, digest: str) -> bytes:
+    """从已打开的目录读取源码，并核对文件名、身份、长度和完整摘要。
 
     Returns:
         已核对的完整源码字节。
@@ -101,15 +119,14 @@ def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> 
         OSError: 文件打开或读取失败。
         PlatformMigrationAdmissionError: 源文件类型、长度、身份或摘要不符。
     """
-    name = f"{source.revision}.py"
     descriptor = os.open(name, _SOURCE_FLAGS, dir_fd=directory)
     with os.fdopen(descriptor, "rb") as stream:
         initial = os.fstat(stream.fileno())
-        if not stat.S_ISREG(initial.st_mode) or initial.st_size != source.size:
+        if not stat.S_ISREG(initial.st_mode) or initial.st_size != size:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        content = stream.read(source.size + 1)
+        content = stream.read(size + 1)
         if (
-            len(content) != source.size or sha256(content).hexdigest() != source.sha256
+            len(content) != size or sha256(content).hexdigest() != digest
             or _file_identity(initial) != _file_identity(os.fstat(stream.fileno()))
             or _file_identity(initial) != _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
         ):
@@ -118,7 +135,7 @@ def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> 
 
 
 def _check_historical_sources(versions: Path) -> tuple[bytes, ...]:
-    """核对 versions 平铺目录的八份冻结迁移源文件。
+    """核对 versions 平铺目录的八份冻结迁移源文件及包初始化源码。
 
     Returns:
         按历史图正序排列的已校验源码字节。
@@ -135,7 +152,11 @@ def _check_historical_sources(versions: Path) -> tuple[bytes, ...]:
             )
             if names != _SOURCE_NAMES:
                 raise PlatformMigrationAdmissionError(_DRIFT)
-            contents = tuple(_check_revision_source(directory, source) for source in _SOURCES)
+            _read_frozen_source(directory, _INIT, _VERSIONS_INIT_SIZE, _VERSIONS_INIT_SHA256)
+            contents = tuple(
+                _read_frozen_source(directory, f"{source.revision}.py", source.size, source.sha256)
+                for source in _SOURCES
+            )
             if (
                 _file_identity(initial) != _file_identity(os.fstat(directory))
                 or _file_identity(initial) != _file_identity(versions.stat(follow_symlinks=False))
@@ -194,6 +215,54 @@ def _assert_loaded_functions(module: ModuleType, source: bytes, path: Path) -> N
         raise PlatformMigrationAdmissionError(_DRIFT)
 
 
+def _assert_db_bindings(module: ModuleType, revision: str | None) -> None:
+    """核对实际模块中的冻结 schema/角色值及适用的本地异常类绑定。"""
+    namespace = vars(module)
+    for name, expected in _DB_LITERAL_BINDINGS:
+        value = namespace.get(name)
+        if type(value) is not str or value != expected:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+    if revision in _SCHEMA_ALIAS_REVISIONS:
+        schema = namespace.get("_SCHEMA")
+        if type(schema) is not str or schema != "dayu_platform":
+            raise PlatformMigrationAdmissionError(_DRIFT)
+    if (revision is None or revision in _ADMISSION_ERROR_REVISIONS) and (
+        namespace.get("PlatformMigrationAdmissionError") is not PlatformMigrationAdmissionError
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+
+
+def _import_historical_dependency(name: str, path: Path) -> ModuleType:
+    """按通常的包名导入依赖，核对导入解析与实际模块的文件来源。"""
+    try:
+        spec = import_util.find_spec(name)
+        if (
+            spec is None or spec.name != name or spec.origin != str(path)
+            or type(spec.loader) is not SourceFileLoader
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        module = import_module(name)
+    except (ImportError, OSError, ValueError):
+        raise PlatformMigrationAdmissionError(_DRIFT) from None
+    loaded_spec = module.__spec__
+    if (
+        sys.modules.get(name) is not module or loaded_spec is None or loaded_spec.name != name
+        or loaded_spec.origin != str(path) or type(loaded_spec.loader) is not SourceFileLoader
+        or module.__name__ != name or vars(module).get("__file__") != str(path)
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    return module
+
+
+def _assert_source_health_dependency(source: bytes) -> None:
+    """核对 0006 使用的包内 0005 副本及其顶层本地函数。"""
+    _import_historical_dependency(_VERSIONS_PACKAGE, _VERSIONS / _INIT)
+    path = _VERSIONS / f"{_SOURCE_HEALTH_REVISION}.py"
+    module = _import_historical_dependency(f"{_VERSIONS_PACKAGE}.{_SOURCE_HEALTH_REVISION}", path)
+    _assert_db_bindings(module, _SOURCE_HEALTH_REVISION)
+    _assert_loaded_functions(module, source, path)
+
+
 def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
     """在允许 Alembic 处理请求前核对实际 script 目录、历史图头及本地函数代码。
 
@@ -201,7 +270,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验磁盘源码、Alembic 图头及所载顶层函数代码。
+        无。校验磁盘源码、Alembic 图头、所载顶层函数代码及有限的本地依赖绑定。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -226,8 +295,16 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
     )
     if actual != expected:
         raise PlatformMigrationAdmissionError(_DRIFT)
+    _assert_db_bindings(storage_db, None)
     for node, source in zip(nodes, reversed(sources), strict=True):
+        _assert_db_bindings(node.module, node.revision)
         _assert_loaded_functions(node.module, source, Path(node.path))
+        if node.revision == _JOB_IDENTITY_REVISION and (
+            vars(node.module).get("importlib") is not importlib or importlib.import_module is not import_module
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        if node.revision == _SOURCE_HEALTH_REVISION:
+            _assert_source_health_dependency(source)
     _check_historical_sources(_VERSIONS)
 
 
