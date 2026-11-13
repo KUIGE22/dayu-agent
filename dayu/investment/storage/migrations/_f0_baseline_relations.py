@@ -7,6 +7,14 @@ from sqlalchemy.engine import Connection
 
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_acl import (
+    SCHEMA_ACL_SQL,
+    TABLE_ACL_SQL,
+    F0BaselineSchemaACL,
+    F0BaselineTableACL,
+    read_f0_baseline_schema_acl,
+    read_f0_baseline_table_acl,
+)
 from dayu.investment.storage.migrations._f0_baseline_columns import _EXPECTED_COLUMNS
 from dayu.investment.storage.migrations._f0_baseline_keys import (
     CONSTRAINTS_SQL,
@@ -117,6 +125,8 @@ SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
        CASE WHEN c.relkind = 'r' THEN {POLICIES_SQL} END AS policies,
        CASE WHEN c.relkind = 'r' THEN {TRIGGERS_SQL} END AS triggers,
        CASE WHEN c.relkind = 'r' AND c.relname = 'organizations' THEN {ROUTINES_SQL} END AS routines,
+       CASE WHEN c.relkind = 'r' THEN {TABLE_ACL_SQL} END AS table_acl,
+       CASE WHEN c.relkind = 'r' AND c.relname = 'organizations' THEN {SCHEMA_ACL_SQL} END AS schema_acl,
        NOT EXISTS (
            SELECT 1 FROM pg_catalog.pg_trigger AS tr
            LEFT JOIN pg_catalog.pg_constraint AS k ON k.oid = tr.tgconstraint
@@ -133,7 +143,7 @@ LEFT JOIN pg_catalog.pg_type AS t ON t.oid = c.reltype
 LEFT JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.oid
 LEFT JOIN pg_catalog.pg_class AS index_parent ON index_parent.oid = i.indrelid
 WHERE n.nspname = 'dayu_platform'
-ORDER BY c.relname COLLATE pg_catalog."C"
+ORDER BY (c.relname <> 'organizations'), c.relname COLLATE pg_catalog."C"
 """)
 
 
@@ -166,6 +176,7 @@ class F0BaselineRelation:
     indexes: tuple[F0BaselineIndex, ...]
     policies: tuple[F0BaselinePolicy, ...]
     triggers: tuple[F0BaselineTrigger, ...]
+    acl: F0BaselineTableACL
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +185,7 @@ class F0BaselineCatalog:
 
     relations: tuple[F0BaselineRelation, ...]
     routines: tuple[F0BaselineRoutine, ...]
+    schema_acl: F0BaselineSchemaACL
 
 
 def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
@@ -216,7 +228,7 @@ def read_f0_baseline_relations(
         witness: 同一物理连接和顶层事务的实际锁见证。
 
     Returns:
-        34 张表、行类型、列、约束、索引、策略、触发器及平台函数。ACL 另行核对。
+        原始平台目录和无外部成员时的 schema、角色、表及列授权。
 
     Raises:
         PlatformMigrationAdmissionError: 事务、版本或平台关系目录不符。
@@ -234,11 +246,13 @@ def read_f0_baseline_relations(
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
     routines: tuple[F0BaselineRoutine, ...] | None = None
+    schema_acl: F0BaselineSchemaACL | None = None
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
     for row in rows:
         (
             name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced,
-            exact_head, admissible, raw, keys, indexes, policies, triggers, raw_routines, internal_triggers_bound,
+            exact_head, admissible, raw, keys, indexes, policies, triggers, raw_routines,
+            table_acl, raw_schema_acl, internal_triggers_bound,
         ) = row
         if exact_head is not True or admissible is not True or internal_triggers_bound is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
@@ -255,19 +269,29 @@ def read_f0_baseline_relations(
         exact_triggers = read_f0_baseline_triggers(name, triggers)
         if name == "organizations":
             routines = read_f0_baseline_routines(raw_routines)
+            schema_acl = read_f0_baseline_schema_acl(raw_schema_acl, owner_oid)
+        if schema_acl is None or any(policy.role_oid != schema_acl.app_oid for policy in exact_policies):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        acl = read_f0_baseline_table_acl(name, table_acl, schema_acl, tuple(column.name for column in columns))
         tables.append(F0BaselineRelation(
             name, relation_oid, rowtype_oid, owner_oid, enabled, forced,
-            columns, constraints, physical_indexes, exact_policies, exact_triggers,
+            columns, constraints, physical_indexes, exact_policies, exact_triggers, acl,
         ))
+    tables.sort(key=_table_name)
     if tuple((t.name, t.rls_enabled, t.rls_forced) for t in tables) != tuple(
         (name, private, private) for name, private in _EXPECTED
     ):
         raise PlatformMigrationAdmissionError(_DRIFT)
-    if routines is None:
+    if routines is None or schema_acl is None:
         raise PlatformMigrationAdmissionError(_DRIFT)
     routine_oids = {routine.name: routine.oid for routine in routines if not routine.arguments}
     if any(routine_oids.get(trigger.routine_name) != trigger.routine_oid
            for table in tables for trigger in table.triggers):
         raise PlatformMigrationAdmissionError(_DRIFT)
     assert_migration_lock(connection, witness)
-    return F0BaselineCatalog(tuple(tables), routines)
+    return F0BaselineCatalog(tuple(tables), routines, schema_acl)
+
+
+def _table_name(table: F0BaselineRelation) -> str:
+    """返回已校验 table 的排序名，无异常。"""
+    return table.name

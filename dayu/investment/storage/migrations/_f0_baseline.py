@@ -9,6 +9,7 @@ import stat
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineSchemaACL
 from dayu.investment.storage.migrations._f0_baseline_relations import F0BaselineRelation, read_f0_baseline_relations
 from dayu.investment.storage.migrations._f0_baseline_routines import F0BaselineRoutine
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
@@ -77,6 +78,7 @@ class F0BaselineRelations:
     sources: tuple[HistoricalRevisionSource, ...]
     relations: tuple[F0BaselineRelation, ...]
     routines: tuple[F0BaselineRoutine, ...]
+    schema_acl: F0BaselineSchemaACL
 
 
 def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
@@ -158,4 +160,4 @@ def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F
     _check_historical_sources(_VERSIONS)
     catalog = read_f0_baseline_relations(connection, witness)
     _check_historical_sources(_VERSIONS)
-    return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines)
+    return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines, catalog.schema_acl)

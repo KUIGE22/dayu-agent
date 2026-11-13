@@ -80,6 +80,21 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
         assert len({policy.role_oid for table in tables for policy in table.policies}) == 1
         assert len({trigger.oid for table in tables for trigger in table.triggers}) == 25
         assert len({routine.oid for routine in baseline.routines}) == 24
+        schema = baseline.schema_acl
+        assert schema.oid == connection.exec_driver_sql("SELECT 'dayu_platform'::regnamespace::oid").scalar_one()
+        assert {(grant.grantee_oid, grant.privilege) for grant in schema.grants} == {
+            (schema.owner_oid, "USAGE"), (schema.owner_oid, "CREATE"),
+            (schema.app_oid, "USAGE"), (schema.audit_oid, "USAGE"),
+        }
+        assert len({schema.owner_oid, schema.app_oid, schema.audit_oid}) == 3
+        assert sum(len(table.acl.grants) for table in tables) == 351
+        assert sum(len(table.acl.columns) for table in tables) == 74
+        assert all(
+            len(column.grants) == 1
+            and (column.grants[0].grantor_oid, column.grants[0].grantee_oid, column.grants[0].privilege)
+            == (schema.owner_oid, schema.app_oid, "UPDATE")
+            for table in tables for column in table.acl.columns
+        )
         securities = next(table for table in tables if table.name == "securities")
         candidate = next(table for table in tables if table.name == "candidate_intake_receipts")
         security_key = next(key for key in candidate.constraints if key.name == "fk_candidate_intake_receipts_security")
@@ -185,6 +200,53 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
     pytest.param((
         "ALTER POLICY tenant_isolation ON dayu_platform.organizations TO dayu_platform_audit",
     ), id="policy-role"),
+    pytest.param((
+        "GRANT CREATE ON SCHEMA dayu_platform TO dayu_platform_app",
+    ), id="schema-create-grant"),
+    pytest.param((
+        "GRANT USAGE ON SCHEMA dayu_platform TO PUBLIC",
+    ), id="schema-public-grant"),
+    pytest.param((
+        "GRANT UPDATE ON dayu_platform.agent_run_correlations TO dayu_platform_app",
+    ), id="extra-table-grant"),
+    pytest.param((
+        "REVOKE SELECT ON dayu_platform.candidate_intake_receipts FROM dayu_platform_audit",
+    ), id="missing-audit-grant"),
+    pytest.param((
+        "GRANT SELECT ON dayu_platform.candidate_intake_receipts TO dayu_platform_audit WITH GRANT OPTION",
+    ), id="grant-option"),
+    pytest.param((
+        "GRANT UPDATE (raw_sha256) ON dayu_platform.candidate_intake_receipts TO dayu_platform_app",
+    ), id="extra-column-grant"),
+    pytest.param((
+        "REVOKE UPDATE (observed_at) ON dayu_platform.agent_run_correlations FROM dayu_platform_app",
+    ), id="missing-column-grant"),
+    pytest.param((
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA dayu_platform GRANT INSERT ON TABLES TO dayu_platform_audit",
+    ), id="schema-default-acl"),
+    pytest.param((
+        "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO dayu_platform_app",
+    ), id="bootstrap-global-default-acl"),
+    pytest.param((
+        "ALTER ROLE dayu_platform_app BYPASSRLS",
+    ), id="app-bypass"),
+    pytest.param((
+        "ALTER ROLE dayu_platform_audit NOINHERIT",
+    ), id="audit-inherit"),
+    pytest.param((
+        "ALTER ROLE dayu_platform_app SET search_path = pg_catalog",
+    ), id="role-global-config"),
+    pytest.param((
+        "ALTER ROLE dayu_platform_audit IN DATABASE postgres SET search_path = pg_catalog",
+    ), id="role-database-config"),
+    pytest.param((
+        "CREATE ROLE external_fixture NOLOGIN",
+        "GRANT external_fixture TO dayu_platform_app",
+    ), id="outgoing-role-membership"),
+    pytest.param((
+        "CREATE ROLE external_fixture NOLOGIN",
+        "GRANT dayu_platform_audit TO external_fixture",
+    ), id="incoming-role-membership"),
     pytest.param((
         "ALTER POLICY tenant_isolation ON dayu_platform.organizations USING (true)",
     ), id="policy-expression"),
