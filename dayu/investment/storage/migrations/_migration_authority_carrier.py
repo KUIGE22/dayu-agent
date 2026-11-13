@@ -357,6 +357,36 @@ def read_migration_authority_carrier(
         PlatformMigrationAdmissionError: 实际目录或回执不符。
         DBAPIError: PostgreSQL 读取失败。
     """
+    catalog_bytes = _read_locked_authority_catalog(connection, lock, expected)
+    rows = connection.exec_driver_sql(_SELECT_PROVISION).fetchmany(2)
+    if len(rows) != 1 or tuple(rows[0][:-1]) != (
+        expected.receipt_id, expected.operation_id, None, "BOOTSTRAP_PROVISION",
+        expected.cluster_system_identifier, expected.database_oid, expected.creator_role_oid,
+        expected.database_name, expected.creator_role_name, expected.creator_backend_pid,
+        expected.creator_top_xid8, "BOOTSTRAP_AUTHORITY_V1", _MARKER, "CARRIER",
+        expected.relation_oid, _RELATION, None,
+    ) or json.dumps(rows[0][-1], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode() != catalog_bytes:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_lock(connection, lock)
+
+
+def _read_locked_authority_catalog(
+    connection: Connection, lock: MigrationLockWitness, expected: CarrierIdentity,
+) -> bytes:
+    """验证锚绑定的实际技术目录并保留回执表锁。
+
+    Args:
+        connection: 当前 bootstrap 根事务。
+        lock: 当前事务锁见证。
+        expected: 已绑定的外部 provision 可信身份。
+
+    Returns:
+        实际技术目录的规范字节。
+
+    Raises:
+        PlatformMigrationAdmissionError: 实际目录或锚身份不符。
+        DBAPIError: PostgreSQL 读取或锁定失败。
+    """
 
     database = _database_identity(connection, lock)
     if database != (
@@ -381,13 +411,4 @@ def read_migration_authority_carrier(
         or sha256(catalog_bytes).hexdigest() != expected.provision_catalog_sha256
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    rows = connection.exec_driver_sql(_SELECT_PROVISION).fetchmany(2)
-    if len(rows) != 1 or tuple(rows[0][:-1]) != (
-        expected.receipt_id, expected.operation_id, None, "BOOTSTRAP_PROVISION",
-        expected.cluster_system_identifier, expected.database_oid, expected.creator_role_oid,
-        expected.database_name, expected.creator_role_name, expected.creator_backend_pid,
-        expected.creator_top_xid8, "BOOTSTRAP_AUTHORITY_V1", _MARKER, "CARRIER",
-        expected.relation_oid, _RELATION, None,
-    ) or json.dumps(rows[0][-1], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode() != catalog_bytes:
-        raise PlatformMigrationAdmissionError(_CONFLICT)
-    assert_migration_lock(connection, lock)
+    return catalog_bytes

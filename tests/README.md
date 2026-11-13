@@ -48,6 +48,7 @@
   - `tests/investment/test_identity_repositories.py` 是**无需数据库的 unit lane**：domain/source 的 frozen DTO/closed enums/canonical UUID、repository 协议签名与五类稳定错误、`InvestmentIdentityService` 窄服务契约（注册名/协议满足/close 幂等/深冻结 JSON，含 nested mutation/tuple mapping/NaN/cycle 反例）
   - `tests/investment/test_evidence_review_auth.py` 验证私有 S31-Auth 的 canonical bearer、租户提示、两条授权 SQL 和脱敏见证，不依赖数据库
   - `tests/investment/test_candidate_promotion_auth.py` 验证固定 Fact 动作入口、闭合双目的 private guard、旧 SQL 原字节/signature 与 sibling witness 的标准 serializer 边界；unit 不作为真实权限证明
+  - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
@@ -60,6 +61,7 @@
   - `test_b0_f0_migration_lock.py` 在独占 PG16.14 核对全局迁移锁的真实争用、同物理连接和事务身份、失败后的释放及 Alembic 调用方连接的所有权。
   - `test_b0_f0_authority_carrier.py` 在独占 PG16.14 验证技术回执表的物理目录、默认授权拒绝、真实提交后的独立回读及身份漂移拒绝。
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。
+  - `test_b0_f0_authority_roles.py` 与 `test_b0_f0_authority_history.py` 在独占 PG16 验证角色属性和共享依赖、已提交历史读回、现行角色漂移拒绝以及退休后新角色 OID。端点目录使用测试数据。
   - `tests/integration/investment/test_postgres_jobs.py` 覆盖 `PostgresJobStore` 的 PG16 fault matrix，并证明新 enqueue 在 session/fingerprint/SQL/publish 前 strict canonical admission、持久化三列原请求 identity，以及 retry 只改 current `available_at`
   - `tests/integration/investment/test_postgres_sources.py` 是 Source repository owner；新增 manual/scheduled hostile retry 覆盖，证明跨 UTC 日界、首次 acquire 前 retry 与 generation takeover 均以 `original_available_at` 构造 provenance
   - `tests/integration/investment/test_identity_repositories_postgres.py` 验证 identity/source repository 真实行为与 production startup black-box，其 production provider mapping 精确为 `investment_identity` / `investment_sources` / `durable_jobs` / `durable_schedules` 四个 Service，并守住 exact-one Source Sync handler 与共享 PostgreSQL session factory

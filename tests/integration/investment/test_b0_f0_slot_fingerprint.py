@@ -4,11 +4,12 @@ import json
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict
 
 import pytest
 from sqlalchemy import Engine, text
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.migrations._f0_backfill import (
     _SLOT_CANONICAL_UTF8,
     _SLOT_FINGERPRINT,
@@ -54,6 +55,43 @@ class _SlotVector(TypedDict):
     sha256: str
 
 
+def _decode_vectors(raw: bytes) -> list[_SlotVector]:
+    """从冻结文件解码实际参与数据库对照的字段。
+
+    Args:
+        raw: 已核对摘要的完整 JSON 字节。
+
+    Returns:
+        字段类型已核对的 slot 指纹向量。
+
+    Raises:
+        AssertionError: JSON 向量结构或字段类型不符。
+        KeyError: 必填字段缺失。
+        ValueError: JSON 无法解码。
+    """
+    payload: JsonValue = json.loads(raw)
+    assert isinstance(payload, list)
+    vectors: list[_SlotVector] = []
+    for value in payload:
+        assert isinstance(value, dict)
+        input_fields = value["input"]
+        assert isinstance(input_fields, dict)
+        inputs: dict[str, str | int] = {}
+        for key, field in input_fields.items():
+            assert isinstance(field, str) or type(field) is int
+            inputs[key] = field
+        name, canonical, preimage, digest = (
+            value["name"], value["canonical_utf8_hex"], value["full_preimage_hex"], value["sha256"],
+        )
+        assert isinstance(name, str) and isinstance(canonical, str)
+        assert isinstance(preimage, str) and isinstance(digest, str)
+        vectors.append({
+            "name": name, "input": inputs, "canonical_utf8_hex": canonical,
+            "full_preimage_hex": preimage, "sha256": digest,
+        })
+    return vectors
+
+
 @pytest.fixture
 def slot_pg() -> Iterator[Engine]:
     """提供固定版本的独占原 0008 数据库，启动或清理失败时传播异常。"""
@@ -66,7 +104,7 @@ def test_f0_slot_fingerprint_matches_frozen_vectors(slot_pg: Engine) -> None:
 
     raw = _VECTORS_PATH.read_bytes()
     assert sha256(raw).hexdigest() == _VECTORS_SHA256
-    vectors = cast(list[_SlotVector], json.loads(raw))
+    vectors = _decode_vectors(raw)
     assert len(vectors) == 12
     with slot_pg.connect() as conn, conn.begin():
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")

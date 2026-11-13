@@ -18,6 +18,17 @@ _MAX_BYTES = 65_536
 
 
 def _inode(info: os.stat_result) -> tuple[int, int]:
+    """提取用于比较文件身份的两个字段。
+
+    Args:
+        info: 文件或目录的属性快照。
+
+    Returns:
+        设备号和 inode 号。
+
+    Raises:
+        无。
+    """
     return info.st_dev, info.st_ino
 
 
@@ -36,11 +47,35 @@ def _open_parent(path: Path) -> int:
 
 
 def _check_parent(info: os.stat_result, owner: int) -> None:
+    """检查直属目录的类型、权限和所有者。
+
+    Args:
+        info: 从目录描述符读取的属性。
+        owner: 所需的有效系统 UID。
+
+    Returns:
+        无。
+
+    Raises:
+        PlatformMigrationAdmissionError: 目录属性不符合信任锚合同。
+    """
     if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != _PARENT_MODE or info.st_uid != owner:
         raise PlatformMigrationAdmissionError(_REQUIRED)
 
 
 def _check_file(info: os.stat_result, owner: int) -> None:
+    """检查信任锚文件的类型、权限、所有者和链接数。
+
+    Args:
+        info: 文件属性快照。
+        owner: 所需的有效系统 UID。
+
+    Returns:
+        无。
+
+    Raises:
+        PlatformMigrationAdmissionError: 文件属性不符合信任锚合同。
+    """
     if (
         not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != _FILE_MODE
         or info.st_uid != owner or info.st_nlink != 1
@@ -49,6 +84,19 @@ def _check_file(info: os.stat_result, owner: int) -> None:
 
 
 def _write_all(descriptor: int, payload: bytes) -> None:
+    """向已打开的独占文件写入全部字节。
+
+    Args:
+        descriptor: 调用方持有的可写文件描述符。
+        payload: 待发布的完整字节。
+
+    Returns:
+        无。
+
+    Raises:
+        PlatformMigrationAdmissionError: 写入未继续推进。
+        OSError: 底层写入失败。
+    """
     pending = memoryview(payload)
     while pending:
         written = os.write(descriptor, pending)
@@ -61,6 +109,19 @@ class AuthorityAnchorFile:
     """只在上下文内可用的文件引用，绑定直属目录身份与有效 UID。"""
 
     def __init__(self, path: Path, descriptor: int, owner: int) -> None:
+        """绑定配置路径、直属目录描述符和有效 UID。
+
+        Args:
+            path: 已核验的锚配置路径。
+            descriptor: 直属目录描述符，由当前实例负责关闭。
+            owner: 当前操作的有效系统 UID。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
         self._path = path
         self._descriptor: int | None = descriptor
         self._owner = owner
@@ -83,6 +144,17 @@ class AuthorityAnchorFile:
         return descriptor
 
     def _close(self) -> None:
+        """关闭并清除当前实例持有的目录描述符。
+
+        Args:
+            无。
+
+        Returns:
+            无。
+
+        Raises:
+            OSError: 底层关闭失败。
+        """
         descriptor = self._descriptor
         self._descriptor = None
         if descriptor is not None:
@@ -151,6 +223,17 @@ class AuthorityAnchorFile:
         return self._read(expected_inode=None)
 
     def _read(self, *, expected_inode: tuple[int, int] | None) -> bytes:
+        """以绑定目录读取并同步同一文件，随后再次核对属性。
+
+        Args:
+            expected_inode: 发布时必须匹配的设备号和 inode 号。独立读取传入空值。
+
+        Returns:
+            已核对且长度受限的完整文件字节。
+
+        Raises:
+            PlatformMigrationAdmissionError: 文件属性漂移、内容超限或文件操作失败。
+        """
         try:
             parent = self._parent()
             descriptor = os.open(

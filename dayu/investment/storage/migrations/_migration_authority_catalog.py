@@ -1,6 +1,7 @@
 """读取迁移回执载体的闭合目录投影，供固定 oracle 和持久回执分别核对。"""
 
-from typing import TypedDict
+from collections.abc import Sequence
+from typing import TypeAlias, TypedDict
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -9,6 +10,8 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 
 _CONFLICT = "MIGRATION_AUTHORITY_IDENTITY_CONFLICT"
 _UINT32_MAX = 2**32 - 1
+_CatalogScalar: TypeAlias = str | int | bool | None
+_CatalogValue: TypeAlias = _CatalogScalar | Sequence[_CatalogScalar]
 
 
 class CarrierColumn(TypedDict):
@@ -194,14 +197,14 @@ ORDER BY a.attnum, g.grantor, g.grantee, g.privilege_type COLLATE pg_catalog."C"
 """)
 
 
-def _integer(value: object) -> int:
+def _integer(value: _CatalogValue) -> int:
     """读取原生整数目录值。"""
     if type(value) is not int:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     return value
 
 
-def _oid(value: object, *, zero_allowed: bool = False) -> int:
+def _oid(value: _CatalogValue, *, zero_allowed: bool = False) -> int:
     """读取有界 PostgreSQL OID，按字段处理零哨兵。"""
     result = _integer(value)
     if not (0 if zero_allowed else 1) <= result <= _UINT32_MAX:
@@ -209,40 +212,40 @@ def _oid(value: object, *, zero_allowed: bool = False) -> int:
     return result
 
 
-def _bool(value: object) -> bool:
+def _bool(value: _CatalogValue) -> bool:
     """读取原生布尔目录值。"""
     if type(value) is not bool:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     return value
 
 
-def _str(value: object) -> str:
+def _str(value: _CatalogValue) -> str:
     """读取原生文本目录值。"""
     if type(value) is not str:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     return value
 
 
-def _optional_str(value: object) -> str | None:
+def _optional_str(value: _CatalogValue) -> str | None:
     """保留 SQL NULL 与实际文本之间的区别。"""
     return None if value is None else _str(value)
 
 
-def _raw_acl(value: object) -> list[str] | None:
+def _raw_acl(value: _CatalogValue) -> list[str] | None:
     """保留原 ACL 数组顺序及 NULL，与有效授权分开记录。"""
     if value is None:
         return None
     if not isinstance(value, list):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    items: list[object] = value
+    items: Sequence[_CatalogScalar] = value
     return [_str(item) for item in items]
 
 
-def _role_oids(value: object) -> list[int]:
+def _role_oids(value: _CatalogValue) -> list[int]:
     """读取策略的角色 OID 数组，保留 PUBLIC 的零值。"""
     if not isinstance(value, list):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    items: list[object] = value
+    items: Sequence[_CatalogScalar] = value
     return [_oid(item, zero_allowed=True) for item in items]
 
 
