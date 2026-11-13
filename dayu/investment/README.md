@@ -54,6 +54,7 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 | `dayu/investment/domain/workspace_import.py` | 旧 workspace 显式导入（S15-CTRL-06）的 strict DTO / canonical / fingerprint owner：七类稳定错误、UUIDv5 算法、HK/CN/US market consistency gate、fingerprint 计算 |
 | `dayu/investment/domain/jobs.py` | durable job/attempt/lease/receipt/correlation 与 Worker governance 的纯域契约、canonical document 编码/解析与稳定错误；只依赖标准库与 `identifiers` |
 | `dayu/investment/domain/agent_jobs.py` | Agent F0 业务键、计划、授权投影和结果契约的纯值校验及规范编解码 |
+| `dayu/investment/domain/invocation_authority_slot.py` | `InvocationAuthoritySlotV1` 的固定八键编码、解析与摘要。保留原始 UTF-8 字节，供 PostgreSQL 边界核对活动槽指纹 |
 | `dayu/investment/domain/schedules.py` | durable schedule/occurrence 纯域 owner：frozen DTO、closed 状态/动作/错误与 snapshot 不变量 |
 | `dayu/investment/config.py` | `PlatformSettings`、`PlatformQueueSettings`、deployment profile→queue mode/admission 严格映射与安全启动快照 |
 | `dayu/investment/composition.py` | `PlatformServiceProtocol`、`PlatformCompositionProviderProtocol`、`PlatformIdentityServiceProtocol`、`PlatformWorkspaceImportServiceProtocol` 窄服务契约、`PlatformOwnedLifecycleProtocol`、`PlatformComposition` 组合根、`PlatformCompositionContractError` |
@@ -299,6 +300,7 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 - Agent F0 结果提交复用 C1 原始信封校验，并把十八个持久字段和当前授权三元组交给 O01。
   提交与独立读回均由原 `PostgresJobStore` 持有并结束 Session。提交记录仅在确认提交与关闭后返回。
   读回缺席仅描述查询快照。当前迁移链尚未安装 O01，现有调用方可运行到原 0008。
+- 活动槽指纹采用 `InvocationAuthoritySlotV1` 的原八字段和独立摘要域。此纯值规则用于核对字节，B4 调用方接线仍待验收。
 - `PostgresJobStore.enqueue()` 是新请求唯一 canonical admission owner：在
   session factory、fingerprint、SQL 与 wakeup publish 前 strict decode/
   public parse/re-encode，并要求bytes/SHA exact一致；成功后持久化上述三列。

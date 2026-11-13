@@ -102,6 +102,7 @@ _PURE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "dayu.execution",
 )
 _AGENT_F0_DOMAIN_PATH = "domain/agent_jobs.py"
+_INVOCATION_SLOT_DOMAIN_PATH = "domain/invocation_authority_slot.py"
 
 _AGENT_F0_ALLOWED_NEUTRAL_MODULES = frozenset(
     {
@@ -111,6 +112,8 @@ _AGENT_F0_ALLOWED_NEUTRAL_MODULES = frozenset(
 )
 
 _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES = _PURE_FORBIDDEN_IMPORT_PREFIXES + ("dayu.investment.storage",)
+_INVOCATION_SLOT_ALLOWED_NEUTRAL_MODULES = frozenset({"dayu.contracts.agent_canonical_json"})
+_INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES = _PURE_FORBIDDEN_IMPORT_PREFIXES + ("dayu.investment.storage",)
 
 
 # infra 集合（storage/**）从完整 forbidden set 移除 ORM/驱动依赖，
@@ -207,8 +210,8 @@ def _forbidden_prefixes_for(file_path: Path) -> tuple[str, ...] | None:
 
     Returns:
         文件适用的 forbidden import 前缀元组；路径不属于任何已声明
-        集合时返回 ``None``。新 Agent F0 值 owner 单独保持完整 pure 禁令与
-    storage 禁令，仅由 collector 放行两个精确绝对 neutral 模块。
+        集合时返回 ``None``。精确 Agent F0 与 slot 值 owner 单独保持完整
+        pure 禁令与 storage 禁令，再由 collector 按 owner 放行声明的绝对中立模块。
 
     Raises:
         无。
@@ -217,6 +220,8 @@ def _forbidden_prefixes_for(file_path: Path) -> tuple[str, ...] | None:
     relative = _relative_to_investment(file_path)
     if relative == _AGENT_F0_DOMAIN_PATH:
         return _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES
+    if relative == _INVOCATION_SLOT_DOMAIN_PATH:
+        return _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
     if (
         relative == "__init__.py"
         or relative.startswith("domain/")
@@ -273,7 +278,7 @@ def _collect_forbidden_imports(file_path: Path, forbidden_prefixes: tuple[str, .
 def _collect_forbidden_imports_from_source(
     source: str, relative_path: str, forbidden_prefixes: tuple[str, ...]
 ) -> list[str]:
-    """扫描显式 owner 的源文本；仅新 Agent 值 owner 有两个精确绝对模块例外。
+    """扫描显式 owner 源文本；仅两个精确值 owner 有声明的绝对模块例外。
 
     Args:
         source: 完整 Python 源码。
@@ -287,23 +292,30 @@ def _collect_forbidden_imports_from_source(
     tree = ast.parse(source)
     hits: list[str] = []
     is_agent_f0 = relative_path == _AGENT_F0_DOMAIN_PATH
+    is_invocation_slot = relative_path == _INVOCATION_SLOT_DOMAIN_PATH
+    allowed_neutral_modules = (
+        _AGENT_F0_ALLOWED_NEUTRAL_MODULES
+        if is_agent_f0
+        else _INVOCATION_SLOT_ALLOWED_NEUTRAL_MODULES if is_invocation_slot else frozenset()
+    )
+    has_exact_owner_exception = is_agent_f0 or is_invocation_slot
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             candidates = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            if is_agent_f0 and node.level != 0:
-                hits.append("relative import is not admitted for Agent F0")
+            if has_exact_owner_exception and node.level != 0:
+                hits.append("relative import is not admitted for exact neutral owner")
                 continue
             module_name = node.module or ""
             candidates = [module_name]
-            if is_agent_f0 and module_name not in _AGENT_F0_ALLOWED_NEUTRAL_MODULES:
+            if has_exact_owner_exception and module_name not in allowed_neutral_modules:
                 # 检查 parent-from/alias：from dayu import contracts、from dayu.investment import storage
                 # 不能靠只检查 node.module 绕过已批准的 package-root/storage 禁令。
                 candidates.extend(f"{module_name}.{alias.name}" for alias in node.names)
         else:
             continue
         for module_name in candidates:
-            if is_agent_f0 and module_name in _AGENT_F0_ALLOWED_NEUTRAL_MODULES:
+            if has_exact_owner_exception and module_name in allowed_neutral_modules:
                 continue
             if any(module_name == prefix or module_name.startswith(f"{prefix}.") for prefix in forbidden_prefixes):
                 hits.append(module_name)
@@ -4029,3 +4041,144 @@ def test_agent_f0_parent_from_alias_and_relative_import_cannot_bypass_owner_guar
         AssertionError: 导入形状绕过禁令。
     """
     assert _collect_forbidden_imports_from_source(source, "domain/agent_jobs.py", _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import dayu.contracts.agent_canonical_json",
+        "import dayu.contracts.agent_canonical_json as canonical",
+        "from dayu.contracts.agent_canonical_json import CanonicalRecord",
+        "from dayu.contracts.agent_canonical_json import CanonicalRecord as Record",
+    ],
+)
+def test_invocation_slot_exact_owner_admits_only_absolute_c0_module(source: str) -> None:
+    """slot 精确 owner 只允许导入唯一 C0 绝对中立模块。
+
+    Args:
+        source: 独立合法导入语句。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 唯一许可模块被拒绝。
+    """
+    assert (
+        _collect_forbidden_imports_from_source(
+            source, _INVOCATION_SLOT_DOMAIN_PATH, _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "dayu.contracts",
+        "dayu.contracts.agent_canonical_json.child",
+        "dayu.contracts.agent_execution",
+        "dayu.investment.storage",
+        "dayu.investment.storage.protocols",
+        "dayu.host",
+        "dayu.engine",
+        "dayu.services",
+        "sqlalchemy",
+        "psycopg",
+        "alembic",
+    ],
+)
+@pytest.mark.parametrize("shape", ["import", "from"])
+def test_invocation_slot_exact_owner_rejects_forbidden_modules_in_both_shapes(module: str, shape: str) -> None:
+    """slot 精确 owner 对完整禁令的 import/from 两种语法均 fail closed。
+
+    Args:
+        module: 禁止模块。
+        shape: 绝对 import 或 from import 语法。
+    Returns:
+        无。
+    Raises:
+        AssertionError: forbidden 模块未被 collector 捕获。
+    """
+    source = "import " + module + " as alias" if shape == "import" else "from " + module + " import value as alias"
+    assert module in _collect_forbidden_imports_from_source(
+        source, _INVOCATION_SLOT_DOMAIN_PATH, _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from dayu import contracts",
+        "from dayu.contracts import agent_canonical_json",
+        "from dayu.investment import storage",
+        "from . import agent_canonical_json",
+        "from .jobs import CanonicalJobDocument",
+    ],
+)
+def test_invocation_slot_parent_from_and_relative_imports_cannot_bypass_guard(source: str) -> None:
+    """slot 精确 owner 拒绝 package parent-from alias 与相对导入绕行。
+
+    Args:
+        source: 独立绕行反例。
+    Returns:
+        无。
+    Raises:
+        AssertionError: parent-from 或 relative 导入未被拒绝。
+    """
+    assert _collect_forbidden_imports_from_source(
+        source, _INVOCATION_SLOT_DOMAIN_PATH, _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
+    )
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "domain/jobs.py",
+        "domain/nested/invocation_authority_slot.py",
+        "domain/invocation_authority_slot.py.backup",
+        "storage/invocation_authority_slot.py",
+    ],
+)
+def test_invocation_slot_neutral_exception_does_not_leak_to_similar_paths(owner: str) -> None:
+    """相似、嵌套或 storage owner 不继承 slot 的 C0 例外。
+
+    Args:
+        owner: 非精确 slot owner 路径。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 非批准 owner 获得 C0 例外。
+    """
+    assert _collect_forbidden_imports_from_source(
+        "import dayu.contracts.agent_canonical_json", owner, _PURE_FORBIDDEN_IMPORT_PREFIXES
+    ) == ["dayu.contracts.agent_canonical_json"]
+
+
+def test_invocation_slot_route_is_exact_and_preserves_existing_owner_sets() -> None:
+    """slot 路由只匹配精确 owner，且保留原 agent_jobs 与其它集合。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: owner 路由或既有 forbidden 集合改变。
+    """
+    assert (
+        _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "invocation_authority_slot.py")
+        == _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
+    )
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "jobs.py") == _PURE_FORBIDDEN_IMPORT_PREFIXES
+    assert (
+        _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "nested" / "invocation_authority_slot.py")
+        == _PURE_FORBIDDEN_IMPORT_PREFIXES
+    )
+    assert (
+        _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "invocation_authority_slot.py.backup")
+        == _PURE_FORBIDDEN_IMPORT_PREFIXES
+    )
+    assert (
+        _forbidden_prefixes_for(_INVESTMENT_SRC / "storage" / "invocation_authority_slot.py")
+        == _INFRA_FORBIDDEN_IMPORT_PREFIXES
+    )
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "agent_jobs.py") == _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES
+    assert _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES == _PURE_FORBIDDEN_IMPORT_PREFIXES + ("dayu.investment.storage",)
