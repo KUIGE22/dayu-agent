@@ -479,6 +479,151 @@ def test_qpop_freeze_and_batch_insert_use_actual_experiment_lock(
         )
 
 
+def _lock_population_experiment(connection: Connection, key: dict[str, SqlScalar]) -> None:
+    """锁住完整 Q10 主键，缺行或数据库错误时传播异常。"""
+    assert (
+        connection.execute(
+            text(f"SELECT state FROM dayu_platform.quant_experiments WHERE {_PARENT_KEY} FOR UPDATE"),
+            key,
+        ).scalar_one()
+        == "RUNNING"
+    )
+
+
+def _read_batch_projection(connection: Connection, key: dict[str, SqlScalar]) -> dict[str, SqlScalar]:
+    """按完整 Q13 键读取实际批次前像或后像，行不唯一时抛异常。"""
+    return dict(
+        connection.execute(
+            text(f"SELECT * FROM dayu_platform.quant_decision_batches WHERE {_BATCH_KEY}"),
+            key,
+        )
+        .mappings()
+        .one()
+    )
+
+
+def _fail_batch_execution(
+    connection: Connection,
+    batch_before: dict[str, SqlScalar],
+) -> dict[str, SqlScalar] | None:
+    """更新合成批次的执行投影，比较交换失配时返回空，数据库错误时传播异常。"""
+    result = (
+        connection.execute(
+            text(f"""
+        UPDATE dayu_platform.quant_decision_batches
+        SET execution_state='FAILED_CLOSED', execution_failure_code='FIXTURE_ABORTED',
+            execution_row_version=execution_row_version+1, execution_closed_at=:stamp
+        WHERE {_BATCH_KEY} AND execution_state='OPEN' AND execution_row_version=:execution_row_version
+        RETURNING *
+        """),
+            {**batch_before, "stamp": phase._STAMP},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if result is None else dict(result)
+
+
+def _competing_execution_projection(
+    engine: Engine,
+    batch_before: dict[str, SqlScalar],
+    batch_failed: dict[str, SqlScalar],
+    pid_queue: Queue[int],
+    *,
+    q10_first: bool,
+) -> None:
+    """运行竞争写事务并回滚。核验本事务的完整 Q13 投影，失配时抛断言。"""
+    with engine.begin() as connection:
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '12s'")
+        phase.snapshots._set_tenant(connection, batch_before["tenant_id"])
+        pid = connection.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one()
+        assert type(pid) is int
+        if q10_first:
+            pid_queue.put(pid)
+            _lock_population_experiment(connection, batch_before)
+            assert _read_batch_projection(connection, batch_before) == batch_failed
+            assert _fail_batch_execution(connection, batch_before) is None
+        else:
+            assert _fail_batch_execution(connection, batch_before) == batch_failed
+            assert _read_batch_projection(connection, batch_before) == batch_failed
+            pid_queue.put(pid)
+            connection.exec_driver_sql("SET CONSTRAINTS dayu_platform.ct_experiment_population_frozen_exact IMMEDIATE")
+        connection.rollback()
+
+
+@pytest.mark.parametrize("q10_first", [False, True], ids=["q13-first-rollback", "q10-first-commit"])
+def test_qpop_q13_execution_projection_lock_order(qpop_pg: Engine, q10_first: bool) -> None:
+    """对照两种实际持锁顺序，并逐字段校验提交或回滚后的 Q10、Q12、Q13。"""
+    unit = phase._seed(qpop_pg, phase._CHILDREN[1])
+    select_experiment = text(f"SELECT * FROM dayu_platform.quant_experiments WHERE {_PARENT_KEY}")
+    select_root = text(
+        "SELECT dayu_platform.experiment_frozen_unit_population_root_v1"
+        "(:tenant_id, :experiment_id, :experiment_version)"
+    )
+    with qpop_pg.begin() as connection:
+        phase.snapshots._set_tenant(connection, unit["tenant_id"])
+        phase._insert(connection, phase._UNITS, unit)
+        phase._seed_unit_eligibility(connection, unit, "ELIGIBLE")
+        result = connection.execute(
+            text(f"""
+            UPDATE dayu_platform.quant_decision_batches
+            SET input_state='INPUT_COMPLETE', input_row_version=input_row_version+1
+            WHERE {_BATCH_KEY}
+            """),
+            unit,
+        )
+        assert result.rowcount == 1
+        experiment_before = dict(connection.execute(select_experiment, unit).mappings().one())
+        assert experiment_before["state"] == "RUNNING"
+        assert experiment_before["frozen_materialized_unit_count"] is None
+        assert experiment_before["frozen_materialized_unit_manifest_root_sha256"] is None
+        members_before = _members(connection, unit)
+        assert len(members_before) == 1
+        root_before = _root(unit, members_before)
+        assert connection.execute(select_root, unit).scalar_one() == root_before
+        batch_before = _read_batch_projection(connection, unit)
+    assert (batch_before["input_state"], batch_before["execution_state"], batch_before["execution_row_version"]) == (
+        "INPUT_COMPLETE",
+        "OPEN",
+        0,
+    )
+    batch_failed = {
+        **batch_before,
+        "execution_state": "FAILED_CLOSED",
+        "execution_failure_code": "FIXTURE_ABORTED",
+        "execution_row_version": 1,
+        "execution_closed_at": phase._STAMP,
+    }
+    pid_queue: Queue[int] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with qpop_pg.begin() as first, qpop_pg.connect() as observer:
+            first.exec_driver_sql("SET LOCAL statement_timeout = '12s'")
+            phase.snapshots._set_tenant(first, unit["tenant_id"])
+            _lock_population_experiment(first, unit)
+            if q10_first:
+                assert _fail_batch_execution(first, batch_before) == batch_failed
+                assert _read_batch_projection(first, unit) == batch_failed
+                first.exec_driver_sql("SET CONSTRAINTS dayu_platform.ct_experiment_population_frozen_exact IMMEDIATE")
+            first_pid = first.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one()
+            assert type(first_pid) is int
+            contender = pool.submit(
+                _competing_execution_projection, qpop_pg, batch_before, batch_failed, pid_queue, q10_first=q10_first
+            )
+            _await_f0_lock_wait(observer, pid_queue.get(timeout=phase._WAIT_SECONDS), first_pid)
+            phase.snapshots._set_tenant(observer, unit["tenant_id"])
+            assert _read_batch_projection(observer, unit) == batch_before
+            if not q10_first:
+                first.rollback()
+        contender.result(timeout=phase._WAIT_SECONDS)
+    with qpop_pg.connect() as connection:
+        phase.snapshots._set_tenant(connection, unit["tenant_id"])
+        assert _read_batch_projection(connection, unit) == (batch_failed if q10_first else batch_before)
+        assert dict(connection.execute(select_experiment, unit).mappings().one()) == experiment_before
+        members_after = _members(connection, unit)
+        assert members_after == members_before
+        assert _root(unit, members_after) == connection.execute(select_root, unit).scalar_one() == root_before
+
+
 def test_qpop_frozen_source_functions_and_triggers_match_catalog(qpop_pg: Engine) -> None:
     """参数为独占引擎。核对五个封存源码、属主、ACL 与六个触发器的目录形态。"""
     with qpop_pg.connect() as connection:
