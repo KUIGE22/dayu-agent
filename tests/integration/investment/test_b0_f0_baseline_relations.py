@@ -56,6 +56,17 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
         assert {table.name for table in tables if not table.rls_enabled and not table.rls_forced} == _PUBLIC
         assert sum(table.rls_enabled and table.rls_forced for table in tables) == 31
         assert sum(len(table.columns) for table in tables) == 475
+        assert sum(len(table.constraints) for table in tables) == 395
+        assert sum(len(table.indexes) for table in tables) == 137
+        assert len({key.oid for table in tables for key in table.constraints}) == 395
+        assert len({index.oid for table in tables for index in table.indexes}) == 137
+        securities = next(table for table in tables if table.name == "securities")
+        candidate = next(table for table in tables if table.name == "candidate_intake_receipts")
+        security_key = next(key for key in candidate.constraints if key.name == "fk_candidate_intake_receipts_security")
+        assert security_key.referenced_relation_oid == securities.relation_oid
+        assert security_key.index_oid == next(
+            index.oid for index in securities.indexes if index.name == "uq_securities_company_id_id_ticker"
+        )
         assert [(column.number, column.name) for table in tables if table.name == "job_runs"
                 for column in table.columns[-3:]] == [
             (20, "original_available_at"), (21, "request_payload_schema_name"),
@@ -119,6 +130,28 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
     pytest.param((
         "ALTER TABLE dayu_platform.companies ALTER COLUMN legal_name SET STORAGE PLAIN",
     ), id="storage"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.candidate_intake_receipts DROP CONSTRAINT ck_candidate_intake_receipts_raw_bytes",
+        "ALTER TABLE dayu_platform.candidate_intake_receipts "
+        "ADD CONSTRAINT ck_candidate_intake_receipts_raw_bytes CHECK (raw_bytes >= 1)",
+    ), id="check-expression"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.candidate_intake_receipts DROP CONSTRAINT fk_candidate_intake_receipts_security",
+        "ALTER TABLE dayu_platform.candidate_intake_receipts ADD CONSTRAINT fk_candidate_intake_receipts_security "
+        "FOREIGN KEY (company_id, security_id, security_ticker) "
+        "REFERENCES dayu_platform.securities (company_id, id, ticker) ON DELETE CASCADE",
+    ), id="fk-delete-action"),
+    pytest.param((
+        "CREATE INDEX pk_unexpected ON dayu_platform.companies (legal_name)",
+    ), id="extra-index"),
+    pytest.param((
+        "DROP INDEX dayu_platform.uq_evidence_links_fact_target",
+        "CREATE UNIQUE INDEX uq_evidence_links_fact_target ON dayu_platform.evidence_links "
+        "(tenant_id, claim_version_id, relation, fact_id)",
+    ), id="partial-index-predicate"),
+    pytest.param((
+        "ALTER INDEX dayu_platform.pk_companies SET (fillfactor = 75)",
+    ), id="index-storage-option"),
     pytest.param((
         "ALTER TABLE dayu_platform.organizations RENAME TO previous_organizations",
         """CREATE TABLE dayu_platform.organizations (

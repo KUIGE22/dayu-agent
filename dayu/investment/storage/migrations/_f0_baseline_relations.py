@@ -8,6 +8,13 @@ from sqlalchemy.engine import Connection
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_columns import _EXPECTED_COLUMNS
+from dayu.investment.storage.migrations._f0_baseline_keys import (
+    CONSTRAINTS_SQL,
+    INDEXES_SQL,
+    F0BaselineConstraint,
+    F0BaselineIndex,
+    read_f0_baseline_keys,
+)
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
@@ -51,7 +58,7 @@ SELECT r.rolsuper AND current_user = session_user
 FROM pg_catalog.pg_roles AS r WHERE r.rolname = current_user
 """
 
-_RELATIONS = text("""
+_RELATIONS = text(f"""
 SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
        c.relrowsecurity, c.relforcerowsecurity,
        (SELECT count(*) = 1 AND bool_and(version_num COLLATE pg_catalog."C" = :head)
@@ -91,7 +98,9 @@ SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
            LEFT JOIN pg_catalog.pg_type AS col_type ON col_type.oid = a.atttypid
            LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
            WHERE a.attrelid = c.oid AND a.attnum > 0
-       ) END AS columns
+       ) END AS columns,
+       CASE WHEN c.relkind = 'r' THEN {CONSTRAINTS_SQL} END AS constraints,
+       CASE WHEN c.relkind = 'r' THEN {INDEXES_SQL} END AS indexes
 FROM pg_catalog.pg_namespace AS n
 JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid
 JOIN pg_catalog.pg_roles AS bootstrap ON bootstrap.rolname = current_user
@@ -128,6 +137,8 @@ class F0BaselineRelation:
     rls_enabled: bool
     rls_forced: bool
     columns: tuple[F0BaselineColumn, ...]
+    constraints: tuple[F0BaselineConstraint, ...]
+    indexes: tuple[F0BaselineIndex, ...]
 
 
 def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
@@ -170,7 +181,7 @@ def read_f0_baseline_relations(
         witness: 同一物理连接和顶层事务的实际锁见证。
 
     Returns:
-        34 张表、行类型及通过校验的列。索引、约束及 ACL 另行核对。
+        34 张表、行类型、列、约束和索引。触发器及 ACL 另行核对。
 
     Raises:
         PlatformMigrationAdmissionError: 事务、版本或平台关系目录不符。
@@ -189,7 +200,7 @@ def read_f0_baseline_relations(
     tables: list[F0BaselineRelation] = []
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
     for row in rows:
-        name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced, exact_head, admissible, raw = row
+        name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced, exact_head, admissible, raw, keys, indexes = row
         if exact_head is not True or admissible is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if kind == "i":
@@ -200,7 +211,10 @@ def read_f0_baseline_relations(
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
         columns = _read_columns(name, raw)
-        tables.append(F0BaselineRelation(name, relation_oid, rowtype_oid, owner_oid, enabled, forced, columns))
+        constraints, physical_indexes = read_f0_baseline_keys(name, keys, indexes)
+        tables.append(F0BaselineRelation(
+            name, relation_oid, rowtype_oid, owner_oid, enabled, forced, columns, constraints, physical_indexes,
+        ))
     if tuple((t.name, t.rls_enabled, t.rls_forced) for t in tables) != tuple(
         (name, private, private) for name, private in _EXPECTED
     ):

@@ -55,7 +55,7 @@
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
   - `tests/integration/investment/test_b0_f0_predecessor_catalog.py` 在独占 PG16.14 集群安装原 Main 0001–0008 后，用只读事务核对 F0 五张前驱表的角色、策略、权限及原有主键／唯一键，并验证 F0 待创建的三组权限键和两张待安装表缺席。
   - `tests/integration/investment/test_b0_f0_predecessor_lineage.py` 在原 0008 的独占 PG16.14 上执行 F0 行谱系检查，覆盖历史 lease、跨 Job、fence/token、非终态歧义、四表锁寿命及等待旧写者后的快照。
-  - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码、34 张表的关系与行类型 OID、所有者、RLS 和 475 项原始列定义。
+  - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码及原始目录，包括 34 张表、475 列、395 条约束和 137 个物理索引。
   - `test_b0_f0_lease_release_guard.py` 在原 0008 的独占 PG16.14 上验证租约只释放一次、释放字段成对、守卫替换前后函数和触发器 OID 及 ACL 一致，并核对事务回滚。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
