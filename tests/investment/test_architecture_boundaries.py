@@ -101,6 +101,17 @@ _PURE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "dayu.contracts",
     "dayu.execution",
 )
+_AGENT_F0_DOMAIN_PATH = "domain/agent_jobs.py"
+
+_AGENT_F0_ALLOWED_NEUTRAL_MODULES = frozenset(
+    {
+        "dayu.contracts.agent_canonical_json",
+        "dayu.contracts.agent_execution",
+    }
+)
+
+_AGENT_F0_FORBIDDEN_IMPORT_PREFIXES = _PURE_FORBIDDEN_IMPORT_PREFIXES + ("dayu.investment.storage",)
+
 
 # infra 集合（storage/**）从完整 forbidden set 移除 ORM/驱动依赖，
 # 其它上层依赖与 escape/docstring guards 不变。
@@ -196,13 +207,16 @@ def _forbidden_prefixes_for(file_path: Path) -> tuple[str, ...] | None:
 
     Returns:
         文件适用的 forbidden import 前缀元组；路径不属于任何已声明
-        集合时返回 ``None``。
+        集合时返回 ``None``。新 Agent F0 值 owner 单独保持完整 pure 禁令与
+    storage 禁令，仅由 collector 放行两个精确绝对 neutral 模块。
 
     Raises:
         无。
     """
 
     relative = _relative_to_investment(file_path)
+    if relative == _AGENT_F0_DOMAIN_PATH:
+        return _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES
     if (
         relative == "__init__.py"
         or relative.startswith("domain/")
@@ -237,29 +251,60 @@ def _read_source(file_path: Path) -> str:
 
 
 def _collect_forbidden_imports(file_path: Path, forbidden_prefixes: tuple[str, ...]) -> list[str]:
-    """收集文件中违反依赖方向约束的导入语句。
+    """通过现有 UTF-8 reader 与 Investment 相对路径委派导入边界检查。
 
     Args:
         file_path: 目标 Python 文件路径。
-        forbidden_prefixes: 该文件适用的 forbidden import 前缀集合。
+        forbidden_prefixes: 该 owner 适用的完整 forbidden 集合。
 
     Returns:
         违规的模块名列表（未违规时为空）。
 
     Raises:
-        无。
+        OSError: 文件不可读时由现有 reader 抛出。
+        ValueError: 路径不属于 Investment 根时由现有路径 helper 抛出。
+        SyntaxError: 源码不是合法 Python 时由纯源码 collector 抛出。
     """
+    return _collect_forbidden_imports_from_source(
+        _read_source(file_path), _relative_to_investment(file_path), forbidden_prefixes
+    )
 
-    tree = ast.parse(_read_source(file_path))
+
+def _collect_forbidden_imports_from_source(
+    source: str, relative_path: str, forbidden_prefixes: tuple[str, ...]
+) -> list[str]:
+    """扫描显式 owner 的源文本；仅新 Agent 值 owner 有两个精确绝对模块例外。
+
+    Args:
+        source: 完整 Python 源码。
+        relative_path: 相对 Investment 根的精确 owner 路径。
+        forbidden_prefixes: owner 的完整禁止前缀。
+    Returns:
+        未被批准的导入模块列表。
+    Raises:
+        SyntaxError: 源码不是合法 Python。
+    """
+    tree = ast.parse(source)
     hits: list[str] = []
+    is_agent_f0 = relative_path == _AGENT_F0_DOMAIN_PATH
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             candidates = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            candidates = [node.module or ""]
+            if is_agent_f0 and node.level != 0:
+                hits.append("relative import is not admitted for Agent F0")
+                continue
+            module_name = node.module or ""
+            candidates = [module_name]
+            if is_agent_f0 and module_name not in _AGENT_F0_ALLOWED_NEUTRAL_MODULES:
+                # 检查 parent-from/alias：from dayu import contracts、from dayu.investment import storage
+                # 不能靠只检查 node.module 绕过已批准的 package-root/storage 禁令。
+                candidates.extend(f"{module_name}.{alias.name}" for alias in node.names)
         else:
             continue
         for module_name in candidates:
+            if is_agent_f0 and module_name in _AGENT_F0_ALLOWED_NEUTRAL_MODULES:
+                continue
             if any(module_name == prefix or module_name.startswith(f"{prefix}.") for prefix in forbidden_prefixes):
                 hits.append(module_name)
     return hits
@@ -3834,9 +3879,153 @@ def test_source_sync_storage_protocol_owner_has_no_concrete_session_row_fins_or_
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         annotations.extend(argument.annotation for argument in node.args.args if argument.annotation is not None)
-        annotations.extend(
-            argument.annotation for argument in node.args.kwonlyargs if argument.annotation is not None
-        )
+        annotations.extend(argument.annotation for argument in node.args.kwonlyargs if argument.annotation is not None)
         if node.returns is not None:
             annotations.append(node.returns)
-    assert not any(isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) for annotation in annotations)
+    assert not any(
+        isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) for annotation in annotations
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import dayu.contracts.agent_canonical_json",
+        "import dayu.contracts.agent_execution as neutral",
+        "from dayu.contracts.agent_canonical_json import CanonicalRecord",
+        "from dayu.contracts.agent_execution import ProviderSendAuthorityV1 as Authority",
+    ],
+)
+def test_agent_f0_exact_owner_admits_only_declared_absolute_neutral_modules(source: str) -> None:
+    """精确 owner 的两条绝对依赖通过；实际文件扫描与此共用 collector。
+
+    Args:
+        source: 独立合法导入语句。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 已批准的精确依赖被拒绝。
+    """
+    assert (
+        _collect_forbidden_imports_from_source(source, "domain/agent_jobs.py", _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES)
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "dayu.contracts",
+        "dayu.contracts.run",
+        "dayu.contracts.agent_execution.child",
+        "dayu.contracts.agent_canonical_json.child",
+        "dayu.host",
+        "dayu.engine",
+        "dayu.services",
+        "dayu.cli",
+        "dayu.fins",
+        "dayu.web",
+        "dayu.wechat",
+        "dayu.startup",
+        "dayu.execution",
+        "dayu.investment.storage",
+        "dayu.investment.storage.protocols",
+        "sqlalchemy",
+        "psycopg",
+        "alembic",
+        "fastapi",
+        "pydantic",
+    ],
+)
+@pytest.mark.parametrize("shape", ["import", "from"])
+def test_agent_f0_keeps_all_forbidden_modules_package_roots_and_children(module: str, shape: str) -> None:
+    """完整禁令保留；例外不是 contracts 前缀放行。
+
+    Args:
+        module: 独立禁止模块。
+        shape: 两种绝对导入语法。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 新 owner 的既定禁令被放宽。
+    """
+    source = "import " + module + " as alias" if shape == "import" else "from " + module + " import value as alias"
+    assert module in _collect_forbidden_imports_from_source(
+        source, "domain/agent_jobs.py", _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES
+    )
+
+
+@pytest.mark.parametrize(
+    "owner", ["domain/jobs.py", "domain/nested/agent_jobs.py", "storage/agent_jobs.py", "domain/agent_jobs.py.backup"]
+)
+@pytest.mark.parametrize("module", ["dayu.contracts.agent_canonical_json", "dayu.contracts.agent_execution"])
+def test_agent_f0_neutral_exception_does_not_leak_to_other_or_similar_owner(owner: str, module: str) -> None:
+    """同名、嵌套或其它 owner 不继承精确例外。
+
+    Args:
+        owner: 非批准的 owner 路径。
+        module: 两条中立依赖之一。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 其它 owner 获得例外。
+    """
+    assert _collect_forbidden_imports_from_source("import " + module, owner, _PURE_FORBIDDEN_IMPORT_PREFIXES) == [
+        module
+    ]
+
+
+def test_agent_f0_owner_route_is_exact_and_preserves_original_prefix_sets() -> None:
+    """exact owner 路由优先且其它 pure/infra/connector 原集合不变。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: owner 路由或原始集合改变。
+    """
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "agent_jobs.py") == _PURE_FORBIDDEN_IMPORT_PREFIXES + (
+        "dayu.investment.storage",
+    )
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "jobs.py") == _PURE_FORBIDDEN_IMPORT_PREFIXES
+    assert (
+        _forbidden_prefixes_for(_INVESTMENT_SRC / "domain" / "nested" / "agent_jobs.py")
+        == _PURE_FORBIDDEN_IMPORT_PREFIXES
+    )
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "storage" / "agent_jobs.py") == _INFRA_FORBIDDEN_IMPORT_PREFIXES
+    assert _forbidden_prefixes_for(_INVESTMENT_SRC / "connectors" / "source.py") == _CONNECTOR_FORBIDDEN_IMPORT_PREFIXES
+    assert "dayu.contracts" in _PURE_FORBIDDEN_IMPORT_PREFIXES
+    assert "sqlalchemy" in _PURE_FORBIDDEN_IMPORT_PREFIXES
+    assert "sqlalchemy" not in _INFRA_FORBIDDEN_IMPORT_PREFIXES
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from dayu import contracts",
+        "from dayu import contracts as c",
+        "from dayu.investment import storage",
+        "from dayu.investment import storage as s",
+        "from dayu.contracts import agent_execution",
+        "from dayu.contracts import agent_canonical_json as c",
+        "from dayu import host",
+        "from dayu import services as s",
+        "from dayu import engine as e",
+        "from ...contracts.agent_execution import ProviderSendAuthorityV1",
+        "from ...contracts import agent_canonical_json",
+        "from .jobs import CanonicalJobDocument",
+        "from ...host import Host",
+    ],
+)
+def test_agent_f0_parent_from_alias_and_relative_import_cannot_bypass_owner_guard(source: str) -> None:
+    """parent-from/alias/relative 不能绕过包根、storage 与精确绝对模块规则。
+
+    Args:
+        source: 独立绕行反例。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 导入形状绕过禁令。
+    """
+    assert _collect_forbidden_imports_from_source(source, "domain/agent_jobs.py", _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES)

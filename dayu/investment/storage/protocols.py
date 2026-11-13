@@ -31,6 +31,9 @@ from dayu.investment.domain.identifiers import CompanyId, SecurityId, TenantScop
 from dayu.investment.domain.jobs import (
     AgentRunCorrelation,
     AgentRunCorrelationObservation,
+    AgentRunOutcomeCommitKeyV1,
+    AgentRunOutcomeCommitRecordV1,
+    AgentRunOutcomeCommitRequestV1,
     AgentRunStartAuthorizationDecision,
     AgentRunTerminalReconciliationDecision,
     JobAttemptReceipt,
@@ -954,7 +957,63 @@ class WorkspaceImportRepositoryProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class AgentRunOutcomeStoreProtocol(Protocol):
+    """泛型 F0 outcome 的精确提交与原持久记录读回协议。"""
+
+    def commit_agent_run_outcome(
+        self,
+        scope: TenantScope,
+        lease: JobLeaseHandle,
+        request: AgentRunOutcomeCommitRequestV1,
+    ) -> AgentRunOutcomeCommitRecordV1:
+        """在当前真实 claim 授权下提交不变的原始 envelope。
+
+        Args:
+            scope: 受信租户范围。
+            lease: 非持久当前 authorizer；不替换请求内 initial-completing。
+            request: 原生十八字段请求。
+        Returns:
+            owning transaction 成功提交并清理后返回的完整原记录。
+        Raises:
+            JobInputError: 原始输入或 C1 wire 非法。
+            JobCorrelationInvariantError: 父身份或同键内容冲突。
+            JobLeaseLostError: 当前 claim 已失效。
+            JobNotFoundError: 同租户 Job 不存在。
+            JobStateConflictError: 数据库闭合状态冲突诊断；cancel intent 本身不必拒绝归档。
+            JobDeadlineExceededError: fresh 归档已超过 Job deadline。
+            JobRepositoryFailureError: 持久结果或事务失败；提交结果可能未知。
+            BaseException: 原进程级控制流或首个清理控制流继续传播。
+        """
+        ...
+
+    def read_agent_run_outcome(
+        self,
+        scope: TenantScope,
+        key: AgentRunOutcomeCommitKeyV1,
+    ) -> AgentRunOutcomeCommitRecordV1 | None:
+        """按完整租户键读取原十九字段，不用 caller 字节补造记录。
+
+        Args:
+            scope: 受信租户范围。
+            key: 完整 tenant 与 sink key。
+        Returns:
+            原持久记录或当前快照未见记录；None 不证明旧事务已回滚。
+        Raises:
+            JobInputError: 输入非法。
+            JobCorrelationInvariantError: 数据库闭合父身份或 correlation 不变量诊断。
+            JobLeaseLostError: 数据库闭合租约失效诊断；read 不执行 fresh 授权。
+            JobNotFoundError: 数据库闭合同租户 Job 不存在诊断。
+            JobStateConflictError: 数据库闭合状态冲突诊断；不表示 cancel intent 必拒绝。
+            JobDeadlineExceededError: 数据库闭合 deadline 诊断；read 不终结 Job。
+            JobRepositoryFailureError: 查询、持久记录、提交或清理失败；已读到结果也保守失败。
+            BaseException: 原进程级控制流或首个清理控制流继续传播。
+        """
+        ...
+
+
 __all__ = [
+    "AgentRunOutcomeStoreProtocol",
     "IdentityRepositoryProtocol",
     "JobStoreProtocol",
     "RepositoryConflictError",

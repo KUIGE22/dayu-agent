@@ -25,13 +25,14 @@ import hashlib
 import secrets
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import TypeAlias, TypeGuard
+from typing import Never, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
-from sqlalchemy.engine import Row
+from sqlalchemy.engine import Result, Row
 from sqlalchemy.orm import Session, sessionmaker
 
+from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
 from dayu.investment.domain.identifiers import TenantId, TenantScope
 from dayu.investment.domain.jobs import (
     AgentRunCorrelation,
@@ -39,6 +40,9 @@ from dayu.investment.domain.jobs import (
     AgentRunGovernanceCursor,
     AgentRunGovernanceProjection,
     AgentRunGovernanceProjectionPage,
+    AgentRunOutcomeCommitKeyV1,
+    AgentRunOutcomeCommitRecordV1,
+    AgentRunOutcomeCommitRequestV1,
     AgentRunStartAuthorizationAction,
     AgentRunStartAuthorizationDecision,
     AgentRunTerminalReconciliationAction,
@@ -81,9 +85,14 @@ from dayu.investment.domain.jobs import (
     parse_canonical_document,
 )
 from dayu.investment.storage.db import PLATFORM_SCHEMA_NAME, TENANT_CONTEXT_SETTING
-from dayu.investment.storage.protocols import JobStoreProtocol
+from dayu.investment.storage.postgres_agent_outcomes import (
+    commit_agent_run_outcome_on_session,
+    read_agent_run_outcome_on_session,
+)
+from dayu.investment.storage.protocols import AgentRunOutcomeStoreProtocol, JobStoreProtocol
 
 _SCHEMA = PLATFORM_SCHEMA_NAME
+_AGENT_OUTCOME_MAX_FENCE = 9223372036854775807
 
 # 各查询统一列序常量（供 helper 索引，避免重组 tuple）。
 _DEFINITION_COLS = (
@@ -609,7 +618,7 @@ class _LockedJobAttempt:
         self.payload = payload
 
 
-class PostgresJobStore(JobStoreProtocol):
+class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
     """PostgreSQL durable job 仓储实现。
 
     Args:
@@ -636,7 +645,7 @@ class PostgresJobStore(JobStoreProtocol):
     # ------------------------------------------------------------------
 
     def _session(self, scope: TenantScope) -> tuple[Session, TenantId]:
-        """开启一个租户隔离的会话事务。
+        """开启租户隔离事务并验证租户根组织后移交会话。
 
         Args:
             scope: 租户范围。
@@ -646,13 +655,43 @@ class PostgresJobStore(JobStoreProtocol):
 
         Raises:
             JobInputError: scope 非法时抛出。
+            JobRepositoryFailureError: 会话初始化、租户上下文确认或根组织验证失败时抛出。
         """
 
         tenant_id = _validate_scope(scope)
-        session = self._session_factory()
-        session.begin()
-        _set_tenant_local(session, tenant_id)
-        return session, tenant_id
+        session: Session | None = None
+        try:
+            session = self._session_factory()
+            session.begin()
+            _set_tenant_local(session, tenant_id)
+            root_result: Result[tuple[str]] = session.execute(
+                text(
+                    f"SELECT id::text FROM {_SCHEMA}.organizations " "WHERE id = CAST(:tenant_id AS uuid) FOR KEY SHARE"
+                ),
+                {"tenant_id": tenant_id.value},
+            )
+            root_id = root_result.scalar_one_or_none()
+            if type(root_id) is not str or root_id != tenant_id.value:
+                raise JobRepositoryFailureError()
+            return session, tenant_id
+        except BaseException as error:
+            cleanup_control_flow: BaseException | None = None
+            if session is not None:
+                try:
+                    session.rollback()
+                except BaseException as cleanup_error:
+                    if not isinstance(cleanup_error, Exception):
+                        cleanup_control_flow = cleanup_error
+                try:
+                    session.close()
+                except BaseException as cleanup_error:
+                    if not isinstance(cleanup_error, Exception) and cleanup_control_flow is None:
+                        cleanup_control_flow = cleanup_error
+            if not isinstance(error, Exception):
+                raise
+            if cleanup_control_flow is not None:
+                raise cleanup_control_flow from None
+            raise JobRepositoryFailureError() from None
 
     def _commit_and_close(self, session: Session) -> None:
         """提交并关闭事务会话。
@@ -3155,6 +3194,167 @@ class PostgresJobStore(JobStoreProtocol):
             self._rollback_and_close(session)
             raise
         return result
+
+    def _abort_agent_outcome(self, session: Session, error: BaseException) -> Never:
+        """清理本次 F0 查询失败，保留控制流并隐藏未知错误细节。
+
+        Args:
+            session: 已由原根前缀移交的同一 Session。
+            error: 查询或持久行验证的原异常。
+        Returns:
+            不返回，不提交候选记录。
+        Raises:
+            BaseException: 原控制流或稳定错误；清理/未知失败为仓储失败。
+        """
+
+        cleanup_control: BaseException | None = None
+        cleanup_failed = False
+        # 分别完成必要清理，不能让 finally-close 覆盖 rollback 的控制流。
+        try:
+            session.rollback()
+        except BaseException as cleanup_error:
+            cleanup_failed = True
+            if not isinstance(cleanup_error, Exception):
+                cleanup_control = cleanup_error
+        try:
+            session.close()
+        except BaseException as cleanup_error:
+            cleanup_failed = True
+            if cleanup_control is None and not isinstance(cleanup_error, Exception):
+                cleanup_control = cleanup_error
+        # 原控制流优先；原普通失败才让首个清理控制流优先。
+        if not isinstance(error, Exception):
+            raise error
+        if cleanup_control is not None:
+            raise cleanup_control
+        if cleanup_failed:
+            raise JobRepositoryFailureError() from None
+        if isinstance(
+            error,
+            (
+                JobInputError,
+                JobCorrelationInvariantError,
+                JobLeaseLostError,
+                JobNotFoundError,
+                JobDeadlineExceededError,
+                JobStateConflictError,
+                JobRepositoryFailureError,
+            ),
+        ):
+            raise error from None
+        raise JobRepositoryFailureError() from None
+
+    def _finish_agent_outcome(self, session: Session) -> None:
+        """完成 F0 owning 事务并保留复合故障中的主控制流。
+
+        Args:
+            session: 已完成 F0 查询、仍由本层拥有的同一 Session。
+        Returns:
+            仅在 COMMIT 和 close 均成功后返回。
+        Raises:
+            BaseException: COMMIT 的原控制流或首个清理控制流原样传播。
+            JobRepositoryFailureError: 普通提交/清理失败，COMMIT结果可能未知。
+        """
+        try:
+            session.commit()
+        except BaseException as error:
+            # 即使 rollback 成功也不能反证此前 server COMMIT 未发生。
+            if isinstance(error, Exception):
+                self._abort_agent_outcome(session, JobRepositoryFailureError())
+            self._abort_agent_outcome(session, error)
+        try:
+            session.close()
+        except Exception:
+            raise JobRepositoryFailureError() from None
+
+    def commit_agent_run_outcome(
+        self,
+        scope: TenantScope,
+        lease: JobLeaseHandle,
+        request: AgentRunOutcomeCommitRequestV1,
+    ) -> AgentRunOutcomeCommitRecordV1:
+        """以真实当前 claim 提交原 E，并在原事务成功提交清理后返回。
+
+        Args:
+            scope: 受信租户范围。
+            lease: 当前 authorizer；与存储 initial-completing 分开。
+            request: 精确 C2 十八字段，原字节不能被重建或替换。
+        Returns:
+            原十九字段持久记录；不会在 COMMIT/close 失败后返回成功。
+        Raises:
+            JobInputError: 输入/C1关系或 scope/lease 同租户同 Job 校验失败。
+            JobCorrelationInvariantError: 数据库父身份或同键内容冲突。
+            JobLeaseLostError: 数据库当前 claim 失效。
+            JobNotFoundError: 同租户 Job 不存在。
+            JobStateConflictError: 数据库闭合状态冲突诊断；cancel intent 本身不必拒绝归档。
+            JobDeadlineExceededError: fresh 已超过 locked Job deadline。
+            JobRepositoryFailureError: 仓储/提交/清理失败，COMMIT 可能未知。
+            BaseException: 原进程级控制流或首个清理控制流继续传播。
+        """
+        tenant_id = _validate_scope(scope)
+        if type(request) is not AgentRunOutcomeCommitRequestV1:
+            raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
+        validate_agent_run_outcome_wire_v1(request)
+        if (
+            type(lease) is not JobLeaseHandle
+            or type(lease.tenant_id) is not TenantId
+            or type(lease.job_id) is not UUID
+            or type(lease.attempt_id) is not UUID
+            or type(lease.fence) is not int
+            or not 1 <= lease.fence <= _AGENT_OUTCOME_MAX_FENCE
+            or type(lease.raw_token) is not str
+            or len(lease.raw_token) != 64
+            or any(ch not in "0123456789abcdef" for ch in lease.raw_token)
+            or lease.tenant_id != tenant_id
+            or request.tenant_id != tenant_id
+            or lease.job_id != request.job_run_id
+        ):
+            raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
+        session, _ = self._session(scope)
+        try:
+            record = commit_agent_run_outcome_on_session(
+                session, request, lease.attempt_id, lease.fence, _hash_token(lease.raw_token)
+            )
+        except BaseException as error:
+            self._abort_agent_outcome(session, error)
+        self._finish_agent_outcome(session)
+        return record
+
+    def read_agent_run_outcome(
+        self,
+        scope: TenantScope,
+        key: AgentRunOutcomeCommitKeyV1,
+    ) -> AgentRunOutcomeCommitRecordV1 | None:
+        """独立读回原记录；快照 None 不证明旧未知事务已回滚。
+
+        Args:
+            scope: 受信租户范围。
+            key: 精确 C2 tenant/sink key。
+        Returns:
+            成功清理后的原十九字段记录，或该快照未见记录。
+        Raises:
+            JobInputError: 键类型或 scope tenant 非法。
+            JobCorrelationInvariantError: 数据库闭合父身份或 correlation 不变量诊断。
+            JobLeaseLostError: 数据库闭合租约失效诊断；read 不执行 fresh 授权。
+            JobNotFoundError: 数据库闭合同租户 Job 不存在诊断。
+            JobStateConflictError: 数据库闭合状态冲突诊断；不表示 cancel intent 必拒绝。
+            JobDeadlineExceededError: 数据库闭合 deadline 诊断；read 不终结 Job。
+            JobRepositoryFailureError: 查询、持久行、提交或清理失败；即使已读到结果也保守失败。
+            BaseException: 原进程级控制流或首个清理控制流继续传播。
+        """
+        tenant_id = _validate_scope(scope)
+        if type(key) is not AgentRunOutcomeCommitKeyV1:
+            raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
+        key.__post_init__()
+        if key.tenant_id != tenant_id:
+            raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
+        session, _ = self._session(scope)
+        try:
+            record = read_agent_run_outcome_on_session(session, key)
+        except BaseException as error:
+            self._abort_agent_outcome(session, error)
+        self._finish_agent_outcome(session)
+        return record
 
 
 def _generic_recovery_job_is_eligible(

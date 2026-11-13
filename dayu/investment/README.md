@@ -53,15 +53,17 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 | `dayu/investment/domain/evidence.py` | S31-A 纯域 Fact/ClaimVersion/EvidenceLink/Conflict/Candidate DTO、五类 Fins locator 结构镜像、PIT 与局部状态规则；不验证 Fins 当前 owner/freshness |
 | `dayu/investment/domain/workspace_import.py` | 旧 workspace 显式导入（S15-CTRL-06）的 strict DTO / canonical / fingerprint owner：七类稳定错误、UUIDv5 算法、HK/CN/US market consistency gate、fingerprint 计算 |
 | `dayu/investment/domain/jobs.py` | durable job/attempt/lease/receipt/correlation 与 Worker governance 的纯域契约、canonical document 编码/解析与稳定错误；只依赖标准库与 `identifiers` |
+| `dayu/investment/domain/agent_jobs.py` | Agent F0 业务键、计划、授权投影和结果契约的纯值校验及规范编解码 |
 | `dayu/investment/domain/schedules.py` | durable schedule/occurrence 纯域 owner：frozen DTO、closed 状态/动作/错误与 snapshot 不变量 |
 | `dayu/investment/config.py` | `PlatformSettings`、`PlatformQueueSettings`、deployment profile→queue mode/admission 严格映射与安全启动快照 |
 | `dayu/investment/composition.py` | `PlatformServiceProtocol`、`PlatformCompositionProviderProtocol`、`PlatformIdentityServiceProtocol`、`PlatformWorkspaceImportServiceProtocol` 窄服务契约、`PlatformOwnedLifecycleProtocol`、`PlatformComposition` 组合根、`PlatformCompositionContractError` |
 | `dayu/investment/storage/db.py` | 隐藏 SQL bind 参数的 engine/session factory、确定性 naming convention、schema/role/tenant 常量、`PlatformMigrationAdmissionError` |
-| `dayu/investment/storage/protocols.py` | identity/source/workspace import、`JobStoreProtocol` 与 `ScheduleStoreProtocol` 的存储契约及稳定错误 |
+| `dayu/investment/storage/protocols.py` | identity/source/workspace import、`JobStoreProtocol`、`ScheduleStoreProtocol` 与 `AgentRunOutcomeStoreProtocol` 的存储契约及稳定错误 |
 | `dayu/investment/storage/evidence_protocols.py` | S31-B 十三个严格证据仓储入口的窄协议与固定脱敏错误；认证入口只收租户提示、bearer 和请求 |
 | `dayu/investment/storage/postgres_evidence.py` | `PostgresEvidenceRepository`：单事务证据写入、版本 CAS、审查见证、冲突解决、到期物化与局部就绪；不判定 Fins 实时有效性 |
 | `dayu/investment/storage/postgres_identity.py` | transaction-scoped PostgreSQL identity/source repository（SET LOCAL、CAS、atomic registration） |
 | `dayu/investment/storage/postgres_jobs.py` | `PostgresJobStore`：durable job/attempt/lease/receipt/event/correlation 的唯一 PostgreSQL 实现（单事务 SET LOCAL、SKIP LOCKED、fence+token 校验、PG clock 权威） |
+| `dayu/investment/storage/postgres_agent_outcomes.py` | 使用调用方 Session 执行固定 O01 提交和读回 SQL，严格解码十九列并映射固定错误 |
 | `dayu/investment/storage/postgres_schedules.py` | `PostgresScheduleStore`：schedule definition/cursor/occurrence outbox 的 tenant-scoped PostgreSQL 真源 |
 | `dayu/investment/storage/_evidence_review_auth.py` | 私有固定动作认证：在调用者的 PG READ COMMITTED 事务内验证已有 bearer 的 active actor、Claim reviewer 或 Fact promoter grant，返回 token 派生见证 |
 | `dayu/investment/storage/models_identity.py` | identity/tenant/source 域 8 张 ORM 表 |
@@ -282,6 +284,11 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   （`storage/postgres_jobs.py`）是 queue 仓储契约/实现真源：每个方法
   独立 tenant-scoped 单事务（`SET LOCAL app.tenant_id` 后取 PG
   `transaction_timestamp()`/`clock_timestamp()` 为唯一权威时钟）。
+  受保护访问先在同一事务确认 canonical `app.tenant_id`，再以
+  `FOR KEY SHARE` 核对并锁定对应的组织根行，然后进入 job、attempt 或 lease 操作。
+  三个 correlation 查询入口也经过该前缀。直接幂等查询使用独立只读路径。
+  前缀建立失败时分别尝试回滚与关闭 Session，普通失败映射为
+  `JobRepositoryFailureError`。
   `PostgresJobStore` constructor 只接收 `session_factory`，绝不接收
   Host reader / registry；storage 永不 import `dayu.host` /
   `dayu.contracts`。lease 校验按
@@ -289,6 +296,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   wrong-tenant / 跨 job 拼接 / wrong attempt / wrong fence / wrong
   token 一律 `JobLeaseLostError`（authorize 入口返回闭合
   `LEASE_LOST` decision），零业务状态变更。
+- Agent F0 结果提交复用 C1 原始信封校验，并把十八个持久字段和当前授权三元组交给 O01。
+  提交与独立读回均由原 `PostgresJobStore` 持有并结束 Session。提交记录仅在确认提交与关闭后返回。
+  读回缺席仅描述查询快照。当前迁移链尚未安装 O01，现有调用方可运行到原 0008。
 - `PostgresJobStore.enqueue()` 是新请求唯一 canonical admission owner：在
   session factory、fingerprint、SQL 与 wakeup publish 前 strict decode/
   public parse/re-encode，并要求bytes/SHA exact一致；成功后持久化上述三列。

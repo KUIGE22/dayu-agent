@@ -4,8 +4,8 @@
 只依赖标准库与既有 ``dayu.investment.domain.identifiers``，绝不 import
 Host、contracts 或 storage：
 
-- 11 个 closed 状态/决策枚举；
-- 16 个公开 frozen slots DTO（字段、默认值与跨字段不变量唯一真源）；
+- ordinary closed 状态/决策枚举与 Agent 原生闭合状态；
+- ordinary 与 Agent 原生 frozen slots DTO（字段与跨字段不变量唯一真源）；
 - 8 个稳定错误（消息只含固定 safe code）；
 - ``CanonicalJobDocument`` 的唯一 canonical 编码/解析与敏感键拒绝；
 - generic / Host-origin attempt receipt builder 与 golden schema 常量。
@@ -22,8 +22,10 @@ Host、contracts 或 storage：
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -2233,4 +2235,534 @@ __all__ = [
     "job_enqueue_request_fingerprint",
     "parse_canonical_document",
     "parse_generic_attempt_receipt",
+]
+
+# ---------------------------------------------------------------------------
+# Agent F0 的原生值契约；构造正确值不证明 PG 授权或持久化。
+# ---------------------------------------------------------------------------
+
+_AGENT_I63_MAX = 9223372036854775807
+_AGENT_V32_MAX = 2147483647
+_AGENT_TIME_MAX = 253402300799999999
+_AGENT_TIMEOUT_MAX_MS = 600000
+_AGENT_SHUTDOWN_MARGIN_US = 30000000
+_AGENT_US_PER_MS = 1000
+_AGENT_ENVELOPE_MAX_BYTES = 131072
+_AGENT_DOCUMENT_MAX_BYTES = 65536
+_AGENT_AUTHORIZATION_DOMAIN = b"dayu.agent.authorization-decision/v1\0"
+_AGENT_ENVELOPE_DOMAIN = b"dayu.agent.outcome-envelope/v1\0"
+_AGENT_DOCUMENT_DOMAIN = b"dayu.agent.outcome-document/v1\0"
+
+
+def _agent_integer(value: int, minimum: int, maximum: int) -> int:
+    """验证新 Agent 值的整数边界，不接受 bool 或子类。
+
+    Args:
+        value: 原始整数。
+        minimum: 闭区间下界。
+        maximum: 闭区间上界。
+    Returns:
+        原始整数。
+    Raises:
+        JobInputError: 类型或范围不合法。
+    """
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise JobInputError("AGENT_NATIVE_INTEGER_INVALID")
+    return value
+
+
+def _agent_uuid(value: UUID) -> UUID:
+    """验证 UUID 的精确类型。
+
+    Args:
+        value: 原始 UUID。
+    Returns:
+        原始 UUID。
+    Raises:
+        JobInputError: 不是精确 UUID。
+    """
+    if type(value) is not UUID:
+        raise JobInputError("AGENT_NATIVE_UUID_INVALID")
+    return value
+
+
+def _agent_hash(value: str) -> str:
+    """验证 lowerhex64，不将摘要当作授权。
+
+    Args:
+        value: 原始摘要。
+    Returns:
+        原始摘要。
+    Raises:
+        JobInputError: 类型或格式不合法。
+    """
+    if type(value) is not str or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise JobInputError("AGENT_NATIVE_HASH_INVALID")
+    return value
+
+
+def _agent_text(value: str, maximum: int) -> str:
+    """验证无 NUL、无首尾空白的非空 NFC 文本。
+
+    Args:
+        value: 原始文本。
+        maximum: UTF8 字节和字符上界。
+    Returns:
+        原始文本。
+    Raises:
+        JobInputError: 类型、NFC、UTF8 或边界不合法。
+    """
+    if (
+        type(value) is not str
+        or unicodedata.normalize("NFC", value) != value
+        or "\0" in value
+        or value != value.strip()
+    ):
+        raise JobInputError("AGENT_NATIVE_TEXT_INVALID")
+    try:
+        size = len(value.encode("utf-8", errors="strict"))
+    except UnicodeError as error:
+        raise JobInputError("AGENT_NATIVE_TEXT_INVALID") from error
+    if not 1 <= size <= maximum or not 1 <= len(value) <= maximum:
+        raise JobInputError("AGENT_NATIVE_TEXT_INVALID")
+    return value
+
+
+def _agent_utc(value: datetime) -> datetime:
+    """验证历史事实时间为精确 aware UTC，不读取当前时钟。
+
+    Args:
+        value: 原始历史时间。
+    Returns:
+        原始时间。
+    Raises:
+        JobInputError: 类型或 UTC 条件不合法。
+    """
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise JobInputError("AGENT_NATIVE_TIME_INVALID")
+    return value
+
+
+def _agent_bytes(value: bytes, maximum: int) -> bytes:
+    """验证非空精确 bytes 的实际容量。
+
+    Args:
+        value: 原始 bytes。
+        maximum: 实际字节上限。
+    Returns:
+        原始 bytes。
+    Raises:
+        JobInputError: 类型或容量不合法。
+    """
+    if type(value) is not bytes or not 1 <= len(value) <= maximum:
+        raise JobInputError("AGENT_NATIVE_BYTES_INVALID")
+    return value
+
+
+class AgentRunNativeOutcomeV1(str, Enum):
+    """原生 outcome row 的七个闭合值；不引用 neutral enum。"""
+
+    NO_SEND_PROVEN = "NO_SEND_PROVEN"
+    RESULT_COMMITTED = "RESULT_COMMITTED"
+    HOST_FAILED = "HOST_FAILED"
+    HOST_CANCELLED = "HOST_CANCELLED"
+    HOST_UNSETTLED = "HOST_UNSETTLED"
+    SINK_COMMIT_UNKNOWN = "SINK_COMMIT_UNKNOWN"
+    INTEGRITY_QUARANTINED = "INTEGRITY_QUARANTINED"
+
+
+class AgentSendAuthorityStateV1(str, Enum):
+    """原 P6 十四列使用的闭合 authority 状态。"""
+
+    UNISSUED = "UNISSUED"
+    ISSUED = "ISSUED"
+    CONSUMED = "CONSUMED"
+    NO_SEND_CLOSED_UNISSUED = "NO_SEND_CLOSED_UNISSUED"
+    NO_SEND_CLOSED = "NO_SEND_CLOSED"
+    READBACK_ONLY = "READBACK_ONLY"
+    REVOKED = "REVOKED"
+    LEGACY_READBACK_ONLY = "LEGACY_READBACK_ONLY"
+
+
+def _agent_tenant(value: TenantId) -> TenantId:
+    """验证原生文本租户，不将历史 tenant-a 强制改成 UUID。
+
+    Args:
+        value: 既有原生租户值。
+    Returns:
+        原始租户对象。
+    Raises:
+        JobInputError: 原生类型或文本边界不合法。
+    """
+    if type(value) is not TenantId or type(value.value) is not str:
+        raise JobInputError("AGENT_NATIVE_TENANT_INVALID")
+    _require_nonempty_text(value.value, "tenant_id")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedAgentRunV1:
+    """冻结 PG 授权决策的十二字段值；只有未来 Service 真源可生产运行值。"""
+
+    schema_version: int
+    tenant_id: UUID
+    job_run_id: UUID
+    original_attempt_id: UUID
+    current_attempt_id: UUID
+    correlation_id: UUID
+    reserved_host_run_id: str
+    authorization_decision_sha256: str
+    transaction_now_utc_us: int
+    deadline_at_utc_us: int
+    host_timeout_ms: int
+    start_dispatch_version: int
+
+    def __post_init__(self) -> None:
+        """校验精确类型、PG 时间差、固定 timeout 和公开 value hash。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 字段、时间公式或摘要不一致。
+        """
+        _agent_integer(self.schema_version, 1, 1)
+        for value in (
+            self.tenant_id,
+            self.job_run_id,
+            self.original_attempt_id,
+            self.current_attempt_id,
+            self.correlation_id,
+        ):
+            _agent_uuid(value)
+        _agent_text(self.reserved_host_run_id, 256)
+        _agent_hash(self.authorization_decision_sha256)
+        _agent_integer(self.transaction_now_utc_us, 0, _AGENT_TIME_MAX)
+        _agent_integer(self.deadline_at_utc_us, 0, _AGENT_TIME_MAX)
+        _agent_integer(self.start_dispatch_version, 0, 0)
+        _agent_integer(self.host_timeout_ms, 1, _AGENT_TIMEOUT_MAX_MS)
+        timeout = min(
+            _AGENT_TIMEOUT_MAX_MS,
+            (self.deadline_at_utc_us - self.transaction_now_utc_us - _AGENT_SHUTDOWN_MARGIN_US) // _AGENT_US_PER_MS,
+        )
+        if timeout <= 0 or self.host_timeout_ms != timeout:
+            raise JobInputError("AGENT_AUTHORIZATION_TIMEOUT_INVALID")
+        if self.authorization_decision_sha256 != agent_authorization_decision_sha256_v1(self):
+            raise JobInputError("AGENT_AUTHORIZATION_HASH_INVALID")
+
+
+def encode_agent_authorization_decision_v1(value: AuthorizedAgentRunV1) -> bytes:
+    """以 stdlib 编码授权公开值的十一字段前像，排除自身摘要。
+
+    Args:
+        value: 已校验的授权值。
+    Returns:
+        确定的 NFC JSON 前像 bytes。
+    Raises:
+        JobInputError: 输入不是精确授权值。
+    """
+    if type(value) is not AuthorizedAgentRunV1:
+        raise JobInputError("AGENT_AUTHORIZATION_TYPE_INVALID")
+    projection: dict[str, JsonValue] = {
+        "schema_version": value.schema_version,
+        "tenant_id": value.tenant_id.hex,
+        "job_run_id": value.job_run_id.hex,
+        "original_attempt_id": value.original_attempt_id.hex,
+        "current_attempt_id": value.current_attempt_id.hex,
+        "correlation_id": value.correlation_id.hex,
+        "reserved_host_run_id": value.reserved_host_run_id,
+        "transaction_now_utc_us": value.transaction_now_utc_us,
+        "deadline_at_utc_us": value.deadline_at_utc_us,
+        "host_timeout_ms": value.host_timeout_ms,
+        "start_dispatch_version": value.start_dispatch_version,
+    }
+    return json.dumps(projection, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8", errors="strict"
+    )
+
+
+def agent_authorization_decision_sha256_v1(value: AuthorizedAgentRunV1) -> str:
+    """计算 authorization-decision domain 的公开 value hash。
+
+    Args:
+        value: 已校验原始字段的授权值。
+    Returns:
+        带固定 domain 和一个 NUL 的 SHA256。
+    Raises:
+        JobInputError: 输入类型不合法。
+    """
+    return hashlib.sha256(_AGENT_AUTHORIZATION_DOMAIN + encode_agent_authorization_decision_v1(value)).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRunOutcomeCommitKeyV1:
+    """原生 outcome exact-key readback 的完整租户键。"""
+
+    tenant_id: TenantId
+    sink_key_sha256: str
+
+    def __post_init__(self) -> None:
+        """校验完整键，不从摘要补出租户或授权。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 键类型或摘要不合法。
+        """
+        _agent_tenant(self.tenant_id)
+        _agent_hash(self.sink_key_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRunOutcomeCommitRequestV1:
+    """table1 十八字段原生请求；neutral E 的完整关系由唯一 Service 桥验证。"""
+
+    tenant_id: TenantId
+    sink_key_sha256: str
+    job_run_id: UUID
+    correlation_id: UUID
+    reserved_host_run_id: str
+    original_invocation_attempt_id: UUID
+    original_invocation_attempt_fence: int
+    original_invocation_attempt_token_sha256: str
+    completing_attempt_id: UUID
+    completing_attempt_fence: int
+    completing_attempt_token_sha256: str
+    host_outcome: AgentRunNativeOutcomeV1
+    envelope_bytes: bytes
+    envelope_sha256: str
+    result_schema_name: str
+    result_schema_version: int
+    result_document_bytes: bytes
+    result_document_sha256: str
+
+    def __post_init__(self) -> None:
+        """校验本地可判定的类型、边界与外部文档摘要。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 类型、边界、闭合状态或摘要不合法。
+        """
+        _agent_tenant(self.tenant_id)
+        for value in (
+            self.job_run_id,
+            self.correlation_id,
+            self.original_invocation_attempt_id,
+            self.completing_attempt_id,
+        ):
+            _agent_uuid(value)
+        for digest in (
+            self.sink_key_sha256,
+            self.original_invocation_attempt_token_sha256,
+            self.completing_attempt_token_sha256,
+            self.envelope_sha256,
+            self.result_document_sha256,
+        ):
+            _agent_hash(digest)
+        _agent_integer(self.original_invocation_attempt_fence, 1, _AGENT_I63_MAX)
+        _agent_integer(self.completing_attempt_fence, 1, _AGENT_I63_MAX)
+        _agent_text(self.reserved_host_run_id, 256)
+        _agent_text(self.result_schema_name, 96)
+        _agent_integer(self.result_schema_version, 1, _AGENT_V32_MAX)
+        if type(self.host_outcome) is not AgentRunNativeOutcomeV1:
+            raise JobInputError("AGENT_NATIVE_OUTCOME_INVALID")
+        _agent_bytes(self.envelope_bytes, _AGENT_ENVELOPE_MAX_BYTES)
+        _agent_bytes(self.result_document_bytes, _AGENT_DOCUMENT_MAX_BYTES)
+        if hashlib.sha256(_AGENT_ENVELOPE_DOMAIN + self.envelope_bytes).hexdigest() != self.envelope_sha256:
+            raise JobInputError("AGENT_NATIVE_ENVELOPE_HASH_INVALID")
+        preimage: dict[str, JsonValue] = {
+            "schema_name": self.result_schema_name,
+            "schema_version": self.result_schema_version,
+            "canonical_bytes": base64.b64encode(self.result_document_bytes).decode("ascii"),
+        }
+        canonical = json.dumps(preimage, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8", errors="strict"
+        )
+        if hashlib.sha256(_AGENT_DOCUMENT_DOMAIN + canonical).hexdigest() != self.result_document_sha256:
+            raise JobInputError("AGENT_NATIVE_DOCUMENT_HASH_INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRunOutcomeCommitRecordV1(AgentRunOutcomeCommitRequestV1):
+    """原生持久行在十八字段请求上仅增加原 PG committed_at。"""
+
+    committed_at: datetime
+
+    def __post_init__(self) -> None:
+        """校验原生请求字段与 PG UTC 时间，不添加物理 ordinal 列。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 原生字段或提交时间不合法。
+        """
+        AgentRunOutcomeCommitRequestV1.__post_init__(self)
+        _agent_utc(self.committed_at)
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedAgentAttemptLineageV1:
+    """未来 official 历史 reader 的纯值投影；摘要不证明真实 lease。"""
+
+    schema_version: int
+    tenant_id: TenantId
+    job_run_id: UUID
+    attempt_id: UUID
+    fence: int
+    token_sha256: str
+    lease_acquired_at: datetime
+    lease_expires_at: datetime
+    lease_released_at: datetime | None
+    historical_lease_readback_sha256: str
+
+    def __post_init__(self) -> None:
+        """验证历史键和时间，不要求历史 lease 仍然 live。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 字段、UTC 时间或先后关系不合法。
+        """
+        _agent_integer(self.schema_version, 1, 1)
+        _agent_tenant(self.tenant_id)
+        for value in (self.job_run_id, self.attempt_id):
+            _agent_uuid(value)
+        _agent_integer(self.fence, 1, _AGENT_I63_MAX)
+        _agent_hash(self.token_sha256)
+        _agent_hash(self.historical_lease_readback_sha256)
+        _agent_utc(self.lease_acquired_at)
+        _agent_utc(self.lease_expires_at)
+        if self.lease_expires_at <= self.lease_acquired_at:
+            raise JobInputError("AGENT_LINEAGE_EXPIRY_INVALID")
+        if self.lease_released_at is not None:
+            _agent_utc(self.lease_released_at)
+            if self.lease_released_at < self.lease_acquired_at:
+                raise JobInputError("AGENT_LINEAGE_RELEASE_INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedAgentCorrelationV1:
+    """保留完整既有 correlation 与 P6 十四 authority 列的历史原生值。"""
+
+    correlation: AgentRunCorrelation
+    original_invocation_attempt_id: UUID
+    original_invocation_attempt_fence: int
+    original_invocation_attempt_token_sha256: str
+    send_authority_id: UUID | None
+    send_authority_fence: int | None
+    send_authority_issued_at: datetime | None
+    send_authority_expires_at: datetime | None
+    send_authority_request_fingerprint: str | None
+    send_authority_state: AgentSendAuthorityStateV1
+    send_authority_fingerprint: str | None
+    sink_key_sha256: str | None
+    start_dispatch_version: int
+    invocation_authority_slot_active: bool
+    invocation_authority_slot_fingerprint: str | None
+
+    def __post_init__(self) -> None:
+        """校验原十二字段、original 全三元、issued 七元及 active slot 矩阵。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            JobInputError: 类型、完整键、nullable 状态或历史时间不合法。
+        """
+        correlation = self.correlation
+        if type(correlation) is not AgentRunCorrelation or type(correlation.tenant_id) is not TenantId:
+            raise JobInputError("AGENT_CORRELATION_TYPE_INVALID")
+        if type(correlation.tenant_id.value) is not str:
+            raise JobInputError("AGENT_CORRELATION_TENANT_INVALID")
+        _require_nonempty_text(correlation.tenant_id.value, "tenant_id")
+        for value in (correlation.id, correlation.job_id, correlation.attempt_id, self.original_invocation_attempt_id):
+            _agent_uuid(value)
+        _agent_integer(correlation.version, 1, _AGENT_I63_MAX)
+        if type(correlation.state) is not CorrelationState or type(correlation.idempotency_key) is not str:
+            raise JobInputError("AGENT_CORRELATION_VALUE_INVALID")
+        _require_nonempty_text(correlation.idempotency_key, "idempotency_key")
+        _agent_text(correlation.reserved_host_run_id, 256)
+        if correlation.reserved_host_run_id != f"run_{correlation.attempt_id.hex}":
+            raise JobInputError("AGENT_CORRELATION_RUN_INVALID")
+        _agent_utc(correlation.created_at)
+        _agent_utc(correlation.updated_at)
+        if correlation.observed_at is not None:
+            _agent_utc(correlation.observed_at)
+        if correlation.last_observation_sha256 is not None:
+            _agent_hash(correlation.last_observation_sha256)
+        if (correlation.observed_at is None) != (correlation.last_observation_sha256 is None):
+            raise JobInputError("AGENT_CORRELATION_OBSERVATION_INVALID")
+        _agent_integer(self.original_invocation_attempt_fence, 1, _AGENT_I63_MAX)
+        _agent_hash(self.original_invocation_attempt_token_sha256)
+        _agent_integer(self.start_dispatch_version, 0, 0)
+        if (
+            type(self.send_authority_state) is not AgentSendAuthorityStateV1
+            or type(self.invocation_authority_slot_active) is not bool
+        ):
+            raise JobInputError("AGENT_CORRELATION_AUTHORITY_STATE_INVALID")
+        if self.invocation_authority_slot_fingerprint is not None:
+            _agent_hash(self.invocation_authority_slot_fingerprint)
+        if self.invocation_authority_slot_active != (self.invocation_authority_slot_fingerprint is not None):
+            raise JobInputError("AGENT_CORRELATION_SLOT_INVALID")
+        issued_presence = (
+            self.send_authority_id is not None,
+            self.send_authority_fence is not None,
+            self.send_authority_issued_at is not None,
+            self.send_authority_expires_at is not None,
+            self.send_authority_request_fingerprint is not None,
+            self.send_authority_fingerprint is not None,
+            self.sink_key_sha256 is not None,
+        )
+        unissued = self.send_authority_state in (
+            AgentSendAuthorityStateV1.UNISSUED,
+            AgentSendAuthorityStateV1.NO_SEND_CLOSED_UNISSUED,
+            AgentSendAuthorityStateV1.LEGACY_READBACK_ONLY,
+        )
+        if (unissued and any(issued_presence)) or (not unissued and not all(issued_presence)):
+            raise JobInputError("AGENT_CORRELATION_ISSUED_TUPLE_INVALID")
+        if self.send_authority_state is AgentSendAuthorityStateV1.LEGACY_READBACK_ONLY:
+            if self.invocation_authority_slot_active:
+                raise JobInputError("AGENT_CORRELATION_LEGACY_SLOT_INVALID")
+            # legacy 原始 attempt 只能来自这条 correlation 的同一历史 lease。
+            if self.original_invocation_attempt_id != correlation.attempt_id:
+                raise JobInputError("AGENT_CORRELATION_LEGACY_ATTEMPT_INVALID")
+        if self.send_authority_id is not None:
+            _agent_uuid(self.send_authority_id)
+        if self.send_authority_fence is not None:
+            _agent_integer(self.send_authority_fence, 1, _AGENT_I63_MAX)
+        if self.send_authority_request_fingerprint is not None:
+            _agent_hash(self.send_authority_request_fingerprint)
+        if self.send_authority_fingerprint is not None:
+            _agent_hash(self.send_authority_fingerprint)
+        if self.sink_key_sha256 is not None:
+            _agent_hash(self.sink_key_sha256)
+        if self.send_authority_issued_at is not None and self.send_authority_expires_at is not None:
+            _agent_utc(self.send_authority_issued_at)
+            _agent_utc(self.send_authority_expires_at)
+            if self.send_authority_expires_at <= self.send_authority_issued_at:
+                raise JobInputError("AGENT_CORRELATION_AUTHORITY_EXPIRY_INVALID")
+
+
+__all__ += [
+    "AgentRunNativeOutcomeV1",
+    "AgentSendAuthorityStateV1",
+    "AuthorizedAgentRunV1",
+    "AgentRunOutcomeCommitKeyV1",
+    "AgentRunOutcomeCommitRequestV1",
+    "AgentRunOutcomeCommitRecordV1",
+    "PersistedAgentAttemptLineageV1",
+    "PersistedAgentCorrelationV1",
+    "encode_agent_authorization_decision_v1",
+    "agent_authorization_decision_sha256_v1",
 ]

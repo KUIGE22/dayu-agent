@@ -166,11 +166,12 @@ def _free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _run_docker(args: list[str]) -> str:
-    """执行 docker 命令并返回 stdout。
+def _run_docker(args: list[str], postgres_password: str | None = None) -> str:
+    """执行 docker 命令并返回 stdout，可将 PostgreSQL 密码送入子进程环境。
 
     Args:
         args: docker 子命令参数列表（不含 ``docker``）。
+        postgres_password: 可选的 ``POSTGRES_PASSWORD`` 值，仅写入子进程环境。
 
     Returns:
         命令 stdout 文本。
@@ -180,16 +181,25 @@ def _run_docker(args: list[str]) -> str:
             截断且不含 DSN/password。
     """
 
-    completed = subprocess.run(
-        ["docker", *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise PlatformIntegrationError(
-            f"docker {' '.join(args[:2])} 失败: {completed.stderr.strip()[-500:]}"
+    if postgres_password is None:
+        completed = subprocess.run(
+            ["docker", *args],
+            capture_output=True,
+            text=True,
+            check=False,
         )
+    else:
+        child_environment = os.environ.copy()
+        child_environment["POSTGRES_PASSWORD"] = postgres_password
+        completed = subprocess.run(
+            ["docker", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=child_environment,
+        )
+    if completed.returncode != 0:
+        raise PlatformIntegrationError(f"docker {' '.join(args[:2])} 失败: {completed.stderr.strip()[-500:]}")
     return completed.stdout.strip()
 
 
@@ -334,11 +344,12 @@ def _start_cluster() -> PlatformCluster:
                 "--label",
                 f"{_LABEL_KEY}={owner_label}",
                 "--env",
-                "POSTGRES_PASSWORD=" + admin_password,
+                "POSTGRES_PASSWORD",
                 "--publish",
                 f"127.0.0.1:{host_port}:5432",
                 POSTGRES_16_14_IMAGE,
-            ]
+            ],
+            postgres_password=admin_password,
         )
         _wait_postgres_ready(container_name)
     except PlatformIntegrationError:

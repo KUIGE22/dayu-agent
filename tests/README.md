@@ -48,6 +48,7 @@
   - `tests/investment/test_identity_repositories.py` 是**无需数据库的 unit lane**：domain/source 的 frozen DTO/closed enums/canonical UUID、repository 协议签名与五类稳定错误、`InvestmentIdentityService` 窄服务契约（注册名/协议满足/close 幂等/深冻结 JSON，含 nested mutation/tuple mapping/NaN/cycle 反例）
   - `tests/investment/test_evidence_review_auth.py` 验证私有 S31-Auth 的 canonical bearer、租户提示、两条授权 SQL 和脱敏见证，不依赖数据库
   - `tests/investment/test_candidate_promotion_auth.py` 验证固定 Fact 动作入口、闭合双目的 private guard、旧 SQL 原字节/signature 与 sibling witness 的标准 serializer 边界；unit 不作为真实权限证明
+  - `test_agent_execution_outcome_contract.py` 和 `test_agent_run_outcome_storage_contract.py` 核对 C0–C2 原字节、F0 类型契约、同 Session 的 O01 参数与十九列解码，以及提交确认、独立读回和错误映射。此组使用 CPU 夹具。
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
   - `test_f0_baseline_sources.py` 核对原八份迁移的源码字节和文件身份，覆盖同长度改写、额外迁移和软链接。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
@@ -70,6 +71,7 @@
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。
   - `test_b0_f0_authority_roles.py` 与 `test_b0_f0_authority_history.py` 在独占 PG16 验证角色属性和共享依赖、已提交历史读回、现行角色漂移拒绝以及退休后新角色 OID。端点目录使用测试数据。
   - `tests/integration/investment/test_postgres_jobs.py` 覆盖 `PostgresJobStore` 的 PG16 fault matrix，并证明新 enqueue 在 session/fingerprint/SQL/publish 前 strict canonical admission、持久化三列原请求 identity，以及 retry 只改 current `available_at`
+  - `tests/investment/test_job_store_root_session.py` 用真实 SQLAlchemy Session 验证建立事务时的失败与清理。`TestRootSessionPrefix` 在独占 PG16 验证同连接上的租户设置、组织根锁与 job 锁顺序，以及锁冲突、释放和缺失组织。
   - `tests/integration/investment/test_postgres_sources.py` 是 Source repository owner；新增 manual/scheduled hostile retry 覆盖，证明跨 UTC 日界、首次 acquire 前 retry 与 generation takeover 均以 `original_available_at` 构造 provenance
   - `tests/integration/investment/test_identity_repositories_postgres.py` 验证 identity/source repository 真实行为与 production startup black-box，其 production provider mapping 精确为 `investment_identity` / `investment_sources` / `durable_jobs` / `durable_schedules` 四个 Service，并守住 exact-one Source Sync handler 与共享 PostgreSQL session factory
   - `tests/integration/investment/test_postgres_schedules.py` 覆盖 schedule/occurrence outbox、activation PG clock、disable/materialize 竞态、崩溃窗口重放、双 scheduler 并发与 cursor/page fairness

@@ -32,12 +32,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Never
 from unittest.mock import MagicMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.engine import Row
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Connection, ExecutionContext, Row
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
+from sqlalchemy.engine import Result
+from psycopg import Cursor as PsycopgCursor
+from psycopg import Error as PsycopgError
 
 from dayu.contracts.agent_execution import (
     AcceptedExecutionSpec,
@@ -615,6 +621,147 @@ def _execute(
             conn.commit()
     finally:
         engine.dispose()
+
+
+def _seed_tenant_b_organization(jobs_db: tuple[PlatformCluster, str]) -> None:
+    """为限定跨租户用例创建 canonical B organization root。
+
+    Args:
+        jobs_db: 当前测试的真实 PostgreSQL cluster 与数据库名。
+
+    Returns:
+        无。
+
+    Raises:
+        SQLAlchemyError: bootstrap INSERT 失败时传播。
+    """
+
+    _execute(
+        jobs_db,
+        f"INSERT INTO {_JOBS_SCHEMA}.organizations "
+        "(id, slug, display_name, status, version) "
+        "VALUES (:id, :slug, :display_name, 'active', 1)",
+        {
+            "id": _TENANT_B.value,
+            "slug": "root-prefix-tenant-b",
+            "display_name": "Root Prefix Tenant B",
+        },
+    )
+
+
+class _RootPrefixRecorder:
+    """记录实际 root prefix 与后续 job lock 的连接身份和顺序。"""
+
+    def __init__(self, tenant_id: str) -> None:
+        """初始化 recorder。
+
+        Args:
+            tenant_id: 事务应使用的 canonical tenant UUID 文本。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
+
+        self.tenant_id = tenant_id
+        self.entries: list[tuple[str, int]] = []
+        self.backend_pid: int | None = None
+        self.setting: str | None = None
+        self.reading_context = False
+
+    def before_cursor_execute(
+        self,
+        connection: Connection,
+        cursor: PsycopgCursor[tuple[_RowValue, ...]],
+        statement: str,
+        parameters: tuple[_RowValue, ...] | dict[str, _RowValue],
+        context: ExecutionContext,
+        executemany: bool,
+    ) -> None:
+        """记录事务 SQL，并在 root 前缀内读取当前连接身份。
+
+        Args:
+            connection: 当前 SQLAlchemy 连接。
+            statement: 执行中的 SQL。
+            parameters: SQL 绑定值，方法不记录其内容。
+            context: SQLAlchemy 执行上下文。
+            executemany: 是否批量执行。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: tenant GUC 或同连接身份不满足合同。
+            SQLAlchemyError: 同连接 PID/current_setting 查询失败时传播。
+        """
+
+        del cursor, parameters, context
+        if executemany or self.reading_context:
+            return
+        connection_identity = id(connection)
+        if "set_config" in statement:
+            self.entries.append(("guc", connection_identity))
+        elif "organizations" in statement and "FOR KEY SHARE" in statement:
+            self.entries.append(("root", connection_identity))
+            self.reading_context = True
+            try:
+                row = connection.exec_driver_sql(
+                    "SELECT pg_backend_pid(), current_setting('app.tenant_id', true)"
+                ).one()
+            finally:
+                self.reading_context = False
+            pid_value, setting_value = row
+            if not isinstance(pid_value, int) or not isinstance(setting_value, str):
+                raise AssertionError("tenant context probe returned invalid values")
+            self.backend_pid = pid_value
+            self.setting = setting_value
+            if setting_value != self.tenant_id:
+                raise AssertionError("tenant setting mismatch")
+        elif "FOR UPDATE" in statement:
+            self.entries.append(("job_lock", connection_identity))
+
+
+class _RememberingSessionFactory(sessionmaker[Session]):
+    """委托到真实 factory，并保留刚创建的 Session 供事件合同断言。"""
+
+    def __init__(self, delegate: sessionmaker[Session]) -> None:
+        """初始化真实 factory 委托。
+
+        Args:
+            delegate: 已绑定 app engine 的 SQLAlchemy factory。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
+
+        super().__init__()
+        self.delegate = delegate
+        self.last_session: Session | None = None
+
+    def __call__(self, **local_kw: Never) -> Session:
+        """从真实 factory 创建 Session 并记录对象身份。
+
+        Args:
+            local_kw: sessionmaker 的可选局部参数；调用方不应传入。
+
+        Returns:
+            由原 factory 创建的真实 Session。
+
+        Raises:
+            AssertionError: 调用方意外传入额外 factory 参数时抛出。
+            BaseException: 原 factory 创建 Session 失败时传播。
+        """
+
+        if local_kw:
+            raise AssertionError("unexpected factory kwargs")
+        session = self.delegate()
+        self.last_session = session
+        return session
 
 
 def _job_row(jobs_db, job_id: UUID) -> _SqlRow:
@@ -2981,12 +3128,24 @@ class TestCorrelationReserveAndAuthorize:
 
     @pytest.mark.integration
     def test_get_agent_run_correlation_is_tenant_scoped_not_found_and_invariant_checked(
-        self, store: PostgresJobStore, jobs_db
+        self, store: PostgresJobStore, jobs_db: tuple[PlatformCluster, str]
     ) -> None:
-        """correlation 按 (tenant, id) 读取：跨租户 not-found、不变量校验。"""
+        """correlation 按 (tenant, id) 读取：跨租户 not-found、不变量校验。
+
+        Args:
+            store: 真实 PostgreSQL job store。
+            jobs_db: 当前真实 PG16 数据库信息。
+
+        Returns:
+            无。
+
+        Raises:
+            JobNotFoundError: 跨租户读取按仓储合同返回 not-found。
+        """
 
         from dayu.investment.domain.jobs import JobNotFoundError
 
+        _seed_tenant_b_organization(jobs_db)
         _, claim, correlation = _reserve_correlation(store, jobs_db)
         found = store.get_agent_run_correlation(_SCOPE_A, correlation.id)
         assert found.id == correlation.id
@@ -4988,12 +5147,25 @@ class TestTenantIsolation:
 
     @pytest.mark.integration
     def test_postgres_jobs_cross_tenant_reads_are_not_found_and_writes_denied(
-        self, store: PostgresJobStore, jobs_db
+        self, store: PostgresJobStore, jobs_db: tuple[PlatformCluster, str]
     ) -> None:
-        """租户 B 读/写租户 A 的 job/correlation 均失败。"""
+        """租户 B 读/写租户 A 的 job/correlation 均失败。
+
+        Args:
+            store: 真实 PostgreSQL job store。
+            jobs_db: 当前真实 PG16 数据库信息。
+
+        Returns:
+            无。
+
+        Raises:
+            JobNotFoundError: 跨租户 correlation 读取按仓储合同返回 not-found。
+            Exception: 跨租户写入由 RLS/仓储合同拒绝。
+        """
 
         from dayu.investment.domain.jobs import JobNotFoundError
 
+        _seed_tenant_b_organization(jobs_db)
         _, job_id = _enqueue(store, _SCOPE_A, _pg_request(jobs_db))
         claim = _claim(store, _SCOPE_A, "worker-1")
         assert claim is not None
@@ -5028,3 +5200,321 @@ class TestTenantIsolation:
             from tests.integration.investment.conftest import drop_temporary_login
 
             drop_temporary_login(cluster, login)
+
+
+class _PostRootFault:
+    """在真实 root SELECT 完成后、Session handoff 前注入单次故障。"""
+
+    def __init__(
+        self,
+        factory: _RememberingSessionFactory,
+        fault: BaseException,
+    ) -> None:
+        """保存真实 session factory 与待注入异常。
+
+        Args:
+            factory: 返回真实 app Session 的委托工厂。
+            fault: root query 执行后要抛出的异常对象。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
+
+        self.factory = factory
+        self.fault = fault
+        self.triggered = False
+
+    def do_orm_execute(self, state: ORMExecuteState) -> Result[tuple[str]]:
+        """执行真实 ORM 查询，并在目标 root 结果后注入故障。
+
+        Args:
+            state: 当前真实 ORM 执行事件。
+
+        Returns:
+            原始 statement 的 SQLAlchemy Result。
+
+        Raises:
+            BaseException: root statement 成功执行后抛出预设故障。
+        """
+
+        if (
+            state.session is self.factory.last_session
+            and "organizations" in str(state.statement)
+            and "FOR KEY SHARE" in str(state.statement)
+        ):
+            state.invoke_statement()
+            self.triggered = True
+            raise self.fault
+        return state.invoke_statement()
+
+
+class TestRootSessionPrefix:
+    """真实 PG16 root 行锁、同连接顺序与 setup cleanup 集成验证。"""
+
+    @pytest.mark.integration
+    def test_root_prefix_same_connection_and_public_claim_order(
+        self, store: PostgresJobStore, jobs_db: tuple[PlatformCluster, str]
+    ) -> None:
+        """public claim 在同一连接按 GUC、root、job 锁顺序执行。
+
+        Args:
+            store: 真实 app login 的 JobStore。
+            jobs_db: 当前真实 PG16 数据库信息。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: SQL 顺序、连接身份、backend PID 或 tenant GUC 不符时抛出。
+        """
+
+        _, _ = _enqueue(store, _SCOPE_A, _pg_request(jobs_db))
+        probe = store._session_factory()
+        engine = probe.get_bind()
+        probe.close()
+        recorder = _RootPrefixRecorder(_TENANT_A.value)
+        event.listen(engine, "before_cursor_execute", recorder.before_cursor_execute)
+        original_factory = store._session_factory
+        remembering_factory = _RememberingSessionFactory(original_factory)
+        store._session_factory = remembering_factory
+        try:
+            claim = _claim(store, _SCOPE_A)
+            assert claim is not None
+            labels = [label for label, _ in recorder.entries]
+            assert labels[0:3] == ["guc", "root", "job_lock"]
+            identities = [identity for _, identity in recorder.entries[0:3]]
+            assert len(set(identities)) == 1
+            assert recorder.backend_pid is not None and recorder.backend_pid > 0
+            assert recorder.setting == _TENANT_A.value
+        finally:
+            store._session_factory = original_factory
+            event.remove(engine, "before_cursor_execute", recorder.before_cursor_execute)
+
+    @pytest.mark.parametrize("finish", ["commit", "rollback"])
+    @pytest.mark.integration
+    def test_key_share_conflict_compatibility_and_release(
+        self, store: PostgresJobStore, jobs_db: tuple[PlatformCluster, str], finish: str
+    ) -> None:
+        """root KEY SHARE 允许非 key 更新、阻止 key 更新并在 caller 收尾后释放。
+
+        Args:
+            store: 真实 app login 的 JobStore。
+            jobs_db: 当前真实 PG16 数据库信息。
+            finish: 模拟 caller 对成功 setup 的 commit 或 rollback。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: 锁兼容性、SQLSTATE 或锁释放行为不符时抛出。
+        """
+
+        cluster, database = jobs_db
+        root_id = uuid4()
+        changed_id = uuid4()
+        _execute(
+            jobs_db,
+            f"INSERT INTO {_JOBS_SCHEMA}.organizations "
+            "(id, slug, display_name, status, version) "
+            "VALUES (:id, :slug, :display_name, 'active', 1)",
+            {
+                "id": str(root_id),
+                "slug": f"root-prefix-{root_id.hex}",
+                "display_name": "Root Prefix Lock Test",
+            },
+        )
+        scope = Principal(tenant_id=TenantId(str(root_id)), user_id="root-lock").to_scope()
+        session: Session | None = None
+        bootstrap_engine = create_platform_engine(cluster.dsn_for_database(database, "postgres"))
+        try:
+            session, tenant = store._session(scope)
+            assert tenant.value == str(root_id)
+            with bootstrap_engine.connect() as connection:
+                connection.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                connection.execute(text("SET LOCAL statement_timeout = '5s'"))
+                connection.execute(
+                    text(
+                        f"UPDATE {_JOBS_SCHEMA}.organizations "
+                        "SET display_name = 'Root Prefix Compatible' WHERE id = :id"
+                    ),
+                    {"id": str(root_id)},
+                )
+                connection.rollback()
+            with bootstrap_engine.connect() as connection:
+                connection.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                connection.execute(text("SET LOCAL statement_timeout = '5s'"))
+                with pytest.raises(DBAPIError) as caught:
+                    connection.execute(
+                        text(
+                            f"UPDATE {_JOBS_SCHEMA}.organizations "
+                            "SET id = CAST(:new_id AS uuid) WHERE id = CAST(:id AS uuid)"
+                        ),
+                        {"new_id": str(changed_id), "id": str(root_id)},
+                    )
+                assert isinstance(caught.value.orig, PsycopgError)
+                assert caught.value.orig.sqlstate == "55P03"
+                connection.rollback()
+            if finish == "commit":
+                session.commit()
+            else:
+                session.rollback()
+            session.close()
+            session = None
+            with bootstrap_engine.connect() as connection:
+                connection.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                connection.execute(text("SET LOCAL statement_timeout = '5s'"))
+                update_result = connection.execute(
+                    text(
+                        f"UPDATE {_JOBS_SCHEMA}.organizations "
+                        "SET id = CAST(:new_id AS uuid) WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"new_id": str(changed_id), "id": str(root_id)},
+                )
+                assert update_result.rowcount == 1
+                updated_root_id = connection.execute(
+                    text(f"SELECT id::text FROM {_JOBS_SCHEMA}.organizations " "WHERE id = CAST(:changed_id AS uuid)"),
+                    {"changed_id": str(changed_id)},
+                ).scalar_one_or_none()
+                assert updated_root_id == str(changed_id)
+                connection.commit()
+        finally:
+            if session is not None:
+                session.rollback()
+                session.close()
+            bootstrap_engine.dispose()
+            _execute(
+                jobs_db,
+                f"DELETE FROM {_JOBS_SCHEMA}.organizations "
+                "WHERE id IN (CAST(:root_id AS uuid), CAST(:changed_id AS uuid))",
+                {"root_id": str(root_id), "changed_id": str(changed_id)},
+            )
+
+    @pytest.mark.parametrize("fault_kind", ["ordinary", "interrupt", "exit"])
+    @pytest.mark.integration
+    def test_post_lock_setup_failure_releases_connection_and_root(
+        self, jobs_db: tuple[PlatformCluster, str], fault_kind: str
+    ) -> None:
+        """root query 成功后 handoff 前失败时回收事务、GUC 与 KEY SHARE。
+
+        Args:
+            jobs_db: 当前真实 PG16 数据库信息。
+            fault_kind: 普通错误、KeyboardInterrupt 或 SystemExit。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: 故障映射、连接复用、GUC 清理或锁释放不符时抛出。
+        """
+
+        cluster, database = jobs_db
+        login = create_temporary_login(cluster, database, member_of="dayu_platform_app")
+        engine = create_engine(
+            login.dsn,
+            echo=False,
+            hide_parameters=True,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        bootstrap_engine = create_platform_engine(cluster.dsn_for_database(database, "postgres"))
+        factory = _RememberingSessionFactory(create_platform_session_factory(engine))
+        store = PostgresJobStore(session_factory=factory)
+        root_id = uuid4()
+        changed_id = uuid4()
+        _execute(
+            jobs_db,
+            f"INSERT INTO {_JOBS_SCHEMA}.organizations "
+            "(id, slug, display_name, status, version) "
+            "VALUES (:id, :slug, :display_name, 'active', 1)",
+            {
+                "id": str(root_id),
+                "slug": f"root-prefix-fault-{root_id.hex}",
+                "display_name": "Root Prefix Fault Test",
+            },
+        )
+        scope = Principal(tenant_id=TenantId(str(root_id)), user_id="root-fault").to_scope()
+        fault: BaseException
+        if fault_kind == "ordinary":
+            fault = RuntimeError("private root fault")
+        elif fault_kind == "interrupt":
+            fault = KeyboardInterrupt("private root interrupt")
+        else:
+            fault = SystemExit("private root exit")
+        post_root_fault = _PostRootFault(factory, fault)
+        event.listen(Session, "do_orm_execute", post_root_fault.do_orm_execute, retval=True)
+        try:
+            if isinstance(fault, Exception):
+                with pytest.raises(JobRepositoryFailureError):
+                    store._session(scope)
+            else:
+                with pytest.raises(type(fault)) as caught:
+                    store._session(scope)
+                assert caught.value is fault
+            assert post_root_fault.triggered is True
+            failed_session = factory.last_session
+            assert failed_session is not None
+            probe = factory()
+            try:
+                probe.begin()
+                setting = probe.execute(text("SELECT current_setting('app.tenant_id', true)")).scalar()
+                assert setting in (None, "")
+                probe.rollback()
+            finally:
+                probe.close()
+            with bootstrap_engine.begin() as connection:
+                connection.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                update_result = connection.execute(
+                    text(
+                        f"UPDATE {_JOBS_SCHEMA}.organizations "
+                        "SET id = CAST(:new_id AS uuid) WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"new_id": str(changed_id), "id": str(root_id)},
+                )
+                assert update_result.rowcount == 1
+                updated_root_id = connection.execute(
+                    text(f"SELECT id::text FROM {_JOBS_SCHEMA}.organizations " "WHERE id = CAST(:changed_id AS uuid)"),
+                    {"changed_id": str(changed_id)},
+                ).scalar_one_or_none()
+                assert updated_root_id == str(changed_id)
+        finally:
+            event.remove(Session, "do_orm_execute", post_root_fault.do_orm_execute)
+            engine.dispose()
+            bootstrap_engine.dispose()
+            drop_temporary_login(cluster, login)
+            _execute(
+                jobs_db,
+                f"DELETE FROM {_JOBS_SCHEMA}.organizations "
+                "WHERE id IN (CAST(:root_id AS uuid), CAST(:changed_id AS uuid))",
+                {"root_id": str(root_id), "changed_id": str(changed_id)},
+            )
+
+    @pytest.mark.integration
+    def test_missing_root_is_safe_without_handoff(self, store: PostgresJobStore) -> None:
+        """合法但不存在的 tenant root 失败关闭且归还连接。
+
+        Args:
+            store: 真实 app login 的 JobStore。
+
+        Returns:
+            无。
+
+        Raises:
+            AssertionError: 缺失 root 未映射安全错误或连接未归还时抛出。
+        """
+
+        scope = Principal(tenant_id=TenantId(str(uuid4())), user_id="missing-root").to_scope()
+        with pytest.raises(JobRepositoryFailureError) as caught:
+            store._session(scope)
+        assert caught.value.args == ()
+        probe = store._session_factory()
+        try:
+            probe.begin()
+            setting = probe.execute(text("SELECT current_setting('app.tenant_id', true)")).scalar()
+            assert setting in (None, "")
+            probe.rollback()
+        finally:
+            probe.close()
