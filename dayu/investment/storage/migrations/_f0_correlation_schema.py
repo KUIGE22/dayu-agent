@@ -133,15 +133,22 @@ ORDER BY a.attnum
 """
 
 _LEGACY_GUARD_CATALOG = """
-SELECT t.tgname::text = 'guard_agent_run_correlations_immutable_columns_trigger'
+SELECT c.oid, p.oid, t.oid,
+   t.tgname::text = 'guard_agent_run_correlations_immutable_columns_trigger'
    AND t.tgtype = 19 AND t.tgenabled = 'O' AND t.tgqual IS NULL
    AND t.tgnargs = 0 AND t.tgconstraint = 0 AND t.tgattr::text = ''
+   AND t.tgargs = pg_catalog.decode('', 'hex') AND t.tgconstrindid = 0 AND t.tgconstrrelid = 0
+   AND NOT (t.tgdeferrable OR t.tginitdeferred)
    AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND t.tgparentid = 0
    AND p.proname = 'guard_agent_run_correlations_immutable_columns'
    AND p.pronamespace = c.relnamespace AND p.proowner = c.relowner
    AND p.pronargs = 0 AND p.prorettype = 'pg_catalog.trigger'::regtype
    AND p.prolang = (SELECT oid FROM pg_catalog.pg_language WHERE lanname = 'plpgsql')
    AND p.prokind = 'f' AND NOT p.prosecdef AND NOT p.proisstrict AND NOT p.proretset
+   AND NOT p.proleakproof AND p.pronargdefaults = 0 AND p.proargdefaults IS NULL
+   AND p.provariadic = 0 AND p.prosupport = 0 AND p.procost = 100 AND p.prorows = 0
+   AND p.proargnames IS NULL AND p.proallargtypes IS NULL AND p.proargmodes IS NULL
+   AND p.probin IS NULL AND p.prosqlbody IS NULL AND p.protrftypes IS NULL
    AND p.provolatile = 'v' AND p.proparallel = 'u' AND p.proconfig IS NULL
    AND p.proacl IS NULL AND p.prosrc = :expected_body
 FROM pg_catalog.pg_trigger AS t
@@ -163,6 +170,29 @@ SELECT EXISTS (
 """
 
 
+def _read_correlation_guard_identity(connection: Connection, body: str) -> tuple[int, int, int]:
+    """核对 ARC 守卫的固定目录及函数体。
+
+    Args:
+        connection: 当前持有 ARC 锁的根事务连接。
+        body: 当前阶段冻结函数体。
+
+    Returns:
+        实际表、函数和触发器 OID。
+
+    Raises:
+        PlatformMigrationAdmissionError: 触发器或函数目录漂移。
+        DBAPIError: PostgreSQL 查询失败。
+    """
+    rows = connection.execute(text(_LEGACY_GUARD_CATALOG), {"expected_body": body}).fetchmany(2)
+    if len(rows) != 1:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    relation, routine, trigger, exact = rows[0]
+    if exact is not True or not all(type(oid) is int and 0 < oid < 2**32 for oid in (relation, routine, trigger)):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return relation, routine, trigger
+
+
 def install_f0_correlation_schema(connection: Connection) -> None:
     """在同一迁移事务中按顺序增列、回填和建立 ARC 物理约束。
 
@@ -179,15 +209,12 @@ def install_f0_correlation_schema(connection: Connection) -> None:
 
     assert_f0_predecessor_lineage(connection)
     legacy_columns = connection.exec_driver_sql(_LEGACY_COLUMN_CATALOG).all()
-    guard_matches = connection.execute(
-        text(_LEGACY_GUARD_CATALOG), {"expected_body": _LEGACY_GUARD_BODY},
-    ).all()
+    _read_correlation_guard_identity(connection, _LEGACY_GUARD_BODY)
     reserved_exists = connection.execute(
         text(_PREEXISTING_OBJECTS), {"names": list(_RESERVED_NAMES)},
     ).scalar_one()
     if (
         tuple(tuple(row) for row in legacy_columns) != _LEGACY_COLUMNS
-        or [tuple(row) for row in guard_matches] != [(True,)]
         or reserved_exists is not False
         or connection.exec_driver_sql("SHOW session_replication_role").scalar_one() != "origin"
     ):
