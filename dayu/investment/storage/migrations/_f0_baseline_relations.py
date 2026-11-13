@@ -15,6 +15,19 @@ from dayu.investment.storage.migrations._f0_baseline_keys import (
     F0BaselineIndex,
     read_f0_baseline_keys,
 )
+from dayu.investment.storage.migrations._f0_baseline_policies import (
+    POLICIES_SQL,
+    F0BaselinePolicy,
+    read_f0_baseline_policies,
+)
+from dayu.investment.storage.migrations._f0_baseline_routines import (
+    ROUTINES_SQL,
+    TRIGGERS_SQL,
+    F0BaselineRoutine,
+    F0BaselineTrigger,
+    read_f0_baseline_routines,
+    read_f0_baseline_triggers,
+)
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
@@ -100,7 +113,19 @@ SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
            WHERE a.attrelid = c.oid AND a.attnum > 0
        ) END AS columns,
        CASE WHEN c.relkind = 'r' THEN {CONSTRAINTS_SQL} END AS constraints,
-       CASE WHEN c.relkind = 'r' THEN {INDEXES_SQL} END AS indexes
+       CASE WHEN c.relkind = 'r' THEN {INDEXES_SQL} END AS indexes,
+       CASE WHEN c.relkind = 'r' THEN {POLICIES_SQL} END AS policies,
+       CASE WHEN c.relkind = 'r' THEN {TRIGGERS_SQL} END AS triggers,
+       CASE WHEN c.relkind = 'r' AND c.relname = 'organizations' THEN {ROUTINES_SQL} END AS routines,
+       NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_trigger AS tr
+           LEFT JOIN pg_catalog.pg_constraint AS k ON k.oid = tr.tgconstraint
+           LEFT JOIN pg_catalog.pg_class AS src ON src.oid = k.conrelid
+           LEFT JOIN pg_catalog.pg_class AS dst ON dst.oid = k.confrelid
+           WHERE tr.tgrelid = c.oid AND tr.tgisinternal
+             AND (k.contype = 'f' AND src.relnamespace = c.relnamespace
+                  AND dst.relnamespace = c.relnamespace AND c.oid IN (k.conrelid, k.confrelid)) IS NOT TRUE
+       ) AS internal_triggers_bound
 FROM pg_catalog.pg_namespace AS n
 JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid
 JOIN pg_catalog.pg_roles AS bootstrap ON bootstrap.rolname = current_user
@@ -139,6 +164,16 @@ class F0BaselineRelation:
     columns: tuple[F0BaselineColumn, ...]
     constraints: tuple[F0BaselineConstraint, ...]
     indexes: tuple[F0BaselineIndex, ...]
+    policies: tuple[F0BaselinePolicy, ...]
+    triggers: tuple[F0BaselineTrigger, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class F0BaselineCatalog:
+    """同一目录快照中的关系和平台函数。"""
+
+    relations: tuple[F0BaselineRelation, ...]
+    routines: tuple[F0BaselineRoutine, ...]
 
 
 def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
@@ -173,7 +208,7 @@ def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
 
 def read_f0_baseline_relations(
     connection: Connection, witness: MigrationLockWitness,
-) -> tuple[F0BaselineRelation, ...]:
+) -> F0BaselineCatalog:
     """核对原 0008 平台表集合，返回按名称排序的实际关系身份。
 
     Args:
@@ -181,7 +216,7 @@ def read_f0_baseline_relations(
         witness: 同一物理连接和顶层事务的实际锁见证。
 
     Returns:
-        34 张表、行类型、列、约束和索引。触发器及 ACL 另行核对。
+        34 张表、行类型、列、约束、索引、策略、触发器及平台函数。ACL 另行核对。
 
     Raises:
         PlatformMigrationAdmissionError: 事务、版本或平台关系目录不符。
@@ -194,14 +229,18 @@ def read_f0_baseline_relations(
 
     # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
     search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
-    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog"})
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
     rows = connection.execute(_RELATIONS, {"head": _PREDECESSOR}).all()
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
+    routines: tuple[F0BaselineRoutine, ...] | None = None
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
     for row in rows:
-        name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced, exact_head, admissible, raw, keys, indexes = row
-        if exact_head is not True or admissible is not True:
+        (
+            name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced,
+            exact_head, admissible, raw, keys, indexes, policies, triggers, raw_routines, internal_triggers_bound,
+        ) = row
+        if exact_head is not True or admissible is not True or internal_triggers_bound is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if kind == "i":
             continue
@@ -212,12 +251,23 @@ def read_f0_baseline_relations(
             raise PlatformMigrationAdmissionError(_DRIFT)
         columns = _read_columns(name, raw)
         constraints, physical_indexes = read_f0_baseline_keys(name, keys, indexes)
+        exact_policies = read_f0_baseline_policies(name, enabled, policies)
+        exact_triggers = read_f0_baseline_triggers(name, triggers)
+        if name == "organizations":
+            routines = read_f0_baseline_routines(raw_routines)
         tables.append(F0BaselineRelation(
-            name, relation_oid, rowtype_oid, owner_oid, enabled, forced, columns, constraints, physical_indexes,
+            name, relation_oid, rowtype_oid, owner_oid, enabled, forced,
+            columns, constraints, physical_indexes, exact_policies, exact_triggers,
         ))
     if tuple((t.name, t.rls_enabled, t.rls_forced) for t in tables) != tuple(
         (name, private, private) for name, private in _EXPECTED
     ):
         raise PlatformMigrationAdmissionError(_DRIFT)
+    if routines is None:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    routine_oids = {routine.name: routine.oid for routine in routines if not routine.arguments}
+    if any(routine_oids.get(trigger.routine_name) != trigger.routine_oid
+           for table in tables for trigger in table.triggers):
+        raise PlatformMigrationAdmissionError(_DRIFT)
     assert_migration_lock(connection, witness)
-    return tuple(tables)
+    return F0BaselineCatalog(tuple(tables), routines)

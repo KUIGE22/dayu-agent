@@ -23,6 +23,19 @@ _TABLES = (
 )
 _PUBLIC = {"companies", "securities", "source_definitions"}
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
+_MUTATE_INTERNAL_TRIGGER = """DO $$
+DECLARE trigger_name name;
+BEGIN
+    SELECT tr.tgname INTO STRICT trigger_name
+    FROM pg_catalog.pg_trigger AS tr
+    JOIN pg_catalog.pg_constraint AS k ON k.oid = tr.tgconstraint
+    JOIN pg_catalog.pg_proc AS p ON p.oid = tr.tgfoid
+    WHERE k.conname = 'fk_candidate_intake_receipts_security'
+      AND tr.tgrelid = 'dayu_platform.candidate_intake_receipts'::regclass
+      AND p.proname = 'RI_FKey_check_ins';
+    EXECUTE '{before}' || pg_catalog.quote_ident(trigger_name) || '{after}';
+END;
+$$"""
 
 
 def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(original_pg: Engine) -> None:
@@ -40,6 +53,8 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
 
     with original_pg.connect() as connection, connection.begin():
         witness = acquire_migration_lock(connection)
+        connection.exec_driver_sql("CREATE TEMP TABLE fixture_namespace_anchor (value integer)")
+        connection.exec_driver_sql("CREATE TYPE pg_temp.jsonb AS (value integer)")
         connection.exec_driver_sql("SET LOCAL search_path = public, pg_catalog")
         baseline = read_f0_baseline(connection, witness)
         assert connection.exec_driver_sql("SHOW search_path").scalar_one() == "public, pg_catalog"
@@ -60,6 +75,11 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
         assert sum(len(table.indexes) for table in tables) == 137
         assert len({key.oid for table in tables for key in table.constraints}) == 395
         assert len({index.oid for table in tables for index in table.indexes}) == 137
+        assert len({oid for table in tables for key in table.constraints for oid in key.ri_trigger_oids}) == 352
+        assert sum(len(table.policies) for table in tables) == 31
+        assert len({policy.role_oid for table in tables for policy in table.policies}) == 1
+        assert len({trigger.oid for table in tables for trigger in table.triggers}) == 25
+        assert len({routine.oid for routine in baseline.routines}) == 24
         securities = next(table for table in tables if table.name == "securities")
         candidate = next(table for table in tables if table.name == "candidate_intake_receipts")
         security_key = next(key for key in candidate.constraints if key.name == "fk_candidate_intake_receipts_security")
@@ -152,6 +172,38 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
     pytest.param((
         "ALTER INDEX dayu_platform.pk_companies SET (fillfactor = 75)",
     ), id="index-storage-option"),
+    pytest.param((
+        _MUTATE_INTERNAL_TRIGGER.format(
+            before="ALTER TABLE dayu_platform.candidate_intake_receipts DISABLE TRIGGER ", after="",
+        ),
+    ), id="internal-fk-trigger-disabled"),
+    pytest.param((
+        _MUTATE_INTERNAL_TRIGGER.format(
+            before="ALTER TRIGGER ", after=" ON dayu_platform.candidate_intake_receipts RENAME TO unexpected_ri",
+        ),
+    ), id="internal-fk-trigger-renamed"),
+    pytest.param((
+        "ALTER POLICY tenant_isolation ON dayu_platform.organizations TO dayu_platform_audit",
+    ), id="policy-role"),
+    pytest.param((
+        "ALTER POLICY tenant_isolation ON dayu_platform.organizations USING (true)",
+    ), id="policy-expression"),
+    pytest.param((
+        "CREATE POLICY unexpected ON dayu_platform.companies USING (true)",
+    ), id="public-policy-added"),
+    pytest.param((
+        "ALTER TABLE dayu_platform.job_leases DISABLE TRIGGER job_leases_single_release_trigger",
+    ), id="explicit-trigger-disabled"),
+    pytest.param((
+        "ALTER FUNCTION dayu_platform.job_leases_single_release() SET search_path = pg_catalog",
+    ), id="routine-config"),
+    pytest.param((
+        "GRANT EXECUTE ON FUNCTION dayu_platform.guard_evidence_append_only() TO PUBLIC",
+    ), id="routine-acl"),
+    pytest.param((
+        "CREATE OR REPLACE FUNCTION dayu_platform.job_leases_single_release() RETURNS trigger "
+        "LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;'",
+    ), id="routine-body"),
     pytest.param((
         "ALTER TABLE dayu_platform.organizations RENAME TO previous_organizations",
         """CREATE TABLE dayu_platform.organizations (
