@@ -2,11 +2,17 @@
 
 from pathlib import Path
 import shutil
+from types import CodeType, FunctionType
 
 import pytest
+from alembic.script import ScriptDirectory
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._f0_baseline import _VERSIONS, _check_historical_sources
+from dayu.investment.storage.migrations._f0_baseline import (
+    _VERSIONS,
+    _check_historical_sources,
+    assert_historical_migration_scripts,
+)
 
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 _FIRST = "0001_platform_foundation.py"
@@ -50,3 +56,38 @@ def test_historical_sources_reject_drift(tmp_path: Path, change: str) -> None:
         versions = alias
     with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
         _check_historical_sources(versions)
+
+
+@pytest.mark.parametrize("change", ("entry", "helper", "code-path", "stack-size", "foreign-globals"))
+def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
+    """核对冻结磁盘源码不变时，已加载函数的各类偏差仍被拒绝。
+
+    Args:
+        change: 独占 Alembic 模块的函数偏离方式。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 图头正常时原函数未被接受，或载入偏离未被拒绝。
+    """
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    node = script.get_revision("0008_candidate_intake")
+    namespace = vars(node.module)
+    if change in {"entry", "helper"}:
+        name = "upgrade" if change == "entry" else "_baseline"
+        raw = compile(f"def {name}():\n    return None\n", node.path, "exec", dont_inherit=True)
+        code = next(code for code in raw.co_consts if isinstance(code, CodeType))
+        namespace[name] = FunctionType(code, namespace)
+    else:
+        original = namespace["upgrade"]
+        assert isinstance(original, FunctionType)
+        if change == "code-path":
+            original.__code__ = original.__code__.replace(co_filename="different_revision.py")
+        elif change == "stack-size":
+            original.__code__ = original.__code__.replace(co_stacksize=original.__code__.co_stacksize + 1)
+        else:
+            namespace["upgrade"] = FunctionType(original.__code__, dict(namespace))
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)

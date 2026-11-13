@@ -51,12 +51,14 @@
   - `test_agent_execution_outcome_contract.py` 和 `test_agent_run_outcome_storage_contract.py` 核对 C0–C2 原字节、F0 类型契约、同 Session 的 O01 参数与十九列解码，以及提交确认、独立读回和错误映射。此组使用 CPU 夹具。
   - `test_invocation_authority_slot.py` 用冻结向量核对槽位编码、摘要原文和指纹，覆盖精确类型、非 NFC 原字节和超 64 KiB 文本。架构测试只允许该精确模块绝对导入中立的 C0 编解码器。
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
-  - `test_f0_baseline_sources.py` 核对原八份迁移的源码字节和文件身份，覆盖同长度改写、额外迁移和软链接。
+  - `test_f0_baseline_sources.py` 核对原八份迁移的源码字节、文件身份和 Alembic 已加载的顶层本地函数及嵌套代码，覆盖同长度改写、额外迁移、软链接和函数替换。模块初始化值及外部加载依赖单独验证。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复
   - `tests/integration/investment/test_b0_f0_predecessor_catalog.py` 在独占 PG16.14 集群安装原 Main 0001–0008 后，用只读事务核对 F0 五张前驱表的角色、策略、权限及原有主键／唯一键，并验证 F0 待创建的三组权限键和两张待安装表缺席。
   - `tests/integration/investment/test_b0_f0_predecessor_lineage.py` 在原 0008 的独占 PG16.14 上执行 F0 行谱系检查，覆盖历史 lease、跨 Job、fence/token、非终态歧义、四表锁寿命及等待旧写者后的快照。
+  - `test_b0_q71_physical_guard.py` 在原 0008 的独占 PG16.14 上安装 94 条逐字节核验的 P1 记录和封存 Q71 守卫，覆盖子行先插后封、原 23 列延迟外键的真实提交失败与回滚、两种持锁顺序及应用和审计登录。
+    夹具保留两个组织外键、Q70 父键和 Q71 对应外键，其余九条指向未安装表的外键留在完整目录验证范围。合成写入由测试 bootstrap 会话执行。
   - `test_b0_f0_baseline_relations.py` 在同一已持锁的独占 PG16.14 事务内核对原迁移源码及原始目录，包括 34 张表、475 列、395 条约束和 137 个物理索引。
     目录核验还覆盖 352 个外键内部触发器、25 个显式触发器、24 个平台函数及 31 条租户策略。
     原始授权检查覆盖 app/audit 角色、未配置外部成员的初始状态，以及 schema、表、列和默认授权。

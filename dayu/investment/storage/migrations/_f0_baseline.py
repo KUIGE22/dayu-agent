@@ -2,9 +2,12 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+from inspect import CO_OPTIMIZED
 import os
 from pathlib import Path
 import stat
+import sys
+from types import CodeType, FunctionType, ModuleType
 
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
@@ -88,11 +91,11 @@ def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode
 
 
-def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> None:
+def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> bytes:
     """从已打开的 directory 读取 source 并核对完整摘要及实际名称身份。
 
     Returns:
-        无。
+        已核对的完整源码字节。
 
     Raises:
         OSError: 文件打开或读取失败。
@@ -111,13 +114,14 @@ def _check_revision_source(directory: int, source: HistoricalRevisionSource) -> 
             or _file_identity(initial) != _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
+        return content
 
 
-def _check_historical_sources(versions: Path) -> None:
+def _check_historical_sources(versions: Path) -> tuple[bytes, ...]:
     """核对 versions 平铺目录的八份冻结迁移源文件。
 
     Returns:
-        无。该检查绑定源码字节，执行前还需要核对实际加载闭包。
+        按历史图正序排列的已校验源码字节。
 
     Raises:
         PlatformMigrationAdmissionError: 版本文件集合或字节不符。
@@ -131,27 +135,73 @@ def _check_historical_sources(versions: Path) -> None:
             )
             if names != _SOURCE_NAMES:
                 raise PlatformMigrationAdmissionError(_DRIFT)
-            for source in _SOURCES:
-                _check_revision_source(directory, source)
+            contents = tuple(_check_revision_source(directory, source) for source in _SOURCES)
             if (
                 _file_identity(initial) != _file_identity(os.fstat(directory))
                 or _file_identity(initial) != _file_identity(versions.stat(follow_symlinks=False))
             ):
                 raise PlatformMigrationAdmissionError(_DRIFT)
+            return contents
         finally:
             os.close(directory)
     except OSError:
         raise PlatformMigrationAdmissionError(_DRIFT) from None
 
 
+def _same_function_code(actual: CodeType, expected: CodeType) -> bool:
+    """比较实际函数代码和同解释器编译结果，含内嵌函数、路径和异常处理表。"""
+    if (
+        actual != expected or actual.co_filename != expected.co_filename
+        or actual.co_linetable != expected.co_linetable or actual.co_exceptiontable != expected.co_exceptiontable
+        or actual.co_qualname != expected.co_qualname or actual.co_stacksize != expected.co_stacksize
+        or actual.co_nlocals != expected.co_nlocals
+    ):
+        return False
+    return all(
+        isinstance(loaded, CodeType) and _same_function_code(loaded, frozen)
+        for loaded, frozen in zip(actual.co_consts, expected.co_consts, strict=True)
+        if isinstance(frozen, CodeType)
+    )
+
+
+def _assert_loaded_functions(module: ModuleType, source: bytes, path: Path) -> None:
+    """校验实际 Alembic 模块的顶层本地函数及嵌套代码，失配时拒绝。
+
+    Args:
+        module: 当前迁移图实际使用的模块。
+        source: 已按冻结摘要验证的完整源码。
+        path: 同一冻结路径，用于编译时记录代码文件名。
+
+    Returns:
+        无。该比较只绑定函数代码，模块初始化值及外部依赖须独立核对。
+
+    Raises:
+        PlatformMigrationAdmissionError: 本地函数集合、模块归属或代码不符。
+    """
+    compiled = compile(source, str(path), "exec", dont_inherit=True, optimize=sys.flags.optimize)
+    expected = {
+        code.co_name: code for code in compiled.co_consts
+        if isinstance(code, CodeType) and code.co_flags & CO_OPTIMIZED and code.co_name.isidentifier()
+    }
+    namespace = vars(module)
+    actual = {
+        name: function for name, function in namespace.items()
+        if isinstance(function, FunctionType) and function.__globals__ is namespace
+    }
+    if actual.keys() != expected.keys() or any(
+        not _same_function_code(actual[name].__code__, code) for name, code in expected.items()
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+
+
 def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
-    """在允许 Alembic 处理请求前核对实际 script 目录、磁盘源和历史图头。
+    """在允许 Alembic 处理请求前核对实际 script 目录、历史图头及本地函数代码。
 
     Args:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验原八份迁移的磁盘源码和 Alembic 图头。执行体与加载依赖身份须另证。
+        无。校验磁盘源码、Alembic 图头及所载顶层函数代码。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -162,10 +212,11 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
             or Path(script.versions).absolute() != _VERSIONS
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
-        _check_historical_sources(_VERSIONS)
+        sources = _check_historical_sources(_VERSIONS)
+        nodes = tuple(script.walk_revisions())
         actual = tuple(
             (node.revision, node.down_revision, node.branch_labels, node.dependencies, Path(node.path).absolute())
-            for node in script.walk_revisions()
+            for node in nodes
         )
     except (CommandError, OSError, ValueError):
         raise PlatformMigrationAdmissionError(_DRIFT) from None
@@ -175,6 +226,8 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
     )
     if actual != expected:
         raise PlatformMigrationAdmissionError(_DRIFT)
+    for node, source in zip(nodes, reversed(sources), strict=True):
+        _assert_loaded_functions(node.module, source, Path(node.path))
     _check_historical_sources(_VERSIONS)
 
 
