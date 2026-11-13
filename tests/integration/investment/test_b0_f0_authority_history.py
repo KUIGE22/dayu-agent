@@ -1,10 +1,13 @@
 """在独占 PG16 上验证技术历史读回与现行角色绑定。"""
 
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
 from sqlalchemy import Connection, Engine, text
 
+from dayu.investment.config import DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     CarrierIdentity,
@@ -16,7 +19,10 @@ from dayu.investment.storage.migrations._migration_authority_history import (
     read_locked_migration_authority_history,
 )
 from dayu.investment.storage.migrations._migration_authority_roles import read_migration_authority_roles
+from dayu.investment.storage.migrations._migration_authority_provision import provision_migration_authority
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, acquire_migration_lock
+from tests.integration.investment.conftest import _alembic_config
+from tests.integration.investment.test_b0_f0_authority_anchor import _new_path
 from tests.integration.investment.test_b0_f0_authority_roles import _create_roles
 from tests.integration.investment.test_b0_f0_predecessor_lineage import committed_case_pg as committed_case_pg
 
@@ -181,3 +187,53 @@ def test_committed_history_uses_actual_role_generation(committed_case_pg: Engine
             assert history[-1].receipt_id == second_install
             assert (history[-3].object_oid, history[-2].object_oid) == (second_owner, second_executor)
             assert {first_owner, first_executor}.isdisjoint((second_owner, second_executor))
+
+
+def test_historical_alembic_entry_requires_compatible_authority_frontier(
+    committed_case_pg: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一锁入口拒绝 I 前沿，并继续接受可信退休后的原迁移路径。
+
+    Args:
+        committed_case_pg: 本用例独占的原 0008 数据库。
+        tmp_path: 允许发布测试锚的专属目录。
+        monkeypatch: 仅为当前用例设置锚路径。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 入口拒绝、原路径或回执保留不符。
+    """
+    anchor = _new_path(tmp_path)
+    monkeypatch.setenv(DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV, str(anchor))
+    config = _alembic_config()
+    with committed_case_pg.connect() as writer, committed_case_pg.connect() as supplied:
+        config.attributes["connection"] = supplied
+        identity = provision_migration_authority(writer, anchor)
+        with writer.begin():
+            lock = acquire_migration_lock(writer)
+            installed, _, _ = _append_install(writer, lock, identity, identity.receipt_id)
+        with pytest.raises(PlatformMigrationAdmissionError, match=_CONFLICT):
+            command.upgrade(config, "head")
+        assert not supplied.closed and not supplied.in_transaction()
+
+        with writer.begin():
+            lock = acquire_migration_lock(writer)
+            writer.exec_driver_sql(f"REVOKE USAGE ON SCHEMA public FROM {_OWNER}")
+            writer.exec_driver_sql(f"DROP ROLE {_OWNER}, {_EXECUTOR}")
+            retired = _append(
+                writer, lock, identity, uuid4(), installed, "REVISION_RETIRE", "REVISION_0010",
+                identity.database_oid, _FEATURE, _INSTALL_BYTES, _RETIRE_BYTES,
+            )
+
+        command.current(config)
+        command.downgrade(config, "0007_strict_evidence")
+        command.upgrade(config, "head")
+        assert not supplied.closed and not supplied.in_transaction()
+        with supplied.begin():
+            lock = acquire_migration_lock(supplied)
+            history = read_locked_migration_authority_history(supplied, lock, identity)
+            assert [receipt.node for receipt in history] == ["P", "B", "F", "E", "I", "R"]
+            assert history[-1].receipt_id == retired
+            assert supplied.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == _BASELINE

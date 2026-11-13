@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import stat
 
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
@@ -140,6 +142,40 @@ def _check_historical_sources(versions: Path) -> None:
             os.close(directory)
     except OSError:
         raise PlatformMigrationAdmissionError(_DRIFT) from None
+
+
+def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
+    """在允许 Alembic 处理请求前核对实际 script 目录、磁盘源和历史图头。
+
+    Args:
+        script: 当前 Alembic 环境实际持有的脚本目录。
+
+    Returns:
+        无。校验原八份迁移的磁盘源码和 Alembic 图头。执行体与加载依赖身份须另证。
+
+    Raises:
+        PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
+    """
+    try:
+        if (
+            script is None or script.sourceless or script.recursive_version_locations
+            or Path(script.versions).absolute() != _VERSIONS
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        _check_historical_sources(_VERSIONS)
+        actual = tuple(
+            (node.revision, node.down_revision, node.branch_labels, node.dependencies, Path(node.path).absolute())
+            for node in script.walk_revisions()
+        )
+    except (CommandError, OSError, ValueError):
+        raise PlatformMigrationAdmissionError(_DRIFT) from None
+    expected = tuple(
+        (source.revision, source.down_revision, set(), None, _VERSIONS / f"{source.revision}.py")
+        for source in reversed(_SOURCES)
+    )
+    if actual != expected:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    _check_historical_sources(_VERSIONS)
 
 
 def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F0BaselineRelations:

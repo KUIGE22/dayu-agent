@@ -26,6 +26,7 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
+from alembic.util import CommandError
 from psycopg import Connection as PsycopgConnection
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
@@ -36,8 +37,10 @@ from dayu.investment.config import (
     DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV,
 )
 from dayu.investment.storage.db import PlatformBase, PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline import assert_historical_migration_scripts
+from dayu.investment.storage.migrations._migration_authority_history import _HISTORICAL_TARGETS
 from dayu.investment.storage.migrations._migration_authority_provision import (
-    read_migration_authority_anchor,
+    read_migration_authority_anchor_history,
 )
 from dayu.investment.storage.migrations._migration_lock import (
     acquire_migration_lock,
@@ -149,6 +152,7 @@ def _run_migrations_on_connection(connection: Connection) -> None:
     context.configure(
         connection=connection,
         transaction_per_migration=False,
+        version_table_schema="public",
         target_metadata=target_metadata,
         compare_type=True,
         compare_server_default=True,
@@ -157,6 +161,35 @@ def _run_migrations_on_connection(connection: Connection) -> None:
         if connection.invalidated or connection.connection.driver_connection is not driver:
             raise PlatformMigrationAdmissionError("MIGRATION_LOCK_IDENTITY_INVALID")
         lock = acquire_migration_lock(connection)
+        migration_context = context.get_context()
+        assert_historical_migration_scripts(migration_context.script)
+        if "destination_rev" in migration_context.opts:
+            requested = migration_context.opts["destination_rev"]
+            if type(requested) is not str or (requested != "head" and requested not in _HISTORICAL_TARGETS):
+                raise PlatformMigrationAdmissionError("MIGRATION_DAG_ORACLE_MISMATCH")
+            try:
+                target = context.get_revision_argument()
+            except CommandError:
+                raise PlatformMigrationAdmissionError("MIGRATION_DAG_ORACLE_MISMATCH") from None
+            if target is not None and (type(target) is not str or target not in _HISTORICAL_TARGETS):
+                raise PlatformMigrationAdmissionError("MIGRATION_DAG_ORACLE_MISMATCH")
+        # 早期迁移的手写 SQL 也读取此表，其中部分使用无 schema 限定的名称。
+        if connection.exec_driver_sql("""
+            SELECT 'public' = ANY(pg_catalog.current_schemas(true))
+               AND pg_catalog.to_regclass('alembic_version')
+                   IS NOT DISTINCT FROM pg_catalog.to_regclass('public.alembic_version')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_class AS version
+                   WHERE version.oid = pg_catalog.to_regclass('public.alembic_version')
+                     AND (version.relkind <> 'r' OR version.relpersistence <> 'p'
+                          OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i
+                                     WHERE version.oid IN (i.inhrelid, i.inhparent)))
+               )
+        """).scalar_one() is not True:
+            raise PlatformMigrationAdmissionError("MIGRATION_DAG_ORACLE_MISMATCH")
+        heads = migration_context.get_current_heads()
+        if len(heads) > 1 or (heads and (heads[0] == "base" or heads[0] not in _HISTORICAL_TARGETS)):
+            raise PlatformMigrationAdmissionError("MIGRATION_DAG_ORACLE_MISMATCH")
         anchor_path = os.environ.get(DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV)
         carrier_exists = connection.exec_driver_sql(
             "SELECT pg_catalog.to_regclass('public.dayu_migration_authority_receipts_v1') IS NOT NULL"
@@ -164,7 +197,10 @@ def _run_migrations_on_connection(connection: Connection) -> None:
         if carrier_exists or anchor_path is not None:
             if not anchor_path:
                 raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_ANCHOR_REQUIRED")
-            read_migration_authority_anchor(connection, lock, Path(anchor_path))
+            history = read_migration_authority_anchor_history(connection, lock, Path(anchor_path))
+            # 当前入口仅有历史迁移。已安装 F0 的前沿须经对应版本和完整目录准入。
+            if history[-1].node not in {"P", "R"}:
+                raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_IDENTITY_CONFLICT")
         context.run_migrations()
         assert_migration_lock(connection, lock)
 

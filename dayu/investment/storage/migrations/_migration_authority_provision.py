@@ -15,6 +15,10 @@ from dayu.investment.storage.migrations._migration_authority_carrier import (
     provision_migration_authority_carrier,
     read_migration_authority_carrier,
 )
+from dayu.investment.storage.migrations._migration_authority_history import (
+    AuthorityReceipt,
+    read_locked_migration_authority_history,
+)
 from dayu.investment.storage.migrations._migration_lock import (
     MigrationLockWitness,
     acquire_migration_lock,
@@ -153,6 +157,13 @@ def provision_migration_authority(connection: Connection, anchor_path: Path) -> 
     return identity
 
 
+def _read_anchor_identity(anchor_path: Path) -> CarrierIdentity:
+    """读取 anchor_path 的规范锚身份。文件、内容或 UID 不符时拒绝。"""
+    operator_euid = os.geteuid()
+    with open_authority_anchor(anchor_path) as anchor:
+        return _decode_anchor(anchor.read(), operator_euid)
+
+
 def read_migration_authority_anchor(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
 ) -> CarrierIdentity:
@@ -171,8 +182,26 @@ def read_migration_authority_anchor(
         DBAPIError: PostgreSQL 读取失败时传播。
     """
 
-    operator_euid = os.geteuid()
-    with open_authority_anchor(anchor_path) as anchor:
-        identity = _decode_anchor(anchor.read(), operator_euid)
+    identity = _read_anchor_identity(anchor_path)
     read_migration_authority_carrier(connection, lock, identity)
     return identity
+
+
+def read_migration_authority_anchor_history(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
+) -> tuple[AuthorityReceipt, ...]:
+    """在当前迁移锁和实际连接上读取外部锚所绑定的完整已提交历史。
+
+    Args:
+        connection: 已持有全局迁移锁的 bootstrap 连接。
+        lock: 同一根事务的锁见证。
+        anchor_path: operator 控制的绝对锚路径。
+
+    Returns:
+        从 P 起始的闭合回执历史，含当前前沿。
+
+    Raises:
+        PlatformMigrationAdmissionError: 锚文件、目录、历史或当前角色不符。
+        DBAPIError: 数据库校验失败时传播。
+    """
+    return read_locked_migration_authority_history(connection, lock, _read_anchor_identity(anchor_path))

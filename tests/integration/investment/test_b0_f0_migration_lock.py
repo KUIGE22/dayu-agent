@@ -1,5 +1,7 @@
 """在隔离 PostgreSQL 验证数据库迁移事务锁的真实争用和身份。"""
 
+from pathlib import Path
+
 import pytest
 from alembic import command
 from sqlalchemy import Connection, Engine, event, text
@@ -9,7 +11,10 @@ from sqlalchemy.engine.interfaces import DBAPICursor
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock, assert_migration_lock
 from tests.integration.investment.conftest import _alembic_config
-from tests.integration.investment.test_b0_f0_predecessor_lineage import original_pg as original_pg
+from tests.integration.investment.test_b0_f0_predecessor_lineage import (
+    committed_case_pg as committed_case_pg,
+    original_pg as original_pg,
+)
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlParameters
 
 pytestmark = pytest.mark.integration
@@ -246,6 +251,69 @@ def test_alembic_supplied_connection_holds_lock_and_retains_ownership(original_p
         assert supplied.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == (
             "0008_candidate_intake"
         )
+
+
+@pytest.mark.parametrize(
+    "changes", (
+        pytest.param(("CREATE TEMP TABLE alembic_version (version_num text)",), id="shadowed-version"),
+        pytest.param(("SET search_path TO pg_catalog",), id="missing-public-path"),
+        pytest.param(("UPDATE public.alembic_version SET version_num = '0010_agent_run_outcomes'",), id="unadmitted-head"),
+        pytest.param(("INSERT INTO public.alembic_version VALUES ('0007_strict_evidence')",), id="multiple-heads"),
+        pytest.param(("DROP TABLE public.alembic_version", "CREATE VIEW public.alembic_version AS "
+                      "SELECT '0008_candidate_intake'::varchar(32) AS version_num"), id="version-view"),
+        pytest.param(("CREATE TABLE public.extra_versions () INHERITS (public.alembic_version)",), id="inherited-version"),
+    ),
+)
+def test_alembic_rejects_unadmitted_current_version(committed_case_pg: Engine, changes: tuple[str, ...]) -> None:
+    """在独占库制造版本或解析偏差，核对拒绝及连接归还。"""
+    config = _alembic_config()
+    with committed_case_pg.connect() as supplied:
+        config.attributes["connection"] = supplied
+        with supplied.begin():
+            for statement in changes:
+                supplied.exec_driver_sql(statement)
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_DAG_ORACLE_MISMATCH$"):
+            command.upgrade(config, "head")
+        assert not supplied.closed and not supplied.in_transaction()
+
+
+@pytest.mark.parametrize("target", ("heads", "0010_agent_run_outcomes", "-1", "head@head"))
+def test_alembic_rejects_unadmitted_resolved_target(original_pg: Engine, target: str) -> None:
+    """参数为隔离引擎与请求版本。拒绝非单个原版本，失配时抛断言异常。"""
+    config = _alembic_config()
+    with original_pg.connect() as supplied:
+        config.attributes["connection"] = supplied
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_DAG_ORACLE_MISMATCH$"):
+            command.upgrade(config, target)
+        assert not supplied.closed and not supplied.in_transaction()
+
+
+def test_alembic_refuses_stamp_and_purge(original_pg: Engine) -> None:
+    """参数为隔离引擎。核对 stamp 及 purge 均不改变原版本行，失配时抛断言异常。"""
+    config = _alembic_config()
+    with original_pg.connect() as supplied:
+        config.attributes["connection"] = supplied
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_DAG_ORACLE_MISMATCH$"):
+            command.stamp(config, ["0008_candidate_intake", "0007_strict_evidence"])
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_DAG_ORACLE_MISMATCH$"):
+            command.stamp(config, "base", purge=True)
+        assert not supplied.closed and not supplied.in_transaction()
+        with supplied.begin():
+            assert supplied.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() == [
+                "0008_candidate_intake",
+            ]
+
+
+def test_alembic_refuses_alternate_revision_directory(original_pg: Engine, tmp_path: Path) -> None:
+    """参数为隔离引擎和替代目录。拒绝外部版本来源，失配时抛断言异常。"""
+    config = _alembic_config()
+    config.set_main_option("path_separator", "os")
+    config.set_main_option("version_locations", str(tmp_path))
+    with original_pg.connect() as supplied:
+        config.attributes["connection"] = supplied
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_DAG_ORACLE_MISMATCH$"):
+            command.upgrade(config, "head")
+        assert not supplied.closed and not supplied.in_transaction()
 
 
 @pytest.mark.parametrize("url", ("postgresql+psycopg://localhost:invalid/test", "postgresql://localhost/test"))

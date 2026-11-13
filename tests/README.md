@@ -68,9 +68,11 @@
   - `test_b0_f0_outcome_schema.py` 在原 0008 的独占 PG16.14 上核对 Q01 的列、约束、五条外键的父索引、RLS、审计读取和不可变守卫，并验证安装事务回滚。
   - `test_b0_f0_parent_security.py` 在独占 PG16.14 验证 F0 五表租户策略和四表列级授权、实际租户过滤、目录偏离拒绝及回滚。
   - `test_b0_f0_migration_lock.py` 在独占 PG16.14 核对全局迁移锁的真实争用、同物理连接和事务身份、失败后的释放及 Alembic 调用方连接的所有权。
+    同一入口核对原八份迁移的磁盘字节、线性图头和 `public.alembic_version`，拒绝其他版本目录、未准入端点、stamp、临时同名表及多版本状态。
   - `test_b0_f0_authority_carrier.py` 在独占 PG16.14 验证技术回执表的物理目录、默认授权拒绝、真实提交后的独立回读及身份漂移拒绝。
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。
   - `test_b0_f0_authority_roles.py` 与 `test_b0_f0_authority_history.py` 在独占 PG16 验证角色属性和共享依赖、已提交历史读回、现行角色漂移拒绝以及退休后新角色 OID。端点目录使用测试数据。
+    历史 Alembic 入口核可信 P/R 前沿，允许退休后查询和历史升降级，拒绝以现行 I 前沿运行原迁移链。
   - `tests/integration/investment/test_postgres_jobs.py` 覆盖 `PostgresJobStore` 的 PG16 fault matrix，并证明新 enqueue 在 session/fingerprint/SQL/publish 前 strict canonical admission、持久化三列原请求 identity，以及 retry 只改 current `available_at`
   - `tests/investment/test_job_store_root_session.py` 用真实 SQLAlchemy Session 验证建立事务时的失败与清理。`TestRootSessionPrefix` 在独占 PG16 验证同连接上的租户设置、组织根锁与 job 锁顺序，以及锁冲突、释放和缺失组织。
   - `tests/integration/investment/test_postgres_sources.py` 是 Source repository owner；新增 manual/scheduled hostile retry 覆盖，证明跨 UTC 日界、首次 acquire 前 retry 与 generation takeover 均以 `original_available_at` 构造 provenance
