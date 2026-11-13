@@ -329,6 +329,10 @@ def test_migration_authority_anchor_reports_unconfirmed_directory_sync(
         with reader.begin():
             _assert_single_committed_provision(reader)
             lock = acquire_migration_lock(reader)
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", fail_directory_sync)
+                with pytest.raises(PlatformMigrationAdmissionError, match=_ANCHOR_REQUIRED):
+                    read_migration_authority_anchor(reader, lock, anchor)
             read_migration_authority_anchor(reader, lock, anchor)
 
 

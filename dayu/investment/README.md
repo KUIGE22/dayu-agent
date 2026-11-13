@@ -231,8 +231,8 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   独占发布 `0600` 文件。Alembic 发现技术回执表或显式配置了锚路径时，
   要求在迁移前核对锚与数据库。提交确认丢失或文件发布失败时，保留实际数据库状态
   和现有文件，供 operator 独立核对。若文件名已发布但同步或回读失败，工具报告
-  `MIGRATION_AUTHORITY_ANCHOR_PUBLICATION_UNCONFIRMED`。普通读取可核对完整锚
-  和数据库回执，无法补证原发布的同步结果。
+  `MIGRATION_AUTHORITY_ANCHOR_PUBLICATION_UNCONFIRMED`。后续读取必须先同步
+  同一文件和目录，再核对文件身份及数据库回执。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema

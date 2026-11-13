@@ -147,7 +147,7 @@ class AuthorityAnchorFile:
             raise PlatformMigrationAdmissionError(diagnostic) from None
 
     def read(self) -> bytes:
-        """读取同一 inode 的有界字节，要求读取前后文件属性稳定。"""
+        """同步并读取同一 inode 的有界字节，要求文件属性稳定。"""
         return self._read(expected_inode=None)
 
     def _read(self, *, expected_inode: tuple[int, int] | None) -> bytes:
@@ -169,6 +169,10 @@ class AuthorityAnchorFile:
                     if not chunk:
                         break
                     contents.extend(chunk)
+                # 先同步同一 inode 及其目录，再核对最终名字与字节身份。
+                # 若先前发布同步失败，读取也必须在同步成功后才返回。
+                os.fsync(descriptor)
+                os.fsync(parent)
                 self._parent()
                 finished = os.fstat(descriptor)
                 named = os.stat(self._path.name, dir_fd=parent, follow_symlinks=False)
