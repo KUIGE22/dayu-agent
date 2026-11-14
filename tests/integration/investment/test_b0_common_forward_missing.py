@@ -51,6 +51,39 @@ _POLICY_NAMES = (
 )
 
 
+def _coverage_quotes(
+    quote: dict[str, JsonValue], benchmark: UUID, first: str, last: str, mode: str,
+) -> list[JsonValue]:
+    """构造只含合成原始报价的覆盖人口，返回原生报价数组。"""
+    quantity = quote["quantity_unit"]
+    assert isinstance(quantity, dict)
+    if mode == "missing":
+        return [quote]
+    if mode == "potential-pair":
+        record = quote["source_record"]
+        assert isinstance(record, dict)
+        return [quote, {**quote, "ordinal": 1, "security_id": str(benchmark),
+                "quantity_unit": {**quantity, "security_id": str(benchmark)},
+                "source_record": {**record, "record_ordinal": 1, "source_record_key": "synthetic-benchmark"}}]
+
+    assert mode in {"endpoint", "duplicate-endpoint"}
+    quotes: list[JsonValue] = []
+    values = [(quote["security_id"], first, 137), (quote["security_id"], last, 154),
+              (str(benchmark), first, 100), (str(benchmark), last, 103)]
+    if mode == "duplicate-endpoint":
+        values.append((str(benchmark), last, 104))
+    for ordinal, (security, at, price) in enumerate(values):
+        raw = codec._canonical({"fixture": "o41-raw-close", "security_id": security, "event_at": at, "price_minor": price})
+        quotes.append({**quote, "ordinal": ordinal, "security_id": security, "price_minor": price,
+            "event_at": at, "published_at": at, "quantity_unit": {**quantity, "security_id": security},
+            "source_record": {"record_ordinal": ordinal, "source_record_key": f"synthetic-endpoint-{ordinal}",
+                "source_record_schema": market._schema("fixture.quote"), "raw_record": {
+                    "kind": "INLINE", "bytes_base64": b64encode(raw).decode(), "byte_length": len(raw),
+                    "raw_sha256": sha256(raw).hexdigest(),
+                }}})
+    return quotes
+
+
 def install_forward_missing_fixture(conn: Connection) -> None:
     """安装固定字节的 O41 候选。"""
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
@@ -91,17 +124,11 @@ def _coverage(
         ],
         time_ranges=[{"start": first, "end": last}],
     )
-    records = coverage["records"]
-    assert isinstance(records, list)
-    if mode == "potential-pair":
-        original_record = quote["source_record"]
-        original_quantity = quote["quantity_unit"]
-        assert isinstance(original_record, dict) and isinstance(original_quantity, dict)
-        benchmark_record = {**original_record, "record_ordinal": 1, "source_record_key": "synthetic-benchmark"}
-        quotes.append({**quote, "ordinal": 1, "security_id": str(benchmark),
-                       "quantity_unit": {**original_quantity, "security_id": str(benchmark)},
-                       "source_record": benchmark_record})
-        records.append(benchmark_record)
+    quotes = _coverage_quotes(quote, benchmark, first, last, mode)
+    records = [item["source_record"] for item in quotes if isinstance(item, dict)]
+    assert len(records) == len(quotes)
+    document["quotes"] = quotes
+    coverage["records"] = records
     coverage.update(
         complete_record_count=len(records),
         complete_records_root_sha256=codec._domain_hash(
