@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from tests.integration.investment import test_b0_common_outcome_cut as cuts
 from tests.integration.investment import test_b0_common_outcome_publication as publication
 from tests.integration.investment import test_b0_eligible_outcome_publication as eligible
+from tests.integration.investment import test_b0_experiment_cas_storage_guards as cas
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
@@ -20,7 +21,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/human-brief-assessment-claim-items.sql"
-_PIN = "bdf7d490686b732314033a5e1a6a2dca342e64ecfd5fe195ade5f31bd54b123e"
+_PIN = "f006deebffc734b7e936e3effd6939cb45e68958559c9f2c8a6807260eae6a34"
 _ENTRY = "_read_brief_assessment_claim_items_v1"
 _READ = text(f"SELECT b.* FROM dayu_platform.{_ENTRY}({cuts._CUT_ARGS}) b")
 _INVALID = "OUTCOME_BRIEF_ASSESSMENT_CLAIM_SOURCE_INVALID"
@@ -47,6 +48,27 @@ _CLAIMS = text("""
 def install_brief_assessment_claim_fixture(conn: Connection) -> None:
     """Install the pinned private assessment source reader."""
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def advance_evaluated_assessment_population_fixture(conn: Connection, scope: _Row) -> None:
+    """Advance the eligible fixture through its installed exact C12 and C10 guards."""
+    v6._tenant(conn, scope)
+    units = [dict(row) for row in conn.execute(text("""
+        SELECT u.* FROM dayu_platform.quant_experiment_units u
+        WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+    """), scope).mappings()]
+    unit, = units
+    assert unit["unit_state"] == "OUTCOME_PENDING" and unit["row_version"] == 3
+    assert cas._cas(conn, cas._UNIT, unit, cas._unit_step("EVALUATED", "OUTCOME_COMPLETION", 4))
+    before = cas._read(conn, cas._EXPERIMENT, scope)
+    version = before["row_version"]
+    assert before["state"] == "FROZEN" and isinstance(version, int)
+    after = cas._cas(conn, cas._EXPERIMENT, before, {"state": "EVALUATED", "row_version": version + 1})
+    assert after is not None
+    assert after["frozen_materialized_unit_manifest_root_sha256"] == before[
+        "frozen_materialized_unit_manifest_root_sha256"
+    ]
 
 
 @pytest.mark.parametrize("has_claims", [False, True], ids=["all-ineligible", "eligible-primary"])
@@ -110,6 +132,12 @@ def test_readonly_brief_claim_items_require_exact_outcome_seal_and_citation_cens
         assert [dict(row) for row in conn.execute(_READ, seen).mappings()] == items
 
     if has_claims:
+        with admin.begin() as conn:
+            advance_evaluated_assessment_population_fixture(conn, seen)
+        with rr.begin() as conn:
+            v6._tenant(conn, seen)
+            conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+            assert [dict(row) for row in conn.execute(_READ, seen).mappings()] == items
         with rr.begin() as conn:
             # Simulate a missing cited child inside a rolled-back test transaction.
             v6._tenant(conn, seen)

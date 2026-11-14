@@ -38,7 +38,7 @@ BEGIN
                x.frozen_materialized_unit_count,x.frozen_materialized_unit_manifest_root_sha256)
             =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,
               common.materialized_unit_count,common.materialized_unit_manifest_root_sha256)
-          AND x.state='FROZEN'
+          AND x.state IN ('FROZEN','EVALUATED')
     ) OR dayu_platform.experiment_frozen_unit_population_root_v1(p_tenant,p_experiment,p_experiment_version)
         IS DISTINCT FROM common.materialized_unit_manifest_root_sha256::text
       OR (SELECT count(*) FROM dayu_platform.quant_experiment_units u
