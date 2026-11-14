@@ -358,6 +358,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   PostgreSQL 轮询和已安装结算候选的应用连接。网关把当前领取与原 O15 结果绑定，
   由 Worker 续约并调用原 Job 完成入口。锁竞争在同一 claim 上有限重试，经济提交
   和 Job 完成的 ACK 分别恢复。默认启动仍使用通用 JobService。
+- 首笔 BUY 的私有预检从真实执行 claim 读取留存报价、整手数量和原 R19 费用。
+  它在同一事务锁定开仓组合、现金和持仓，核对原 O44 经济头及原生开仓分录，
+  并比较可用现金与预留上限。当前覆盖开仓后尚无经济效果的单一基础币种组合。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
