@@ -157,6 +157,8 @@
   - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
   - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。
   - `test_b0_human_brief_input_seal.py` 从原生封存 Q53 写入 Q68/Q72，复算父行、条目、清单和结算事件根。全不合格覆盖提交 ACK 丢失、陈旧事务重试、未完备封存拒绝及租户隔离。真实合成 BUY/O15 路径包含研究主张、不可用账单及可追溯的人工确认。
+  - `test_b0_p09_o42_observation_clock.py` 校验新观察函数的精确封存父链、未来事故时刻拒绝和原 O15 终态来源拒绝。
+  - `test_b0_p09_brief_input_seal.py` 验证原版与新 O42 共装、真实 Q82 锁后单时点取样、Q68/Q72 原子封存、摘要复算及实际提交 ACK 恢复。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
   - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。
@@ -166,7 +168,7 @@
   - `test_b0_human_brief_continuation_items.py` 从原 BUY/O15 终态与 Q76 回执核对经证明的续办空集，保留 Q79 与原 Q48 的锁顺序。
   - `test_b0_brief_pending_checkpoint_observation.py` 验证隔离待结算回执及内部开放续办投影，原 O15 结算后从旧 Q78 精确回读。
   - `test_b0_settlement_delegation.py` 复核待结算任务、原 Q77 确认、持久委托和 ACK 丢失恢复。保持冻结 P2a 物理守卫启用，验证委托时钟与原经济时钟，保留直接 A2 结算路径。
-  - `test_b0_human_brief_open_settlement.py` 将真实合成 BUY、委托 Q48/Q76、Q56 显式缺失、三臂比较及开放结算条目接入 Q68；覆盖 P2a 物理守卫启用时原 O15 在首次 Q68 前后结算、从封存 Q68 复算恢复证据、旧截点只读重放和拒绝条目摘要漂移。
+  - `test_b0_human_brief_open_settlement.py` 将真实合成 BUY、委托 Q48/Q76、Q56 显式缺失、三臂比较及开放结算条目接入 Q68；覆盖 P2a 物理守卫启用时原 O15 在首次 Q68 前后结算、从封存 Q68 复算恢复证据、旧截点只读重放和拒绝条目摘要漂移。新版观察使用新时点计算账龄，复用同一 Q76，结算后的重放保留首次封存时点。
   - `test_b0_ledger_integrity_t1_source.py` 用原结算效果及分录合同复算 T1 账本来源，在回滚夹具中识别失衡和缺行。
   - `test_b0_ledger_integrity_t1_publication.py` 经专用 owner 写入已证实的分录失衡 Q84，恢复原分录后仍可按原字节重放回执。
   - `test_b0_staged_ledger_safety_incident.py` 使用原生 Q84 写入 Q80/Q81 并更新 Q82，核验原延迟守卫、跨租户拒绝和 Q68/Q72 消费。

@@ -25,6 +25,7 @@ from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
+from tests.integration.investment import test_b0_p09_brief_input_seal as p09
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
@@ -121,9 +122,14 @@ def _assert_recovery_rejects_corrupted_item(admin: Engine, sealed: final._Row) -
             corrupt.rollback()
 
 
-@pytest.mark.parametrize("settle_before_first_brief", [False, True])
+@pytest.mark.parametrize(("settle_before_first_brief", "fresh_observation"), [
+    pytest.param(False, False, id="legacy-pending"),
+    pytest.param(True, False, id="legacy-settled"),
+    pytest.param(False, True, id="p09-pending"),
+])
 def test_delegated_buy_seals_open_obligation_and_replays_after_original_settlement(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, settle_before_first_brief: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    settle_before_first_brief: bool, fresh_observation: bool,
 ) -> None:
     """在原生 Q85/Q76/Q56 上封存待结算条目，并在后来经济结算后保持原截点。"""
     admin, app = shadow_v6_candidate_pg
@@ -155,8 +161,11 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
         conn.exec_driver_sql(codec._pinned(outcomes._SQL, outcomes._PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
         brief.install_human_brief_input_seal_fixture(conn)
-        for source, digest in ((prefix._SOURCE, prefix._PIN), (_RECOVERY_SOURCE, _RECOVERY_PIN)):
-            conn.exec_driver_sql(codec._pinned(source, digest).decode(), execution_options=archive._NO_PARAMETERS)
+        if fresh_observation:
+            p09.install_p09_brief_input_fixture(conn)
+        else:
+            for source, digest in ((prefix._SOURCE, prefix._PIN), (_RECOVERY_SOURCE, _RECOVERY_PIN)):
+                conn.exec_driver_sql(codec._pinned(source, digest).decode(), execution_options=archive._NO_PARAMETERS)
         conn.exec_driver_sql(codec._pinned(final._UNIT_OUTCOME_SOURCE, final._UNIT_OUTCOME_PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
 
@@ -213,9 +222,10 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
 
         if settle_before_first_brief:
             execution._settle_buy(admin, app, unit, claim)
+        seal_entry = p09._SEAL if fresh_observation else brief._SEAL
         with rr.begin() as conn:
             v6._tenant(conn, keys)
-            sealed = dict(conn.execute(brief._SEAL, keys).mappings().one())
+            sealed = dict(conn.execute(seal_entry, keys).mappings().one())
             assert (sealed["state"], sealed["row_version"]) == ("SEALED", 1)
             assert sealed["open_continuation_item_count"] == int(not settle_before_first_brief)
             assert (sealed["knowledge_commit_ordinal"], sealed["last_observed_event_ordinal"]) == (
@@ -224,7 +234,10 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
 
         with admin.begin() as conn:
             v6._tenant(conn, keys)
-            brief._verify_brief_hashes(conn, sealed)
+            if fresh_observation:
+                p09._verify_staged_hashes(conn, sealed)
+            else:
+                brief._verify_brief_hashes(conn, sealed)
             opened = [row for row in conn.execute(brief._READ, sealed).mappings() if row["source_kind"] == "OPEN_CONTINUATION"]
             if not settle_before_first_brief:
                 item, = opened
@@ -232,6 +245,19 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
                     item["oc_obligation_id"], item["oc_job_run_id"], item["oc_economic_state"],
                     item["oc_checkpoint_observation_receipt_sha256"],
                 ) == (obligation, queued.job_id, "PENDING_T1", retained["observation_receipt_sha256"])
+                if fresh_observation:
+                    assert sealed["brief_input_version"] == 2
+                    observed_at = sealed["settlement_observation_cutoff_at"]
+                    as_of = common["as_of_at"]
+                    available = item["oc_original_available_at"]
+                    deadline = item["oc_deadline_at"]
+                    slo = item["oc_recovery_slo_us"]
+                    assert isinstance(observed_at, datetime) and isinstance(as_of, datetime)
+                    assert isinstance(available, datetime) and isinstance(deadline, datetime) and isinstance(slo, int)
+                    assert item["oc_observed_as_of_at"] == observed_at == sealed["created_at"] == sealed["sealed_at"]
+                    assert as_of < observed_at and retained["observed_at"] == as_of
+                    age = max(0, (observed_at - available) // timedelta(microseconds=1))
+                    assert item["oc_age_us"] == age and item["oc_overdue"] == (age > slo or observed_at >= deadline)
             else:
                 assert opened == []
                 assert conn.execute(text("""
@@ -244,16 +270,20 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
                 """), {**keys, "obligation": obligation}).scalar_one() is True
 
         anchored = {**keys, **sealed}
-        v6._assert_rejected(app, _RECOVERY_READ, anchored, "42501", f"permission denied for function {_RECOVERY_ENTRY}")
-        first_evidence = _read_recovery_evidence(admin, anchored, check_rejections=True)
-        _verify_recovery_evidence(first_evidence, keys, sealed, unit, settled=settle_before_first_brief)
+        first_evidence: tuple[bytes, str] | None = None
+        if not fresh_observation:
+            v6._assert_rejected(app, _RECOVERY_READ, anchored, "42501", f"permission denied for function {_RECOVERY_ENTRY}")
+            first_evidence = _read_recovery_evidence(admin, anchored, check_rejections=True)
+            _verify_recovery_evidence(first_evidence, keys, sealed, unit, settled=settle_before_first_brief)
         if not settle_before_first_brief:
-            _assert_recovery_rejects_corrupted_item(admin, anchored)
+            if not fresh_observation:
+                _assert_recovery_rejects_corrupted_item(admin, anchored)
             execution._settle_buy(admin, app, unit, claim)
-        assert _read_recovery_evidence(admin, anchored) == first_evidence
+        if first_evidence is not None:
+            assert _read_recovery_evidence(admin, anchored) == first_evidence
         with rr.begin() as conn:
             v6._tenant(conn, keys)
-            assert dict(conn.execute(brief._SEAL, keys).mappings().one()) == sealed
+            assert dict(conn.execute(seal_entry, keys).mappings().one()) == sealed
         with admin.begin() as conn:
             v6._tenant(conn, keys)
             assert conn.execute(text("""
