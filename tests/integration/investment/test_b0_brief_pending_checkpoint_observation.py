@@ -36,9 +36,9 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/brief-pending-checkpoint-observation.sql"
-_PIN = "1084705b6cf68435055a68b6afc138203f934e3ac87ddc45307fde77130e5503"
+_PIN = "85752ca8fd198008311f0f42661f28ddbb05b0a4468de3109ad8f0eab5d6a485"
 _ITEM_SOURCE = _SQL.with_name("human-brief-pending-items.sql")
-_ITEM_PIN = "be21a38293bca9c290918663bcfdd0a54957b160a35b39a6f9c76d35f70f8411"
+_ITEM_PIN = "d1ea7479adbed90bbbbcd7f92dab2ae43d3eafd196aba319d324633b903682f3"
 _ITEMS = text("""
     SELECT i.* FROM dayu_platform.common_outcome_snapshots s
     JOIN dayu_platform.settlement_knowledge_commits k
@@ -62,6 +62,11 @@ _PRIVATE = text("""
 def install_brief_pending_observation_fixture(conn: Connection) -> None:
     """安装固定字节的 Q76 待结算观察入口，SQL 或摘要失配时报错。"""
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def install_brief_pending_items_fixture(conn: Connection) -> None:
+    """安装固定字节的开放续办来源，SQL 或摘要失配时报错。"""
+    conn.exec_driver_sql(codec._pinned(_ITEM_SOURCE, _ITEM_PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def _pending_item(conn: Connection, keys: Row) -> Row:
@@ -124,7 +129,7 @@ def test_o42_observes_confirmed_pending_checkpoint_before_original_o15_and_repla
             WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
                 =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
         """), {**staged_policy, "wire": codec._canonical(canonical_document)}).rowcount == 1
-        conn.exec_driver_sql(codec._pinned(_ITEM_SOURCE, _ITEM_PIN).decode(), execution_options=archive._NO_PARAMETERS)
+        install_brief_pending_items_fixture(conn)
         boundary, stamp, _ = ingress.make_draft_in_transaction(
             conn, unit, cost_at_cut=partial(held._seal_cost, resolution), forward_count=0,
         )

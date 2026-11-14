@@ -156,6 +156,10 @@ DECLARE
     receipt dayu_platform.unit_arm_checkpoint_observation_receipts%ROWTYPE;
     event dayu_platform.shadow_settlement_obligation_events%ROWTYPE;
     latest record;
+    pending_items dayu_platform.human_decision_brief_input_items[]:=ARRAY[]::dayu_platform.human_decision_brief_input_items[];
+    pending_item dayu_platform.human_decision_brief_input_items%ROWTYPE;
+    pending_count bigint:=0;
+    matched_pending bigint:=0;
     settled_events dayu_platform.shadow_settlement_obligation_events[]:=ARRAY[]::dayu_platform.shadow_settlement_obligation_events[];
     matched bigint:=0;
     member_count bigint;
@@ -228,16 +232,32 @@ BEGIN
 
     FOR latest IN SELECT r.* FROM dayu_platform._read_brief_settlement_cut_v1(common,p_cut) r LOOP
         event:=latest.obligation_event;
-        -- 当前只在所有义务均有原生 SETTLED 证据时证明开放集合为空。
         IF latest.is_open THEN
-            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_OPEN_CONTINUATION_SOURCE_UNAVAILABLE';
+            pending_count:=pending_count+1;
+            CONTINUE;
         END IF;
         IF (event.event_kind,event.new_economic_state) IS DISTINCT FROM ('SETTLED','SETTLED')
-           OR (isfinite(event.business_effective_at) AND event.business_effective_at<=p_observed_at) IS NOT TRUE THEN
+           OR isfinite(event.business_effective_at) IS NOT TRUE THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         settled_events:=array_append(settled_events,event);
     END LOOP;
+    IF pending_count>0 THEN
+        -- An OPEN item cannot bypass the full native Q56 source census.
+        IF NOT EXISTS (
+            SELECT 1 FROM dayu_platform.unit_outcomes u
+            WHERE (u.tenant_id,u.outcome_snapshot_id,u.outcome_snapshot_version)
+                =(common.tenant_id,common.outcome_snapshot_id,common.outcome_snapshot_version)
+              AND u.eligible_observed_checkpoint_state='SETTLEMENT_DELEGATED'
+        ) THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_OPEN_CONTINUATION_SOURCE_UNAVAILABLE';
+        END IF;
+        SELECT coalesce(array_agg(projection),pending_items) INTO pending_items
+        FROM dayu_platform._read_brief_pending_items_v1(common,p_cut) projection;
+        IF cardinality(pending_items) IS DISTINCT FROM pending_count THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+    END IF;
     SELECT count(*),dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_UNIT_OUTCOMES_V1',
         coalesce(jsonb_agg(dayu_platform._outcome_projection_json_v1(to_jsonb(x)) ORDER BY
             x.decision_batch_id,x.unit_id,x.unit_version,array_position(ARRAY['Q0','A1','A2'],x.arm_code::text)),'[]'::jsonb))
@@ -298,6 +318,63 @@ BEGIN
           AND (r.observed_checkpoint_state,r.observed_checkpoint_sha256,r.observed_failure_code)
             IS NOT DISTINCT FROM (member.eligible_observed_checkpoint_state,member.eligible_observed_checkpoint_sha256,
                                   member.eligible_observed_failure_code);
+        IF receipt.observed_checkpoint_state='SETTLEMENT_DELEGATED' THEN
+            SELECT i.* INTO pending_item FROM unnest(pending_items) i
+            WHERE ROW(i.oc_checkpoint_observation_receipt_id,i.oc_checkpoint_observation_receipt_version,
+                      i.oc_checkpoint_observation_receipt_sha256)
+                =ROW(receipt.observation_receipt_id,receipt.observation_receipt_version,receipt.observation_receipt_sha256)
+              AND (i.oc_arm_id,i.oc_arm_code,i.oc_unit_id,i.oc_unit_version,i.oc_unit_sha256)
+                =(member.arm_id,member.arm_code,member.unit_id,member.unit_version,member.unit_sha256);
+            IF NOT FOUND THEN
+                IF (member.itt_state,member.missing_reason) IS DISTINCT FROM ('OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT') THEN
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+                END IF;
+                -- Q56 remains the historical observation. Later Q75 settlement
+                -- before Q68 can close that obligation without rewriting Q85.
+                SELECT x.* INTO STRICT event FROM unnest(settled_events) x
+                WHERE (x.tenant_id,x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,
+                       x.unit_sha256,x.candidate_id,x.security_id,x.arm_id,x.arm_code,x.portfolio_id,x.portfolio_version,
+                       x.portfolio_sha256,x.execution_window_id)
+                    =(receipt.tenant_id,receipt.decision_batch_id,receipt.decision_batch_version,receipt.decision_batch_sha256,
+                       receipt.unit_id,receipt.unit_version,receipt.unit_sha256,receipt.candidate_id,receipt.security_id,
+                       receipt.arm_id,receipt.arm_code,receipt.portfolio_id,receipt.portfolio_version,receipt.portfolio_sha256,
+                       receipt.execution_window_id);
+                IF NOT EXISTS (
+                    SELECT 1 FROM dayu_platform.shadow_ledger_transactions t
+                    JOIN dayu_platform.shadow_ledger_postings p USING
+                        (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+                    JOIN dayu_platform.execution_effect_bundles e
+                      ON (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+                       =(t.tenant_id,t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256)
+                    JOIN dayu_platform.shadow_projection_receipts a
+                      ON (a.tenant_id,a.portfolio_id,a.portfolio_version,a.portfolio_sha256,
+                          a.authority_commit_ordinal,a.authority_manifest_root_sha256,a.authority_commit_sha256)
+                       =(t.tenant_id,t.portfolio_id,t.portfolio_version,t.portfolio_sha256,
+                         t.economic_commit_ordinal,t.economic_manifest_root_sha256,t.economic_commit_sha256)
+                    WHERE (t.tenant_id,t.portfolio_id,t.portfolio_version,t.portfolio_sha256)
+                        =(arm_cut.tenant_id,arm_cut.portfolio_id,arm_cut.portfolio_version,arm_cut.portfolio_sha256)
+                      AND t.economic_commit_ordinal>arm_cut.economic_commit_ordinal
+                      AND t.transaction_kind='T1_RELEASE' AND t.effect_effect_kind='SETTLEMENT' AND t.created_at=event.created_at
+                      AND a.subject_kind='ECONOMIC_COMMIT' AND a.economic_operation_kind='SETTLEMENT'
+                      AND a.economic_operation_key_sha256=e.effect_key_sha256
+                      AND dayu_platform._outcome_cut_q74_valid_v1(a)
+                      AND p.posting_ordinal=1 AND p.account_kind='SETTLEMENT_OBLIGATION'
+                      AND (p.settlement_obligation_id,p.obligation_fill_id,p.obligation_fill_ordinal,p.obligation_fill_sha256,
+                           p.obligation_lot_id,p.obligation_lot_creation_sha256)
+                        =(event.obligation_id,event.fill_id,event.fill_ordinal,event.fill_sha256,event.lot_id,event.lot_creation_sha256)
+                ) THEN
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+                END IF;
+                matched:=matched+1;
+                CONTINUE;
+            END IF;
+            IF (member.itt_state,member.missing_reason) IS DISTINCT FROM ('OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT') THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            matched_pending:=matched_pending+1;
+            RETURN NEXT pending_item;
+            CONTINUE;
+        END IF;
         PERFORM dayu_platform._verify_brief_terminal_observation_v1(arm_cut,receipt);
         IF receipt.observed_checkpoint_state='SETTLED' THEN
             SELECT x.* INTO STRICT event FROM unnest(settled_events) x
@@ -328,7 +405,7 @@ BEGIN
             matched:=matched+1;
         END IF;
     END LOOP;
-    IF matched IS DISTINCT FROM cardinality(settled_events)::bigint THEN
+    IF matched IS DISTINCT FROM cardinality(settled_events)::bigint OR matched_pending IS DISTINCT FROM pending_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     RETURN;

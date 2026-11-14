@@ -11,6 +11,7 @@ from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from tests.integration.investment import test_b0_brief_pending_checkpoint_observation as pending
 from tests.integration.investment import test_b0_brief_settlement_knowledge_cut as knowledge
 from tests.integration.investment import test_b0_common_outcome_cut as ingress
 from tests.integration.investment import test_b0_common_outcome_final as final
@@ -56,6 +57,8 @@ def install_human_brief_input_seal_fixture(conn: Connection) -> None:
     knowledge.install_brief_settlement_cut_fixture(conn)
     safety.install_brief_incident_items_fixture(conn)
     policy.install_human_brief_policy_fixture(conn)
+    pending.install_brief_pending_observation_fixture(conn)
+    pending.install_brief_pending_items_fixture(conn)
     billing.install_brief_billing_fixture(conn)
     claims.install_brief_assessment_claim_fixture(conn)
     continuation.install_human_brief_continuation_items_fixture(conn)

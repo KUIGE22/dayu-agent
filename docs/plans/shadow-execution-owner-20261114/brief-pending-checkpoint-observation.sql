@@ -1,4 +1,4 @@
--- O42 分阶段候选：只捕获首笔原生 BUY 的待结算 Q48。Q76 绑定实际经济截面及 Q78/Q75。
+-- O42 captures the immutable Q48 observation at the Q85 and Q78/Q75 cut. Subsequent reads never acquire Q48/Q79.
 CREATE FUNCTION dayu_platform._observe_brief_pending_checkpoint_v1(
     p_common dayu_platform.common_outcome_snapshots,p_knowledge_cut dayu_platform.settlement_knowledge_commits,
     p_obligation uuid
@@ -14,6 +14,9 @@ DECLARE
     observed dayu_platform.unit_arm_checkpoint_observation_receipts%ROWTYPE;
     retained dayu_platform.unit_arm_checkpoint_observation_receipts%ROWTYPE;
     kh dayu_platform.settlement_knowledge_heads%ROWTYPE;
+    delegated record;
+    delegated_checkpoint dayu_platform.unit_arm_continuation_checkpoints%ROWTYPE;
+    delegated_before dayu_platform.unit_arm_continuation_checkpoints%ROWTYPE;
     receipt_id uuid;
     invalid constant text:='BRIEF_PENDING_CHECKPOINT_OBSERVATION_INVALID';
 BEGIN
@@ -78,7 +81,58 @@ BEGIN
         p_knowledge_cut.knowledge_commit_sha256,e.obligation_id,e.event_ordinal,e.event_sha256),1));
     SELECT r.* INTO retained FROM dayu_platform.unit_arm_checkpoint_observation_receipts r
     WHERE (r.tenant_id,r.observation_receipt_id,r.observation_receipt_version)=(e.tenant_id,receipt_id,1);
-    IF FOUND THEN
+    -- A SEALED Q56 already names the exact older Q76. Resolve the receipt's
+    -- original knowledge ordinal against the bounded prefix on this same Q75 event.
+    IF retained.observation_receipt_id IS NULL AND p_common.snapshot_state='SEALED' THEN
+        SELECT r.* INTO STRICT retained FROM dayu_platform.unit_outcomes u
+        JOIN dayu_platform.unit_arm_checkpoint_observation_receipts r
+          ON (r.tenant_id,r.observation_receipt_id,r.observation_receipt_version,r.observation_receipt_sha256)
+           =(u.tenant_id,u.eligible_observation_receipt_id,u.eligible_observation_receipt_version,u.eligible_observation_receipt_sha256)
+        WHERE (u.tenant_id,u.outcome_snapshot_id,u.outcome_snapshot_version,u.outcome_snapshot_sha256,
+               u.unit_id,u.unit_version,u.unit_sha256,u.arm_id,u.arm_code)
+            =(e.tenant_id,a.outcome_snapshot_id,a.outcome_snapshot_version,a.outcome_snapshot_sha256,
+               e.unit_id,e.unit_version,e.unit_sha256,e.arm_id,e.arm_code)
+          AND u.eligible_observed_checkpoint_state='SETTLEMENT_DELEGATED'
+          AND EXISTS (
+              SELECT 1 FROM dayu_platform.settlement_knowledge_commits k
+              WHERE (k.tenant_id,k.experiment_id,k.experiment_version,k.experiment_config_sha256)
+                  =(e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256)
+                AND k.knowledge_commit_ordinal BETWEEN e.knowledge_commit_ordinal AND p_knowledge_cut.knowledge_commit_ordinal
+                AND r.observation_receipt_id=dayu_platform._economic_uuid_v1_internal(
+                    dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+                        'DAYU_BRIEF_PENDING_CHECKPOINT_RECEIPT_ID_V1',e.tenant_id,a.outcome_snapshot_id,a.outcome_snapshot_version,
+                        a.outcome_snapshot_sha256,a.ledger_cut_sha256,k.knowledge_commit_ordinal,k.knowledge_commit_sha256,
+                        e.obligation_id,e.event_ordinal,e.event_sha256),1))
+          );
+    END IF;
+    IF e.new_enqueue_state='CONFIRMED' AND to_regclass('dayu_shadow_execution.settlement_delegation_receipts_v1') IS NOT NULL THEN
+        SELECT d.* INTO delegated FROM dayu_shadow_execution.settlement_delegation_receipts_v1 d
+        WHERE (d.tenant_id,d.obligation_id)=(e.tenant_id,e.obligation_id);
+        IF delegated.tenant_id IS NOT NULL THEN
+            delegated_before:=delegated.checkpoint_before;
+            delegated_checkpoint:=delegated.checkpoint_after;
+            IF (delegated.job_run_id,delegated.request_identity_sha256,delegated.request_receipt_id,
+                   delegated.request_receipt_version,delegated.request_receipt_sha256,delegated.confirmation_event_sha256)
+                IS DISTINCT FROM (e.job_run_id,e.continuation_request_identity_sha256,e.job_request_receipt_id,
+                   e.job_request_receipt_version,e.job_request_receipt_sha256,e.event_sha256)
+               OR (delegated_before.state,delegated_checkpoint.state) IS DISTINCT FROM
+                   ('FILLED_SETTLEMENT_PENDING','SETTLEMENT_DELEGATED')
+               OR delegated_before.closed_at IS NOT NULL OR delegated_checkpoint.failure_code IS NOT NULL
+               OR isfinite(delegated_checkpoint.closed_at) IS NOT TRUE OR delegated_checkpoint.closed_at<e.created_at
+               OR delegated_checkpoint.closed_at>=e.deadline_at
+               OR delegated_before.checkpoint_sha256 IS DISTINCT FROM
+                   dayu_platform._normal_settlement_q048_hash_v1_internal(delegated_before)
+               OR delegated_checkpoint.checkpoint_sha256 IS DISTINCT FROM
+                   dayu_platform._normal_settlement_q048_hash_v1_internal(delegated_checkpoint)
+               OR delegated_checkpoint.row_version IS DISTINCT FROM delegated_before.row_version+1
+               OR (to_jsonb(delegated_before)-ARRAY['state','row_version','closed_at','checkpoint_sha256'])
+                   IS DISTINCT FROM
+                   (to_jsonb(delegated_checkpoint)-ARRAY['state','row_version','closed_at','checkpoint_sha256']) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        END IF;
+    END IF;
+    IF retained.observation_receipt_id IS NOT NULL THEN
         IF (retained.experiment_id,retained.experiment_version,retained.experiment_config_sha256,
               retained.decision_batch_id,retained.decision_batch_version,retained.decision_batch_sha256,
               retained.unit_id,retained.unit_version,retained.unit_sha256,retained.candidate_id,retained.security_id,
@@ -88,7 +142,13 @@ BEGIN
               e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,
               e.unit_id,e.unit_version,e.unit_sha256,e.candidate_id,e.security_id,e.arm_id,e.arm_code,
               e.portfolio_id,e.portfolio_version,e.portfolio_sha256,e.execution_window_id,
-              p_common.as_of_at,p_common.cut_sealed_at,'FILLED_SETTLEMENT_PENDING')
+              p_common.as_of_at,p_common.cut_sealed_at,retained.observed_checkpoint_state)
+           OR retained.observed_checkpoint_state NOT IN ('FILLED_SETTLEMENT_PENDING','SETTLEMENT_DELEGATED')
+           OR (retained.observed_checkpoint_state='SETTLEMENT_DELEGATED' AND
+               (e.new_enqueue_state='CONFIRMED' AND delegated_checkpoint.closed_at<=p_common.as_of_at
+                AND (retained.checkpoint_id,retained.checkpoint_version,retained.observed_checkpoint_sha256,
+                     retained.observed_row_version)=(delegated_checkpoint.checkpoint_id,delegated_checkpoint.checkpoint_version,
+                     delegated_checkpoint.checkpoint_sha256,delegated_checkpoint.row_version)) IS NOT TRUE)
            OR retained.observed_failure_code IS NOT NULL
            OR retained.observation_receipt_sha256 IS DISTINCT FROM dayu_shadow_execution._settled_observation_hash_v1(retained) THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -110,7 +170,10 @@ BEGIN
           e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,e.unit_id,e.unit_version,e.unit_sha256,
           e.candidate_id,e.security_id,e.arm_id,e.arm_code,e.portfolio_id,e.portfolio_version,e.portfolio_sha256,
           e.execution_window_id)
-      AND c.state='FILLED_SETTLEMENT_PENDING' AND c.failure_code IS NULL AND c.closed_at IS NULL
+      AND c.failure_code IS NULL
+      AND ((c.state='FILLED_SETTLEMENT_PENDING' AND c.closed_at IS NULL)
+        OR (c.state='SETTLEMENT_DELEGATED' AND e.new_enqueue_state='CONFIRMED'
+            AND c.closed_at<=p_common.as_of_at AND c IS NOT DISTINCT FROM delegated_checkpoint))
       AND c.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(c) FOR UPDATE NOWAIT;
     PERFORM 1 FROM dayu_platform.settlement_knowledge_heads x
     WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256)

@@ -45,7 +45,7 @@ pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
 _PIN = "369f76c3b4fac2de342662520ad3daafbad53a9b60e28b0153aaf9f8078022a2"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
-_UNIT_OUTCOME_PIN = "8b9eadd4fc592e5e1cccee2bcb7e6b1d9eca0e1ba29223ebaed1d34ddcfa06d7"
+_UNIT_OUTCOME_PIN = "210b1f45706d1265cf96f452fe428401bf17887736225b09204a788e3d04e02d"
 _UNIT_OUTCOME = text(f"""
     SELECT o.* FROM dayu_platform.generate_unit_outcome_v1({forward_owner._CALL_ARGS},CAST(:arm_code AS text)) o
 """)

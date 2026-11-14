@@ -1,4 +1,4 @@
--- O42 待结算来源的只读阶段投影。Q68 封存仍由完整 SEALED 人口证明约束。
+-- O42 reads exact immutable OPEN_CONTINUATION evidence at either admitted common cut state.
 CREATE FUNCTION dayu_platform._read_brief_pending_items_v1(
     p_common dayu_platform.common_outcome_snapshots,p_cut dayu_platform.settlement_knowledge_commits
 ) RETURNS SETOF dayu_platform.human_decision_brief_input_items
@@ -17,6 +17,7 @@ DECLARE
     item dayu_platform.human_decision_brief_input_items%ROWTYPE;
     slo bigint;
     age_us numeric;
+    common_frame jsonb;
     q77 dayu_platform.settlement_job_request_receipts%ROWTYPE;
     unsealed_q77 dayu_platform.settlement_job_request_receipts%ROWTYPE;
     invalid constant text:='BRIEF_PENDING_ITEM_SOURCE_INVALID';
@@ -29,7 +30,8 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='25001',MESSAGE='BRIEF_SETTLEMENT_CUT_REQUIRES_STABLE_SNAPSHOT';
     END IF;
     -- 只读入口绝不触发观察器的首写分支。
-    IF (p_common.snapshot_state='CUT_SEALED' AND p_common.row_version=1 AND p_common.cost_set_state='SEALED'
+    IF ((p_common.snapshot_state,p_common.row_version) IN (('CUT_SEALED',1),('SEALED',2))
+        AND p_common.cost_set_state='SEALED'
         AND isfinite(p_common.as_of_at) AND p_common.as_of_at<=p_common.cut_sealed_at) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
@@ -65,9 +67,17 @@ BEGIN
     END IF;
     PERFORM dayu_platform._rr_t_briefpolicybodyv1_204aa1c9(policy);
     slo:=(policy->'recovery'->>'recovery_slo_us')::bigint;
+    common_frame:=jsonb_build_array(p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,
+        p_common.experiment_config_sha256,p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,
+        p_common.outcome_snapshot_sha256,p_common.horizon_id,
+        dayu_platform.knowledge_timestamp_json_v1(p_common.cost_cutoff_at)::jsonb,
+        p_common.cost_set_id,p_common.cost_set_version,p_common.cost_set_sha256,p_common.evaluation_version);
     FOR r IN SELECT x.* FROM dayu_platform._read_brief_settlement_cut_v1(p_common,p_cut) x WHERE x.is_open LOOP
         e:=r.obligation_event;
         cp:=dayu_platform._observe_brief_pending_checkpoint_v1(p_common,p_cut,e.obligation_id);
+        IF p_common.snapshot_state='SEALED' AND cp.observed_checkpoint_state<>'SETTLEMENT_DELEGATED' THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_OPEN_CONTINUATION_SOURCE_UNAVAILABLE';
+        END IF;
         IF e.new_enqueue_state='CONFIRMED' THEN
             SELECT x.* INTO STRICT q77 FROM dayu_platform.settlement_job_request_receipts x
             WHERE (x.tenant_id,x.job_run_id,x.request_identity_sha256,x.request_receipt_id,x.request_receipt_version,
@@ -124,7 +134,7 @@ BEGIN
                 'oc_observed_as_of_at',p_common.as_of_at,'oc_age_us',age_us::bigint,'oc_recovery_slo_us',slo,
                 'oc_overdue',age_us>slo OR p_common.as_of_at>=e.deadline_at));
         item.source_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_STAGED_BRIEF_OPEN_CONTINUATION_SOURCE_V1',
-            jsonb_build_array(to_jsonb(item)-ARRAY['source_sha256','input_item_sha256','created_at',
+            common_frame||jsonb_build_array(to_jsonb(item)-ARRAY['source_sha256','input_item_sha256','created_at',
                 'input_item_ordinal','brief_input_id','brief_input_version','brief_input_sha256'],
                 p_digest,p_cut.knowledge_commit_ordinal,p_cut.knowledge_manifest_root_sha256,p_cut.knowledge_commit_sha256));
         RETURN NEXT item;

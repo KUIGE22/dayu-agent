@@ -1,9 +1,9 @@
 -- O36 staged owner for eligible units with authenticated Q67 missing evidence.
--- A supported terminal Q76 is bound to one exact arm cut, including its deterministic receipt ID.
+-- A supported research-terminal Q76 is bound to one exact arm cut, including its deterministic receipt ID.
 CREATE FUNCTION dayu_platform._unit_missing_outcome_expected_v1(
     p_common dayu_platform.common_outcome_snapshots,p_unit uuid,p_version bigint,p_hash character(64),p_arm text
 ) RETURNS dayu_platform.unit_outcomes
-LANGUAGE plpgsql STABLE SECURITY INVOKER
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
@@ -13,6 +13,12 @@ DECLARE
     o dayu_platform.unit_arm_checkpoint_observation_receipts%ROWTYPE;
     result dayu_platform.unit_outcomes%ROWTYPE;
     observation_domain text;
+    k dayu_platform.settlement_knowledge_commits%ROWTYPE;
+    obligation uuid;
+    knowledge_ordinal bigint;
+    missing_reason text;
+    first_possible_at timestamptz;
+    proof jsonb;
     invalid constant text:='UNIT_MISSING_OUTCOME_SOURCE_INVALID';
 BEGIN
     IF p_common.snapshot_state NOT IN ('CUT_SEALED','SEALED') OR p_common.cut_sealed_at IS NULL
@@ -35,24 +41,6 @@ BEGIN
           p_common.horizon_id,p_common.cost_cutoff_at,p_common.cost_set_id,p_common.cost_set_version,p_common.cost_set_sha256,p_common.evaluation_version)
       AND x.arm_code=p_arm AND x.cut_observed_at=p_common.cut_sealed_at
       AND x.ledger_cut_sha256=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_ARM_LEDGER_CUT_V1',to_jsonb(x)-'ledger_cut_sha256');
-    SELECT x.* INTO STRICT f FROM dayu_platform.common_forward_return_snapshots x
-    WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
-           x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,x.unit_sha256,
-           x.candidate_id,x.security_id,x.outcome_snapshot_id,x.outcome_snapshot_version,x.outcome_snapshot_sha256,
-           x.horizon_id,x.cost_cutoff_at,x.cost_set_id,x.cost_set_version,x.cost_set_sha256,x.evaluation_version,
-           x.evaluation_policy_sha256)
-        =(u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
-          u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,u.unit_id,u.unit_version,u.unit_sha256,
-          u.candidate_id,u.security_id,p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256,
-          p_common.horizon_id,p_common.cost_cutoff_at,p_common.cost_set_id,p_common.cost_set_version,p_common.cost_set_sha256,
-          p_common.evaluation_version,p_common.evaluation_policy_sha256)
-      AND x.state='SEALED' AND x.row_version=1 AND x.missing_reason='FORWARD_SOURCE_ABSENT'
-      AND x.sealed_at=x.created_at AND x.sealed_at>=c.cut_observed_at
-      AND (x.observation_start_at,x.observation_end_at,x.timezone_name,x.return_method_version,
-           x.calendar_snapshot_sha256,x.market_snapshot_sha256,x.corporate_action_snapshot_sha256,x.fx_snapshot_sha256)
-        =(p_common.return_observation_start_at,p_common.return_observation_end_at,p_common.return_anchor_timezone,p_common.return_method_version,
-          p_common.calendar_snapshot_sha256,p_common.market_snapshot_sha256,p_common.corporate_action_snapshot_sha256,p_common.fx_snapshot_sha256)
-      AND x.forward_snapshot_sha256=dayu_platform._common_forward_snapshot_hash_v1(x);
     observation_domain:=CASE WHEN p_arm='Q0' THEN 'DAYU_SETTLED_CHECKPOINT_CUT_ID_V1'
         ELSE 'DAYU_NO_EFFECT_CHECKPOINT_CUT_ID_V1' END;
     SELECT x.* INTO STRICT o FROM dayu_platform.unit_arm_checkpoint_observation_receipts x
@@ -62,14 +50,73 @@ BEGIN
         =(u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
           u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,u.unit_id,u.unit_version,u.unit_sha256,
           u.candidate_id,u.security_id,c.arm_id,c.arm_code,c.portfolio_id,c.portfolio_version,c.portfolio_sha256)
-      AND (x.observed_at,x.created_at,x.observation_receipt_version)=(c.cut_observed_at,c.cut_observed_at,1)
+      AND (x.observed_at,x.created_at,x.observation_receipt_version)=(
+           CASE WHEN x.observed_checkpoint_state='SETTLEMENT_DELEGATED' THEN p_common.as_of_at ELSE c.cut_observed_at END,
+           c.cut_observed_at,1)
       AND x.observed_failure_code IS NULL
-      AND x.observed_checkpoint_state=CASE WHEN p_arm='Q0' THEN 'SETTLED' ELSE 'NO_EFFECT_CLOSED' END
+      AND (x.observed_checkpoint_state=CASE WHEN p_arm='Q0' THEN 'SETTLED' ELSE 'NO_EFFECT_CLOSED' END
+           OR (p_arm='Q0' AND x.observed_checkpoint_state='SETTLEMENT_DELEGATED'))
       AND x.observation_receipt_sha256=dayu_shadow_execution._settled_observation_hash_v1(x)
-      AND x.observation_receipt_id=dayu_platform._economic_uuid_v1_internal(
-        dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
-            observation_domain,c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,c.outcome_snapshot_sha256,
-            c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1));
+      AND (x.observed_checkpoint_state='SETTLEMENT_DELEGATED' OR
+          x.observation_receipt_id=dayu_platform._economic_uuid_v1_internal(
+          dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+              observation_domain,c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,c.outcome_snapshot_sha256,
+              c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1)));
+    IF o.observed_checkpoint_state='SETTLEMENT_DELEGATED' THEN
+        -- The receipt ID binds the exact knowledge commit; never choose the
+        -- current head or infer its historical identity from timestamps.
+        SELECT x.obligation_id,y.knowledge_commit_ordinal INTO STRICT obligation,knowledge_ordinal
+        FROM dayu_platform.shadow_settlement_obligation_events x
+        JOIN dayu_platform.settlement_knowledge_commits y USING
+            (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+        WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
+               x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,
+               x.unit_sha256,x.candidate_id,x.security_id,x.arm_id,x.arm_code,x.portfolio_id,x.portfolio_version,
+               x.portfolio_sha256,x.execution_window_id)
+            =(o.tenant_id,o.experiment_id,o.experiment_version,o.experiment_config_sha256,
+              o.decision_batch_id,o.decision_batch_version,o.decision_batch_sha256,o.unit_id,o.unit_version,
+              o.unit_sha256,o.candidate_id,o.security_id,o.arm_id,o.arm_code,o.portfolio_id,o.portfolio_version,
+              o.portfolio_sha256,o.execution_window_id)
+          AND x.event_kind='ENQUEUE_CONFIRMED'
+          AND y.knowledge_commit_ordinal>=x.knowledge_commit_ordinal
+          AND o.observation_receipt_id=dayu_platform._economic_uuid_v1_internal(
+              dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+                  'DAYU_BRIEF_PENDING_CHECKPOINT_RECEIPT_ID_V1',x.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,
+                  c.outcome_snapshot_sha256,c.ledger_cut_sha256,y.knowledge_commit_ordinal,y.knowledge_commit_sha256,
+                  x.obligation_id,x.event_ordinal,x.event_sha256),1));
+        SELECT y.* INTO STRICT k FROM dayu_platform.settlement_knowledge_commits y
+        WHERE (y.tenant_id,y.experiment_id,y.experiment_version,y.experiment_config_sha256,y.knowledge_commit_ordinal)
+            =(o.tenant_id,o.experiment_id,o.experiment_version,o.experiment_config_sha256,knowledge_ordinal);
+        IF o IS DISTINCT FROM dayu_platform._observe_brief_pending_checkpoint_v1(p_common,k,obligation) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        missing_reason:='SETTLEMENT_PENDING_AT_CUT';
+        first_possible_at:=o.created_at;
+        proof:=jsonb_build_array(obligation,k.knowledge_commit_ordinal,
+            k.knowledge_manifest_root_sha256,k.knowledge_commit_sha256,missing_reason);
+    ELSE
+        SELECT x.* INTO STRICT f FROM dayu_platform.common_forward_return_snapshots x
+        WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
+               x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,x.unit_sha256,
+               x.candidate_id,x.security_id,x.outcome_snapshot_id,x.outcome_snapshot_version,x.outcome_snapshot_sha256,
+               x.horizon_id,x.cost_cutoff_at,x.cost_set_id,x.cost_set_version,x.cost_set_sha256,x.evaluation_version,
+               x.evaluation_policy_sha256)
+            =(u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
+              u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,u.unit_id,u.unit_version,u.unit_sha256,
+              u.candidate_id,u.security_id,p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256,
+              p_common.horizon_id,p_common.cost_cutoff_at,p_common.cost_set_id,p_common.cost_set_version,p_common.cost_set_sha256,
+              p_common.evaluation_version,p_common.evaluation_policy_sha256)
+          AND x.state='SEALED' AND x.row_version=1 AND x.missing_reason='FORWARD_SOURCE_ABSENT'
+          AND x.sealed_at=x.created_at AND x.sealed_at>=c.cut_observed_at
+          AND (x.observation_start_at,x.observation_end_at,x.timezone_name,x.return_method_version,
+               x.calendar_snapshot_sha256,x.market_snapshot_sha256,x.corporate_action_snapshot_sha256,x.fx_snapshot_sha256)
+            =(p_common.return_observation_start_at,p_common.return_observation_end_at,p_common.return_anchor_timezone,p_common.return_method_version,
+              p_common.calendar_snapshot_sha256,p_common.market_snapshot_sha256,p_common.corporate_action_snapshot_sha256,p_common.fx_snapshot_sha256)
+          AND x.forward_snapshot_sha256=dayu_platform._common_forward_snapshot_hash_v1(x);
+        missing_reason:=f.missing_reason;
+        first_possible_at:=f.sealed_at;
+        proof:=jsonb_build_array(f.forward_snapshot_id,f.forward_snapshot_version,f.forward_snapshot_sha256);
+    END IF;
 
     result:=jsonb_populate_record(NULL::dayu_platform.unit_outcomes,
         to_jsonb(u)||to_jsonb(p_common)||jsonb_build_object(
@@ -80,10 +127,10 @@ BEGIN
             'eligible_observed_checkpoint_sha256',o.observed_checkpoint_sha256,'eligible_observed_checkpoint_state',o.observed_checkpoint_state,
             'eligible_observed_failure_code',o.observed_failure_code,'eligible_observation_receipt_id',o.observation_receipt_id,
             'eligible_observation_receipt_version',o.observation_receipt_version,'eligible_observation_receipt_sha256',o.observation_receipt_sha256,
-            'algorithm_version',1,'itt_state','OUTCOME_MISSING','missing_reason',f.missing_reason,'created_at',f.sealed_at));
+            'algorithm_version',1,'itt_state','OUTCOME_MISSING','missing_reason',missing_reason,'created_at',first_possible_at));
     result.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_UNIT_OUTCOME_MISSING_INPUT_V1',jsonb_build_array(
-        c.ledger_cut_sha256,o.observation_receipt_id,o.observation_receipt_version,o.observation_receipt_sha256,
-        f.forward_snapshot_id,f.forward_snapshot_version,f.forward_snapshot_sha256,
+        c.ledger_cut_sha256,o.observation_receipt_id,o.observation_receipt_version,o.observation_receipt_sha256)
+        ||proof||jsonb_build_array(
         u.eligibility_receipt_id,u.eligibility_receipt_version,u.eligibility_receipt_sha256,result.algorithm_version));
     RETURN result;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
