@@ -94,7 +94,7 @@ def _seed_peer_portfolios(engine: Engine, q0: _Row) -> None:
             seed_opening_cash_ledger(conn, authority, seed_cash(conn, opened))
 
 
-def _lock_portfolios(conn: Connection, q0: _Row) -> list[_Row]:
+def _lock_portfolios(conn: Connection, q0: _Row, *, ordinals: tuple[int, int, int] = (3, 1, 1)) -> list[_Row]:
     """参数为 RR 写事务和原 Q0。按固定臂序锁定 Q15，缺少任一臂时抛断言。"""
     arms = [dict(row) for row in conn.execute(text(f"""
         SELECT {', '.join((*genesis._IDENTITY, *genesis._HEAD))}
@@ -102,7 +102,7 @@ def _lock_portfolios(conn: Connection, q0: _Row) -> list[_Row]:
         ORDER BY {_ARM_ORDER}, portfolio_id, portfolio_version FOR UPDATE
     """), q0).mappings()]
     assert tuple(arm["arm_code"] for arm in arms) == ("Q0", "A1", "A2")
-    assert tuple(arm[genesis._HEAD[0]] for arm in arms) == (3, 1, 1)
+    assert tuple(arm[genesis._HEAD[0]] for arm in arms) == ordinals
     return arms
 
 
@@ -126,14 +126,14 @@ def _roots(conn: Connection, arm: _Row, ordinal: int) -> _Row:
     return roots
 
 
-def _cut_row(conn: Connection, arm: _Row, observed_at: datetime, xid: int) -> _Row:
+def _cut_row(conn: Connection, arm: _Row, observed_at: datetime, xid: int, *, tail_kind: str) -> _Row:
     """参数为已锁臂、观察时间和事务号。构建 Q85 的实际经济父键，失配时抛断言。"""
     ordinal = arm[genesis._HEAD[0]]
     assert isinstance(ordinal, int)
     roots = _roots(conn, arm, ordinal)
     tail = ledger._tail(conn, arm, ordinal)
     assert tail[:3] == tuple(arm[field] for field in genesis._HEAD)
-    assert tail[-1] == ("T1_CREATE" if arm["arm_code"] == "Q0" else "OPENING")
+    assert tail[-1] == tail_kind
     tail_key: _Row = dict(zip(single._TAIL_KEYS, tail[3:10], strict=True))
     return {
         **{key: arm[key] for key in genesis._IDENTITY}, **dict(zip(ledger._ECONOMIC, tail[:3], strict=True)),
@@ -150,7 +150,7 @@ def _ordered_root(cuts: list[_Row]) -> str:
 
 
 def _insert_draft(conn: Connection, experiment: _Row, policy: _Row, cost: _Row, start: datetime, end: datetime,
-                  observed_at: datetime) -> _Row:
+                  observed_at: datetime, *, forward_count: int = 0) -> _Row:
     """参数为公共父键及窗口。写入 Q53 DRAFT，数据库拒绝时传播异常。"""
     frozen_population = _digest("UNIT", str(experiment["experiment_id"]))
     assert conn.execute(text(f"""
@@ -174,14 +174,18 @@ def _insert_draft(conn: Connection, experiment: _Row, policy: _Row, cost: _Row, 
         "expected_arm_cut_count": 3, "ledger_cut_manifest_root_sha256": _digest("CUTS", b"[]"),
         "materialized_unit_count": 1, "materialized_unit_manifest_root_sha256": frozen_population,
         "expected_portfolio_snapshot_count": 3, "expected_portfolio_outcome_count": 3,
-        "expected_unit_outcome_count": 3, "expected_forward_snapshot_count": 0, "expected_label_count": 0,
+        "expected_unit_outcome_count": 3, "expected_forward_snapshot_count": forward_count, "expected_label_count": 0,
         "expected_pair_comparison_count": 3, "expected_calibration_metric_count": 0,
         "row_version": 0, "snapshot_bytes": snapshot_bytes, "created_at": observed_at,
     })
     return boundary
 
 
-def _seal_fixture_cut(conn: Connection, experiment: _Row, q0: _Row) -> tuple[_Row, list[_Row], datetime]:
+def _seal_fixture_cut(
+    conn: Connection, experiment: _Row, q0: _Row, *, ordinals: tuple[int, int, int] = (3, 1, 1),
+    tail_kinds: tuple[str, str, str] = ("T1_CREATE", "OPENING", "OPENING"),
+    post_settlement: bool = False, forward_count: int = 0,
+) -> tuple[_Row, list[_Row], datetime]:
     """参数为 RR 连接与实验。锁定真实父链，提交前推进合成 Q53 至 CUT_SEALED，失配时抛异常。"""
     policy = dict(conn.execute(text(f"""
         SELECT q.policy_snapshot_id, q.policy_snapshot_version, q.policy_snapshot_sha256,
@@ -195,13 +199,14 @@ def _seal_fixture_cut(conn: Connection, experiment: _Row, q0: _Row) -> tuple[_Ro
     """), experiment).mappings().one())
     window = policy["return_window_seconds"]
     assert isinstance(window, int) and window > 2
-    window_end = _WINDOW_START + timedelta(seconds=window)
-    arms = _lock_portfolios(conn, q0)
+    arms = _lock_portfolios(conn, q0, ordinals=ordinals)
     # Q85 保存 bigint 类型的写事务 XID。它不是 pg_current_snapshot() 的可见性集合。
     observed_at, xid = conn.exec_driver_sql(
         "SELECT pg_catalog.clock_timestamp(), pg_catalog.pg_current_xact_id()::text::bigint"
     ).one()
     assert isinstance(observed_at, datetime) and isinstance(xid, int)
+    window_end = observed_at if post_settlement else _WINDOW_START + timedelta(seconds=window)
+    window_start = window_end - timedelta(seconds=window)
     # 估值和零成本边界属于同一个显式合成历史窗口。Q85 另存本次数据库观察时刻。
     cost = single._empty_cost_set(conn, experiment, window_end, xid)
     conn.execute(text(f"""
@@ -214,10 +219,11 @@ def _seal_fixture_cut(conn: Connection, experiment: _Row, q0: _Row) -> tuple[_Ro
         FROM dayu_platform.cost_resolution_knowledge_commits
         WHERE {_EXPERIMENT_FILTER} AND cost_knowledge_commit_ordinal=0
     """), experiment)
-    boundary = _insert_draft(conn, experiment, policy, cost, _WINDOW_START, window_end, observed_at)
+    boundary = _insert_draft(conn, experiment, policy, cost, window_start, window_end, observed_at,
+                             forward_count=forward_count)
     cuts: list[_Row] = []
-    for arm in arms:
-        preimage = {**boundary, **_cut_row(conn, arm, observed_at, xid)}
+    for arm, tail_kind in zip(arms, tail_kinds, strict=True):
+        preimage = {**boundary, **_cut_row(conn, arm, observed_at, xid, tail_kind=tail_kind)}
         cut = {**preimage, "ledger_cut_sha256": _row_digest("CUT", preimage)}
         single._insert(conn, "common_outcome_ledger_cuts", cut)
         cuts.append(cut)

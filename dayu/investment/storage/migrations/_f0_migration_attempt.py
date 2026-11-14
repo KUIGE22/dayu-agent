@@ -1,0 +1,403 @@
+"""持久化 B5 首次 0008→候选 0010 的迁移尝试。"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from uuid import UUID
+
+from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_arc_slots import _original, _receipt_slots
+from dayu.investment.storage.migrations._f0_baseline import _SOURCES
+from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
+from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED, _PREDECESSOR
+from dayu.investment.storage.migrations._f0_migration_preimage import (
+    F0MigrationPreimage,
+    validate_f0_migration_preimage,
+)
+from dayu.investment.storage.migrations._migration_authority_anchor import (
+    _DIRECTORY_FLAGS,
+    _FILE_MODE,
+    _PARENT_MODE,
+    _REQUIRED,
+    _check_file,
+    _check_parent,
+    _inode,
+    _open_parent,
+    _write_all,
+)
+from dayu.investment.storage.migrations._migration_authority_carrier import (
+    _DDL_SHA256,
+    _F0_REVISION,
+    CarrierIdentity,
+)
+from dayu.investment.storage.migrations._migration_authority_provision import _decode_anchor, _encode_anchor
+
+_CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
+_DIRECTORY = "attempts"
+_HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
+_RECORD_FIELDS = {
+    "format_version", "operation_id", "direction", "resolved_target", "admitted_start_state",
+    "trusted_prior_receipt_id", "anchor", "sources", "start_catalog", "authority_preimage",
+}
+_BASELINE_FIELDS = {"database_oid", "sources", "relations", "routines", "schema_acl", "version", "arc_slots"}
+_RELATION_FIELDS = {
+    "name", "relation_oid", "rowtype_oid", "owner_oid", "rls_enabled", "rls_forced",
+    "columns", "constraints", "indexes", "policies", "triggers", "acl",
+}
+_COLUMN_FIELDS = {
+    "number", "name", "type_oid", "type_modifier", "collation_oid", "formatted_type", "not_null", "default_sql",
+}
+_CONSTRAINT_FIELDS = {
+    "name", "kind", "definition", "oid", "referenced_relation_oid", "index_oid", "ri_trigger_oids",
+}
+_INDEX_FIELDS = {"name", "definition", "oid"}
+_POLICY_FIELDS = {"name", "oid", "role_oid", "command", "permissive", "using_sql", "check_sql"}
+_TRIGGER_FIELDS = {"oid", "name", "routine_oid", "routine_name", "event_mask"}
+_ROUTINE_FIELDS = {
+    "oid", "name", "arguments", "body_sha256", "default_acl", "execute_grantees", "owner_oid",
+    "raw_acl", "effective_grants",
+}
+_GRANT_FIELDS = {"grantor_oid", "grantee_oid", "privilege", "grantable"}
+_HISTORICAL_SOURCES: tuple[tuple[str, str | None, int, str], ...] = tuple(
+    (source.revision, source.down_revision, source.size, source.sha256) for source in _SOURCES
+)
+
+
+@dataclass(frozen=True, slots=True)
+class F0MigrationAttemptSources:
+    """需与当前可信候选源码核对的四个非历史摘要。"""
+
+    env_sha256: str
+    callback_sha256: str
+    target_oracle_sha256: str
+    target_body_sha256: str
+
+    def receipt_fields(self) -> dict[str, JsonValue]:
+        """返回冻结历史及当前候选摘要的固定字段。"""
+        return {
+            "historical": _historical_source_fields(),
+            "env_sha256": self.env_sha256,
+            "callback_sha256": self.callback_sha256,
+            "target_oracle_sha256": self.target_oracle_sha256,
+            "target_body_sha256": self.target_body_sha256,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class F0MigrationAttempt:
+    """同一根事务前像的本地记录，后续通过原 operation UUID 读回。"""
+
+    operation_id: UUID
+    carrier: CarrierIdentity
+    trusted_prior_receipt_id: UUID
+    source_hashes: F0MigrationAttemptSources
+    start_catalog_bytes: bytes
+    authority_preimage: F0MigrationPreimage
+    operator_euid: int
+
+
+def _historical_source_fields() -> list[JsonValue]:
+    """返回八份冻结迁移的原顺序与身份。"""
+    return [
+        {"revision": revision, "down_revision": down, "size": size, "sha256": digest}
+        for revision, down, size, digest in _HISTORICAL_SOURCES
+    ]
+
+
+def _canonical(value: JsonValue) -> bytes:
+    """按 B5 attempt 约定编码 UTF-8 规范 JSON。"""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _object(value: JsonValue, fields: set[str]) -> dict[str, JsonValue]:
+    """读取闭合 JSON 对象；缺失或额外字段时拒绝。"""
+    if not isinstance(value, dict) or value.keys() != fields:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return value
+
+
+def _uuid(value: JsonValue) -> UUID:
+    """读取小写带连字符的 operation 或 receipt UUID。"""
+    if type(value) is not str:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    parsed = UUID(value)
+    if str(parsed) != value:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return parsed
+
+
+def _oid(value: JsonValue) -> bool:
+    """判断值是否为 PostgreSQL 非零 OID。"""
+    return type(value) is int and 0 < value < 2**32
+
+
+def _digest(value: JsonValue) -> bool:
+    """判断值是否为字面小写 SHA-256。"""
+    return type(value) is str and _HEX_SHA256.fullmatch(value) is not None
+
+
+def _objects(value: JsonValue, fields: set[str]) -> list[dict[str, JsonValue]]:
+    """读取同一目录类型的有序记录数组。"""
+    if not isinstance(value, list):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return [_object(item, fields) for item in value]
+
+
+def _table_acl(value: JsonValue) -> None:
+    """核对原 B 中表和逐列 ACL 的闭合字段。"""
+    acl = _object(value, {"raw_acl", "grants", "columns", "attribute_acls"})
+    _objects(acl["grants"], _GRANT_FIELDS)
+    _objects(acl["attribute_acls"], {"number", "name", "raw_acl"})
+    for column in _objects(acl["columns"], {"number", "name", "grants"}):
+        _objects(column["grants"], _GRANT_FIELDS)
+
+
+def _start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
+    """校验首次 0008 前像的固定目录和 carrier 绑定，返回 B 的原规范字节。"""
+    value = _object(value, _BASELINE_FIELDS)
+    version = _object(value["version"], {
+        "head", "schema_oid", "schema_owner_oid", "schema_raw_acl", "relation_oid", "rowtype_oid",
+        "owner_oid", "column", "primary_key", "primary_index", "acl",
+    })
+    schema = _object(value["schema_acl"], {
+        "oid", "owner_oid", "app_oid", "audit_oid", "grants", "raw_acl", "default_acls_absent",
+    })
+    if (
+        value["database_oid"] != carrier.database_oid or not _oid(value["database_oid"])
+        or value["sources"] != _historical_source_fields() or version["head"] != _PREDECESSOR
+        or not all(_oid(version[k]) for k in ("schema_oid", "schema_owner_oid", "relation_oid", "rowtype_oid"))
+        or not all(_oid(schema[k]) for k in ("oid", "app_oid", "audit_oid"))
+        or version["owner_oid"] != carrier.creator_role_oid or not _oid(version["owner_oid"])
+        or schema["owner_oid"] != carrier.creator_role_oid or not _oid(schema["owner_oid"])
+        or schema["default_acls_absent"] is not True
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    _objects(schema["grants"], _GRANT_FIELDS)
+    _object(version["column"], _COLUMN_FIELDS)
+    _object(version["primary_key"], _CONSTRAINT_FIELDS)
+    _object(version["primary_index"], _INDEX_FIELDS)
+    _table_acl(version["acl"])
+    for routine in _objects(value["routines"], _ROUTINE_FIELDS):
+        _objects(routine["effective_grants"], _GRANT_FIELDS)
+    relations = _objects(value["relations"], _RELATION_FIELDS)
+    if len(relations) != len(_EXPECTED):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    arc_relation: dict[str, JsonValue] | None = None
+    for relation, (name, private) in zip(relations, _EXPECTED, strict=True):
+        if (
+            relation["name"] != name or relation["rls_enabled"] is not private or relation["rls_forced"] is not private
+            or not all(_oid(relation[k]) for k in ("relation_oid", "rowtype_oid", "owner_oid"))
+            or relation["owner_oid"] != carrier.creator_role_oid
+        ):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        for key, fields in (
+            ("columns", _COLUMN_FIELDS), ("constraints", _CONSTRAINT_FIELDS), ("indexes", _INDEX_FIELDS),
+            ("policies", _POLICY_FIELDS), ("triggers", _TRIGGER_FIELDS),
+        ):
+            _objects(relation[key], fields)
+        _table_acl(relation["acl"])
+        if name == "agent_run_correlations":
+            arc_relation = relation
+    raw = canonical_json_bytes(value)
+    arc = _receipt_slots(raw)
+    _original(arc)
+    if arc_relation is None or len(arc.attributes) != len(arc.live()) or (arc.relation_oid, arc.rowtype_oid) != (
+        arc_relation["relation_oid"], arc_relation["rowtype_oid"],
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return raw
+
+
+def _wire(attempt: F0MigrationAttempt) -> dict[str, JsonValue]:
+    """编码 attempt 的闭合字段，不包括任何终态或 ACK。"""
+    return {
+        "format_version": 1,
+        "operation_id": str(attempt.operation_id),
+        "direction": "UP",
+        "resolved_target": _F0_REVISION,
+        "admitted_start_state": {"head": _PREDECESSOR, "version_table_present": True},
+        "trusted_prior_receipt_id": str(attempt.trusted_prior_receipt_id),
+        "anchor": json.loads(_encode_anchor(attempt.carrier, attempt.operator_euid)),
+        "sources": attempt.source_hashes.receipt_fields(),
+        "start_catalog": json.loads(attempt.start_catalog_bytes),
+        "authority_preimage": attempt.authority_preimage.receipt_fields(),
+    }
+
+
+def _decode(
+    raw: bytes, operation_id: UUID, resolved_target: str, carrier: CarrierIdentity,
+    source_hashes: F0MigrationAttemptSources, owner: int,
+) -> F0MigrationAttempt:
+    """严格解码并匹配原 UUID、目标、当前外部锚及已验证源码。"""
+    try:
+        data = _object(json.loads(raw.decode("utf-8")), _RECORD_FIELDS)
+        source_fields = source_hashes.receipt_fields()
+        prior = _uuid(data["trusted_prior_receipt_id"])
+        if (
+            type(data["format_version"]) is not int or data["format_version"] != 1
+            or _uuid(data["operation_id"]) != operation_id or operation_id == carrier.operation_id
+            or prior != carrier.receipt_id
+            or data["direction"] != "UP" or data["resolved_target"] != _F0_REVISION
+            or data["resolved_target"] != resolved_target
+            or data["admitted_start_state"] != {"head": _PREDECESSOR, "version_table_present": True}
+            or data["sources"] != source_fields
+            or any(not _digest(source_fields[k])
+                   for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))
+            or carrier.technical_ddl_sha256 != _DDL_SHA256
+        ):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        anchor = canonical_json_bytes(data["anchor"]) + b"\n"
+        if _decode_anchor(anchor, owner) != carrier:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        attempt = F0MigrationAttempt(
+            operation_id, carrier, prior, source_hashes,
+            _start_catalog(data["start_catalog"], carrier), validate_f0_migration_preimage(data["authority_preimage"]),
+            owner,
+        )
+        if _canonical(_wire(attempt)) != raw:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+    except (PlatformMigrationAdmissionError, ValueError, TypeError, RecursionError):
+        raise PlatformMigrationAdmissionError(_CONFLICT) from None
+    return attempt
+
+
+def new_f0_migration_attempt(
+    operation_id: UUID, carrier: CarrierIdentity, trusted_prior_receipt_id: UUID,
+    source_hashes: F0MigrationAttemptSources, baseline: F0BaselineReceipt, preimage: F0MigrationPreimage,
+) -> F0MigrationAttempt:
+    """从当前根事务的已核 B 和行前像构造首次尝试；不落盘。"""
+    if (
+        type(operation_id) is not UUID or type(trusted_prior_receipt_id) is not UUID
+        or baseline.database_oid != carrier.database_oid
+        or sha256(baseline.catalog_bytes).hexdigest() != baseline.catalog_sha256
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    owner = os.geteuid()
+    attempt = F0MigrationAttempt(
+        operation_id, carrier, trusted_prior_receipt_id, source_hashes, baseline.catalog_bytes, preimage, owner,
+    )
+    return _decode(_canonical(_wire(attempt)), operation_id, _F0_REVISION, carrier, source_hashes, owner)
+
+
+def _same_attempts_directory(anchor_path: Path, parent: int, attempts: int, owner: int) -> None:
+    """确认固定目录路径、UID 和已打开描述符仍指向同一 inode。"""
+    if os.geteuid() != owner:
+        raise PlatformMigrationAdmissionError(_REQUIRED)
+    current = _open_parent(anchor_path)
+    try:
+        original_parent = os.fstat(parent)
+        current_parent = os.fstat(current)
+        original_attempts = os.fstat(attempts)
+        current_attempts = os.stat(_DIRECTORY, dir_fd=current, follow_symlinks=False)
+        for info in (original_parent, current_parent, original_attempts, current_attempts):
+            _check_parent(info, owner)
+        if _inode(original_parent) != _inode(current_parent) or _inode(original_attempts) != _inode(current_attempts):
+            raise PlatformMigrationAdmissionError(_REQUIRED)
+    finally:
+        os.close(current)
+
+
+@contextmanager
+def _attempt_directory(anchor_path: Path, owner: int, *, create: bool) -> Iterator[tuple[int, int]]:
+    """在受控 anchor 同级打开固定 attempts 目录；路径或文件系统错误时拒绝。"""
+    if (
+        not anchor_path.is_absolute() or anchor_path.anchor != "/" or not anchor_path.name
+        or ".." in anchor_path.parts or "\x00" in str(anchor_path)
+    ):
+        raise PlatformMigrationAdmissionError(_REQUIRED)
+    try:
+        parent = _open_parent(anchor_path)
+        try:
+            _check_parent(os.fstat(parent), owner)
+            if create:
+                try:
+                    os.mkdir(_DIRECTORY, _PARENT_MODE, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            attempts = os.open(_DIRECTORY, _DIRECTORY_FLAGS, dir_fd=parent)
+            try:
+                _same_attempts_directory(anchor_path, parent, attempts, owner)
+                yield parent, attempts
+            finally:
+                os.close(attempts)
+        finally:
+            os.close(parent)
+    except OSError:
+        raise PlatformMigrationAdmissionError(_REQUIRED) from None
+
+
+def _file_name(operation_id: UUID) -> str:
+    """只从 nominal UUID 派生固定文件名。"""
+    if type(operation_id) is not UUID:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return f"{operation_id}.json"
+
+
+def _checked_file(descriptor: int, attempts: int, name: str, owner: int) -> os.stat_result:
+    """确认固定文件名仍指向此安全的打开文件。"""
+    opened = os.fstat(descriptor)
+    named = os.stat(name, dir_fd=attempts, follow_symlinks=False)
+    _check_file(opened, owner)
+    _check_file(named, owner)
+    if _inode(opened) != _inode(named):
+        raise PlatformMigrationAdmissionError(_REQUIRED)
+    return opened
+
+
+def write_f0_migration_attempt(anchor_path: Path, attempt: F0MigrationAttempt) -> None:
+    """独占写入原 UUID 文件并同步文件和目录；失败时保留已写证据。"""
+    name = _file_name(attempt.operation_id)
+    owner = os.geteuid()
+    raw = _canonical(_wire(attempt))
+    _decode(raw, attempt.operation_id, _F0_REVISION, attempt.carrier, attempt.source_hashes, owner)
+    with _attempt_directory(anchor_path, owner, create=True) as (parent, attempts):
+        descriptor = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE, dir_fd=attempts,
+        )
+        try:
+            _check_file(os.fstat(descriptor), owner)
+            _write_all(descriptor, raw)
+            os.fsync(descriptor)
+            os.fsync(attempts)
+            os.fsync(parent)
+            _same_attempts_directory(anchor_path, parent, attempts, owner)
+            if _checked_file(descriptor, attempts, name, owner).st_size != len(raw):
+                raise PlatformMigrationAdmissionError(_REQUIRED)
+        finally:
+            os.close(descriptor)
+
+
+def read_f0_migration_attempt(
+    anchor_path: Path, operation_id: UUID, *, resolved_target: str, carrier: CarrierIdentity,
+    source_hashes: F0MigrationAttemptSources,
+) -> F0MigrationAttempt:
+    """按指定 UUID 读取原尝试；返回前像，提交状态需由数据库另行核对。"""
+    name = _file_name(operation_id)
+    owner = os.geteuid()
+    with _attempt_directory(anchor_path, owner, create=False) as (parent, attempts):
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=attempts)
+        try:
+            start = _checked_file(descriptor, attempts, name, owner)
+            contents = bytearray()
+            while len(contents) < start.st_size:
+                chunk = os.read(descriptor, min(65_536, start.st_size - len(contents)))
+                if not chunk:
+                    break
+                contents.extend(chunk)
+            _same_attempts_directory(anchor_path, parent, attempts, owner)
+            end = _checked_file(descriptor, attempts, name, owner)
+            if (
+                _inode(start) != _inode(end) or len(contents) != start.st_size
+                or (start.st_size, start.st_mtime_ns, start.st_ctime_ns)
+                != (end.st_size, end.st_mtime_ns, end.st_ctime_ns)
+            ):
+                raise PlatformMigrationAdmissionError(_REQUIRED)
+        finally:
+            os.close(descriptor)
+    return _decode(bytes(contents), operation_id, resolved_target, carrier, source_hashes, owner)

@@ -1,0 +1,95 @@
+"""在首次 F0 候选升级的原 0008 根事务内持久化尝试。"""
+
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy.engine import Connection
+
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
+from dayu.investment.storage.migrations._f0_migration_attempt import (
+    F0MigrationAttempt,
+    F0MigrationAttemptSources,
+    new_f0_migration_attempt,
+    read_f0_migration_attempt,
+    write_f0_migration_attempt,
+)
+from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
+from dayu.investment.storage.migrations._migration_authority_history import read_locked_migration_authority_history
+from dayu.investment.storage.migrations._migration_authority_provision import read_migration_authority_anchor
+from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
+
+_CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
+_TARGET = "0010_agent_run_outcomes"
+
+
+def prepare_f0_first_upgrade_attempt(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
+    operation_id: UUID, source_hashes: F0MigrationAttemptSources,
+) -> F0MigrationAttempt:
+    """从已提交 P 和锁定的原 0008 落盘首次升级的尝试。
+
+    Args:
+        connection: 当前已准入的 PostgreSQL 根事务连接。
+        lock: 同连接数据库和顶层事务的实际迁移锁。
+        anchor_path: bootstrap 完成后由同 UID 发布的信任锚。
+        operation_id: 本次请求的唯一标识。
+        source_hashes: 调用方已核对的候选迁移源码和目录规则摘要。
+
+    Returns:
+        已完整写入并同步的不可变尝试。调用方可继续候选安装。
+
+    Raises:
+        PlatformMigrationAdmissionError: 锚、已提交前沿、原目录或尝试文件冲突。
+        DBAPIError: PostgreSQL 读取或锁定失败。
+    """
+    carrier = read_migration_authority_anchor(connection, lock, anchor_path)
+    history = read_locked_migration_authority_history(connection, lock, carrier)
+    if len(history) != 1 or history[0].node != "P" or history[0].receipt_id != carrier.receipt_id:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    baseline = capture_f0_baseline_receipt(connection, lock)
+    preimage = read_f0_migration_preimage(connection, lock)
+    attempt = new_f0_migration_attempt(operation_id, carrier, history[0].receipt_id, source_hashes, baseline, preimage)
+    assert_migration_lock(connection, lock)
+    write_f0_migration_attempt(anchor_path, attempt)
+    assert_migration_lock(connection, lock)
+    return attempt
+
+
+def require_f0_first_upgrade_retry_preimage(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
+    operation_id: UUID, source_hashes: F0MigrationAttemptSources,
+) -> Literal["NOT_COMMITTED_RETRY_ALLOWED"]:
+    """核对首次升级原像与已提交 P 前沿，判定是否可以开启新尝试。
+
+    Args:
+        connection: 供恢复读回的 PostgreSQL 根事务连接。
+        lock: 当前物理连接和顶层事务的迁移锁。
+        anchor_path: 预先已提交的同 UID 信任锚。
+        operation_id: 正在恢复的旧尝试 UUID。
+        source_hashes: 原请求精确的候选源码和目录规则摘要。
+
+    Returns:
+        原 0008 的完整可核原像与 P 都一致时返回允许新操作的状态。
+
+    Raises:
+        PlatformMigrationAdmissionError: 尝试、前沿、原像或锁无法支持该状态。
+        DBAPIError: PostgreSQL 读取或锁定失败。
+    """
+    carrier = read_migration_authority_anchor(connection, lock, anchor_path)
+    attempt = read_f0_migration_attempt(
+        anchor_path, operation_id, resolved_target=_TARGET, carrier=carrier, source_hashes=source_hashes,
+    )
+    history = read_locked_migration_authority_history(connection, lock, carrier)
+    if len(history) != 1 or history[0].node != "P" or history[0].receipt_id != attempt.trusted_prior_receipt_id:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    try:
+        baseline = capture_f0_baseline_receipt(connection, lock)
+        preimage = read_f0_migration_preimage(connection, lock)
+    except PlatformMigrationAdmissionError as exc:
+        raise PlatformMigrationAdmissionError(_CONFLICT) from exc
+    if baseline.catalog_bytes != attempt.start_catalog_bytes or preimage != attempt.authority_preimage:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_lock(connection, lock)
+    return "NOT_COMMITTED_RETRY_ALLOWED"
