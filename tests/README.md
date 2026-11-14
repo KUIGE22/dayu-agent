@@ -159,6 +159,9 @@
   - `test_b0_human_brief_input_seal.py` 从原生封存 Q53 写入 Q68/Q72，复算父行、条目、清单和结算事件根。全不合格覆盖提交 ACK 丢失、陈旧事务重试、未完备封存拒绝及租户隔离。真实合成 BUY/O15 路径包含研究主张、不可用账单及可追溯的人工确认。
   - `test_b0_p09_o42_observation_clock.py` 校验新观察函数的精确封存父链、未来事故时刻拒绝和原 O15 终态来源拒绝。
   - `test_b0_p09_brief_input_seal.py` 验证原版与新 O42 共装、真实 Q82 锁后单时点取样、Q68/Q72 原子封存、摘要复算及实际提交 ACK 恢复。
+  - `test_b0_p09_history_capacity.py` 验证独立审批、知识前缀枚举前容量、最大序号算术以及原截点读回。
+  - `test_b0_p09_brief_recovery_metrics.py` 用封存 V2 截点、完整人口和冻结策略验证空历史、首次终态、微秒边界和向下取整成功率。
+  - `test_b0_p09_o15_terminal_integration.py` 验证同库旧终态重放、新 BUY 与终态时钟、实际提交 ACK 恢复、原账本和结算后的原生恢复指标。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
   - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。

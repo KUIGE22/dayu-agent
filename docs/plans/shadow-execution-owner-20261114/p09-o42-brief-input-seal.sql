@@ -75,8 +75,8 @@ DECLARE
     cuts jsonb;
     latest jsonb;
     member_count bigint;
+    open_member_count bigint;
     max_event_ordinal bigint;
-    has_terminal boolean;
     last_incident_commit_at timestamptz;
     last_incident_receipt_at timestamptz;
     source_count bigint[];
@@ -114,6 +114,7 @@ BEGIN
                k.incident_manifest_root_sha256,k.incident_commit_sha256)
             =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,retained.incident_commit_ordinal,
               retained.incident_manifest_root_sha256,retained.incident_commit_sha256);
+        PERFORM dayu_platform._assert_brief_p09_history_capacity_v1(common,settlement,incident);
         observation_at:=retained.settlement_observation_cutoff_at;
         -- 与首次捕获采用同一时间界限，只查留存截点及其前驱。
         SELECT max(k.created_at) INTO last_incident_commit_at
@@ -159,11 +160,11 @@ BEGIN
                 'knowledge_manifest_root_sha256',(h.latest_event).knowledge_manifest_root_sha256,
                 'knowledge_commit_sha256',(h.latest_event).knowledge_commit_sha256))
             ORDER BY (h.latest_event).obligation_id),'[]'::jsonb),
-        coalesce(bool_or((h.first_terminal_event).event_ordinal IS NOT NULL),false)
-    INTO member_count,max_event_ordinal,latest,has_terminal
+        count(*) FILTER (WHERE (h.latest_event).new_economic_state NOT IN ('SETTLED','REVERSED'))
+    INTO member_count,max_event_ordinal,latest,open_member_count
     FROM dayu_platform._read_brief_settlement_recovery_prefix_v1(common,settlement) h;
-    IF has_terminal THEN
-        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_P09_TERMINAL_CLOCK_AUTHORITY_UNAVAILABLE';
+    IF replayed THEN
+        PERFORM dayu_platform._assert_p09_terminal_history_v1(common,settlement);
     END IF;
 
     planned:=jsonb_populate_record(planned,to_jsonb(common)-'sealed_at');
@@ -211,7 +212,7 @@ BEGIN
 
     IF source_count[5] IS DISTINCT FROM 1::bigint OR source_count[8] IS DISTINCT FROM 1::bigint
        OR source_count[10] IS DISTINCT FROM incident.incident_commit_ordinal
-       OR source_count[7] IS DISTINCT FROM member_count THEN
+       OR source_count[7] IS DISTINCT FROM open_member_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     planned.portfolio_outcome_item_count:=source_count[1];

@@ -26,6 +26,7 @@ from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_p09_brief_input_seal as p09
+from tests.integration.investment import test_b0_p09_brief_recovery_metrics as metrics
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
@@ -122,6 +123,15 @@ def _assert_recovery_rejects_corrupted_item(admin: Engine, sealed: final._Row) -
             corrupt.rollback()
 
 
+def _read_p09_metrics(admin: Engine, keys: final._Row) -> final._Row:
+    """从独立稳定事务读取封存 V2 Q68 的原生恢复统计。"""
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        v6._tenant(conn, keys)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        result = metrics._read(conn, keys)
+    return result
+
+
 @pytest.mark.parametrize(("settle_before_first_brief", "fresh_observation"), [
     pytest.param(False, False, id="legacy-pending"),
     pytest.param(True, False, id="legacy-settled"),
@@ -163,6 +173,7 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
         brief.install_human_brief_input_seal_fixture(conn)
         if fresh_observation:
             p09.install_p09_brief_input_fixture(conn)
+            metrics.install_p09_brief_recovery_metrics_fixture(conn)
         else:
             for source, digest in ((prefix._SOURCE, prefix._PIN), (_RECOVERY_SOURCE, _RECOVERY_PIN)):
                 conn.exec_driver_sql(codec._pinned(source, digest).decode(), execution_options=archive._NO_PARAMETERS)
@@ -222,6 +233,8 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
 
         if settle_before_first_brief:
             execution._settle_buy(admin, app, unit, claim)
+        if fresh_observation:
+            p09._approve_capacity(admin, keys, settlement_events=2)
         seal_entry = p09._SEAL if fresh_observation else brief._SEAL
         with rr.begin() as conn:
             v6._tenant(conn, keys)
@@ -271,7 +284,18 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
 
         anchored = {**keys, **sealed}
         first_evidence: tuple[bytes, str] | None = None
-        if not fresh_observation:
+        first_metrics: final._Row | None = None
+        if fresh_observation:
+            first_metrics = _read_p09_metrics(admin, anchored)
+            raw = first_metrics["evidence_bytes"]
+            assert isinstance(raw, bytes)
+            parsed: JsonValue = loads(raw)
+            assert isinstance(parsed, dict) and parsed["complete_obligation_count"] == 1
+            assert parsed["successful_count"] == 0 and isinstance(members := parsed["members"], list)
+            member, = members
+            assert isinstance(member, dict) and member["latest_state"] == "PENDING_T1"
+            assert member["first_terminal_state"] is None
+        else:
             v6._assert_rejected(app, _RECOVERY_READ, anchored, "42501", f"permission denied for function {_RECOVERY_ENTRY}")
             first_evidence = _read_recovery_evidence(admin, anchored, check_rejections=True)
             _verify_recovery_evidence(first_evidence, keys, sealed, unit, settled=settle_before_first_brief)
@@ -281,6 +305,8 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
             execution._settle_buy(admin, app, unit, claim)
         if first_evidence is not None:
             assert _read_recovery_evidence(admin, anchored) == first_evidence
+        if first_metrics is not None:
+            assert _read_p09_metrics(admin, anchored) == first_metrics
         with rr.begin() as conn:
             v6._tenant(conn, keys)
             assert dict(conn.execute(seal_entry, keys).mappings().one()) == sealed

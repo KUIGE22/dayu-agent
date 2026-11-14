@@ -21,6 +21,7 @@ from tests.integration.investment import test_b0_human_brief_input_seal as legac
 from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_p09_history_capacity as capacity
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
@@ -34,9 +35,10 @@ _SEAL = text(f"SELECT b.* FROM dayu_platform.{_ENTRY}({ingress._CUT_ARGS}) b")
 _SOURCE = legacy._SOURCE.parent
 _PINS = (
     ("brief-settlement-recovery-prefix.sql", "39a3424237993725d3a98db57d42ef315ab617d0d586a7d420cc06e2e2830c82"),
-    ("p09-o42-observation-clock.sql", "fb18af3e894e5f55124b3d1440ff6e5d2fa20f5d7cc4a5453da9eca122506bf6"),
+    (capacity._SOURCE.name, capacity._PIN),
+    ("p09-o42-observation-clock.sql", "ffb85a23dda080856c66bcab96f6baf0676f15ff38050a52903e6e058ccf02d4"),
     ("human-brief-observation-items.sql", "10c3911eb67c737f6b4185f669195ad16c68c3e3f070a33b4ad53e7de05af245"),
-    ("p09-o42-brief-input-seal.sql", "f36967c7fdbe37883e09a666be72b949841cee53ff589f71f958030e05869960"),
+    ("p09-o42-brief-input-seal.sql", "956cd2378a1b921d3ebc6ad532c23fa19ecfe10426a75bd0a5e448b6e7f614b2"),
 )
 _AWAIT_Q82 = text(f"""
     SELECT updated_at FROM dayu_platform.human_decision_safety_incident_heads
@@ -51,6 +53,11 @@ def install_p09_brief_input_fixture(conn: Connection) -> None:
     """在原 V1 封存器之后安装独立版本的观察和封存例程。"""
     for path, digest in _PINS:
         conn.exec_driver_sql(codec._pinned(_SOURCE / path, digest).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def _approve_capacity(admin: Engine, keys: _Row, *, settlement_events: int = 4) -> None:
+    """让隔离审核登录绑定已提交 Q09 的合成容量上限。"""
+    capacity.approve_p09_capacity_fixture(admin, keys, limits=(settlement_events + 1, settlement_events, 1, 0))
 
 
 def _seal_after_releasing_q82(admin: Engine, rr: Engine, keys: _Row, monkeypatch: pytest.MonkeyPatch) -> tuple[_Row, datetime]:
@@ -203,6 +210,8 @@ def test_versioned_o42_freezes_post_lock_observation_and_preserves_legacy(
                 v6._tenant(conn, keys)
                 assert dict(conn.execute(legacy._SEAL, keys).mappings().one()) == retained
         else:
+            v6._assert_rejected(rr, _SEAL, keys, "55000", "BRIEF_P09_HISTORY_CAPACITY_UNAVAILABLE")
+            _approve_capacity(admin, keys)
             retained, boundary = _seal_after_releasing_q82(admin, rr, keys, monkeypatch)
             stamp = retained["settlement_observation_cutoff_at"]
             assert isinstance(stamp, datetime) and stamp > boundary

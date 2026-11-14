@@ -64,7 +64,28 @@ def _match(left: str, right: str, fields: tuple[str, ...], other: tuple[str, ...
     return f"ROW({_columns(left, fields)}) = ROW({_columns(right, fields if other is None else other)})"
 
 
-_QUERY = text(f"""
+_LEGACY_CLOCK = "event.business_effective_at=o.original_available_at"
+_P09_VERIFIER = (
+    "dayu_platform._read_o15_p09_terminal_clock_v2("
+    "dayu_platform.shadow_settlement_obligation_events,dayu_platform.settlement_knowledge_commits)"
+)
+_P09_AVAILABLE = text("""
+    SELECT EXISTS(
+        SELECT 1 FROM pg_catalog.pg_proc p
+        WHERE p.oid=pg_catalog.to_regprocedure(:signature)
+          AND p.proowner='dayu_platform_function_owner'::regrole
+          AND p.prokind='f' AND p.provolatile='s' AND NOT (p.prosecdef OR p.proretset)
+          AND p.prorettype='boolean'::regtype
+          AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+              WHERE a.grantee<>p.proowner
+          )
+          AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc,'UTF8')),'hex')=:digest
+    )
+""")
+_P09_VERIFIER_SHA256 = "665fbdc34b1b3e5a23f254c846802f0c65e8fa387a2440b72bc7369004b6dfb4"
+_QUERY = f"""
     WITH obligation AS MATERIALIZED (
         SELECT o.* FROM dayu_platform.shadow_settlement_obligations o
         WHERE o.tenant_id=:tenant_id AND o.obligation_id=:obligation_id AND o.economic_state='SETTLED'
@@ -98,7 +119,7 @@ _QUERY = text(f"""
       ON {_match('event', 'o', (*_PORTFOLIO, *_UNIT, *_ORDER_FILL_LOT, 'obligation_id'))}
      AND event.new_economic_state='SETTLED' AND event.event_kind='SETTLED'
      AND event.new_row_version=o.row_version AND event.new_continuation_sha256=o.continuation_sha256
-     AND event.created_at=e.created_at AND event.business_effective_at=o.original_available_at
+     AND event.created_at=e.created_at
     JOIN dayu_platform.settlement_knowledge_commits knowledge
       ON {_match('knowledge', 'event', (*_EXPERIMENT, *_KNOWLEDGE, 'obligation_id'))}
      AND ROW(knowledge.obligation_event_ordinal, knowledge.obligation_event_sha256)
@@ -128,6 +149,7 @@ _QUERY = text(f"""
         SELECT dayu_platform._ledger_native_assert_hashes_v1_internal(tx, 'SETTLEMENT', 'T1_RELEASE', postings.rows)
     ) verified
     WHERE o.tenant_id=:tenant_id AND o.obligation_id=:obligation_id
+      AND ({_LEGACY_CLOCK})
       AND o.economic_state='SETTLED' AND c.state='SETTLED' AND c.failure_code IS NULL AND c.closed_at=event.created_at
       AND e.effect_kind='SETTLEMENT' AND e.expected_ledger_transaction_count=1 AND e.expected_ledger_posting_count=2
       AND e.child_manifest_root_sha256=dayu_platform._economic_hash_v1_internal(
@@ -158,7 +180,12 @@ _QUERY = text(f"""
       AND lot.projection_receipt_sha256=dayu_platform._economic_hash_v1_internal(
           'DAYU_SHADOW_PROJECTION_RECEIPT_V1', pg_catalog.convert_to(dayu_platform._economic_q074_hash_json_v1_internal(lot),'UTF8')
       )
-""")
+"""
+_LEGACY_QUERY = text(_QUERY)
+_P09_QUERY = text(_QUERY.replace(
+    f"AND ({_LEGACY_CLOCK})",
+    f"AND ({_LEGACY_CLOCK} OR dayu_platform._read_o15_p09_terminal_clock_v2(event,knowledge))",
+))
 
 
 def read_shadow_settlement(
@@ -171,7 +198,12 @@ def read_shadow_settlement(
     """
     if not connection.in_transaction() or type(tenant_id) is not UUID or type(obligation_id) is not UUID:
         raise ShadowSettlementReadbackError(_INCOMPLETE)
-    rows = connection.execute(_QUERY, {"tenant_id": tenant_id, "obligation_id": obligation_id}).fetchmany(2)
+    keys = {"tenant_id": tenant_id, "obligation_id": obligation_id}
+    rows = connection.execute(_LEGACY_QUERY, keys).fetchmany(2)
+    if not rows and connection.execute(_P09_AVAILABLE, {
+        "signature": _P09_VERIFIER, "digest": _P09_VERIFIER_SHA256,
+    }).scalar_one():
+        rows = connection.execute(_P09_QUERY, keys).fetchmany(2)
     if len(rows) != 1:
         raise ShadowSettlementReadbackError(_INCOMPLETE)
     return ShadowSettlementReadback(*rows[0])

@@ -16,6 +16,7 @@ from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
+from tests.integration.investment import test_b0_p09_history_capacity as capacity
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.o28_research_parent import Row
@@ -25,7 +26,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SOURCE = recovery._SOURCE.with_name("p09-o42-observation-clock.sql")
-_PIN = "fb18af3e894e5f55124b3d1440ff6e5d2fa20f5d7cc4a5453da9eca122506bf6"
+_PIN = "ffb85a23dda080856c66bcab96f6baf0676f15ff38050a52903e6e058ccf02d4"
 _ENTRY = "_capture_brief_p09_observation_v2"
 _CAPTURE = text(f"""
     SELECT (p.common_outcome).as_of_at,(p.common_outcome).sealed_at,
@@ -39,7 +40,7 @@ _CAPTURE = text(f"""
 
 def install_p09_observation_clock_fixture(conn: Connection) -> None:
     """安装固定摘要的历史前缀与私有观察函数，摘要偏离时抛异常。"""
-    for source, digest in ((recovery._SOURCE, recovery._PIN), (_SOURCE, _PIN)):
+    for source, digest in ((recovery._SOURCE, recovery._PIN), (capacity._SOURCE, capacity._PIN), (_SOURCE, _PIN)):
         conn.exec_driver_sql(codec._pinned(source, digest).decode(), execution_options=archive._NO_PARAMETERS)
 
 
@@ -92,6 +93,7 @@ def test_o42_observation_requires_admitted_cut_and_producer_clock(
                 v6._tenant(conn, keys)
                 conn.execute(eligible.final._FINAL, keys).one()
 
+    capacity.approve_p09_capacity_fixture(admin, keys, limits=(5, 4, 1, 0))
     v6._assert_rejected(app, _CAPTURE, keys, "42501", f"permission denied for function {_ENTRY}")
     with admin.begin() as conn:
         v6._tenant(conn, keys)

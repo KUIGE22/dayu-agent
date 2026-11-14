@@ -207,10 +207,15 @@ def publish_eligible_outcomes(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
     prepare_brief_policy: Callable[[Connection, _Row], _Row] | None = None,
     approve_committed_policy: Callable[[Engine, _Row], None] | None = None,
+    before_settlement: Callable[[Connection], None] | None = None,
 ) -> tuple[_Row, _Row]:
     """从实际 BUY、原 O15、两臂 VETO 和前瞻回报发布封存结果。"""
     monkeypatch.setattr(execution.settlement, "_DUE_LEAD", timedelta(seconds=15))
     unit, claim, assessment, sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
+    if before_settlement is not None:
+        with admin.begin() as conn:
+            v6._tenant(conn, {**unit, "tenant": unit["tenant_id"]})
+            before_settlement(conn)
     execution._settle_buy(admin, app, unit, claim)
     prepared_end: datetime | None = None
     keys: _Row | None = None

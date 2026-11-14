@@ -1,5 +1,64 @@
 -- Fresh P09 observation only. Its caller retains the locks through the Q68 CAS.
--- No terminal source is admitted until a reviewed P09 producer is installed.
+-- Terminal rows require the exact separately installed native producer verifier.
+CREATE FUNCTION dayu_platform._assert_p09_terminal_history_v1(
+    p_common dayu_platform.common_outcome_snapshots,p_cut dayu_platform.settlement_knowledge_commits
+) RETURNS void
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $terminal$
+DECLARE
+    invalid constant text:='BRIEF_P09_TERMINAL_CLOCK_AUTHORITY_UNAVAILABLE';
+    terminal_source record;
+    verifier oid;
+BEGIN
+    IF p_common.tenant_id IS NULL OR p_common.tenant_id::text IS DISTINCT FROM current_setting('app.tenant_id',true)
+       OR pg_my_temp_schema()<>0 THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    IF (p_cut.tenant_id,p_cut.experiment_id,p_cut.experiment_version,p_cut.experiment_config_sha256)
+        IS DISTINCT FROM (p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='BRIEF_P09_OBSERVATION_SOURCE_INVALID';
+    END IF;
+    FOR terminal_source IN
+        SELECT e AS event,k AS knowledge FROM dayu_platform.shadow_settlement_obligation_events e
+        LEFT JOIN dayu_platform.settlement_knowledge_commits k
+          ON (k.tenant_id,k.experiment_id,k.experiment_version,k.experiment_config_sha256,
+              k.knowledge_commit_ordinal,k.knowledge_manifest_root_sha256,k.knowledge_commit_sha256,
+              k.obligation_id,k.obligation_event_ordinal,k.obligation_event_sha256)
+            =(e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,
+              e.knowledge_commit_ordinal,e.knowledge_manifest_root_sha256,e.knowledge_commit_sha256,
+              e.obligation_id,e.event_ordinal,e.event_sha256)
+        WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256)
+            =(p_cut.tenant_id,p_cut.experiment_id,p_cut.experiment_version,p_cut.experiment_config_sha256)
+          AND e.knowledge_commit_ordinal<=p_cut.knowledge_commit_ordinal
+          AND e.event_kind IN ('SETTLED','FAILED_CLOSED','REVERSED')
+        ORDER BY e.knowledge_commit_ordinal
+    LOOP
+        IF verifier IS NULL THEN
+            SELECT p.oid INTO verifier FROM pg_proc p
+            WHERE p.oid=to_regprocedure('dayu_platform._read_o15_p09_terminal_clock_v2(dayu_platform.shadow_settlement_obligation_events,dayu_platform.settlement_knowledge_commits)')
+              AND p.proowner='dayu_platform_function_owner'::regrole AND p.prokind='f' AND p.provolatile='s'
+              AND NOT (p.prosecdef OR p.proretset) AND p.prorettype='boolean'::regtype
+              AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']
+              AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                              WHERE a.grantee<>p.proowner)
+              AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')
+                ='665fbdc34b1b3e5a23f254c846802f0c65e8fa387a2440b72bc7369004b6dfb4';
+            IF verifier IS NULL THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid; END IF;
+        END IF;
+        IF NOT (dayu_platform._read_o15_p09_terminal_clock_v2(terminal_source.event,terminal_source.knowledge)) IS TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
+        END IF;
+    END LOOP;
+END;
+$terminal$;
+
+ALTER FUNCTION dayu_platform._assert_p09_terminal_history_v1(
+    dayu_platform.common_outcome_snapshots,dayu_platform.settlement_knowledge_commits) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._assert_p09_terminal_history_v1(
+    dayu_platform.common_outcome_snapshots,dayu_platform.settlement_knowledge_commits)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform._capture_brief_p09_observation_v2(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
     p_snapshot uuid,p_snapshot_version bigint,p_snapshot_sha character
@@ -11,6 +70,7 @@ SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
     experiment dayu_platform.quant_experiments%ROWTYPE;
+    bounded record;
     latest_incident_at timestamptz;
     latest_incident_commit_at timestamptz;
     invalid constant text:='BRIEF_P09_OBSERVATION_SOURCE_INVALID';
@@ -59,17 +119,16 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     PERFORM 1 FROM dayu_platform._read_brief_policy_authority_v1(common_outcome);
 
-    -- The original capture helpers take Q79 then Q82 and independently
-    -- revalidate the exact historical prefixes and current source population.
+    -- Lock the two indexed heads and check the reviewed limits before either
+    -- original validator can enumerate the retained knowledge prefixes.
+    SELECT * INTO STRICT bounded FROM dayu_platform._lock_brief_p09_capacity_heads_v1(common_outcome);
     settlement_cut:=dayu_platform._capture_brief_settlement_cut_v1(common_outcome);
     incident_cut:=dayu_platform._capture_brief_incident_cut_v1(common_outcome);
-    IF EXISTS (
-        SELECT 1 FROM dayu_platform._read_brief_settlement_recovery_prefix_v1(common_outcome,settlement_cut) h
-        WHERE (h.first_terminal_event).event_ordinal IS NOT NULL
-    ) THEN
-        -- Clock equality by itself does not attest a P09 terminal author.
-        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_P09_TERMINAL_CLOCK_AUTHORITY_UNAVAILABLE';
+    IF (settlement_cut,incident_cut) IS DISTINCT FROM (bounded.settlement_cut,bounded.incident_cut) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
+    PERFORM 1 FROM dayu_platform._read_brief_settlement_recovery_prefix_v1(common_outcome,settlement_cut);
+    PERFORM dayu_platform._assert_p09_terminal_history_v1(common_outcome,settlement_cut);
 
     SELECT max(k.created_at) INTO STRICT latest_incident_commit_at
     FROM dayu_platform.human_decision_safety_incident_commits k
