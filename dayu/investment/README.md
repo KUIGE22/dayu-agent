@@ -251,7 +251,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   `0008_candidate_intake`，以及验证退休回执和 ARC 槽位后再次升级。再次升级时保留已退休的
   物理墓碑，并为本轮新增列和角色记录新身份。也可从已安装的 0010 直接指定
   `downgrade 0007_strict_evidence`。同一事务先固定原 0008 边界，再运行原逆迁移并记录 0007
-  终态。该退休态允许查询和按原操作 UUID 恢复确认。默认 `alembic` 配置和 `dayu-cli init` 继续使用历史图。
+  终态。可从该已核验的 0007 退休态用新 UUID 升级至 0010。升级先持久化 0007 起点，
+  再执行原 0008 和候选 0010，分别验证保留对象、新建对象以及最终提交回执。
+  默认 `alembic` 配置和 `dayu-cli init` 继续使用历史图。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema

@@ -203,6 +203,7 @@ def _run_candidate(connection: Connection, lock: MigrationLockWitness, migration
         context.run_migrations()
         return None
     with f0_alembic_operation(operation):
+        operation.prepare_start()
         context.run_migrations()
         operation.require_finished()
     return None

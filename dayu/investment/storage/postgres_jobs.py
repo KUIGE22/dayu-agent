@@ -928,84 +928,94 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             with self._session_factory() as session:
                 with session.begin():
                     _set_tenant_local(session, tenant_id)
-                    tenant_value = _canonical_uuid(tenant_id.value, "租户标识")
-                    definition_row = session.execute(
-                        text(
-                            f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
-                            "WHERE tenant_id = :tenant_id AND job_type = :job_type"
-                        ),
-                        {
-                            "tenant_id": tenant_value,
-                            "job_type": descriptor.job_type,
-                        },
-                    ).first()
-                    if definition_row is None:
-                        return None
-                    try:
-                        persisted_descriptor = _row_definition(definition_row)
-                    except (JobInputError, ValueError, TypeError):
-                        raise JobRepositoryFailureError() from None
-                    if persisted_descriptor != descriptor:
-                        return None
-                    definition_id = _rv_uuid(definition_row, "id")
-                    job_row = session.execute(
-                        text(
-                            f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
-                            "WHERE tenant_id = :tenant_id AND definition_id = :definition_id "
-                            "AND idempotency_key = :idempotency_key"
-                        ),
-                        {
-                            "tenant_id": tenant_value,
-                            "definition_id": str(definition_id),
-                            "idempotency_key": idempotency_key,
-                        },
-                    ).first()
-                    if job_row is None:
-                        return None
-                    try:
-                        if (
-                            _rv_str(job_row, "tenant_id") != tenant_value
-                            or _rv_uuid(job_row, "definition_id") != definition_id
-                            or _rv_str(job_row, "idempotency_key") != idempotency_key
-                        ):
-                            raise JobRepositoryFailureError()
-                        payload = _payload_document(
-                            schema_name=_rv_str(
-                                job_row,
-                                "request_payload_schema_name",
-                            ),
-                            schema_version=_rv_int(
-                                job_row,
-                                "request_payload_schema_version",
-                            ),
-                            canonical_bytes=_rv_bytes(job_row, "payload_bytes"),
-                            sha256=_rv_str(job_row, "payload_sha256"),
-                        )
-                        return JobIdempotencyRecord(
-                            tenant_id=tenant_id,
-                            definition_id=definition_id,
-                            job_id=_rv_uuid(job_row, "id"),
-                            descriptor=persisted_descriptor,
-                            idempotency_key=idempotency_key,
-                            payload=payload,
-                            payload_sha256=_rv_str(job_row, "payload_sha256"),
-                            request_fingerprint=_rv_str(
-                                job_row,
-                                "request_fingerprint",
-                            ),
-                            original_available_at=_rv_dt(
-                                job_row,
-                                "original_available_at",
-                            ),
-                            deadline_at=_rv_dt(job_row, "deadline_at"),
-                        )
-                    except (JobInputError, ValueError, TypeError):
-                        raise JobRepositoryFailureError() from None
+                    return self._read_enqueue_identity(session, tenant_id, descriptor, idempotency_key)
         except JobInputError:
             raise
         except JobRepositoryFailureError:
             raise
         except Exception:
+            raise JobRepositoryFailureError() from None
+
+    def _read_enqueue_identity(
+        self,
+        session: Session,
+        tenant_id: TenantId,
+        descriptor: JobHandlerDescriptor,
+        idempotency_key: str,
+    ) -> JobIdempotencyRecord | None:
+        """在当前租户事务读取及验证原始入队身份。"""
+        tenant_value = _canonical_uuid(tenant_id.value, "租户标识")
+        definition_row = session.execute(
+            text(
+                f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
+                "WHERE tenant_id = :tenant_id AND job_type = :job_type"
+            ),
+            {
+                "tenant_id": tenant_value,
+                "job_type": descriptor.job_type,
+            },
+        ).first()
+        if definition_row is None:
+            return None
+        try:
+            persisted_descriptor = _row_definition(definition_row)
+        except (JobInputError, ValueError, TypeError):
+            raise JobRepositoryFailureError() from None
+        if persisted_descriptor != descriptor:
+            return None
+        definition_id = _rv_uuid(definition_row, "id")
+        job_row = session.execute(
+            text(
+                f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
+                "WHERE tenant_id = :tenant_id AND definition_id = :definition_id "
+                "AND idempotency_key = :idempotency_key"
+            ),
+            {
+                "tenant_id": tenant_value,
+                "definition_id": str(definition_id),
+                "idempotency_key": idempotency_key,
+            },
+        ).first()
+        if job_row is None:
+            return None
+        try:
+            if (
+                _rv_str(job_row, "tenant_id") != tenant_value
+                or _rv_uuid(job_row, "definition_id") != definition_id
+                or _rv_str(job_row, "idempotency_key") != idempotency_key
+            ):
+                raise JobRepositoryFailureError()
+            payload = _payload_document(
+                schema_name=_rv_str(
+                    job_row,
+                    "request_payload_schema_name",
+                ),
+                schema_version=_rv_int(
+                    job_row,
+                    "request_payload_schema_version",
+                ),
+                canonical_bytes=_rv_bytes(job_row, "payload_bytes"),
+                sha256=_rv_str(job_row, "payload_sha256"),
+            )
+            return JobIdempotencyRecord(
+                tenant_id=tenant_id,
+                definition_id=definition_id,
+                job_id=_rv_uuid(job_row, "id"),
+                descriptor=persisted_descriptor,
+                idempotency_key=idempotency_key,
+                payload=payload,
+                payload_sha256=_rv_str(job_row, "payload_sha256"),
+                request_fingerprint=_rv_str(
+                    job_row,
+                    "request_fingerprint",
+                ),
+                original_available_at=_rv_dt(
+                    job_row,
+                    "original_available_at",
+                ),
+                deadline_at=_rv_dt(job_row, "deadline_at"),
+            )
+        except (JobInputError, ValueError, TypeError):
             raise JobRepositoryFailureError() from None
 
     def enqueue(
@@ -1031,9 +1041,70 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         validated_payload = _validate_new_enqueue_payload(request)
         session, tenant_id = self._session(scope)
         try:
-            transaction_now, _ = _clock(session)
-            tenant_value = _canonical_uuid(tenant_id.value, "租户标识")
-            descriptor = request.descriptor
+            receipt = self._enqueue_in_session(session, tenant_id, request, validated_payload)
+            self._commit_and_close(session)
+            return receipt
+        except (JobIdempotencyConflictError, JobStateConflictError):
+            self._rollback_and_close(session)
+            raise
+        except Exception:
+            self._rollback_and_close(session)
+            raise
+
+    def _enqueue_in_session(
+        self,
+        session: Session,
+        tenant_id: TenantId,
+        request: JobEnqueueRequest,
+        validated_payload: CanonicalJobDocument,
+    ) -> JobEnqueueReceipt:
+        """在现有租户事务执行原入队逻辑，由外层验证并提交。"""
+        transaction_now, _ = _clock(session)
+        tenant_value = _canonical_uuid(tenant_id.value, "租户标识")
+        descriptor = request.descriptor
+        definition_row = session.execute(
+            text(
+                f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
+                "WHERE tenant_id = :tenant_id AND job_type = :job_type"
+            ),
+            {
+                "tenant_id": tenant_value,
+                "job_type": descriptor.job_type,
+            },
+        ).first()
+        if definition_row is None:
+            definition_id = uuid4()
+            session.execute(
+                text(
+                    f"INSERT INTO {_SCHEMA}.job_definitions "
+                    "(id, tenant_id, job_type, payload_schema_name, "
+                    "payload_schema_version, max_attempts, retry_base_seconds, "
+                    "retry_max_seconds, lease_duration_seconds, status, "
+                    "created_at, updated_at, version) "
+                    "VALUES (:id, :tenant_id, :job_type, :payload_schema_name, "
+                    ":payload_schema_version, :max_attempts, :retry_base_seconds, "
+                    ":retry_max_seconds, :lease_duration_seconds, :status, "
+                    ":created_at, :updated_at, :version) "
+                    "ON CONFLICT (tenant_id, job_type) DO NOTHING"
+                ),
+                {
+                    "id": str(definition_id),
+                    "tenant_id": tenant_value,
+                    "job_type": descriptor.job_type,
+                    "payload_schema_name": descriptor.payload_schema_name,
+                    "payload_schema_version": descriptor.payload_schema_version,
+                    "max_attempts": descriptor.max_attempts,
+                    "retry_base_seconds": descriptor.retry_base_seconds,
+                    "retry_max_seconds": descriptor.retry_max_seconds,
+                    "lease_duration_seconds": descriptor.lease_duration_seconds,
+                    "status": JobDefinitionState.ACTIVE.value,
+                    "created_at": transaction_now,
+                    "updated_at": transaction_now,
+                    "version": 1,
+                },
+            )
+            # 竞态收敛：冲突（另一 writer 已提交同 job_type definition）时
+            # DO NOTHING 后再读既有行，走与既有行一致的校验路径。
             definition_row = session.execute(
                 text(
                     f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
@@ -1043,59 +1114,83 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "tenant_id": tenant_value,
                     "job_type": descriptor.job_type,
                 },
-            ).first()
-            if definition_row is None:
-                definition_id = uuid4()
-                session.execute(
-                    text(
-                        f"INSERT INTO {_SCHEMA}.job_definitions "
-                        "(id, tenant_id, job_type, payload_schema_name, "
-                        "payload_schema_version, max_attempts, retry_base_seconds, "
-                        "retry_max_seconds, lease_duration_seconds, status, "
-                        "created_at, updated_at, version) "
-                        "VALUES (:id, :tenant_id, :job_type, :payload_schema_name, "
-                        ":payload_schema_version, :max_attempts, :retry_base_seconds, "
-                        ":retry_max_seconds, :lease_duration_seconds, :status, "
-                        ":created_at, :updated_at, :version) "
-                        "ON CONFLICT (tenant_id, job_type) DO NOTHING"
-                    ),
-                    {
-                        "id": str(definition_id),
-                        "tenant_id": tenant_value,
-                        "job_type": descriptor.job_type,
-                        "payload_schema_name": descriptor.payload_schema_name,
-                        "payload_schema_version": descriptor.payload_schema_version,
-                        "max_attempts": descriptor.max_attempts,
-                        "retry_base_seconds": descriptor.retry_base_seconds,
-                        "retry_max_seconds": descriptor.retry_max_seconds,
-                        "lease_duration_seconds": descriptor.lease_duration_seconds,
-                        "status": JobDefinitionState.ACTIVE.value,
-                        "created_at": transaction_now,
-                        "updated_at": transaction_now,
-                        "version": 1,
-                    },
-                )
-                # 竞态收敛：冲突（另一 writer 已提交同 job_type definition）时
-                # DO NOTHING 后再读既有行，走与既有行一致的校验路径。
-                definition_row = session.execute(
-                    text(
-                        f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
-                        "WHERE tenant_id = :tenant_id AND job_type = :job_type"
-                    ),
-                    {
-                        "tenant_id": tenant_value,
-                        "job_type": descriptor.job_type,
-                    },
-                ).one()
-            current_definition = _row_definition(definition_row)
-            if current_definition != descriptor:
-                raise JobStateConflictError("definition 与既存 immutable 配置不一致")
-            if _rv_obj(definition_row, "status") == JobDefinitionState.DISABLED.value:
-                raise JobStateConflictError("definition 已禁用")
-            definition_id = _rv_uuid(definition_row, "id")
+            ).one()
+        current_definition = _row_definition(definition_row)
+        if current_definition != descriptor:
+            raise JobStateConflictError("definition 与既存 immutable 配置不一致")
+        if _rv_obj(definition_row, "status") == JobDefinitionState.DISABLED.value:
+            raise JobStateConflictError("definition 已禁用")
+        definition_id = _rv_uuid(definition_row, "id")
 
-            fingerprint = job_enqueue_request_fingerprint(request)
-            existing = session.execute(
+        fingerprint = job_enqueue_request_fingerprint(request)
+        existing = session.execute(
+            text(
+                f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
+                "WHERE tenant_id = :tenant_id AND definition_id = :definition_id "
+                "AND idempotency_key = :idempotency_key"
+            ),
+            {
+                "tenant_id": tenant_value,
+                "definition_id": str(definition_id),
+                "idempotency_key": request.idempotency_key,
+            },
+        ).first()
+        if existing is not None:
+            if _rv_str(existing, "request_fingerprint") != fingerprint:
+                raise JobIdempotencyConflictError()
+            receipt = JobEnqueueReceipt(
+                tenant_id=tenant_id,
+                definition_id=definition_id,
+                job_id=_rv_uuid(existing, "id"),
+                state=JobState.READY,
+                idempotency_reused=True,
+            )
+            return receipt
+
+        job_id = uuid4()
+        inserted = session.execute(
+            text(
+                f"INSERT INTO {_SCHEMA}.job_runs "
+                "(id, tenant_id, definition_id, idempotency_key, request_fingerprint, "
+                "payload_bytes, payload_sha256, state, available_at, original_available_at, "
+                "request_payload_schema_name, request_payload_schema_version, deadline_at, "
+                "current_attempt_number, next_event_sequence, created_at, "
+                "updated_at, version) "
+                "VALUES (:id, :tenant_id, :definition_id, :idempotency_key, "
+                ":request_fingerprint, :payload_bytes, :payload_sha256, :state, "
+                ":available_at, :original_available_at, :request_payload_schema_name, "
+                ":request_payload_schema_version, :deadline_at, :current_attempt_number, "
+                ":next_event_sequence, :created_at, :updated_at, :version) "
+                "ON CONFLICT (tenant_id, definition_id, idempotency_key) "
+                "DO NOTHING RETURNING id"
+            ),
+            {
+                "id": str(job_id),
+                "tenant_id": tenant_value,
+                "definition_id": str(definition_id),
+                "idempotency_key": request.idempotency_key,
+                "request_fingerprint": fingerprint,
+                "payload_bytes": validated_payload.canonical_bytes,
+                "payload_sha256": validated_payload.sha256,
+                "state": JobState.READY.value,
+                "available_at": request.available_at,
+                "original_available_at": request.available_at,
+                "request_payload_schema_name": validated_payload.schema_name,
+                "request_payload_schema_version": validated_payload.schema_version,
+                "deadline_at": request.deadline_at,
+                "current_attempt_number": 0,
+                "next_event_sequence": 1,
+                "created_at": transaction_now,
+                "updated_at": transaction_now,
+                "version": 1,
+            },
+        ).first()
+        if inserted is None:
+            # 同 key 并发冲突：数据库原子 DO NOTHING 保证不泄漏
+            # unique violation；在同一事务内重读既有行并比较完整
+            # fingerprint，相同请求返回同一 job（idempotency_reused），
+            # 不同请求抛 closed 冲突。
+            conflicted = session.execute(
                 text(
                     f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
                     "WHERE tenant_id = :tenant_id AND definition_id = :definition_id "
@@ -1106,112 +1201,36 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "definition_id": str(definition_id),
                     "idempotency_key": request.idempotency_key,
                 },
-            ).first()
-            if existing is not None:
-                if _rv_str(existing, "request_fingerprint") != fingerprint:
-                    raise JobIdempotencyConflictError()
-                receipt = JobEnqueueReceipt(
-                    tenant_id=tenant_id,
-                    definition_id=definition_id,
-                    job_id=_rv_uuid(existing, "id"),
-                    state=JobState.READY,
-                    idempotency_reused=True,
-                )
-                self._commit_and_close(session)
-                return receipt
-
-            job_id = uuid4()
-            inserted = session.execute(
-                text(
-                    f"INSERT INTO {_SCHEMA}.job_runs "
-                    "(id, tenant_id, definition_id, idempotency_key, request_fingerprint, "
-                    "payload_bytes, payload_sha256, state, available_at, original_available_at, "
-                    "request_payload_schema_name, request_payload_schema_version, deadline_at, "
-                    "current_attempt_number, next_event_sequence, created_at, "
-                    "updated_at, version) "
-                    "VALUES (:id, :tenant_id, :definition_id, :idempotency_key, "
-                    ":request_fingerprint, :payload_bytes, :payload_sha256, :state, "
-                    ":available_at, :original_available_at, :request_payload_schema_name, "
-                    ":request_payload_schema_version, :deadline_at, :current_attempt_number, "
-                    ":next_event_sequence, :created_at, :updated_at, :version) "
-                    "ON CONFLICT (tenant_id, definition_id, idempotency_key) "
-                    "DO NOTHING RETURNING id"
-                ),
-                {
-                    "id": str(job_id),
-                    "tenant_id": tenant_value,
-                    "definition_id": str(definition_id),
-                    "idempotency_key": request.idempotency_key,
-                    "request_fingerprint": fingerprint,
-                    "payload_bytes": validated_payload.canonical_bytes,
-                    "payload_sha256": validated_payload.sha256,
-                    "state": JobState.READY.value,
-                    "available_at": request.available_at,
-                    "original_available_at": request.available_at,
-                    "request_payload_schema_name": validated_payload.schema_name,
-                    "request_payload_schema_version": validated_payload.schema_version,
-                    "deadline_at": request.deadline_at,
-                    "current_attempt_number": 0,
-                    "next_event_sequence": 1,
-                    "created_at": transaction_now,
-                    "updated_at": transaction_now,
-                    "version": 1,
-                },
-            ).first()
-            if inserted is None:
-                # 同 key 并发冲突：数据库原子 DO NOTHING 保证不泄漏
-                # unique violation；在同一事务内重读既有行并比较完整
-                # fingerprint，相同请求返回同一 job（idempotency_reused），
-                # 不同请求抛 closed 冲突。
-                conflicted = session.execute(
-                    text(
-                        f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
-                        "WHERE tenant_id = :tenant_id AND definition_id = :definition_id "
-                        "AND idempotency_key = :idempotency_key"
-                    ),
-                    {
-                        "tenant_id": tenant_value,
-                        "definition_id": str(definition_id),
-                        "idempotency_key": request.idempotency_key,
-                    },
-                ).one()
-                if _rv_str(conflicted, "request_fingerprint") != fingerprint:
-                    raise JobIdempotencyConflictError()
-                receipt = JobEnqueueReceipt(
-                    tenant_id=tenant_id,
-                    definition_id=definition_id,
-                    job_id=_rv_uuid(conflicted, "id"),
-                    state=JobState.READY,
-                    idempotency_reused=True,
-                )
-                self._commit_and_close(session)
-                return receipt
-            locked = session.execute(
-                text(
-                    f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
-                    "WHERE tenant_id = :tenant_id AND id = :job_id FOR UPDATE"
-                ),
-                {
-                    "tenant_id": tenant_value,
-                    "job_id": str(job_id),
-                },
             ).one()
-            del locked
-            self._insert_event(
-                session,
+            if _rv_str(conflicted, "request_fingerprint") != fingerprint:
+                raise JobIdempotencyConflictError()
+            receipt = JobEnqueueReceipt(
                 tenant_id=tenant_id,
-                job_id=job_id,
-                attempt_id=None,
-                event_type="job_created",
-                transaction_now=transaction_now,
+                definition_id=definition_id,
+                job_id=_rv_uuid(conflicted, "id"),
+                state=JobState.READY,
+                idempotency_reused=True,
             )
-            self._commit_and_close(session)
-        except (JobIdempotencyConflictError, JobStateConflictError):
-            self._rollback_and_close(session)
-            raise
-        except Exception:
-            self._rollback_and_close(session)
-            raise
+            return receipt
+        locked = session.execute(
+            text(
+                f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
+                "WHERE tenant_id = :tenant_id AND id = :job_id FOR UPDATE"
+            ),
+            {
+                "tenant_id": tenant_value,
+                "job_id": str(job_id),
+            },
+        ).one()
+        del locked
+        self._insert_event(
+            session,
+            tenant_id=tenant_id,
+            job_id=job_id,
+            attempt_id=None,
+            event_type="job_created",
+            transaction_now=transaction_now,
+        )
         return JobEnqueueReceipt(
             tenant_id=tenant_id,
             definition_id=definition_id,

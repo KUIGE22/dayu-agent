@@ -20,10 +20,10 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.jobs import (
     JobEnqueueRequest,
-    JobHandlerDescriptor,
     build_canonical_document,
     job_enqueue_request_fingerprint,
 )
+from dayu.investment.storage._settlement_job_enqueue import SHADOW_SETTLEMENT_JOB_DESCRIPTOR
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as planner
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -351,9 +351,7 @@ def _seed_pending_job_definition(
 ) -> _Row:
     """建立合成结算定义和原 Job 请求摘要，保留尚未创建运行或 Q77 的阶段。"""
     definition_id = uuid4()
-    descriptor = JobHandlerDescriptor(
-        "SHADOW_T1_SETTLEMENT", "investment.shadow-settlement-continuation", 1, 1, 30, 30, 900,
-    )
+    descriptor = SHADOW_SETTLEMENT_JOB_DESCRIPTOR
     _insert(conn, "job_definitions", {
         "id": definition_id, "tenant_id": tenant, **_JOB, "status": "active",
         "created_at": phase._STAMP, "updated_at": phase._STAMP,

@@ -13,6 +13,7 @@ from alembic.runtime.migration import MigrationContext, MigrationInfo
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
 from dayu.investment.storage.migrations._f0_install_authority import (
     F0InstallAuthorityWitness,
@@ -20,8 +21,13 @@ from dayu.investment.storage.migrations._f0_install_authority import (
     write_f0_install_authority,
 )
 from dayu.investment.storage.migrations._f0_inverse_ddl import apply_f0_inverse_ddl
-from dayu.investment.storage.migrations._f0_migration_attempt import _DOWN_TARGETS, F0MigrationAttemptSources
-from dayu.investment.storage.migrations._f0_prepare_migration_attempt import prepare_f0_upgrade_attempt
+from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _DOWN_TARGETS, F0MigrationAttempt, F0MigrationAttemptSources,
+)
+from dayu.investment.storage.migrations._f0_prepare_migration_attempt import (
+    prepare_f0_retained_upgrade_attempt,
+    prepare_f0_upgrade_attempt,
+)
 from dayu.investment.storage.migrations._f0_retire_authority import (
     F0RetirementBoundary,
     F0RetirementWitness,
@@ -29,8 +35,11 @@ from dayu.investment.storage.migrations._f0_retire_authority import (
     prepare_f0_retirement,
     write_f0_retirement,
 )
+from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0007 import capture_f0_reup_bridge
 from dayu.investment.storage.migrations._f0_upgrade_ddl import F0UpgradeDdlWitness, apply_f0_upgrade_ddl
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
+from dayu.investment.storage.migrations._migration_authority_history import AuthorityReceipt
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _CONFLICT = "MIGRATION_AUTHORITY_IDENTITY_CONFLICT"
@@ -71,19 +80,39 @@ class F0AlembicOperation:
     target: str
     sources: F0MigrationAttemptSources
     installed_sources: F0MigrationAttemptSources | None = None
+    retained_start: AuthorityReceipt | None = None
+    _start: F0MigrationAttempt | None = field(default=None, init=False)
+    _bridge: F0BaselineReceipt | None = field(default=None, init=False)
     _installed: tuple[F0InstallAuthorityWitness, F0UpgradeDdlWitness] | None = field(default=None, init=False)
     _retiring: F0RetirementWitness | None = field(default=None, init=False)
     _boundary: F0RetirementBoundary | None = field(default=None, init=False)
     _lower_version_applied: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
 
+    def prepare_start(self) -> None:
+        """在运行冻结 0008 升级脚本之前同步 0007 的原尝试。"""
+        if self.retained_start is None:
+            return
+        if self.target != _F0_REVISION or self._start is not None:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        self._start = prepare_f0_retained_upgrade_attempt(
+            self.connection, self.lock, self.anchor, self.operation_id, self.sources,
+        )
+        if self._start.trusted_prior_receipt_id != self.retained_start.receipt_id:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+
     def upgrade(self) -> None:
         """在候选版本 CAS 前持久化 UP 尝试并安装原组件，任何失败传播给根事务。"""
         if self.target != _F0_REVISION or self._installed is not None or self._finished:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        attempt, baseline = prepare_f0_upgrade_attempt(
-            self.connection, self.lock, self.anchor, self.operation_id, self.sources, allow_retired=True,
-        )
+        if self.retained_start is None:
+            attempt, baseline = prepare_f0_upgrade_attempt(
+                self.connection, self.lock, self.anchor, self.operation_id, self.sources, allow_retired=True,
+            )
+        elif self._start is not None and self._bridge is not None:
+            attempt, baseline = self._start, self._bridge
+        else:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
         authority = bind_f0_install_authority(self.connection, self.lock, self.anchor, attempt, baseline)
         staged = apply_f0_upgrade_ddl(self.connection, self.lock, authority)
         self._installed = authority, staged
@@ -107,6 +136,13 @@ class F0AlembicOperation:
         """在 Alembic 已更新版本行后写回执并核对真实目标。"""
         if self._finished or current_f0_alembic_operation(ctx.connection) is not self or step.is_stamp:
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        if step.is_upgrade and step.up_revision_id == _PREDECESSOR and set(heads) == {_PREDECESSOR}:
+            if self.retained_start is None or self._start is None or self._bridge is not None:
+                raise PlatformMigrationAdmissionError(_CONFLICT)
+            self._bridge = capture_f0_reup_bridge(
+                self.connection, self.lock, self._start.start_catalog_bytes, self.retained_start,
+            )
+            return
         if step.is_upgrade and self._installed is not None and step.up_revision_id == _F0_REVISION and set(heads) == {self.target}:
             authority, staged = self._installed
             write_f0_install_authority(self.connection, self.lock, authority, staged.b1_private, staged.outcome_private)
@@ -123,7 +159,7 @@ class F0AlembicOperation:
             return
         if (
             step.up_revision_id == _PREDECESSOR and self._boundary is not None
-            and set(heads) == {self.target} and not self._lower_version_applied
+            and self.target == _RETAINED and set(heads) == {_RETAINED} and not self._lower_version_applied
         ):
             self._lower_version_applied = True
             return

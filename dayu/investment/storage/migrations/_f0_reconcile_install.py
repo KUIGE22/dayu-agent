@@ -12,6 +12,8 @@ from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_i
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import require_f0_first_upgrade_retry_preimage
 from dayu.investment.storage.migrations._f0_retired_endpoint import retired_baseline_bytes
+from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0007 import assert_f0_reup_bridge
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
 from dayu.investment.storage.migrations._migration_authority_history import (
     AuthorityReceipt,
@@ -37,7 +39,13 @@ def _verify_f0_first_install(
     if (
         prior.node not in {"P", "R"} or prior.receipt_id != attempt.trusted_prior_receipt_id
         or any(row.operation_id != operation_id for row in history[-4:])
-        or baseline.after_catalog != attempt.start_catalog_bytes
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    retained = attempt.upgrade_start_head == _RETAINED
+    if retained:
+        assert_f0_reup_bridge(attempt.start_catalog_bytes, baseline.after_catalog, prior)
+    elif (
+        baseline.after_catalog != attempt.start_catalog_bytes
         or (prior.node == "R" and baseline.after_catalog != retired_baseline_bytes(prior.after_catalog))
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -47,7 +55,7 @@ def _verify_f0_first_install(
     if (
         evidence.function_owner_catalog_bytes != owner.after_catalog
         or evidence.executor_catalog_bytes != executor.after_catalog
-        or f0_install_catalog_bytes(attempt, evidence) != installed.after_catalog
+        or f0_install_catalog_bytes(attempt, evidence, baseline.after_catalog if retained else None) != installed.after_catalog
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)

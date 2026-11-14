@@ -18,6 +18,7 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
+_RETAINED = "0007_strict_evidence"
 _ARC = "agent_run_correlations"
 _PREDECESSOR_HEAD = """
 SELECT version_num::pg_catalog.text FROM ONLY public.alembic_version LIMIT 2
@@ -228,9 +229,9 @@ def _slots(oid: JsonValue, rowtype: JsonValue, maximum: JsonValue, rows: JsonVal
 
 
 def _receipt_slots(catalog: bytes, *, retired: bool = False) -> F0ArcSlots:
-    """解码单条已验证回执的 ARC 投影；仅支持以原 0008 为退休目标。"""
+    """解码单条已验证回执的 ARC 投影和历史退休目标。"""
     value: JsonValue = json.loads(catalog)
-    if not isinstance(value, dict) or (retired and value.get("resolved_target") != _PREDECESSOR):
+    if not isinstance(value, dict) or (retired and value.get("resolved_target") not in (_PREDECESSOR, _RETAINED)):
         raise PlatformMigrationAdmissionError(_DRIFT)
     slots = value.get("arc_slots")
     if not isinstance(slots, dict) or slots.keys() != {"relation_oid", "rowtype_oid", "max_attnum", "attributes"}:
@@ -291,7 +292,7 @@ def _dropped(column: ArcAttribute) -> ArcAttribute:
 
 
 def read_f0_retired_arc(
-    connection: Connection, lock: MigrationLockWitness, anchor: CarrierIdentity,
+    connection: Connection, lock: MigrationLockWitness, anchor: CarrierIdentity, *, expected_head: str = _PREDECESSOR,
 ) -> F0RetiredArc:
     """在同一根事务中验证 anchor 对应的 B、I、R 回执链与当前 ARC 目录。
 
@@ -301,8 +302,12 @@ def read_f0_retired_arc(
     history = read_locked_migration_authority_history(connection, lock, anchor)
     if (
         history[-1].node != "R"
-        or tuple(connection.exec_driver_sql(_PREDECESSOR_HEAD).scalars()) != (_PREDECESSOR,)
+        or expected_head not in (_PREDECESSOR, _RETAINED)
+        or tuple(connection.exec_driver_sql(_PREDECESSOR_HEAD).scalars()) != (expected_head,)
     ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    terminal: JsonValue = json.loads(history[-1].after_catalog)
+    if not isinstance(terminal, dict) or terminal.get("resolved_target") != expected_head:
         raise PlatformMigrationAdmissionError(_DRIFT)
     baseline: F0ArcSlots | None = None
     installed: F0ArcSlots | None = None

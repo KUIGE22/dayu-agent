@@ -28,6 +28,8 @@ from dayu.investment.storage.migrations._f0_migration_attempt import (
 from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
 from dayu.investment.storage.migrations._f0_outcome_catalog import F0OutcomeCatalog
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import read_f0_upgrade_baseline
+from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0007 import capture_f0_reup_bridge
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     _BRANCHES,
     _F0_REVISION,
@@ -114,10 +116,16 @@ def bind_f0_install_authority(
     if (
         terminal.node not in {"P", "R"} or terminal.receipt_id != attempt.trusted_prior_receipt_id
         or any(row.operation_id == attempt.operation_id for row in history)
-        or read_f0_upgrade_baseline(connection, lock, carrier, terminal) != baseline
-        or baseline.catalog_bytes != attempt.start_catalog_bytes
         or read_f0_migration_preimage(connection, lock) != attempt.authority_preimage
         or connection.exec_driver_sql("SHOW fsync").scalar_one() != "on"
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    if attempt.upgrade_start_head == _RETAINED:
+        if capture_f0_reup_bridge(connection, lock, attempt.start_catalog_bytes, terminal) != baseline:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+    elif (
+        read_f0_upgrade_baseline(connection, lock, carrier, terminal) != baseline
+        or baseline.catalog_bytes != attempt.start_catalog_bytes
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     connection.exec_driver_sql("SET LOCAL synchronous_commit = on")
@@ -125,12 +133,17 @@ def bind_f0_install_authority(
     return F0InstallAuthorityWitness(attempt, baseline, history, anchor_path, lock)
 
 
-def f0_install_catalog_bytes(attempt: F0MigrationAttempt, evidence: F0InstalledReceiptEvidence) -> bytes:
+def f0_install_catalog_bytes(
+    attempt: F0MigrationAttempt, evidence: F0InstalledReceiptEvidence, baseline_catalog: bytes | None = None,
+) -> bytes:
     """将已核候选 0010 原生后像绑定到原始 attempt 和源码摘要。"""
     installed: JsonValue = json.loads(evidence.catalog_bytes)
     if (
         evidence.observed_head != _F0_REVISION or evidence.database_oid != attempt.carrier.database_oid
-        or evidence.baseline_sha256 != sha256(attempt.start_catalog_bytes).hexdigest()
+        or (attempt.upgrade_start_head == _RETAINED) != (baseline_catalog is not None)
+        or evidence.baseline_sha256 != sha256(
+            attempt.start_catalog_bytes if baseline_catalog is None else baseline_catalog,
+        ).hexdigest()
         or evidence.catalog_sha256 != sha256(evidence.catalog_bytes).hexdigest()
         or not isinstance(installed, dict) or installed.get("observed_alembic_head") != _F0_REVISION
         or installed.get("database_oid") != evidence.database_oid
@@ -160,7 +173,9 @@ def _install_receipts(
         (baseline, baseline, lock.database_oid),
         (None, evidence.function_owner_catalog_bytes, b1_private.function_owner_oid),
         (None, evidence.executor_catalog_bytes, b1_private.executor_oid),
-        (baseline, f0_install_catalog_bytes(witness.attempt, evidence), lock.database_oid),
+        (baseline, f0_install_catalog_bytes(
+            witness.attempt, evidence, baseline if witness.attempt.upgrade_start_head == _RETAINED else None,
+        ), lock.database_oid),
     )
     rows: list[AuthorityReceipt] = []
     prior = witness.history[-1].receipt_id

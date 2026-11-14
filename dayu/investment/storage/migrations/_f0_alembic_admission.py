@@ -128,14 +128,19 @@ def prepare_f0_alembic_operation(
         return None
     if request.operation is None:
         raise PlatformMigrationAdmissionError(_DAG)
-    if head == _RETAINED or (target == _RETAINED and head != _F0_REVISION):
+    if (head == _RETAINED and target != _F0_REVISION) or (target == _RETAINED and head != _F0_REVISION):
         raise PlatformMigrationAdmissionError(_DAG)
-    if (head, history[-1].node) not in {(_PREDECESSOR, "P"), (_PREDECESSOR, "R"), (_F0_REVISION, "I")}:
+    if (head, history[-1].node) not in {
+        (_RETAINED, "R"), (_PREDECESSOR, "P"), (_PREDECESSOR, "R"), (_F0_REVISION, "I"),
+    }:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     if history[-1].node == "R":
         _assert_current(connection, lock, anchor, carrier, history, head, sources)
     installed_sources = _installed_sources(history[-1], sources) if head == _F0_REVISION else None
-    return F0AlembicOperation(connection, lock, anchor, request.operation, target, sources, installed_sources)
+    return F0AlembicOperation(
+        connection, lock, anchor, request.operation, target, sources, installed_sources,
+        retained_start=history[-1] if head == _RETAINED else None,
+    )
 
 
 def reconcile_f0_alembic_operation(

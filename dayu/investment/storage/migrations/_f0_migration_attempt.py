@@ -43,7 +43,9 @@ _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _DIRECTORY = "attempts"
 _ARC = "agent_run_correlations"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
-_DOWN_TARGETS = frozenset((_PREDECESSOR, "0007_strict_evidence"))
+_RETAINED = "0007_strict_evidence"
+_DOWN_TARGETS = frozenset((_PREDECESSOR, _RETAINED))
+_CANDIDATE_INTAKE = "candidate_intake_receipts"
 _RECORD_FIELDS = {
     "format_version", "operation_id", "direction", "resolved_target", "admitted_start_state",
     "trusted_prior_receipt_id", "anchor", "sources", "start_catalog", "authority_preimage",
@@ -111,11 +113,17 @@ _REUP_ALEMBIC_SOURCES = F0MigrationAttemptSources(
     "640735380d0154914e8af8baa26271249e700ba09b77c4ef07ad2513fee3caeb",
     "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
 )
+_RETIRE_0007_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "c44be886dd3bb7a3d02e3bc573743612e9741105e534a7bb32fb216a7c69376b",
+    "830764b13d13ea9a164d93061be59850c15e53838f3440e5623734c4b12d42e7",
+    "6c96ac9371432836733b93fb342353e88ad809f3ef1eb4ba82bacdd617f097c3",
+    "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
+)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
     """只承认当前核验源包及固定的前代源包。"""
-    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES):
+    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES, _RETIRE_0007_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -133,6 +141,7 @@ class F0MigrationAttempt:
     authority_preimage: F0MigrationPreimage
     operator_euid: int
     resolved_target: str = _F0_REVISION
+    upgrade_start_head: str = _PREDECESSOR
     _lock: MigrationLockWitness | None = field(default=None, repr=False, compare=False)
 
 
@@ -192,9 +201,10 @@ def _table_acl(value: JsonValue) -> None:
         _objects(column["grants"], _GRANT_FIELDS)
 
 
-def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, retired: bool = False) -> bytes:
-    """校验原 0008 前像及固定槽形状，实际墓碑来源另由已提交 R 核验。"""
-    value = _object(value, _BASELINE_FIELDS)
+def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, head: str = _PREDECESSOR, retired: bool = False) -> bytes:
+    """校验原历史前像及固定槽形状，墓碑由已提交 R 核验。"""
+    retained = head == _RETAINED
+    value = _object(value, _BASELINE_FIELDS | ({"resolved_target", "boundary_0008_sha256"} if retained else set()))
     version = _object(value["version"], {
         "head", "schema_oid", "schema_owner_oid", "schema_raw_acl", "relation_oid", "rowtype_oid",
         "owner_oid", "column", "primary_key", "primary_index", "acl",
@@ -204,7 +214,8 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, retired: bool 
     })
     if (
         value["database_oid"] != carrier.database_oid or not _oid(value["database_oid"])
-        or value["sources"] != _historical_source_fields() or version["head"] != _PREDECESSOR
+        or value["sources"] != _historical_source_fields() or version["head"] != head
+        or (retained and (value["resolved_target"] != head or not _digest(value["boundary_0008_sha256"])))
         or not all(_oid(version[k]) for k in ("schema_oid", "schema_owner_oid", "relation_oid", "rowtype_oid"))
         or not all(_oid(schema[k]) for k in ("oid", "app_oid", "audit_oid"))
         or version["owner_oid"] != carrier.creator_role_oid or not _oid(version["owner_oid"])
@@ -220,10 +231,11 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, retired: bool 
     for routine in _objects(value["routines"], _ROUTINE_FIELDS):
         _objects(routine["effective_grants"], _GRANT_FIELDS)
     relations = _objects(value["relations"], _RELATION_FIELDS)
-    if len(relations) != len(_EXPECTED):
+    expected = tuple(item for item in _EXPECTED if not retained or item[0] != _CANDIDATE_INTAKE)
+    if len(relations) != len(expected):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     arc_relation: dict[str, JsonValue] | None = None
-    for relation, (name, private) in zip(relations, _EXPECTED, strict=True):
+    for relation, (name, private) in zip(relations, expected, strict=True):
         if (
             relation["name"] != name or relation["rls_enabled"] is not private or relation["rls_forced"] is not private
             or not all(_oid(relation[k]) for k in ("relation_oid", "rowtype_oid", "owner_oid"))
@@ -257,7 +269,7 @@ def _wire(attempt: F0MigrationAttempt) -> dict[str, JsonValue]:
         "operation_id": str(attempt.operation_id),
         "direction": "DOWN" if down else "UP",
         "resolved_target": attempt.resolved_target,
-        "admitted_start_state": {"head": _F0_REVISION if down else _PREDECESSOR, "version_table_present": True},
+        "admitted_start_state": {"head": _F0_REVISION if down else attempt.upgrade_start_head, "version_table_present": True},
         "trusted_prior_receipt_id": str(attempt.trusted_prior_receipt_id),
         "anchor": json.loads(_encode_anchor(attempt.carrier, attempt.operator_euid)),
         "sources": attempt.source_hashes.receipt_fields(),
@@ -293,6 +305,8 @@ def _decode(
         prior = _uuid(data["trusted_prior_receipt_id"])
         down = resolved_target in _DOWN_TARGETS
         prior_is_provision = prior == carrier.receipt_id
+        state = _object(data["admitted_start_state"], {"head", "version_table_present"})
+        head = state["head"]
         if (
             type(data["format_version"]) is not int or data["format_version"] != 1
             or _uuid(data["operation_id"]) != operation_id or operation_id == carrier.operation_id
@@ -300,9 +314,8 @@ def _decode(
             or (down and prior_is_provision)
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
-            or data["admitted_start_state"] != {
-                "head": _F0_REVISION if down else _PREDECESSOR, "version_table_present": True,
-            }
+            or type(head) is not str or state["version_table_present"] is not True
+            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR,) if prior_is_provision else _DOWN_TARGETS))
             or data["sources"] != source_fields
             or any(not _digest(source_fields[k])
                    for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))
@@ -314,14 +327,14 @@ def _decode(
             raise PlatformMigrationAdmissionError(_CONFLICT)
         catalog = (
             _installed_start_catalog(data["start_catalog"], carrier) if down
-            else _start_catalog(data["start_catalog"], carrier, retired=not prior_is_provision)
+            else _start_catalog(data["start_catalog"], carrier, head=head, retired=not prior_is_provision)
         )
         preimage = validate_f0_migration_preimage(data["authority_preimage"])
         if down and preimage.receipt_fields()[_ARC] != []:
             raise PlatformMigrationAdmissionError(_CONFLICT)
         attempt = F0MigrationAttempt(
             operation_id, carrier, prior, source_hashes,
-            catalog, preimage, owner, resolved_target,
+            catalog, preimage, owner, resolved_target, _PREDECESSOR if down else head,
         )
         if _canonical(_wire(attempt)) != raw:
             raise PlatformMigrationAdmissionError(_CONFLICT)
