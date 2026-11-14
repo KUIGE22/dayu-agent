@@ -365,8 +365,10 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   确定性意图。候选原像用于原 O44 规划，并生成原 O14 的现金预留来源与两腿资源投影。
   原 O14 可在 Q66、Q18 的后置摘要生成前计算交易指纹和分录叶摘要。
   Q18 创建候选使用冻结 v5 字段矩阵和原生投影序列化。Q48 前态候选按完整业务键持锁
-  捕获 `PROPOSAL_INCLUDED`，核对原生摘要和提案、裁决与处理来源。实际 Q48 前态构造及
-  Q66、Q18 和 ADMISSION 写入仍待接入。
+  捕获 `PROPOSAL_INCLUDED`，核对原生摘要和提案、裁决与处理来源。隔离的 Q0 写入候选
+  从已领取 BUY 和实际 Q23/Q65 来源初始化 Q48，以原摘要和 CAS 推进到提案纳入。
+  FILL 配置读取候选验证原 Q02 的配置字节、回执与三类父键。受保护的发行和请求绑定、
+  A1/A2 的前态写入、实际 Q66/Q18/ADMISSION 和 FILL 写入仍待接入。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
