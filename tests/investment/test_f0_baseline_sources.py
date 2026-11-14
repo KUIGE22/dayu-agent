@@ -22,6 +22,8 @@ _JOB_IDENTITY = "0006_job_request_identity"
 _STRICT_EVIDENCE = "0007_strict_evidence"
 _CANDIDATE_INTAKE = "0008_candidate_intake"
 _QUALIFIED_0005 = "dayu.investment.storage.migrations.versions.0005_source_connectors_health"
+_0006_ROW_SETS = ("_CHECK_EXPRESSIONS", "_BASELINE_COLUMNS", "_BASELINE_CONSTRAINTS", "_BASELINE_INDEXES")
+_0006_TABLE_MAPS = ("_BASELINE_GUARD_COLUMNS", "_APP_UPDATE_COLUMNS_BY_TABLE")
 
 
 @pytest.mark.parametrize(
@@ -161,6 +163,81 @@ def test_historical_scripts_reject_changed_runtime_value(revision: str, name: st
         namespace[name] = (original - {member}) | {member[:-1] + "?"}
     assert type(namespace[name]) is type(original) and len(namespace[name]) == len(original)
     assert source_path.read_bytes() == source
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize("name", (*_0006_ROW_SETS, *_0006_TABLE_MAPS))
+def test_historical_scripts_reject_changed_0006_nested_value(name: str) -> None:
+    """参数为原嵌套字段。只改等长内容、不改结构和磁盘字节，应拒绝，否则抛断言。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    node = script.get_revision(_JOB_IDENTITY)
+    namespace = vars(node.module)
+    original = namespace[name]
+    if type(original) is frozenset:
+        row = min(original, key=repr)
+        updated = (row[0][:-1] + "?", *row[1:])
+        assert len(updated[0]) == len(row[0])
+        namespace[name] = original.difference({row}).union({updated})
+    else:
+        assert type(original) is dict
+        columns = original["job_definitions"]
+        assert type(columns) in (tuple, frozenset)
+        if type(columns) is tuple:
+            changed = (columns[0][:-1] + "?", *columns[1:])
+        else:
+            column = min(columns)
+            changed = columns.difference({column}).union({column[:-1] + "?"})
+        namespace[name] = {**original, "job_definitions": changed}
+    assert type(namespace[name]) is type(original) and len(namespace[name]) == len(original)
+    with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
+        assert_historical_migration_scripts(script)
+
+
+@pytest.mark.parametrize(("name", "fault"), (
+    ("_BASELINE_COLUMNS", "mutable-rows"),
+    ("_BASELINE_COLUMNS", "column-type"),
+    ("_BASELINE_COLUMNS", "null-position"),
+    ("_BASELINE_CONSTRAINTS", "arity"),
+    ("_BASELINE_INDEXES", "cell-too-long"),
+    ("_BASELINE_GUARD_COLUMNS", "mapping-order"),
+    ("_BASELINE_GUARD_COLUMNS", "column-order"),
+    ("_BASELINE_GUARD_COLUMNS", "mutable-columns"),
+    ("_APP_UPDATE_COLUMNS_BY_TABLE", "mapping-key"),
+    ("_APP_UPDATE_COLUMNS_BY_TABLE", "unordered-type"),
+))
+def test_historical_scripts_reject_invalid_0006_nested_shape(name: str, fault: str) -> None:
+    """参数为原嵌套字段及具体结构漂移。拒绝失败时抛断言。"""
+    script = ScriptDirectory(str(_VERSIONS.parent))
+    assert_historical_migration_scripts(script)
+    namespace = vars(script.get_revision(_JOB_IDENTITY).module)
+    original = namespace[name]
+    if type(original) is frozenset:
+        row = min(original, key=repr)
+        if fault == "mutable-rows":
+            namespace[name] = set(original)
+        else:
+            rows = {
+                "column-type": (row[0].encode("utf-8"), *row[1:]),
+                "null-position": (None, *row[1:]),
+                "arity": row[:-1],
+                "cell-too-long": (row[0] * 200, *row[1:]),
+            }
+            namespace[name] = original.difference({row}).union({rows[fault]})
+    else:
+        assert type(original) is dict
+        columns = original["job_definitions"]
+        if fault == "mapping-order":
+            namespace[name] = dict(reversed(tuple(original.items())))
+        elif fault == "mapping-key":
+            namespace[name] = {"wrong_table": columns, "job_runs": original["job_runs"]}
+        elif fault == "unordered-type":
+            namespace[name] = {**original, "job_definitions": tuple(sorted(columns))}
+        else:
+            assert type(columns) is tuple
+            changed = list(columns) if fault == "mutable-columns" else tuple(reversed(columns))
+            namespace[name] = {**original, "job_definitions": changed}
     with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
         assert_historical_migration_scripts(script)
 

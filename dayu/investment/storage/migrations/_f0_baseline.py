@@ -64,6 +64,20 @@ _0006_COLLECTION_DIGESTS = (
     ("_APP_JOB_RUN_UPDATE_COLUMNS", 10, True, 22, "9c02dc1d72fe299a38bb8fff854f4b34b63364c5e709bf14d2385072d458dba3"),
     ("_SENSITIVE_KEYS", 6, True, 13, "2de8e52c4185fc1c24969f018fb1c06beab6b971521ca593a17b6e8c3e5b85e2"),
 )
+# 原 0006 源码的四组行集合，包括两个按原字面列展开的生成式。
+_0006_ROW_SET_DIGESTS = (
+    ("_CHECK_EXPRESSIONS", 3, 2, 123, None, "175578d2ebb4565d583cf0f1f54a9c53c2e456138784b4cce7e87472376e731f"),
+    ("_BASELINE_COLUMNS", 32, 7, 24, 4, "845811f8ef2e848c74923fc3643e36fb3c1d80438d2fc1f67aeaf70401af40a3"),
+    ("_BASELINE_CONSTRAINTS", 27, 4, 140, None, "3886d3c02f7fe923b9486139db82332556051294d686ae1486e0d46319f44b8e"),
+    ("_BASELINE_INDEXES", 8, 3, 147, None, "4614288ef4b2b657c15efdf248d9927ba33a1f62c929f09de7712369bee04fe9"),
+)
+_0006_TABLE_BINDING_KEYS = ("job_definitions", "job_runs")
+_0006_TABLE_BINDING_DIGESTS = (
+    ("_BASELINE_GUARD_COLUMNS", False, ((10, 22), (9, 19)),
+     "84c79ff16a82bfc7a78900b0a4753407afb47294f0fe0ddb5b3cae18096a747f"),
+    ("_APP_UPDATE_COLUMNS_BY_TABLE", True, ((3, 10), (10, 22)),
+     "7f524c4510b247022d445fe1c381e3a731f7c187689ee6203ab31bafec7438c0"),
+)
 # _LOCATOR_FUNCTION 固定的是源码执行 replace 后的值。集合上限取原最长成员的字符数。
 _0007_TEXT_DIGESTS = (
     ("_DECIMAL_FUNCTION", 393, "5422f6be3a6f78c987dda31216dd1433abb693d14003a6c9282b27f2027fa36b"),
@@ -335,6 +349,52 @@ def _assert_revision_value_bindings(
         raise PlatformMigrationAdmissionError(_DRIFT) from None
 
 
+def _assert_0006_nested_bindings(module: ModuleType) -> None:
+    """参数为实际加载的 0006 模块。核对六组嵌套值；类型、顺序或内容偏离抛准入错误。"""
+    namespace = vars(module)
+    try:
+        for name, count, arity, max_chars, nullable_at, expected in _0006_ROW_SET_DIGESTS:
+            rows = namespace.get(name)
+            if type(rows) is not frozenset or len(rows) != count:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            encoded: list[str] = []
+            for row in rows:
+                if type(row) is not tuple or len(row) != arity or any(
+                    not (type(item) is str and len(item) <= max_chars)
+                    and not (item is None and index == nullable_at)
+                    for index, item in enumerate(row)
+                ):
+                    raise PlatformMigrationAdmissionError(_DRIFT)
+                encoded.append(json.dumps(row, separators=(",", ":")))
+            # 原集合没有顺序。逐行编码后排序也能保留 SQL NULL 与文本的区别。
+            wire = ("[" + ",".join(sorted(encoded)) + "]").encode("utf-8")
+            if sha256(wire).hexdigest() != expected:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+        for name, unordered, bounds, expected in _0006_TABLE_BINDING_DIGESTS:
+            table_map = namespace.get(name)
+            if (
+                type(table_map) is not dict or len(table_map) != len(_0006_TABLE_BINDING_KEYS)
+                or any(type(table) is not str for table in table_map)
+                or tuple(table_map) != _0006_TABLE_BINDING_KEYS
+            ):
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            projection: list[tuple[str, tuple[str, ...]]] = []
+            for (table, columns), (count, max_chars) in zip(table_map.items(), bounds, strict=True):
+                if not (type(columns) is tuple or type(columns) is frozenset):
+                    raise PlatformMigrationAdmissionError(_DRIFT)
+                if (
+                    (type(columns) is frozenset) != unordered or len(columns) != count
+                    or any(type(column) is not str or len(column) > max_chars for column in columns)
+                ):
+                    raise PlatformMigrationAdmissionError(_DRIFT)
+                # 原迁移按同一映射顺序生成检查，列元组也必须保序。
+                projection.append((table, tuple(sorted(columns) if unordered else columns)))
+            if sha256(json.dumps(projection, separators=(",", ":")).encode("utf-8")).hexdigest() != expected:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+    except UnicodeError:
+        raise PlatformMigrationAdmissionError(_DRIFT) from None
+
+
 def _import_historical_dependency(name: str, path: Path) -> ModuleType:
     """按通常的包名导入依赖，核对导入解析与实际模块的文件来源。"""
     try:
@@ -373,7 +433,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验源码、图头、顶层函数代码、有限本地依赖及 0006–0008 的固定文本和一层集合全局值。
+        无。校验源码、图头、顶层函数代码、有限本地依赖及 0006–0008 的固定全局值。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -408,6 +468,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
             _assert_revision_value_bindings(
                 node.module, _0006_TEXT_DIGESTS, _0006_COLLECTION_DIGESTS, _0006_TEXT_BINDINGS,
             )
+            _assert_0006_nested_bindings(node.module)
         elif node.revision == _SOURCE_HEALTH_REVISION:
             _assert_source_health_dependency(source)
         elif node.revision == _STRICT_EVIDENCE_REVISION:
