@@ -70,17 +70,17 @@ def _insert(conn: Connection, table: str, row: _Row) -> None:
     """), row)
 
 
-def _lock_settled_checkpoint(conn: Connection, q0: _Row, cut: _Row) -> _Row:
-    """参数为同一写事务、单位和已锁 Q0 截面。返回锁定的终态 Q48，经济锚失配时抛断言。"""
+def _lock_settled_checkpoint(conn: Connection, scope: _Row, cut: _Row) -> _Row:
+    """按单位和截面所属臂锁定终态 Q48，经济锚失配时抛断言。"""
     row = dict(conn.execute(text(f"""
         SELECT c.*, {', '.join(f'e.{key}' for key in ledger._ECONOMIC)}
         FROM dayu_platform.{_CHECKPOINT} c
         JOIN dayu_platform.execution_effect_bundles e ON
           {' AND '.join(f'e.{target}=c.{source}' for target, source in _EFFECT_FROM_CP)}
         WHERE {' AND '.join(f'c.{key}=:{key}' for key in _UNIT)}
-          AND c.arm_code='Q0'
+          AND c.arm_id=:arm_id AND c.arm_code=:arm_code
         FOR UPDATE OF c
-    """), q0).mappings().one())
+    """), {**scope, **_fields(cut, _ARM)}).mappings().one())
     assert row["state"] == "SETTLED" and row["failure_code"] is None
     assert _fields(row, genesis._IDENTITY) == _fields(cut, genesis._IDENTITY)
     assert _fields(row, ledger._ECONOMIC) == _fields(cut, ledger._ECONOMIC), "Q48 economic anchor differs from Q85"

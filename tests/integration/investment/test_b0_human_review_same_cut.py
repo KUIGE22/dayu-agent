@@ -1,5 +1,6 @@
 """在隔离 P1 实库把原 O15 的结算截面接到可重放的人工确认。"""
 
+from collections.abc import Mapping
 from datetime import datetime
 from hashlib import sha256
 from secrets import token_urlsafe
@@ -12,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
-from dayu.investment.domain.portfolio_performance import compute_portfolio_metrics_v1
+from dayu.investment.domain.portfolio_performance import PortfolioMetricInputsV1, compute_portfolio_metrics_v1
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_planner_bytes as pins
@@ -72,9 +73,13 @@ def _insert(conn: Connection, table: str, row: _Row) -> None:
 def _peer_missing_outcome(conn: Connection, boundary: _Row, q0: _Row, cut: _Row, stamp: datetime) -> _Row:
     """为只有开仓的合成对照臂固定显式缺失，保留原生终态观察的物理父键。"""
     scope = {**terminal._fields(q0, _UNIT), **terminal._fields(cut, (*terminal._ARM, *terminal._PORTFOLIO))}
+    window = conn.execute(text(f"""
+        SELECT execution_window_id FROM dayu_platform.quant_decision_slots
+        WHERE {' AND '.join(f'{key}=:{key}' for key in (*_UNIT, *terminal._ARM))}
+    """), scope).scalar_one_or_none()
     checkpoint: _Row = {
         **scope, "checkpoint_id": uuid4(), "checkpoint_version": 1,
-        "execution_window_id": q0["execution_window_id"], "state": "NO_EFFECT_CLOSED",
+        "execution_window_id": q0["execution_window_id"] if window is None else window, "state": "NO_EFFECT_CLOSED",
         "supersession_version": 0, "row_version": 0, "created_at": stamp, "closed_at": stamp,
     }
     checkpoint["checkpoint_sha256"] = three._row_digest("REVIEW_FIXTURE_CHECKPOINT", checkpoint)
@@ -103,21 +108,36 @@ def _pair_rows(conn: Connection, boundary: _Row, units: list[_Row], stamp: datet
     return pairs
 
 
-def _seal_common(conn: Connection, boundary: _Row, q0: _Row, cuts: list[_Row], stamp: datetime) -> None:
-    """由夹具封存实际三臂指标与比较总体；Q0 的终态来自已提交原 O15。"""
-    for cut, inputs in zip(cuts, three._valuations(conn, q0, cuts), strict=True):
+def _seal_common(
+    conn: Connection, boundary: _Row, unit: _Row, cuts: list[_Row], stamp: datetime, *,
+    terminal_scopes: Mapping[str, _Row] | None = None,
+    valuations: tuple[PortfolioMetricInputsV1, ...] | None = None,
+) -> None:
+    """封存共同截面，已结算臂使用原 O15 终态，其他臂使用显式缺失夹具。"""
+    scopes = {"Q0": unit} if terminal_scopes is None else terminal_scopes
+    points = three._valuations(conn, unit, cuts) if valuations is None else valuations
+    for cut, inputs in zip(cuts, points, strict=True):
         result = compute_portfolio_metrics_v1(inputs, limits=metrics._LIMITS)
         three._write_metrics(conn, boundary, cut, inputs, result, stamp, foreign_cut=None)
     eligibility = dict(conn.execute(text(f"""
         SELECT {', '.join(terminal._ELIGIBILITY)} FROM dayu_platform.quant_experiment_units
         WHERE {' AND '.join(f'{key}=:{key}' for key in _UNIT)} FOR UPDATE
-    """), q0).mappings().one())
+    """), unit).mappings().one())
     assert eligibility["eligibility_result"] == "ELIGIBLE"
-    terminal._write_forward_absence(conn, boundary, q0, stamp)
-    observations = [terminal._write_observation(conn, terminal._lock_settled_checkpoint(conn, q0, cuts[0]), stamp)]
-    observations.extend(_peer_missing_outcome(conn, boundary, q0, cut, stamp) for cut in cuts[1:])
-    units = [terminal._write_unit_outcome(conn, boundary, row, eligibility, expected_state=state)
-             for row, state in zip(observations, ("SETTLED", "NO_EFFECT_CLOSED", "NO_EFFECT_CLOSED"), strict=True)]
+    terminal._write_forward_absence(conn, boundary, unit, stamp)
+    units: list[_Row] = []
+    for cut in cuts:
+        arm = cut["arm_code"]
+        assert isinstance(arm, str)
+        if arm in scopes:
+            checkpoint = terminal._lock_settled_checkpoint(conn, scopes[arm], cut)
+            observation = terminal._write_observation(conn, checkpoint, stamp)
+            state = "SETTLED"
+        else:
+            # Each arm retains its own decision-slot window under the shared unit.
+            observation = _peer_missing_outcome(conn, boundary, unit, cut, stamp)
+            state = "NO_EFFECT_CLOSED"
+        units.append(terminal._write_unit_outcome(conn, boundary, observation, eligibility, expected_state=state))
     _pair_rows(conn, boundary, units, stamp)
     manifests: _Row = {}
     for key, relation, digest, count in (
@@ -232,17 +252,22 @@ def _review_actor(conn: Connection, tenant: UUID) -> tuple[_Row, tuple[UUID, ...
     return keys, (actor, token, grant.user_role, grant.role, grant.role_permission, grant.permission)
 
 
+def _install_review(conn: Connection) -> None:
+    """安装冻结人工确认入口，并验证其精确父外键。"""
+    source = pins._pinned(review._CANDIDATE, review._CANDIDATE_SHA)
+    conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
+    review._assert_target_fk(conn)
+
+
 def _make_application(admin: Engine) -> Engine:
     """安装冻结鉴权和确认动作，返回非 superuser 的独立应用引擎。"""
     with admin.begin() as conn:
         for name, pin in v6._V6_PINS.items():
             source = archive._archived_sql(f"{v6._V6}/{name}", pin)
             conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
-        source = pins._pinned(review._CANDIDATE, review._CANDIDATE_SHA)
-        conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
+        _install_review(conn)
         conn.exec_driver_sql(f"CREATE ROLE {_LOGIN} LOGIN NOINHERIT NOBYPASSRLS PASSWORD '{_PASSWORD}'")
         conn.exec_driver_sql(f"GRANT dayu_platform_app TO {_LOGIN} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE")
-        review._assert_target_fk(conn)
     app = create_engine(admin.url.set(username=_LOGIN, password=_PASSWORD), hide_parameters=True, poolclass=NullPool)
     event.listen(app, "begin", v6._assume_app_role)
     return app
@@ -272,6 +297,32 @@ def _read_linked_metrics(conn: Connection, params: _Row, boundary: _Row) -> list
     """), {**boundary, **params}).all()]
 
 
+def _acknowledge_with_lost_commit(app: Engine, params: _Row, monkeypatch: pytest.MonkeyPatch) -> str:
+    """原入口实际提交后丢失 ACK，第二物理连接重放。"""
+    original_commit = app.dialect.do_commit
+    with app.connect() as first, app.connect() as independent:
+        driver = first.connection.driver_connection
+        assert driver is not independent.connection.driver_connection
+
+        def lose_ack(conn: PoolProxiedConnection) -> None:
+            """让首次应用写者真实提交后丢失 ACK，其他物理连接照常提交。"""
+            original_commit(conn)
+            if conn.driver_connection is driver:
+                raise OSError(_ACK_LOSS)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app.dialect, "do_commit", lose_ack)
+            with pytest.raises(OSError, match=f"^{_ACK_LOSS}$"), first.begin():
+                v6._tenant(first, params)
+                first.execute(review._RECORD, params).scalar_one()
+        first.invalidate()
+        with independent.begin():
+            v6._tenant(independent, params)
+            replay = independent.execute(review._RECORD, params).scalar_one()
+    assert isinstance(replay, str)
+    return replay
+
+
 def test_human_review_replays_against_same_settled_metric_cut(
     normal_settlement_pg: Engine, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -299,26 +350,7 @@ def test_human_review_replays_against_same_settled_metric_cut(
     app = _make_application(admin)
     try:
         v6._assert_rejected(app, review._RECORD, {**params, **draft}, "23514", "SHADOW_REVIEW_TARGET_INVALID")
-        original_commit = app.dialect.do_commit
-        with app.connect() as first, app.connect() as independent:
-            driver = first.connection.driver_connection
-            assert driver is not independent.connection.driver_connection
-
-            def lose_ack(conn: PoolProxiedConnection) -> None:
-                """让首次应用写者真实提交后丢失 ACK，其他物理连接照常提交。"""
-                original_commit(conn)
-                if conn.driver_connection is driver:
-                    raise OSError(_ACK_LOSS)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(app.dialect, "do_commit", lose_ack)
-                with pytest.raises(OSError, match=f"^{_ACK_LOSS}$"), first.begin():
-                    v6._tenant(first, params)
-                    first.execute(review._RECORD, params).scalar_one()
-            first.invalidate()
-            with independent.begin():
-                v6._tenant(independent, params)
-                replay = independent.execute(review._RECORD, params).scalar_one()
+        replay = _acknowledge_with_lost_commit(app, params, monkeypatch)
         with admin.begin() as conn:
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
             _assert_committed_settlement(conn, q0)

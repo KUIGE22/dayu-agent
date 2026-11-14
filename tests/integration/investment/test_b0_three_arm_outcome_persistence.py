@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.portfolio_performance import (
     ArmCode,
+    PortfolioMetricArmCostContributionV1,
     PortfolioMetricArmV1,
     PortfolioMetricInputsV1,
     PortfolioMetricResultV1,
@@ -262,6 +263,53 @@ def _valuations(conn: Connection, q0: _Row, cuts: list[_Row]) -> tuple[Portfolio
     return tuple(inputs)
 
 
+def _read_arm_cost(
+    conn: Connection, boundary: _Row, arm: _Row,
+) -> tuple[_Row, tuple[PortfolioMetricArmCostContributionV1, ...]]:
+    """从共同 Q70 的 Q71 中只读取本臂分摊，保留来源总体和计费状态。"""
+    keys = ", ".join((*_EXPERIMENT, *single._COST_KEY, "cost_set_sha256"))
+    identity = {**boundary, **{name: arm[name] for name in genesis._IDENTITY[4:6]}}
+    expected, root, weight = conn.execute(text(f"""
+        SELECT s.expected_invocation_count, s.invocation_population_manifest_root_sha256,
+               a.cost_allocation_weight_ppm
+        FROM dayu_platform.common_outcome_snapshots q
+        JOIN dayu_platform.model_cost_sets s USING ({keys})
+        JOIN dayu_platform.quant_experiment_arms a USING ({", ".join(_EXPERIMENT)})
+        WHERE q.tenant_id=:tenant_id AND q.outcome_snapshot_id=:outcome_snapshot_id
+          AND q.cost_set_state='SEALED' AND s.state='SEALED' AND a.arm_id=:arm_id AND a.arm_code=:arm_code
+    """), identity).one()
+    rows = conn.execute(text(f"""
+        SELECT e.entry_ordinal, e.entry_sha256, e.arm_allocated_minor, e.effective_cost_basis, e.billing_status
+        FROM dayu_platform.common_outcome_snapshots q
+        JOIN dayu_platform.model_cost_set_entries e USING ({keys})
+        WHERE q.tenant_id=:tenant_id AND q.outcome_snapshot_id=:outcome_snapshot_id
+          AND e.recipient_kind='ARM' AND e.arm_recipient_arm_id=:arm_id AND e.arm_recipient_arm_code=:arm_code
+        ORDER BY e.entry_ordinal
+    """), identity).all()
+    basis = status = None
+    if rows:
+        assert weight > 0 and expected > 0
+        (basis, status), = {(row.effective_cost_basis, row.billing_status) for row in rows}
+        state = "ARM_ALLOCATED"
+    else:
+        assert weight == 0 or expected == 0
+        state = "ARM_EMPTY_ZERO_WEIGHT" if weight == 0 else "ARM_EMPTY_NO_APPLICABLE_INVOCATIONS"
+    manifest: list[JsonValue] = [[row.entry_ordinal, row.entry_sha256] for row in rows]
+    arm_id, arm_code = arm["arm_id"], arm["arm_code"]
+    assert isinstance(arm_id, UUID) and isinstance(arm_code, str)
+    contributions = tuple(
+        PortfolioMetricArmCostContributionV1("ARM", index, arm_id, ArmCode(arm_code), metrics._minor(row.arm_allocated_minor))
+        for index, row in enumerate(rows)
+    )
+    return {
+        "cost_set_state": "SEALED", "source_cost_set_expected_invocation_count": expected,
+        "source_cost_set_invocation_population_manifest_root_sha256": root,
+        "arm_cost_allocation_state": state, "arm_cost_entry_count": len(rows),
+        "arm_cost_entry_manifest_root_sha256": _digest("ARM_COST", codec._canonical(manifest)),
+        "effective_cost_basis": basis, "billing_status": status,
+    }, contributions
+
+
 def _write_metrics(conn: Connection, boundary: _Row, cut: _Row, inputs: PortfolioMetricInputsV1,
                    result: PortfolioMetricResultV1, window_end: datetime, *, foreign_cut: SqlScalar) -> None:
     """参数为原生截面和核结果。验证跨臂拒绝并写入 Q54/Q55，失配时抛异常。"""
@@ -289,20 +337,13 @@ def _write_metrics(conn: Connection, boundary: _Row, cut: _Row, inputs: Portfoli
         assert isinstance(rejected.value.orig, ForeignKeyViolation)
         assert rejected.value.orig.diag.constraint_name == "fk_portfolio_snapshot_ledger_cut"
     single._insert(conn, "shadow_portfolio_snapshots", snapshot)
-    root = conn.execute(text(f"""
-        SELECT c.invocation_population_manifest_root_sha256
-        FROM dayu_platform.model_cost_sets AS c JOIN dayu_platform.common_outcome_snapshots AS q
-        USING ({', '.join((*_EXPERIMENT, *single._COST_KEY, 'cost_set_sha256'))})
-        WHERE q.tenant_id=:tenant_id AND q.outcome_snapshot_id=:outcome_snapshot_id AND c.state='SEALED'
-          AND c.expected_invocation_count=0 AND c.expected_entry_count=0 AND c.total_effective_cost_minor=0
-    """), boundary).scalar_one()
+    cost, contributions = _read_arm_cost(conn, boundary, cut)
+    assert contributions == inputs.cost_contributions
     outcome = {
-        **keys, **asdict(result), "cost_set_state": "SEALED", "source_cost_set_expected_invocation_count": 0,
-        "source_cost_set_invocation_population_manifest_root_sha256": root, "algorithm_version": 1,
+        **keys, **asdict(result), **cost, "algorithm_version": 1,
         "input_manifest_sha256": snapshot["input_manifest_sha256"],
         "portfolio_snapshot_sha256": snapshot["portfolio_snapshot_sha256"],
-        "arm_cost_allocation_state": "ARM_EMPTY_NO_APPLICABLE_INVOCATIONS", "arm_cost_entry_count": 0,
-        "arm_cost_entry_manifest_root_sha256": _digest("EMPTY_ARM_COST", b"[]"), "created_at": cut["cut_observed_at"],
+        "created_at": cut["cut_observed_at"],
     }
     single._insert(conn, "portfolio_outcomes", {**outcome, "outcome_sha256": _row_digest("METRICS", outcome)})
 

@@ -102,22 +102,26 @@ def _insert(conn: Connection, table: str, row: Row) -> None:
     """), {"row": dumps(row, default=str)})
 
 
-def _terminalize_fixture(conn: Connection, invocation: Row) -> None:
-    """在夹具中释放已绑定预约，保留 Q29 原身份和零费用。"""
+def _terminalize_fixture(conn: Connection, invocation: Row, *, sent: bool = False) -> None:
+    """夹具按 NO_SEND 或 MAX 推进预约和账户的精确金额。"""
     assert conn.execute(text(f"""
         UPDATE dayu_platform.model_budget_accounts a
-        SET open_hold_minor=0, effective_committed_minor=0, row_version=row_version+1
-        WHERE {population._filter('a', ('tenant_id', *_BUDGET[:6]))} AND open_hold_minor=100
-    """), invocation).rowcount == 1
+        SET open_hold_minor=0, terminal_charged_minor=:charge, effective_committed_minor=:charge,
+            row_version=row_version+1
+        WHERE {population._filter('a', ('tenant_id', *_BUDGET[:6]))}
+          AND open_hold_minor=100 AND terminal_charged_minor=0 AND applied_adjustment_minor=0
+    """), {**invocation, "charge": 100 if sent else 0}).rowcount == 1
     assert conn.execute(text(f"""
         UPDATE dayu_platform.model_budget_reservations r
-        SET state='NO_SEND_RELEASED', charged_minor=0, released_minor=max_hold_minor,
+        SET state=:state, charged_minor=:charge, released_minor=max_hold_minor-:charge,
             row_version=1, settled_at=pg_catalog.transaction_timestamp()
-        WHERE {population._filter('r', ('tenant_id', *_BUDGET))} AND r.state='HOLD_COMMITTED'
-    """), invocation).rowcount == 1
+        WHERE {population._filter('r', ('tenant_id', *_BUDGET))} AND r.state='HOLD_COMMITTED' AND max_hold_minor=100
+    """), {**invocation, "state": "MAX_CHARGED" if sent else "NO_SEND_RELEASED", "charge": 100 if sent else 0}).rowcount == 1
 
 
-def _append_no_send(conn: Connection, invocation: Row, resolution_id: UUID, *, corrupt: bool = False) -> Row:
+def _append_resolution_fixture(
+    conn: Connection, invocation: Row, resolution_id: UUID, *, billing: Row | None = None, corrupt: bool = False,
+) -> Row:
     """以夹具提供的标识和载荷按冻结编解码器追加 Q52/Q86 并切换 Q87。"""
     head, prior = conn.execute(_LOCKED_PARENT, invocation).one()
     authority = dict(conn.execute(text(f"""
@@ -127,14 +131,23 @@ def _append_no_send(conn: Connection, invocation: Row, resolution_id: UUID, *, c
     prior_ordinal = authority[f"head_{_COMMIT[0]}"]
     assert isinstance(prior_ordinal, int)
     stamp = conn.exec_driver_sql("SELECT pg_catalog.transaction_timestamp()").scalar_one()
+    charge = 0 if billing is None else 100
     event: Row = {
         **{key: invocation[key] for key in (*_EXPERIMENT, *_INVOCATION, *_BUDGET)},
-        "cost_resolution_id": resolution_id, "cost_resolution_version": 1, "effective_cost_basis": "NO_SEND",
-        "billing_status": "MATCHED", "source_kind": "RESERVATION_TERMINAL",
-        "terminal_reservation_charged_minor": 0, "effective_charge_minor": 0, "adjustment_minor": 0,
-        "resolution_bytes": "\\x" + b"synthetic.no-send.terminal".hex(), "created_at": stamp,
+        "cost_resolution_id": resolution_id, "cost_resolution_version": 1,
+        "effective_cost_basis": "NO_SEND" if billing is None else "MAX",
+        "billing_status": "MATCHED" if billing is None else "UNAVAILABLE", "source_kind": "RESERVATION_TERMINAL",
+        "terminal_reservation_charged_minor": charge, "effective_charge_minor": charge, "adjustment_minor": 0,
+        "resolution_bytes": "\\x" + b"synthetic.budget.terminal".hex(), "created_at": stamp,
         "cost_knowledge_commit_ordinal": prior_ordinal + 1,
     }
+    if billing is not None:
+        assert billing["billing_status"] == "UNAVAILABLE"
+        event.update({
+            "billing_source_id": billing["match_id"], "billing_source_version": billing["match_version"],
+            "billing_source_sha256": billing["match_sha256"], "billing_source_generation": billing["bill_match_generation"],
+            "billing_source_status": billing["billing_status"],
+        })
     event.update(conn.execute(_PROJECTION, {"row": dumps(event, default=str), "head": head, "prior": prior}).mappings().one())
     event["invocation_intent_sha256"] = event["intent_sha256"]
     if corrupt:
@@ -166,18 +179,19 @@ def _persist_cut(conn: Connection, authority: Row, evaluation: int) -> tuple[Row
 
 
 def _seal_fixture_set(conn: Connection, resolution: Row, cut: Row, policy: Row) -> Row:
-    """持久化单一正权重 ARM 的零额分摊，并用冻结编码器生成 Q70/Q71 原像。"""
+    """持久化单一正权重 ARM 的分摊，并用冻结编码器生成 Q70/Q71 原像。"""
     arm = conn.execute(text(f"""
         SELECT arm_id, arm_code, cost_recipient_sha256 FROM dayu_platform.quant_experiment_arms a
         WHERE {population._filter('a', _EXPERIMENT)} AND cost_allocation_weight_ppm=1000000
     """), resolution).mappings().one()
     stamp = cut["created_at"]
+    charge, basis, status = (resolution[key] for key in ("effective_charge_minor", "effective_cost_basis", "billing_status"))
     identity = {key: resolution[key] for key in (*_EXPERIMENT, *_INVOCATION, *_RESOLUTION)}
     allocation: Row = {
         **identity, **{key: value for key, value in policy.items() if key != "horizon_id"},
         "allocation_set_id": uuid4(), "allocation_set_version": 1,
-        "allocation_sha256": sha256(b"fixture.Q35.no-send-allocation").hexdigest(), "allocation_purpose": "ACCOUNTING",
-        "source_effective_charge_minor": 0, "source_effective_cost_basis": "NO_SEND", "source_billing_status": "MATCHED",
+        "allocation_sha256": sha256(b"fixture.Q35.allocation").hexdigest(), "allocation_purpose": "ACCOUNTING",
+        "source_effective_charge_minor": charge, "source_effective_cost_basis": basis, "source_billing_status": status,
         "source_adjustment_minor": 0, "expected_entry_count": 1, "state": "SEALED", "row_version": 1,
         "created_at": stamp, "sealed_at": stamp,
     }
@@ -185,7 +199,7 @@ def _seal_fixture_set(conn: Connection, resolution: Row, cut: Row, policy: Row) 
     recipient: Row = {
         "recipient_kind": "ARM", "arm_recipient_arm_id": arm["arm_id"], "arm_recipient_arm_code": arm["arm_code"],
         "arm_recipient_id": arm["arm_id"], "arm_recipient_sha256": arm["cost_recipient_sha256"],
-        "arm_weight_ppm": 1000000, "arm_allocated_minor": 0, "shared_recipient_id": None, "shared_recipient_sha256": None,
+        "arm_weight_ppm": 1000000, "arm_allocated_minor": charge, "shared_recipient_id": None, "shared_recipient_sha256": None,
         "shared_weight_ppm": None, "shared_allocated_minor": None,
     }
     source: Row = {
@@ -194,14 +208,14 @@ def _seal_fixture_set(conn: Connection, resolution: Row, cut: Row, policy: Row) 
             "allocation_set_id", "allocation_set_version", "allocation_sha256", "cost_recipient_manifest_sha256",
             "cost_base_currency",
         )},
-        "entry_ordinal": 0, "entry_sha256": sha256(b"fixture.Q36.no-send-arm").hexdigest(), "created_at": stamp,
+        "entry_ordinal": 0, "entry_sha256": sha256(b"fixture.Q36.arm").hexdigest(), "created_at": stamp,
     }
     _insert(conn, "experiment_cost_allocation_entries", source)
     q70_cut = {key: value for key, value in cut.items() if key not in ("cut_observed_at", "cut_transaction_snapshot_xid")}
     entry: Row = {
         **q70_cut, **policy, **source, **{key: resolution[key] for key in _COMMIT},
         **{f"cut_{key}": cut[key] for key in _COMMIT},
-        "cost_set_state": "SEALED", "effective_minor": 0, "effective_cost_basis": "NO_SEND", "billing_status": "MATCHED",
+        "cost_set_state": "SEALED", "effective_minor": charge, "effective_cost_basis": basis, "billing_status": status,
         "resolution_delta_minor": 0,
     }
     fields = conn.execute(_ENTRY_CONTENT, {"row": dumps(entry, default=str)}).scalar_one()
@@ -216,7 +230,7 @@ def _seal_fixture_set(conn: Connection, resolution: Row, cut: Row, policy: Row) 
     cost: Row = {
         **q70_cut, **policy, "expected_invocation_count": 1, "expected_entry_count": 1,
         "invocation_population_manifest_root_sha256": sha256(raw).hexdigest(),
-        "entry_manifest_root_sha256": sha256(entry_bytes).hexdigest(), "total_effective_cost_minor": 0,
+        "entry_manifest_root_sha256": sha256(entry_bytes).hexdigest(), "total_effective_cost_minor": charge,
         "state": "SEALED", "row_version": 1, "created_at": stamp, "sealed_at": stamp,
     }
     content = conn.execute(_SET_CONTENT, cost).scalar_one()
@@ -285,11 +299,11 @@ def test_nonempty_no_send_resolution_is_visible_only_at_its_native_knowledge_ord
     with pytest.raises(IntegrityError, match=_INVALID), admin.begin() as conn:
         phase.snapshots._set_tenant(conn, tenant)
         _terminalize_fixture(conn, invocation)
-        _append_no_send(conn, invocation, operation, corrupt=True)
+        _append_resolution_fixture(conn, invocation, operation, corrupt=True)
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, tenant)
         _terminalize_fixture(conn, invocation)
-        resolution = _append_no_send(conn, invocation, operation)
+        resolution = _append_resolution_fixture(conn, invocation, operation)
         after, policy = _persist_cut(conn, resolution, 2)
         sealed = _seal_fixture_set(conn, resolution, after, policy)
     with admin.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():

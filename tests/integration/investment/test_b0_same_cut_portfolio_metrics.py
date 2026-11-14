@@ -216,6 +216,7 @@ def _read_cost_contributions(
 def _read_metric_evidence(
     conn: Connection, scope: dict[str, SqlScalar], cut: int,
     cost_contributions: tuple[PortfolioMetricCostContributionV1, ...] = (),
+    *, marks: tuple[int, ...] | None = None,
 ) -> _MetricEvidence:
     """从同一读事务映射合成 BUY 账本到纯核，缺失或形状漂移时抛断言。"""
     params = {**scope, "cut": cut}
@@ -230,8 +231,8 @@ def _read_metric_evidence(
 
     arms = tuple(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)) for arm_id, arm_code in conn.execute(_ARMS, params))
     assert tuple(arm.arm_code for arm in arms) == _ARM_CODES
-    selected, _, _ = arms
-    assert selected.arm_id == scope["arm_id"] and selected.arm_code.value == scope["arm_code"]
+    selected, = (arm for arm in arms if arm.arm_id == scope["arm_id"])
+    assert selected.arm_code.value == scope["arm_code"]
 
     qty_by_commit: dict[int, int] = {}
     fills: list[PortfolioMetricFillContributionV1] = []
@@ -261,13 +262,16 @@ def _read_metric_evidence(
         assert tuple(leg for leg, _, _ in postings) == (0, 1)
         assert sum(debit for _, debit, _ in postings) == sum(credit for _, _, credit in postings)
     assert gross_from_ledger == sum(fill.notional_minor for fill in fills)
+    assert tuple(sorted(posting_by_commit)) == tuple(range(1, cut + 1))
 
     available = reserved = payable = 0
     quantity = _minor(opening_quantity)
     valuations: list[PortfolioMetricValuedPointV1] = []
     fees: list[PortfolioMetricFeeExpenseContributionV1] = []
-    for commit, mark in enumerate(_MARKS[:cut], 1):
-        for account, system, movement in posting_by_commit[commit]:
+    marks = _MARKS[:cut] if marks is None else marks
+    assert len(marks) >= cut
+    for commit, mark in enumerate(marks, 1):
+        for account, system, movement in posting_by_commit.get(commit, ()):
             if account == "CASH_AVAILABLE":
                 available += movement
             elif account == "CASH_RESERVED":

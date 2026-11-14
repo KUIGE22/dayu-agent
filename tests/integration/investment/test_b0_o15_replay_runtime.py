@@ -5,7 +5,7 @@
 """
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from json import dumps, loads
@@ -450,6 +450,7 @@ def seed_fill_obligation(
     conn: Connection, admitted: _Row, risk: _Row, opening_lot: _Row,
     admission_receipt: _Row, admission_history: AdmissionHistory | None, *, price_minor: int = _PRICE,
     ledger_as_owner: bool = False,
+    stage_t1_parent: Callable[[Connection, _Row, tuple[_Row, ...]], None] | None = None,
 ) -> tuple[_Row, _Row, _Row]:
     """参数为已接纳组合、裁决和历史。构造合成 FILL/Q21，返回义务、成交及完整 FILL 头。"""
     fill_auth = runtime._append(conn, admitted, _FILL)
@@ -522,7 +523,11 @@ def seed_fill_obligation(
         assert isinstance(missing_parent.value.orig, ForeignKeyViolation)
         assert missing_parent.value.orig.diag.constraint_name == "fk_obligation_ledger_transaction"
     # 现有 Q21 的即时外键要求 T1_CREATE 事务先存在。
-    _insert(conn, "shadow_ledger_transactions", transaction)
+    if stage_t1_parent is None:
+        _insert(conn, "shadow_ledger_transactions", transaction)
+    else:
+        assert ledger_as_owner and fill_plan is not None
+        stage_t1_parent(conn, transaction, fill_plan.postings[-2:])
     _insert(conn, "shadow_settlement_obligations", obligation)
     _seed_knowledge(conn, obligation, enqueued_at)
     if admission_history is not None:

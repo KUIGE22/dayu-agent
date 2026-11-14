@@ -1,6 +1,6 @@
 """用隔离 PostgreSQL 的 Q39、Q22/Q23 和 Q09 驱动原三臂处理计算并核对 Q65。"""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from json import dumps, loads
@@ -533,7 +533,10 @@ def _assert_retained_ledger(admin: Engine, app: Engine, history: admission.Admis
         """), ledger).scalar_one() == before_replay
 
 
-def seed_retained_a2_execution(admin: Engine, app: Engine) -> RetainedA2Execution:
+def seed_retained_a2_execution(
+    admin: Engine, app: Engine, *,
+    stage_t1_parent: Callable[[Connection, Row, Row, tuple[Row, ...]], None] | None = None,
+) -> RetainedA2Execution:
     """运行留存 A2 研究、提案、原账本和 O15，返回已提交的原生键。"""
     with admin.begin() as conn:
         _install_execution_fixtures(conn)
@@ -600,8 +603,15 @@ def seed_retained_a2_execution(admin: Engine, app: Engine) -> RetainedA2Executio
         """), history.effect).mappings().one())
         baseline = _baseline(conn, history.effect)
         price = _integer(baseline, "reference_price_minor")
+
+        def stage_parent(owner_conn: Connection, transaction: Row, postings: tuple[Row, ...]) -> None:
+            """把实际签发请求和原计划交给候选 O14 写入入口。"""
+            assert stage_t1_parent is not None
+            stage_t1_parent(owner_conn, params, transaction, postings)
+
         obligation, fill, before_settlement = o15.seed_fill_obligation(
             conn, admitted, history.effect, opening_lot, history.admission, history, price_minor=price, ledger_as_owner=True,
+            stage_t1_parent=stage_parent if stage_t1_parent is not None else None,
         )
         assert (fill["quantity"], fill["price_minor"], fill["notional_minor"]) == (2, 20, 40)
     with admin.begin() as conn:
