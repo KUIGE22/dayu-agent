@@ -20,8 +20,12 @@ from dayu.investment.storage._settlement_job_terminal_readback import (
     SettlementJobCompletionConflict,
     read_completed_settlement_job,
 )
+from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
 from tests.integration.investment.test_b0_native_treatment_lineage import RetainedA2Fill
+from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
 from tests.integration.investment.test_b0_settlement_job_enqueue import _keys
 from tests.integration.investment.test_b0_settlement_job_enqueue import pending_settlement_job as pending_settlement_job
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
@@ -48,7 +52,13 @@ def test_app_recovers_original_settlement_job_receipt_after_lost_completion_ack(
     """
     admin, app, staged, store, scope = pending_settlement_job
     obligation, identity = _keys(staged)
+    confirmation.install_staged_o15_confirmation_fixture(admin)
+    install_staged_o15_claim_fixture(admin)
     job = enqueue_settlement_job(store, scope, obligation, identity)
+    with confirmation.staged_system_engine(admin) as system, system.begin() as conn:
+        phase.snapshots._set_tenant(conn, staged.obligation["tenant_id"])
+        assert conn.execute(confirmation._CONFIRM, staged.obligation).mappings().one()["job_run_id"] == job.job_id
+    store = PostgresJobStore(create_platform_session_factory(app), settlement_only=True)
     claim = store.claim(scope, _WORKER)
     assert claim is not None and claim.job_id == job.job_id
     result = build_canonical_document({"settled": True}, schema_name=_RESULT_SCHEMA, schema_version=1)

@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
 from dayu.investment.domain.identifiers import TenantId, TenantScope
 from dayu.investment.domain.jobs import (
+    SHADOW_SETTLEMENT_JOB_TYPE,
     AgentRunCorrelation,
     AgentRunCorrelationObservation,
     AgentRunGovernanceCursor,
@@ -623,22 +624,32 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
 
     Args:
         session_factory: 平台 SQLAlchemy ``sessionmaker`` 工厂。
+        settlement_only: 是否将领取和批量收敛限定为初代结算工作队列。
     """
 
-    def __init__(self, session_factory: sessionmaker[Session]) -> None:
-        """初始化仓储。
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        settlement_only: bool = False,
+    ) -> None:
+        """初始化仓储及固定的领取与批量收敛范围。
 
         Args:
             session_factory: 平台 SQLAlchemy ``sessionmaker`` 工厂。
+            settlement_only: 仅处理结算工作队列，默认处理其余 Job。
 
         Returns:
             无。
 
         Raises:
-            无。
+            JobInputError: 队列范围参数类型非法。
         """
 
+        if type(settlement_only) is not bool:
+            raise JobInputError("结算工作队列范围必须是 bool")
         self._session_factory = session_factory
+        self._settlement_only = settlement_only
 
     # ------------------------------------------------------------------
     # 基础事务与 event 基础设施
@@ -1248,7 +1259,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         clock_now: datetime,
         transaction_now: datetime,
     ) -> None:
-        """把 deadline 已到的 ready job 标记为 failed（单 deadline event）。
+        """把当前队列中 deadline 已到的 ready job 标记为 failed。
 
         该路径不创建 attempt、lease 或 receipt；job 已非 ready 的重放
         不追加 event。每行先以 ``FOR UPDATE SKIP LOCKED`` 锁定，再在
@@ -1270,15 +1281,19 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
 
         rows = session.execute(
             text(
-                f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
-                "WHERE tenant_id = :tenant_id AND state = :state "
-                "AND deadline_at <= :clock_now "
-                "FOR UPDATE SKIP LOCKED"
+                f"SELECT j.id FROM {_SCHEMA}.job_runs j "
+                f"JOIN {_SCHEMA}.job_definitions d ON (d.tenant_id, d.id) = (j.tenant_id, j.definition_id) "
+                "WHERE j.tenant_id = :tenant_id AND j.state = :state "
+                "AND j.deadline_at <= :clock_now "
+                "AND (d.job_type = :settlement_job_type) = :settlement_only "
+                "FOR UPDATE OF j SKIP LOCKED"
             ),
             {
                 "tenant_id": tenant_value,
                 "state": JobState.READY.value,
                 "clock_now": clock_now,
+                "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
+                "settlement_only": self._settlement_only,
             },
         ).fetchall()
         for row in rows:
@@ -1319,7 +1334,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         scope: TenantScope,
         worker_id: str,
     ) -> JobClaim | None:
-        """以 SKIP LOCKED 领取一个 ready job。
+        """以 SKIP LOCKED 领取当前队列中一个可执行的 ready job。
 
         Args:
             scope: 租户范围。
@@ -1344,18 +1359,29 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 clock_now=clock_now,
                 transaction_now=transaction_now,
             )
+            # 默认队列的 SQL 不解析候选结算函数，原通用 Job 数据库可独立运行。
+            admission = (
+                f"AND CASE WHEN d.job_type = :settlement_job_type THEN "
+                f"{_SCHEMA}.is_settlement_claim_confirmed_v1(j.tenant_id, j.id, :clock_now) "
+                "ELSE FALSE END "
+                if self._settlement_only
+                else "AND d.job_type <> :settlement_job_type "
+            )
             job_row = session.execute(
                 text(
-                    f"SELECT {_JOB_COLS} FROM {_SCHEMA}.job_runs "
-                    "WHERE tenant_id = :tenant_id AND state = :state "
-                    "AND available_at <= :clock_now AND deadline_at > :clock_now "
-                    "ORDER BY available_at, id "
-                    "FOR UPDATE SKIP LOCKED LIMIT 1"
+                    f"SELECT {_prefixed_columns('j', _JOB_COLS)} FROM {_SCHEMA}.job_runs j "
+                    f"JOIN {_SCHEMA}.job_definitions d ON (d.tenant_id, d.id) = (j.tenant_id, j.definition_id) "
+                    "WHERE j.tenant_id = :tenant_id AND j.state = :state "
+                    "AND j.available_at <= :clock_now AND j.deadline_at > :clock_now "
+                    f"{admission}"
+                    "ORDER BY j.available_at, j.id "
+                    "FOR UPDATE OF j SKIP LOCKED LIMIT 1"
                 ),
                 {
                     "tenant_id": tenant_value,
                     "state": JobState.READY.value,
                     "clock_now": clock_now,
+                    "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
                 },
             ).first()
             if job_row is None:
@@ -1363,16 +1389,30 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 return None
 
             job_id = _rv_uuid(job_row, "id")
+            definition_lock = " FOR SHARE" if self._settlement_only else ""
             definition_row = session.execute(
                 text(
                     f"SELECT {_DEFINITION_COLS} FROM {_SCHEMA}.job_definitions "
                     "WHERE tenant_id = :tenant_id AND id = :definition_id"
+                    f"{definition_lock}"
                 ),
                 {
                     "tenant_id": tenant_value,
                     "definition_id": _rv_str(job_row, "definition_id"),
                 },
             ).one()
+            if self._settlement_only:
+                # 已锁定 Job 和定义，取实际领取时钟后以新语句复验 Q21/Q77。
+                _, clock_now = _clock(session)
+                if clock_now >= _rv_dt(job_row, "deadline_at") or session.execute(
+                    text(
+                        f"SELECT {_SCHEMA}.is_settlement_claim_confirmed_v1("
+                        ":tenant_id, :job_id, :clock_now)"
+                    ),
+                    {"tenant_id": tenant_value, "job_id": job_id, "clock_now": clock_now},
+                ).scalar_one() is not True:
+                    self._commit_and_close(session)
+                    return None
             descriptor = _row_definition(definition_row)
             attempt_number = _rv_int(job_row, "current_attempt_number") + 1
             fence = attempt_number
@@ -2105,7 +2145,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         self,
         scope: TenantScope,
     ) -> tuple[JobRecoveryResult, ...]:
-        """收敛所有从未提交 correlation 的过期 leased/cancel_requested attempt。
+        """收敛当前队列无已提交 correlation 的过期 leased/cancel_requested attempt。
 
         Args:
             scope: 租户范围。
@@ -2137,6 +2177,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "WHERE a.tenant_id = :tenant_id AND a.state = :attempt_state "
                     "AND j.state IN (:job_leased, :job_cancel_requested) "
                     "AND a.lease_expires_at <= :clock_now "
+                    "AND (d.job_type = :settlement_job_type) = :settlement_only "
                     "AND NOT EXISTS ("
                     f"  SELECT 1 FROM {_SCHEMA}.agent_run_correlations c "
                     "  WHERE c.tenant_id = a.tenant_id AND c.attempt_id = a.id"
@@ -2149,6 +2190,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "job_leased": JobState.LEASED.value,
                     "job_cancel_requested": JobState.CANCEL_REQUESTED.value,
                     "clock_now": clock_now,
+                    "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
+                    "settlement_only": self._settlement_only,
                 },
             ).fetchall()
             for row in rows:

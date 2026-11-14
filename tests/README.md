@@ -119,6 +119,7 @@
   - `test_b0_settlement_job_enqueue.py` 由实际 app JobStore 在同一事务按 Q21 入队并读取原 Job 请求。覆盖实际提交后 ACK 丢失、单一 Job 与事件、错身份拒绝和可变 available_at 漂移。
   - `test_b0_q77_request_codecs.py` 比较 PostgreSQL 与原 Python Job 指纹，独立重算初代候选 Q77 的确定性标识和完整行摘要。
   - `test_b0_settlement_job_confirmed_o15.py` 使用分离的 app 与 SYSTEM 登录处理真实入队和初代确认，验证失败回滚、两次真实提交后 ACK 丢失，以及原 O15 结算后仍可恢复同一 Q77。
+  - `test_b0_settlement_job_claim_admission.py` 验证普通与专用队列分流，以及专用领取在 SYSTEM 确认提交前、Q77 冲突、Q78 历史漂移或未到可用时间时不消耗 attempt。超过 deadline 的待领取结算 Job 仅由专用队列收敛。
   - `test_b0_staged_o15_t1_dispatch.py` 验证受保护 O15 入口的 app 权限及实际 Job 领取要求。
   - `test_b0_settlement_job_worker.py` 从真实领取进入原 O15，验证先写 O44 再执行 Q15 CAS，拒绝错令牌和已释放 lease，按同一 claim 重试知识头锁竞争，分别恢复经济提交与 Job 完成丢失的 ACK。结算结果逐字段与留存经济、知识和账本凭证核对。
   - `test_b0_settlement_job_terminal_readback.py` 以应用身份读回原完成回执，覆盖未提交不可见、真实提交后丢失 ACK、错 fence、错结果和跨租户。

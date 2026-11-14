@@ -18,6 +18,7 @@ from dayu.investment.domain.jobs import (
 from dayu.investment.storage._settlement_job_dispatch import _commit_claimed_settlement
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
 from dayu.investment.storage._settlement_job_recovery import SettlementJobRecoveryConflict, read_settled_job_outcome
+from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o15_replay_runtime as o15
@@ -26,6 +27,7 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
 from tests.integration.investment.test_b0_native_treatment_lineage import RetainedA2Fill
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
+from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
 from tests.integration.investment.test_b0_settlement_job_enqueue import _keys
 from tests.integration.investment.test_b0_settlement_job_enqueue import pending_settlement_job as pending_settlement_job
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
@@ -198,6 +200,7 @@ def test_recover_economic_commit_with_original_terminal_job_receipt(
     confirmation.install_staged_o15_confirmation_fixture(admin)
     install_staged_o15_dispatch_fixture(admin)
     install_staged_o15_recovery_fixture(admin)
+    install_staged_o15_claim_fixture(admin)
     job = enqueue_settlement_job(store, scope, obligation, identity)
     assert read_settled_job_outcome(
         store, scope, obligation_id=obligation, job_id=job.job_id, attempt_id=uuid4(), fence=1, request_identity=identity,
@@ -205,6 +208,7 @@ def test_recover_economic_commit_with_original_terminal_job_receipt(
     with confirmation.staged_system_engine(admin) as system, system.begin() as conn:
         phase.snapshots._set_tenant(conn, tenant)
         assert conn.execute(confirmation._CONFIRM, staged.obligation).mappings().one()["job_run_id"] == job.job_id
+    store = PostgresJobStore(create_platform_session_factory(app), settlement_only=True)
     claim = store.claim(scope, _WORKER)
     assert claim is not None and claim.job_id == job.job_id
     keys = {
@@ -229,6 +233,9 @@ def test_recover_economic_commit_with_original_terminal_job_receipt(
             cancellation = store.cancel(scope, JobCancellationRequest(claim.job_id, "synthetic recovery"))
             assert cancellation.job_state is JobState.CANCEL_REQUESTED and cancellation.receipt is None
         _expire_actual_lease(admin, tenant, claim.job_id, claim.attempt_id)
+        before_recover = _job_snapshot(admin, tenant)
+        assert PostgresJobStore(create_platform_session_factory(app)).recover(scope) == ()
+        assert _job_snapshot(admin, tenant) == before_recover
         (recovered,) = store.recover(scope)
         assert recovered.job_id == claim.job_id and recovered.attempt_id == claim.attempt_id
         assert recovered.job_state is terminal and recovered.receipt is not None

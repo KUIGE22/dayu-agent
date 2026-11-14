@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from dayu.investment.domain.identifiers import TenantId, TenantScope
 from dayu.investment.domain.jobs import (
+    SHADOW_SETTLEMENT_JOB_TYPE,
     JobEnqueueRequest,
     JobHandlerDescriptor,
     JobIdempotencyConflictError,
@@ -25,7 +26,7 @@ from dayu.investment.storage.postgres_jobs import (
 )
 
 SHADOW_SETTLEMENT_JOB_DESCRIPTOR = JobHandlerDescriptor(
-    "SHADOW_T1_SETTLEMENT", "investment.shadow-settlement-continuation", 1, 1, 30, 30, 900,
+    SHADOW_SETTLEMENT_JOB_TYPE, "investment.shadow-settlement-continuation", 1, 1, 30, 30, 900,
 )
 _CONFLICT = "SETTLEMENT_CONFIRMATION_CONVERGENCE_INVALID"
 _SELECT = text("""

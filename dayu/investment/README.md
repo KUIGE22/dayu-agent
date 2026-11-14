@@ -350,6 +350,10 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 - 隔离 shadow 结算候选通过真实 app 领取调用原 O15。若经济已提交但 lease 到期或 Job 被取消，
   原 JobStore 仍按原规则写终态回执。随后可按原义务、Q77、Job、attempt 和 fence 核对
   原经济凭证与实际 Job 回执。核对使用持锁事务并回滚，适用于当前初代 `SETTLED` 义务。
+- 原 JobStore 的普通队列跳过保留的 `SHADOW_T1_SETTLEMENT` 类型。隔离结算队列使用
+  `settlement_only=True`，只在锁定 Job 与定义、核对冻结到期时间、初代 Q21、Q77、
+  SYSTEM 确认事件和知识前缀后写入 attempt 与 lease。已过 deadline 的待领取 Job
+  可由该队列收敛为失败，无需创建 attempt。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，

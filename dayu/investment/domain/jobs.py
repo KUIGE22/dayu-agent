@@ -43,6 +43,9 @@ JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 _SENSITIVE_KEY_SET: frozenset[str] = frozenset({"password", "secret", "token", "authorization", "cookie", "api_key"})
 """canonical document 递归拒绝的 closed 敏感键集合。"""
 
+SHADOW_SETTLEMENT_JOB_TYPE = "SHADOW_T1_SETTLEMENT"
+"""只允许由已确认结算队列领取的保留 Job 类型。"""
+
 
 # ---------------------------------------------------------------------------
 # Closed enums
