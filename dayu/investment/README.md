@@ -376,8 +376,11 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   同一领取在提交 ACK 丢失后重放，返回相同工件和前态。隔离的 ADMISSION v5 候选
   将 18 组前像字节绑定到原 O44 经济权威，复用原 Q48 的 77 字段完整序列化。
   冻结 009 与 FILL 配置在同一 schema 共装，用于核对 Q66 计划摘要和 Q16 后像。
-  Q48 的额外历史封套、实际 ADMISSION 子项和 FILL 写入、A1/A2 前态，以及外部
-  供应商验签和原始行情字段的独立语义解码仍待验收。
+  隔离的首笔正额 Q0 BUY 由原 execute 认证领取，同事务写入原 O44 经济和预约回执、
+  Q66/Q18/Q43/Q73、订单和事件，再调用原 O14 写入预留分录。G04 全量核验通过后
+  推进 Q15。持久回执使原入口在提交 ACK 丢失或经济头推进后返回同一结果字节。
+  Q45 载荷使用候选版本。生产者实现摘要注册、Q48 额外历史封套、FILL 写入、A1/A2
+  前态，以及外部供应商验签和原始行情字段的独立语义解码仍待验收。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
