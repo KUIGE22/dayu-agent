@@ -126,7 +126,7 @@ class _RecordPhase(Enum):
 class _ArrayFrame:
     """保存单层数组扫描状态。"""
 
-    items: list[CanonicalValue] = field(default_factory=list)
+    items: list[CanonicalValue] = field(default_factory=list[CanonicalValue])
     phase: _ArrayPhase = _ArrayPhase.FIRST_VALUE
 
 
@@ -134,7 +134,7 @@ class _ArrayFrame:
 class _RecordFrame:
     """保存单层对象扫描状态。"""
 
-    entries: list[tuple[str, CanonicalValue]] = field(default_factory=list)
+    entries: list[tuple[str, CanonicalValue]] = field(default_factory=list[tuple[str, CanonicalValue]])
     phase: _RecordPhase = _RecordPhase.FIRST_KEY
     pending_key: str | None = None
 
@@ -152,11 +152,21 @@ class _EncodedToken:
 class _CanonicalParser:
     """使用显式栈读取语法，避免隐含的 Python 递归深度上限。"""
 
-    def __init__(self, text: str) -> None:
+    def __init__(
+        self,
+        text: str,
+        *,
+        max_nodes: int | None,
+        max_depth: int | None,
+        max_array_items: int | None,
+    ) -> None:
         """初始化一次解析的本地状态。
 
         Args:
             text: 已严格解码的文本。
+            max_nodes: 解析时允许的完整值节点数。
+            max_depth: 解析时允许的完整值深度。
+            max_array_items: 任一数组允许的最大子项数。
         Returns:
             无。
         Raises:
@@ -167,6 +177,10 @@ class _CanonicalParser:
         self._frames: list[_DecodeFrame] = []
         self._root: CanonicalValue = None
         self._root_done = False
+        self._node_count = 0
+        self._max_nodes = max_nodes
+        self._max_depth = max_depth
+        self._max_array_items = max_array_items
 
     def parse(self) -> CanonicalValue:
         """读取唯一根节点并拒绝截断或尾随数据。
@@ -216,6 +230,15 @@ class _CanonicalParser:
             ValueError: 值的语法不合法。
         """
         char = self._peek()
+        if self._max_depth is not None and len(self._frames) + 1 > self._max_depth:
+            raise ValueError(_INVALID_BOUND)
+        if self._max_nodes is not None and self._node_count >= self._max_nodes:
+            raise ValueError(_INVALID_BOUND)
+        if self._frames and isinstance(self._frames[-1], _ArrayFrame):
+            frame = self._frames[-1]
+            if self._max_array_items is not None and len(frame.items) >= self._max_array_items:
+                raise ValueError(_INVALID_BOUND)
+        self._node_count += 1
         if char == "[":
             self._cursor += 1
             self._frames.append(_ArrayFrame())
@@ -508,21 +531,39 @@ def _encode_string(value: str) -> bytes:
     return "".join(parts).encode("utf-8")
 
 
-def parse_canonical_json(raw: bytes, *, max_bytes: int) -> CanonicalValue:
+def parse_canonical_json(
+    raw: bytes,
+    *,
+    max_bytes: int,
+    max_nodes: int | None = None,
+    max_depth: int | None = None,
+    max_array_items: int | None = None,
+) -> CanonicalValue:
     """从有界原始字节读取严格规范 JSON。
 
     Args:
         raw: 必须逐字规范的原始 bytes。
         max_bytes: 原始字节上限。
+        max_nodes: 可选的解析时完整值节点上限。
+        max_depth: 可选的解析时完整值深度上限。
+        max_array_items: 可选的单数组子项上限。
     Returns:
         不可变闭合语法节点。
     Raises:
         ValueError: 类型、字节上限、语法或规范表示无效。
     """
     _require_byte_bound(max_bytes)
+    for structural_bound in (max_nodes, max_depth, max_array_items):
+        if structural_bound is not None:
+            _require_byte_bound(structural_bound)
     if type(raw) is not bytes or not raw or len(raw) > max_bytes:
         raise ValueError(_INVALID_JSON)
-    value = _CanonicalParser(raw.decode("utf-8", errors="strict")).parse()
+    value = _CanonicalParser(
+        raw.decode("utf-8", errors="strict"),
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+        max_array_items=max_array_items,
+    ).parse()
     if encode_canonical_json(value, max_bytes=max_bytes) != raw:
         raise ValueError(_INVALID_JSON)
     return value
@@ -594,7 +635,7 @@ def require_record_keys(value: CanonicalValue, keys: tuple[str, ...]) -> Canonic
     Raises:
         ValueError: 节点或预期键无效，或发生 missing/extra。
     """
-    if type(value) is not CanonicalRecord or not isinstance(value, CanonicalRecord) or type(keys) is not tuple:
+    if type(value) is not CanonicalRecord or type(keys) is not tuple:
         raise ValueError(_INVALID_NODE)
     _require_record_entries(value.entries)
     previous: bytes | None = None
@@ -685,7 +726,7 @@ def require_bounded_integer(value: CanonicalValue, *, minimum: int, maximum: int
     """
     if type(minimum) is not int or type(maximum) is not int or minimum > maximum:
         raise ValueError(_INVALID_BOUND)
-    if type(value) is not CanonicalInteger or not isinstance(value, CanonicalInteger):
+    if type(value) is not CanonicalInteger:
         raise ValueError(_INVALID_NODE)
     _require_integer_lexeme(value.lexeme)
     if _compare_integer_lexemes(value.lexeme, _integer_to_lexeme(minimum)) < 0:
