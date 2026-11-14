@@ -7,9 +7,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, text
 
+from dayu.contracts.agent_execution import RunOutcomeEnvelopeV1
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.jobs import JobEnqueueRequest, JobHandlerDescriptor, build_canonical_document
+from dayu.investment.storage import postgres_agent_outcomes
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
 from dayu.investment.storage.migrations._f0_parent_security import _OWNER_GRANTS, _POLICY_DDL
@@ -122,9 +124,17 @@ def _outcome_parameters(arc: Row) -> Row:
     }
 
 
-def commit_generic_fixture(app: Engine, arc: Row) -> Row:
-    """参数为应用引擎与真实 ARC。通过原 O01 提交合成通用结果，失配时传播异常。"""
+def commit_generic_fixture(app: Engine, arc: Row, *, envelope: RunOutcomeEnvelopeV1 | None = None) -> Row:
+    """通过原 O01 提交由真实 ARC 绑定的合成结果，并独立读回。"""
     request = _outcome_parameters(arc)
+    if envelope is not None:
+        assert envelope.sink_key_sha256 == request["sink_key_sha256"]
+        request.update(
+            host_outcome=envelope.host_invocation_outcome.value,
+            envelope_bytes=envelope.canonical_envelope_bytes, envelope_sha256=envelope.envelope_sha256,
+            result_schema_name=envelope.result_schema_name, result_schema_version=envelope.result_schema_version,
+            result_document_bytes=envelope.result_canonical_bytes, result_document_sha256=envelope.result_sha256,
+        )
     tenant = request["tenant_id"]
     assert isinstance(tenant, UUID)
     with app.begin() as conn:
@@ -132,7 +142,12 @@ def commit_generic_fixture(app: Engine, arc: Row) -> Row:
         row = dict(conn.execute(o01._COMMIT, request).mappings().one())
     with app.begin() as conn:
         b1._set_tenant(conn, tenant)
-        assert dict(conn.execute(o01._READ, request).mappings().one()) == row
+        readback = dict(conn.execute(o01._READ, request).mappings().one())
+        assert readback == row
+        if envelope is not None:
+            typed = postgres_agent_outcomes.decode_agent_run_outcome_row(readback)
+            assert typed.envelope_bytes == envelope.canonical_envelope_bytes
+            assert typed.result_document_bytes == envelope.result_canonical_bytes
     return row
 
 
@@ -223,16 +238,18 @@ _READ_RESULT_PARENT = text("""
 """)
 
 
-def seed_invocation_result(conn: Connection, invocation: Row) -> Row:
+def seed_invocation_result(conn: Connection, invocation: Row, *, usage_observation_sha256: str | None = None) -> Row:
     """参数为管理连接和 Q29 键。复制同一真实 Q01 的原字节并插入合成 Q31，外键错误时传播异常。"""
     parent: Row = dict(conn.execute(_READ_RESULT_PARENT, invocation).mappings().one())
     raw = parent["result_bytes"]
     assert isinstance(raw, bytes) and len(raw) <= 65_536
-    # 本夹具保留通用 NO_SEND 合成向量。归档没有 O21 结果或使用量封存入口。
-    assert parent["host_outcome"] == "NO_SEND_PROVEN"
-    usage = _hash("synthetic-no-provider-usage")
+    if usage_observation_sha256 is None:
+        assert parent["host_outcome"] == "NO_SEND_PROVEN"
+        usage_observation_sha256 = _hash("synthetic-no-provider-usage")
+    else:
+        assert parent["host_outcome"] == "RESULT_COMMITTED"
     result: Row = {
-        **parent, "result_id": uuid4(), "result_version": 1, "usage_observation_sha256": usage,
+        **parent, "result_id": uuid4(), "result_version": 1, "usage_observation_sha256": usage_observation_sha256,
         "consumption_disposition": "USABLE",
     }
     result["result_sha256"] = o01._domain_hash("FIXTURE_PRIMARY_Q31_RESULT_V1", o01._canonical({

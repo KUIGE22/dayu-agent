@@ -11,12 +11,44 @@ from dayu.investment.storage.migrations._f0_install_authority import f0_install_
 from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_installed_receipt_evidence
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import require_f0_first_upgrade_retry_preimage
-from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
-from dayu.investment.storage.migrations._migration_authority_history import read_locked_migration_authority_history
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
+from dayu.investment.storage.migrations._migration_authority_history import (
+    AuthorityReceipt,
+    read_locked_migration_authority_history,
+)
 from dayu.investment.storage.migrations._migration_authority_provision import _read_anchor_identity
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
+
+
+def _verify_f0_first_install(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path, carrier: CarrierIdentity,
+    operation_id: UUID, source_hashes: F0MigrationAttemptSources, history: tuple[AuthorityReceipt, ...],
+) -> None:
+    """核对已读 P/B/F/E/I 与当前候选目录、外部锚和持久升级请求。"""
+    if tuple(row.node for row in history) != ("P", "B", "F", "E", "I"):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    provision, baseline, owner, executor, installed = history
+    attempt = read_f0_migration_attempt(
+        anchor_path, operation_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=source_hashes,
+    )
+    if (
+        provision.receipt_id != attempt.trusted_prior_receipt_id
+        or any(row.operation_id != operation_id for row in history[1:])
+        or baseline.after_catalog != attempt.start_catalog_bytes
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    evidence = reread_f0_installed_receipt_evidence(
+        connection, lock, baseline.after_catalog, owner.object_oid, executor.object_oid,
+    )
+    if (
+        evidence.function_owner_catalog_bytes != owner.after_catalog
+        or evidence.executor_catalog_bytes != executor.after_catalog
+        or f0_install_catalog_bytes(attempt, evidence) != installed.after_catalog
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_lock(connection, lock)
 
 
 def reconcile_f0_first_upgrade(
@@ -40,34 +72,13 @@ def reconcile_f0_first_upgrade(
         DBAPIError: PostgreSQL 核对失败。
     """
     carrier = _read_anchor_identity(anchor_path)
-    attempt = read_f0_migration_attempt(
-        anchor_path, operation_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=source_hashes,
-    )
     try:
         history = read_locked_migration_authority_history(connection, lock, carrier)
         if len(history) == 1 and history[0].node == "P":
             return require_f0_first_upgrade_retry_preimage(connection, lock, anchor_path, operation_id, source_hashes)
-        if len(history) != 5 or tuple(row.node for row in history) != ("P", "B", "F", "E", "I"):
-            raise PlatformMigrationAdmissionError(_CONFLICT)
-        provision, baseline, owner, executor, installed = history
-        if (
-            provision.receipt_id != attempt.trusted_prior_receipt_id
-            or any(row.operation_id != operation_id for row in history[1:])
-            or baseline.after_catalog != attempt.start_catalog_bytes
-        ):
-            raise PlatformMigrationAdmissionError(_CONFLICT)
-        evidence = reread_f0_installed_receipt_evidence(
-            connection, lock, baseline.after_catalog, owner.object_oid, executor.object_oid,
-        )
-        if (
-            evidence.function_owner_catalog_bytes != owner.after_catalog
-            or evidence.executor_catalog_bytes != executor.after_catalog
-            or f0_install_catalog_bytes(attempt, evidence) != installed.after_catalog
-        ):
-            raise PlatformMigrationAdmissionError(_CONFLICT)
+        _verify_f0_first_install(connection, lock, anchor_path, carrier, operation_id, source_hashes, history)
     except PlatformMigrationAdmissionError as exc:
         if str(exc) == _CONFLICT:
             raise
         raise PlatformMigrationAdmissionError(_CONFLICT) from exc
-    assert_migration_lock(connection, lock)
     return "COMMITTED"

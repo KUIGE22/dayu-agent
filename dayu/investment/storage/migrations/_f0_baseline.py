@@ -485,12 +485,15 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
     _check_historical_sources(_VERSIONS)
 
 
-def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F0BaselineRelations:
+def read_f0_baseline(
+    connection: Connection, witness: MigrationLockWitness, *, retired_arc: bool = False,
+) -> F0BaselineRelations:
     """在已持全局迁移锁的根事务中核对原源码及 0008 平台关系。
 
     Args:
         connection: 当前 bootstrap 连接。
         witness: 绑定同一物理连接和顶层事务的锁见证。
+        retired_arc: 只读取 ARC 活列，调用方须另外核对物理墓碑。
 
     Returns:
         原八份源码、34 张平台表及 Alembic 版本表的实际目录身份。
@@ -501,6 +504,6 @@ def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F
     """
     assert_migration_lock(connection, witness)
     _check_historical_sources(_VERSIONS)
-    catalog = read_f0_baseline_relations(connection, witness)
+    catalog = read_f0_baseline_relations(connection, witness, retired_arc=retired_arc)
     _check_historical_sources(_VERSIONS)
     return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines, catalog.schema_acl, catalog.version)

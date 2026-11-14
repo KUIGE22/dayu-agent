@@ -123,22 +123,49 @@ def _assert_arc(connection: Connection, table: F0BaselineRelation, arc: F0ArcSlo
     """参数为同事务连接、已核 ARC 表和物理槽。核验逐列身份和 ACL，无返回值，漂移时拒绝。"""
     if (
         (table.relation_oid, table.rowtype_oid) != (arc.relation_oid, arc.rowtype_oid)
-        or len(arc.live()) != len(arc.attributes)
-        or tuple((a.number, a.name, a.type_oid, a.formatted, a.not_null, a.default) for a in arc.attributes)
+        or tuple((a.number, a.name, a.type_oid, a.formatted, a.not_null, a.default) for a in arc.live())
         != tuple((c.number, c.name, c.type_oid, c.formatted_type, c.not_null, c.default_sql) for c in table.columns)
     ):
         raise PlatformMigrationAdmissionError(_DRIFT)
     # 基线保留 ACL 数组文本，ARC 原列目录保留 JSON 数组。用 PostgreSQL 原生转换比较两份实际值。
     acls = table.acl.attribute_acls
     expected: JsonValue = connection.execute(_ARC_ACL_JSON, {"acls": [acl.raw_acl for acl in acls]}).scalar_one()
-    if not isinstance(expected, list) or len(expected) != len(acls) or len(acls) != len(arc.attributes):
+    live = arc.live()
+    if not isinstance(expected, list) or len(expected) != len(acls) or len(acls) != len(live):
         raise PlatformMigrationAdmissionError(_DRIFT)
-    for column, acl, acl_json in zip(arc.attributes, acls, expected, strict=True):
+    for column, acl, acl_json in zip(live, acls, expected, strict=True):
         attribute: JsonValue = json.loads(column.raw)
         if not isinstance(attribute, dict) or (column.number, column.name, attribute.get("attacl")) != (
             acl.number, acl.name, acl_json,
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
+
+
+def _baseline_fields(baseline: F0BaselineRelations, database_oid: int) -> dict[str, JsonValue]:
+    """将已核关系、授权、原源码和版本表编码为同一份目录投影。"""
+    schema = baseline.schema_acl
+    version = baseline.version
+    return {
+        "database_oid": database_oid,
+        "sources": [
+            {"revision": s.revision, "down_revision": s.down_revision, "size": s.size, "sha256": s.sha256}
+            for s in baseline.sources
+        ],
+        "relations": [_relation(table) for table in baseline.relations],
+        "routines": [_routine(routine) for routine in baseline.routines],
+        "schema_acl": {
+            "oid": schema.oid, "owner_oid": schema.owner_oid, "app_oid": schema.app_oid,
+            "audit_oid": schema.audit_oid, "grants": _grants(schema.grants), "raw_acl": schema.raw_acl,
+            "default_acls_absent": schema.default_acls_absent,
+        },
+        "version": {
+            "head": version.head, "schema_oid": version.schema_oid, "schema_owner_oid": version.schema_owner_oid,
+            "schema_raw_acl": version.schema_raw_acl, "relation_oid": version.relation_oid,
+            "rowtype_oid": version.rowtype_oid, "owner_oid": version.owner_oid, "column": _column(version.column),
+            "primary_key": _constraint(version.primary_key), "primary_index": _index(version.primary_index),
+            "acl": _table_acl(version.acl),
+        },
+    }
 
 
 def capture_f0_baseline_receipt(connection: Connection, lock: MigrationLockWitness) -> F0BaselineReceipt:
@@ -165,33 +192,11 @@ def capture_f0_baseline_receipt(connection: Connection, lock: MigrationLockWitne
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
     arc = read_f0_arc_slots(connection, lock)
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
+    if arc.live() != arc.attributes:
+        raise PlatformMigrationAdmissionError(_DRIFT)
     _assert_arc(connection, next(table for table in baseline.relations if table.name == _ARC), arc)
     assert_migration_authority_roles_absent(connection)
     assert_migration_lock(connection, lock)
 
-    schema = baseline.schema_acl
-    version = baseline.version
-    catalog: dict[str, JsonValue] = {
-        "database_oid": lock.database_oid,
-        "sources": [
-            {"revision": s.revision, "down_revision": s.down_revision, "size": s.size, "sha256": s.sha256}
-            for s in baseline.sources
-        ],
-        "relations": [_relation(table) for table in baseline.relations],
-        "routines": [_routine(routine) for routine in baseline.routines],
-        "schema_acl": {
-            "oid": schema.oid, "owner_oid": schema.owner_oid, "app_oid": schema.app_oid,
-            "audit_oid": schema.audit_oid, "grants": _grants(schema.grants), "raw_acl": schema.raw_acl,
-            "default_acls_absent": schema.default_acls_absent,
-        },
-        "version": {
-            "head": version.head, "schema_oid": version.schema_oid, "schema_owner_oid": version.schema_owner_oid,
-            "schema_raw_acl": version.schema_raw_acl, "relation_oid": version.relation_oid,
-            "rowtype_oid": version.rowtype_oid, "owner_oid": version.owner_oid, "column": _column(version.column),
-            "primary_key": _constraint(version.primary_key), "primary_index": _index(version.primary_index),
-            "acl": _table_acl(version.acl),
-        },
-        **arc.receipt_fields(),
-    }
-    raw = canonical_json_bytes(catalog)
+    raw = canonical_json_bytes({**_baseline_fields(baseline, lock.database_oid), **arc.receipt_fields()})
     return F0BaselineReceipt(lock.database_oid, raw, sha256(raw).hexdigest(), baseline, arc, lock)

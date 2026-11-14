@@ -12,6 +12,7 @@ from sqlalchemy.engine import Connection
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_predecessor import assert_f0_predecessor_lineage
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _CONFLICT = "MIGRATION_AUTHORITY_PREIMAGE_CONFLICT"
@@ -161,11 +162,15 @@ def _field(value: str | int | UUID | datetime | None) -> JsonValue:
     return value
 
 
-def read_f0_migration_preimage(connection: Connection, lock: MigrationLockWitness) -> F0MigrationPreimage:
-    """在原 0008 和已持根锁的连接上捕获权威行；前驱或形状不符时拒绝。"""
+def read_f0_migration_preimage(
+    connection: Connection, lock: MigrationLockWitness, *, expected_head: str = _HEAD,
+) -> F0MigrationPreimage:
+    """在原 0008 或已准入候选 0010 上捕获原四表权威列；头或形状不符时拒绝。"""
     assert_migration_lock(connection, lock)
-    if tuple(connection.exec_driver_sql("SELECT version_num FROM ONLY public.alembic_version LIMIT 2").scalars()) != (
-        _HEAD,
+    if (
+        expected_head not in {_HEAD, _F0_REVISION}
+        or tuple(connection.exec_driver_sql("SELECT version_num FROM ONLY public.alembic_version LIMIT 2").scalars())
+        != (expected_head,)
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_f0_predecessor_lineage(connection)

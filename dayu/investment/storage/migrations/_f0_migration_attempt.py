@@ -1,4 +1,4 @@
-"""持久化 B5 首次 0008→候选 0010 的迁移尝试。"""
+"""持久化 B5 原 0008 与候选 0010 之间的迁移尝试。"""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,12 +41,18 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 
 _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _DIRECTORY = "attempts"
+_ARC = "agent_run_correlations"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _RECORD_FIELDS = {
     "format_version", "operation_id", "direction", "resolved_target", "admitted_start_state",
     "trusted_prior_receipt_id", "anchor", "sources", "start_catalog", "authority_preimage",
 }
 _BASELINE_FIELDS = {"database_oid", "sources", "relations", "routines", "schema_acl", "version", "arc_slots"}
+_INSTALLED_FIELDS = {
+    "database_oid", "baseline_sha256", "observed_alembic_head", "preserved_relations", "parent_acls",
+    "lease_release_guard", "function_owner", "system_executor", "arc_slots", "arc_added_catalog", "b1",
+    "outcome_catalog", "attempt_sha256", "sources",
+}
 _RELATION_FIELDS = {
     "name", "relation_oid", "rowtype_oid", "owner_oid", "rls_enabled", "rls_forced",
     "columns", "constraints", "indexes", "policies", "triggers", "acl",
@@ -101,6 +107,7 @@ class F0MigrationAttempt:
     start_catalog_bytes: bytes
     authority_preimage: F0MigrationPreimage
     operator_euid: int
+    resolved_target: str = _F0_REVISION
     _lock: MigrationLockWitness | None = field(default=None, repr=False, compare=False)
 
 
@@ -204,7 +211,7 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
         ):
             _objects(relation[key], fields)
         _table_acl(relation["acl"])
-        if name == "agent_run_correlations":
+        if name == _ARC:
             arc_relation = relation
     raw = canonical_json_bytes(value)
     arc = _receipt_slots(raw)
@@ -218,18 +225,35 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
 
 def _wire(attempt: F0MigrationAttempt) -> dict[str, JsonValue]:
     """编码 attempt 的闭合字段，不包括任何终态或 ACK。"""
+    down = attempt.resolved_target == _PREDECESSOR
     return {
         "format_version": 1,
         "operation_id": str(attempt.operation_id),
-        "direction": "UP",
-        "resolved_target": _F0_REVISION,
-        "admitted_start_state": {"head": _PREDECESSOR, "version_table_present": True},
+        "direction": "DOWN" if down else "UP",
+        "resolved_target": attempt.resolved_target,
+        "admitted_start_state": {"head": _F0_REVISION if down else _PREDECESSOR, "version_table_present": True},
         "trusted_prior_receipt_id": str(attempt.trusted_prior_receipt_id),
         "anchor": json.loads(_encode_anchor(attempt.carrier, attempt.operator_euid)),
         "sources": attempt.source_hashes.receipt_fields(),
         "start_catalog": json.loads(attempt.start_catalog_bytes),
         "authority_preimage": attempt.authority_preimage.receipt_fields(),
     }
+
+
+def _installed_start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
+    """核对 DOWN 原像的闭合形状。提交判定另与已锚定的 I 原字节比较。"""
+    installed = _object(value, _INSTALLED_FIELDS)
+    if (
+        installed["database_oid"] != carrier.database_oid or not _oid(installed["database_oid"])
+        or installed["observed_alembic_head"] != _F0_REVISION
+        or not _digest(installed["baseline_sha256"]) or not _digest(installed["attempt_sha256"])
+        or not isinstance(installed["sources"], dict)
+        or installed["sources"].get("historical") != _historical_source_fields()
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    raw = canonical_json_bytes(installed)
+    _receipt_slots(raw)
+    return raw
 
 
 def _decode(
@@ -241,13 +265,18 @@ def _decode(
         data = _object(json.loads(raw.decode("utf-8")), _RECORD_FIELDS)
         source_fields = source_hashes.receipt_fields()
         prior = _uuid(data["trusted_prior_receipt_id"])
+        down = resolved_target == _PREDECESSOR
+        prior_is_provision = prior == carrier.receipt_id
         if (
             type(data["format_version"]) is not int or data["format_version"] != 1
             or _uuid(data["operation_id"]) != operation_id or operation_id == carrier.operation_id
-            or prior != carrier.receipt_id
-            or data["direction"] != "UP" or data["resolved_target"] != _F0_REVISION
+            or resolved_target not in {_PREDECESSOR, _F0_REVISION}
+            or prior_is_provision == down
+            or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
-            or data["admitted_start_state"] != {"head": _PREDECESSOR, "version_table_present": True}
+            or data["admitted_start_state"] != {
+                "head": _F0_REVISION if down else _PREDECESSOR, "version_table_present": True,
+            }
             or data["sources"] != source_fields
             or any(not _digest(source_fields[k])
                    for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))
@@ -257,10 +286,13 @@ def _decode(
         anchor = canonical_json_bytes(data["anchor"]) + b"\n"
         if _decode_anchor(anchor, owner) != carrier:
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        catalog = _installed_start_catalog if down else _start_catalog
+        preimage = validate_f0_migration_preimage(data["authority_preimage"])
+        if down and preimage.receipt_fields()[_ARC] != []:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
         attempt = F0MigrationAttempt(
             operation_id, carrier, prior, source_hashes,
-            _start_catalog(data["start_catalog"], carrier), validate_f0_migration_preimage(data["authority_preimage"]),
-            owner,
+            catalog(data["start_catalog"], carrier), preimage, owner, resolved_target,
         )
         if _canonical(_wire(attempt)) != raw:
             raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -357,7 +389,7 @@ def write_f0_migration_attempt(anchor_path: Path, attempt: F0MigrationAttempt) -
     name = _file_name(attempt.operation_id)
     owner = os.geteuid()
     raw = _canonical(_wire(attempt))
-    _decode(raw, attempt.operation_id, _F0_REVISION, attempt.carrier, attempt.source_hashes, owner)
+    _decode(raw, attempt.operation_id, attempt.resolved_target, attempt.carrier, attempt.source_hashes, owner)
     with _attempt_directory(anchor_path, owner, create=True) as (parent, attempts):
         descriptor = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE, dir_fd=attempts,

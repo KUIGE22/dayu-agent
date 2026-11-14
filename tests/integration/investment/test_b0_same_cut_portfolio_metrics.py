@@ -7,11 +7,13 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Connection, Engine, text
 
+from dayu.investment.domain.model_cost_allocation import ModelCostRecipientV1, allocate_model_cost_v1
 from dayu.investment.domain.portfolio_performance import (
     ArmCode,
     FeeDirection,
     PortfolioMetricArmCostContributionV1,
     PortfolioMetricArmV1,
+    PortfolioMetricCostContributionV1,
     PortfolioMetricFeeExpenseContributionV1,
     PortfolioMetricFillContributionV1,
     PortfolioMetricInputsV1,
@@ -112,6 +114,30 @@ _ARMS = text(f"""
 SELECT arm_id, arm_code FROM dayu_platform.quant_experiment_arms
 WHERE {_EXPERIMENT_SCOPE} ORDER BY array_position(ARRAY['Q0','A1','A2']::text[], arm_code::text)
 """)
+_COST_MANIFEST = text(f"""
+WITH recipients AS (
+    SELECT 'ARM' AS kind, arm_id AS recipient_id, arm_code::text,
+           cost_recipient_sha256 AS recipient_sha256, cost_allocation_weight_ppm AS weight_ppm
+    FROM dayu_platform.quant_experiment_arms WHERE {_EXPERIMENT_SCOPE}
+    UNION ALL
+    SELECT 'SHARED_POOL', shared_pool_recipient_id, NULL, shared_pool_recipient_sha256, shared_pool_weight_ppm
+    FROM dayu_platform.quant_experiments WHERE {_EXPERIMENT_SCOPE}
+), manifest AS (
+    SELECT *, pg_catalog.convert_to(pg_catalog.jsonb_build_array(kind, arm_code, recipient_id,
+                                     recipient_sha256)::text, 'UTF8') AS identity_bytes
+    FROM recipients
+), quotients AS (
+    SELECT identity_bytes, row_number() OVER (ORDER BY identity_bytes) AS position,
+           pg_catalog.div(CAST(:charge AS numeric) * weight_ppm, 1000000) AS quotient
+    FROM manifest WHERE weight_ppm > 0
+), expected AS (
+    SELECT identity_bytes, quotient + CASE WHEN position <= CAST(:charge AS numeric) - sum(quotient) OVER ()
+                                           THEN 1 ELSE 0 END AS amount
+    FROM quotients
+)
+SELECT m.identity_bytes, m.weight_ppm, m.kind, m.recipient_id, m.arm_code, e.amount
+FROM manifest m LEFT JOIN expected e USING (identity_bytes) ORDER BY m.identity_bytes DESC
+""")
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,8 +170,52 @@ def _seed_arms(engine: Engine, scope: dict[str, SqlScalar]) -> None:
             })
 
 
+def _seed_cost_weights(engine: Engine, scope: dict[str, SqlScalar]) -> None:
+    """在隔离夹具设置 Q10/Q11 权重以验证非零模型费用归集。"""
+    with engine.begin() as conn:
+        assert conn.execute(text(f"""
+            UPDATE dayu_platform.quant_experiments
+            SET shared_pool_weight_ppm=580000, positive_cost_weight_recipient_count=3 WHERE {_EXPERIMENT_SCOPE}
+        """), scope).rowcount == 1
+        assert conn.execute(text(f"""
+            UPDATE dayu_platform.quant_experiment_arms
+            SET cost_allocation_weight_ppm=CASE arm_code WHEN 'Q0' THEN 130001 WHEN 'A1' THEN 289999 ELSE 0 END
+            WHERE {_EXPERIMENT_SCOPE}
+        """), scope).rowcount == 3
+
+
+def _read_cost_contributions(
+    conn: Connection, scope: dict[str, SqlScalar], charge: int,
+) -> tuple[PortfolioMetricCostContributionV1, ...]:
+    """回读实际清单权重并用独立 PostgreSQL 算术核对分摊。身份序列化由夹具提供。"""
+    rows = conn.execute(_COST_MANIFEST, {**scope, "charge": charge}).all()
+    allocations = allocate_model_cost_v1(charge, tuple(
+        ModelCostRecipientV1(identity, weight) for identity, weight, *_ in rows
+    ))
+    assert sum(allocation.allocated_minor for allocation in allocations) == charge
+    assert len(allocations) == sum(amount is not None for *_, amount in rows)
+    by_identity = {identity: (kind, recipient_id, arm_code, amount)
+                   for identity, _, kind, recipient_id, arm_code, amount in rows}
+    contributions: list[PortfolioMetricCostContributionV1] = []
+    for ordinal, allocation in enumerate(allocations):
+        kind, recipient_id, arm_code, amount = by_identity[allocation.recipient.identity_bytes]
+        assert isinstance(amount, Decimal) and _minor(amount) == allocation.allocated_minor
+        if kind == "ARM":
+            assert isinstance(recipient_id, UUID) and arm_code in ("Q0", "A1", "A2")
+            contributions.append(PortfolioMetricArmCostContributionV1(
+                "ARM", ordinal, recipient_id, ArmCode(arm_code), allocation.allocated_minor,
+            ))
+        else:
+            assert kind == "SHARED_POOL" and arm_code is None
+            contributions.append(PortfolioMetricSharedCostContributionV1(
+                "SHARED_POOL", ordinal, allocation.allocated_minor,
+            ))
+    return tuple(contributions)
+
+
 def _read_metric_evidence(
     conn: Connection, scope: dict[str, SqlScalar], cut: int,
+    cost_contributions: tuple[PortfolioMetricCostContributionV1, ...] = (),
 ) -> _MetricEvidence:
     """从同一读事务映射合成 BUY 账本到纯核，缺失或形状漂移时抛断言。"""
     params = {**scope, "cut": cut}
@@ -160,13 +230,8 @@ def _read_metric_evidence(
 
     arms = tuple(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)) for arm_id, arm_code in conn.execute(_ARMS, params))
     assert tuple(arm.arm_code for arm in arms) == _ARM_CODES
-    selected, peer, _ = arms
+    selected, _, _ = arms
     assert selected.arm_id == scope["arm_id"] and selected.arm_code.value == scope["arm_code"]
-    costs = (
-        PortfolioMetricArmCostContributionV1("ARM", 0, selected.arm_id, selected.arm_code, 13),
-        PortfolioMetricArmCostContributionV1("ARM", 1, peer.arm_id, peer.arm_code, 29),
-        PortfolioMetricSharedCostContributionV1("SHARED_POOL", 2, 57),
-    )
 
     qty_by_commit: dict[int, int] = {}
     fills: list[PortfolioMetricFillContributionV1] = []
@@ -218,7 +283,7 @@ def _read_metric_evidence(
             len(valuations), available + reserved, quantity * mark, reserved, payable,
         ))
     assert fees == []  # 本原 O15 夹具明确只有真实 Q47 零增量和零费用分录。
-    inputs = PortfolioMetricInputsV1(selected, arms, tuple(valuations), tuple(fills), tuple(fees), costs)
+    inputs = PortfolioMetricInputsV1(selected, arms, tuple(valuations), tuple(fills), tuple(fees), cost_contributions)
     return _MetricEvidence(
         (ordinal, root, digest), tuple(kinds), valuation_id, valuation_sha, inputs,
         compute_portfolio_metrics_v1(inputs, limits=_LIMITS),
@@ -230,11 +295,18 @@ def test_same_cut_metrics_from_original_o15_history(normal_settlement_pg: Engine
     engine = normal_settlement_pg
     scope = _seed_obligation(engine, full_history=True)
     _seed_arms(engine, scope)
+    _seed_cost_weights(engine, scope)
     reader = engine.execution_options(isolation_level="REPEATABLE READ")
     with reader.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        before_fill = _read_metric_evidence(conn, scope, 2)
-        at_fill = _read_metric_evidence(conn, scope, 3)
+        costs = _read_cost_contributions(conn, scope, 100)
+        assert tuple(cost.allocated_minor for cost in costs) == (29, 13, 58)
+        assert tuple(cost.allocated_minor for cost in _read_cost_contributions(conn, scope, 60)) == (18, 8, 34)
+        assert tuple(cost.allocated_minor for cost in _read_cost_contributions(conn, scope, 1)) == (1, 0, 0)
+        assert tuple(cost.allocated_minor for cost in _read_cost_contributions(conn, scope, 0)) == (0, 0, 0)
+        _read_cost_contributions(conn, scope, 10**38 - 1)
+        before_fill = _read_metric_evidence(conn, scope, 2, costs)
+        at_fill = _read_metric_evidence(conn, scope, 3, costs)
 
     assert before_fill.cut_authority != at_fill.cut_authority
     assert before_fill.ledger_kinds == ("OPENING", "RESERVE")
@@ -255,8 +327,8 @@ def test_same_cut_metrics_from_original_o15_history(normal_settlement_pg: Engine
         _assert_committed_settlement(conn, scope)
     with reader.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        assert _read_metric_evidence(conn, scope, 3) == at_fill
-        later = _read_metric_evidence(conn, scope, 4)
+        assert _read_metric_evidence(conn, scope, 3, _read_cost_contributions(conn, scope, 100)) == at_fill
+        later = _read_metric_evidence(conn, scope, 4, _read_cost_contributions(conn, scope, 100))
         assert later.ledger_kinds == (*at_fill.ledger_kinds, "T1_RELEASE")
         assert later.result == at_fill.result
         assert later.inputs.valuation_points[-1] == PortfolioMetricValuedPointV1(3, 726, 1800, 0, 0)

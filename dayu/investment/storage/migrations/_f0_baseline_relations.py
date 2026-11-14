@@ -124,6 +124,7 @@ SELECT n.nspname::text, n.oid, n.nspowner, n.nspacl::text,
            LEFT JOIN pg_catalog.pg_type AS col_type ON col_type.oid = a.atttypid
            LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
            WHERE a.attrelid = c.oid AND a.attnum > 0
+             AND NOT (:retired_arc AND c.relname = 'agent_run_correlations' AND a.attisdropped)
        ) END AS columns,
        CASE WHEN c.relkind = 'r' THEN {CONSTRAINTS_SQL} END AS constraints,
        CASE WHEN c.relkind = 'r' THEN {INDEXES_SQL} END AS indexes,
@@ -150,7 +151,7 @@ LEFT JOIN pg_catalog.pg_class AS index_parent ON index_parent.oid = i.indrelid
 LEFT JOIN pg_catalog.pg_am AS access_method ON access_method.oid = c.relam
 WHERE n.nspname = 'dayu_platform' OR (n.nspname = 'public' AND c.relname = 'alembic_version')
 ORDER BY (c.relname <> 'organizations'), n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"
-""")
+""").bindparams(retired_arc=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,13 +244,14 @@ def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
 
 
 def read_f0_baseline_relations(
-    connection: Connection, witness: MigrationLockWitness,
+    connection: Connection, witness: MigrationLockWitness, *, retired_arc: bool = False,
 ) -> F0BaselineCatalog:
     """核对原 0008 平台表集合，返回按名称排序的实际关系身份。
 
     Args:
         connection: 已取得原迁移全局锁的 bootstrap 根事务连接。
         witness: 同一物理连接和顶层事务的实际锁见证。
+        retired_arc: 只读取 ARC 活列，调用方须另外核对物理墓碑。
 
     Returns:
         原始平台目录和无外部成员时的 schema、角色、表及列授权。
@@ -266,7 +268,7 @@ def read_f0_baseline_relations(
     # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
     search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
-    rows = connection.execute(_RELATIONS).all()
+    rows = connection.execute(_RELATIONS, {"retired_arc": retired_arc}).all()
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
     routines: tuple[F0BaselineRoutine, ...] | None = None

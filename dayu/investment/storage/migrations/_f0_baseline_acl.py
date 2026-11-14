@@ -36,6 +36,7 @@ pg_catalog.jsonb_build_array(
         ) ORDER BY a.attnum)
         FROM pg_catalog.pg_attribute AS a
         WHERE a.attrelid = c.oid AND (a.attnum > 0 OR a.attacl IS NOT NULL)
+          AND NOT (:retired_arc AND c.relname = 'agent_run_correlations' AND a.attisdropped)
     ), '[]'::jsonb)
 )
 """
