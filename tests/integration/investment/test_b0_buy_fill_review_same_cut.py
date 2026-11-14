@@ -60,6 +60,9 @@ from tests.integration.investment.settled_observation_fixture import (
     observe_settled_checkpoint,
 )
 from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
+from tests.integration.investment.test_b0_staged_o15_research_owner_coinstall import (
+    install_research_owner_coinstall_fixture,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
@@ -183,7 +186,6 @@ def _fill_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch) -> tu
         AssertionError: 原生键或重放标志不符。
         DBAPIError: 数据库拒绝任何原生写入。
     """
-    deployment._install(admin)
     monkeypatch.setattr(config, "_BODY", deployment._COMBINED_BODY_SHA)
     due = settlement._clock(admin) + settlement._DUE_LEAD
     claim, _, _ = locked._issued_locked_capture(
@@ -219,21 +221,9 @@ def _fill_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch) -> tu
     return obligation, claim
 
 
-def _settle_buy(admin: Engine, app: Engine, obligation: Row, claim: Row) -> None:
-    """在同一库安装结算权限后使用原 Q21 键完成 O15。
-
-    Args:
-        admin: 已保留研究成本的隔离管理引擎。
-        app: 真实受限应用引擎。
-        obligation: 原 FILL 创建的持久 Q21 键。
-        claim: 原模拟执行领取，用于同租户 SYSTEM 确认。
-    Returns:
-        无。
-    Raises:
-        AssertionError: 义务、时钟或 Job 完成状态不符。
-        DBAPIError: 数据库拒绝写入或领取。
-    """
-    # staged O15 的共享 owner RLS 按设计只可见执行和结算 Job；先保留真实研究回执再安装。
+def _install_lanes(admin: Engine) -> None:
+    """在任何请求或研究领取前安装同库模拟、研究及结算权限。"""
+    deployment._install(admin)
     confirmation.install_staged_o15_confirmation_fixture(admin)
     install_staged_o15_dispatch_fixture(admin)
     install_staged_o15_claim_fixture(admin)
@@ -247,6 +237,15 @@ def _settle_buy(admin: Engine, app: Engine, obligation: Row, claim: Row) -> None
             GRANT UPDATE (closed_at) ON dayu_platform.unit_arm_continuation_checkpoints TO {v6._OWNER};
         """)
         settlement._install_adaptation(conn)
+        install_fixture_research_routines(conn)
+        install_research_owner_coinstall_fixture(conn)
+        billing.install_sent_cost_fixture(conn)
+        human._install_review(conn)
+        install_settled_observation_fixture(conn)
+
+
+def _settle_buy(admin: Engine, app: Engine, obligation: Row, claim: Row) -> None:
+    """使用原 Q21 键和独立结算领取完成 O15。"""
     tenant, obligation_id, identity = (
         obligation["tenant_id"],
         obligation["obligation_id"],
@@ -284,10 +283,6 @@ def _prepare_sent_cost(admin: Engine, app: Engine, unit: Row) -> Row:
         DBAPIError: 原父键或原账单守卫拒绝。
     """
     with admin.begin() as conn:
-        install_fixture_research_routines(conn)
-        billing.install_sent_cost_fixture(conn)
-        human._install_review(conn)
-        install_settled_observation_fixture(conn)
         phase._set_batch_phase(conn, unit, "FROZEN")
     arc = enqueue_and_reserve(admin, app, unit)
     with admin.begin() as conn:
@@ -387,6 +382,7 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
 ) -> None:
     """从一次实际 Q0 BUY 回读同一结算账本、模型成本、估值、终态和独立人工确认。"""
     admin, app = shadow_v6_candidate_pg
+    _install_lanes(admin)
     unit, claim = _fill_buy(admin, app, monkeypatch)
     three._seed_peer_portfolios(admin, unit)
     tenant, obligation = unit["tenant_id"], unit["obligation_id"]
