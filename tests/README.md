@@ -84,6 +84,7 @@
   - `test_b0_o44_planner_bytes.py` 用封存 codec 和原 Q15/Q74 夹具核对 O44 纯规划器。创世与开仓的规范字节在 `bytea_output=hex` 和 `escape` 下均与独立计算一致，NULL 操作类型须拒绝。
   - `test_b0_o44_replay.py` 和 `test_b0_o44_replay_runtime.py` 在独占 PG16.14 安装封存 P1 物理结构和 O44 候选，核对私有 owner、Q74 外键及强制 RLS。合成新提交和重放拒绝确定性 UUID 或操作类型有误的自洽前驱。LOT 首次写入在 Q15 CAS 前执行，首次和重放均逐项拒绝与锚点不一致的操作类型、清单和时间。真实 COMMIT 后注入客户端异常，独立连接在当前或后继头读回原 ECONOMIC_COMMIT 和 LOT 回执。归档目录缺失时可设置 `DAYU_O44_ARCHIVE_ROOT`，测试仍核对文件 SHA-256。
   - `test_b0_o44_reservation_runtime.py` 在同一套 P1 物理结构上构造 CASH 和 QUANTITY 两条合成父链，核对 Q18、原资源、Q42 风险裁决、Q66 效果和 Q74 回执。首次写入在 Q15 CAS 前执行，失配逐项拒绝。真实 COMMIT 后丢弃客户端确认，独立连接在当前头和 Q18 指向后续效果后都能读回同一原回执。
+  - `test_b0_o15_replay_runtime.py` 安装封存的原 395 函数和 O44 候选。在原 O15 首次路径观察 Q74 先于 Q15 CAS，随后原全历史校验拒绝未完整构造的 ADMISSION 历史，独立连接核对整笔回滚。另用测试夹具调用原事件、效果、账本和回执写入函数提交结算，注入客户端 ACK 丢失，再由未改动的 O15 终态分支在当前或后继头读回同一结果。完整原 O15 首次提交仍需通过原全历史校验。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_correlation_guard.py` 验证原守卫就地替换、首次完整签发、签发字段冻结、已消费或已关闭状态无法重新打开、独立观察更新及回滚。
