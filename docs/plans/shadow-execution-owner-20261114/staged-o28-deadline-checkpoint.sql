@@ -87,6 +87,81 @@ REVOKE ALL ON FUNCTION
     dayu_platform._encode_staged_o28_deadline_q002_v1(dayu_platform.quant_artifacts)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
+CREATE FUNCTION dayu_platform._assert_staged_o28_deadline_predecessor_v1(
+    p_before dayu_platform.unit_arm_continuation_checkpoints,
+    p_event dayu_platform.shadow_settlement_obligation_events
+) RETURNS void
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    retained record;
+    pending dayu_platform.unit_arm_continuation_checkpoints;
+    expected dayu_platform.unit_arm_continuation_checkpoints;
+    confirmation dayu_platform.shadow_settlement_obligation_events%ROWTYPE;
+    invalid constant text:='O28_DEADLINE_CHECKPOINT_SOURCE_INVALID';
+BEGIN
+    IF (p_before.tenant_id::text=current_setting('app.tenant_id',true) AND p_before.arm_code='Q0'
+        AND p_before.tenant_id=p_event.tenant_id AND p_before.state IN ('FILLED_SETTLEMENT_PENDING','SETTLEMENT_DELEGATED')
+        AND p_before.failure_code IS NULL AND p_before.row_version<9223372036854775807
+        AND p_before.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(p_before)) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF p_before.state='FILLED_SETTLEMENT_PENDING' THEN
+        IF p_before.closed_at IS NOT NULL THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+        RETURN;
+    END IF;
+
+    IF to_regclass('dayu_shadow_execution.settlement_delegation_receipts_v1') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT e.* INTO STRICT confirmation FROM dayu_platform.shadow_settlement_obligation_events e
+    WHERE (e.tenant_id,e.obligation_id,e.event_ordinal,e.event_kind)
+        =(p_event.tenant_id,p_event.obligation_id,1,'ENQUEUE_CONFIRMED');
+    SELECT d.* INTO STRICT retained FROM dayu_shadow_execution.settlement_delegation_receipts_v1 d
+    WHERE (d.tenant_id,d.obligation_id)=(p_event.tenant_id,p_event.obligation_id);
+    pending:=retained.checkpoint_before;
+    IF (retained.checkpoint_after IS NOT DISTINCT FROM p_before
+        AND p_event.event_kind IN ('ENQUEUE_CONFIRMED','FAILED_CLOSED')
+        AND confirmation.event_sha256=CASE p_event.event_kind WHEN 'ENQUEUE_CONFIRMED'
+                THEN p_event.event_sha256 ELSE p_event.prior_event_sha256 END
+        AND confirmation.event_sha256::text=encode(sha256(
+            dayu_platform.knowledge_settlement_content_preimage_v1(confirmation)),'hex')
+        AND (retained.job_run_id,retained.request_identity_sha256,retained.request_receipt_id,
+             retained.request_receipt_version,retained.request_receipt_sha256,retained.confirmation_event_sha256)
+            =(p_event.job_run_id,p_event.continuation_request_identity_sha256,p_event.job_request_receipt_id,
+              p_event.job_request_receipt_version,p_event.job_request_receipt_sha256,confirmation.event_sha256)
+        AND (confirmation.job_run_id,confirmation.continuation_request_identity_sha256,confirmation.job_request_receipt_id,
+             confirmation.job_request_receipt_version,confirmation.job_request_receipt_sha256)
+            =(p_event.job_run_id,p_event.continuation_request_identity_sha256,p_event.job_request_receipt_id,
+              p_event.job_request_receipt_version,p_event.job_request_receipt_sha256)
+        AND pending.state='FILLED_SETTLEMENT_PENDING' AND pending.failure_code IS NULL AND pending.closed_at IS NULL
+        AND pending.row_version<9223372036854775807
+        AND pending.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(pending)
+        AND isfinite(p_before.closed_at) AND pending.created_at<=confirmation.created_at
+        AND confirmation.created_at<=p_before.closed_at AND p_before.closed_at<p_event.deadline_at) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    expected:=pending;
+    expected.state:='SETTLEMENT_DELEGATED';
+    expected.row_version:=pending.row_version+1;
+    expected.closed_at:=p_before.closed_at;
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    IF expected IS DISTINCT FROM p_before THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+
+ALTER FUNCTION dayu_platform._assert_staged_o28_deadline_predecessor_v1(
+    dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_settlement_obligation_events)
+    OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._assert_staged_o28_deadline_predecessor_v1(
+    dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_settlement_obligation_events)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform._build_staged_o28_deadline_trace_v1(
     p_before dayu_platform.unit_arm_continuation_checkpoints,
     p_after dayu_platform.unit_arm_continuation_checkpoints,
@@ -115,11 +190,8 @@ DECLARE
     ordinary_text text;
     invalid constant text:='O28_DEADLINE_CHECKPOINT_SOURCE_INVALID';
 BEGIN
-    IF (p_before.tenant_id::text=current_setting('app.tenant_id',true) AND p_before.arm_code='Q0'
-        AND p_before.state='FILLED_SETTLEMENT_PENDING' AND p_before.closed_at IS NULL
-        AND p_before.failure_code IS NULL AND p_before.row_version<9223372036854775807
-        AND p_before.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(p_before)
-        AND p_event.continuation_generation=0 AND p_event.event_ordinal=2
+    PERFORM dayu_platform._assert_staged_o28_deadline_predecessor_v1(p_before,p_event);
+    IF (p_event.continuation_generation=0 AND p_event.event_ordinal=2
         AND (p_event.event_kind,p_event.prior_economic_state,p_event.new_economic_state,
              p_event.prior_enqueue_state,p_event.new_enqueue_state)
             =('FAILED_CLOSED','PENDING_T1','FAILED_CLOSED','CONFIRMED','CONFIRMED')
@@ -130,7 +202,7 @@ BEGIN
     expected:=p_before;
     expected.state:='FAILED_CLOSED';
     expected.row_version:=p_before.row_version+1;
-    expected.closed_at:=p_event.created_at;
+    expected.closed_at:=coalesce(p_before.closed_at,p_event.created_at);
     expected.failure_code:='SETTLEMENT_DEADLINE_EXCEEDED';
     expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
     SELECT x.* INTO STRICT current_cp FROM dayu_platform.unit_arm_continuation_checkpoints x
@@ -278,10 +350,8 @@ BEGIN
           event.unit_id,event.unit_version,event.unit_sha256,event.candidate_id,event.security_id,event.arm_id,
           event.arm_code,event.portfolio_id,event.portfolio_version,event.portfolio_sha256,event.execution_window_id)
     FOR UPDATE;
-    IF (prior_cp.arm_code='Q0' AND prior_cp.state='FILLED_SETTLEMENT_PENDING'
-        AND prior_cp.failure_code IS NULL AND prior_cp.closed_at IS NULL
-        AND prior_cp.row_version<9223372036854775807 AND prior_cp.created_at<=event.created_at
-        AND prior_cp.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(prior_cp)) IS NOT TRUE THEN
+    PERFORM dayu_platform._assert_staged_o28_deadline_predecessor_v1(prior_cp,event);
+    IF (prior_cp.created_at<=event.created_at) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
@@ -292,7 +362,7 @@ BEGIN
     next_cp:=prior_cp;
     next_cp.state:='FAILED_CLOSED';
     next_cp.row_version:=prior_cp.row_version+1;
-    next_cp.closed_at:=event.created_at;
+    next_cp.closed_at:=coalesce(prior_cp.closed_at,event.created_at);
     next_cp.failure_code:='SETTLEMENT_DEADLINE_EXCEEDED';
     next_cp.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(next_cp);
     UPDATE dayu_platform.unit_arm_continuation_checkpoints x

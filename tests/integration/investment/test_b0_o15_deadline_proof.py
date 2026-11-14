@@ -34,7 +34,7 @@ pytestmark = pytest.mark.integration
 _Row = runtime._Row
 _SourceSnapshot = dict[str, tuple[str, ...]]
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/staged-o15-deadline-proof.sql"
-_PIN = "ca4a6fb928f2c32fead142ac1c0305f8cc3d0eb6f32657d5642fbe81e27a8951"
+_PIN = "f33107157be3f70e00070ea8ef48660440aaf78316b32eac230d725531312cfc"
 _INVALID = "SETTLEMENT_DEADLINE_SOURCE_INVALID"
 _OBSERVE = text("""
     SELECT * FROM dayu_platform.observe_settlement_deadline_v1(:tenant_id,:obligation_id,:job,:request_identity)

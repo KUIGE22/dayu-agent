@@ -53,7 +53,8 @@ AS $body$
              'dayu_platform.job_runs'::regclass,'dayu_platform.job_definitions'::regclass,
              'dayu_platform.job_attempts'::regclass,'dayu_platform.job_events'::regclass,
              'dayu_platform.settlement_job_request_receipts'::regclass,'dayu_platform.execution_effect_bundles'::regclass,
-             'dayu_shadow_execution.settlement_deadline_releases_v1'::regclass))
+             'dayu_shadow_execution.settlement_deadline_releases_v1'::regclass,
+             to_regclass('dayu_shadow_execution.settlement_delegation_receipts_v1')))
     )::text,'UTF8')),'hex')::character(64)
 $body$;
 

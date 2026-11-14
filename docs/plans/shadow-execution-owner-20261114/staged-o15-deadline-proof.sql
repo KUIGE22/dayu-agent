@@ -82,7 +82,9 @@ BEGIN
           ob.decision_batch_id,ob.decision_batch_version,ob.decision_batch_sha256,
           ob.arm_id,ob.arm_code,ob.portfolio_id,ob.portfolio_version,ob.portfolio_sha256,
           ob.unit_id,ob.unit_version,ob.unit_sha256,ob.candidate_id,ob.security_id,ob.execution_window_id);
-    IF (cp.state='FILLED_SETTLEMENT_PENDING' AND cp.closed_at IS NULL AND cp.failure_code IS NULL
+    IF ((cp.state='FILLED_SETTLEMENT_PENDING' AND cp.closed_at IS NULL
+         OR cp.state='SETTLEMENT_DELEGATED' AND isfinite(cp.closed_at) AND cp.closed_at<ob.deadline_at)
+        AND cp.failure_code IS NULL
         AND cp.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(cp)
         AND cp.last_effect_kind='FILL'
         AND (cp.last_effect_kind,cp.last_effect_ordinal,cp.last_effect_bundle_id,
@@ -117,6 +119,12 @@ BEGIN
     FROM dayu_platform.shadow_settlement_obligation_events e
     WHERE (e.tenant_id,e.obligation_id,e.event_ordinal,e.event_kind)
         =(p_tenant,p_obligation,1,'ENQUEUE_CONFIRMED');
+    IF cp.state='SETTLEMENT_DELEGATED' THEN
+        IF to_regprocedure('dayu_platform._assert_staged_o28_deadline_predecessor_v1(dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_settlement_obligation_events)') IS NULL THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='SETTLEMENT_DEADLINE_DELEGATION_UNAVAILABLE';
+        END IF;
+        PERFORM dayu_platform._assert_staged_o28_deadline_predecessor_v1(cp,confirmed);
+    END IF;
     IF (SELECT count(*)
         FROM dayu_platform.shadow_settlement_obligation_events e
         JOIN dayu_platform.settlement_knowledge_commits k

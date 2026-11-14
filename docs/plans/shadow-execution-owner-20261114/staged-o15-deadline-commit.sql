@@ -20,6 +20,44 @@ AS $body$
     )
 $body$;
 
+CREATE FUNCTION dayu_platform._read_staged_o15_deadline_before_checkpoint_v1(
+    p_event dayu_platform.shadow_settlement_obligation_events,
+    p_current dayu_platform.unit_arm_continuation_checkpoints
+) RETURNS dayu_platform.unit_arm_continuation_checkpoints
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    before_cp dayu_platform.unit_arm_continuation_checkpoints;
+    expected dayu_platform.unit_arm_continuation_checkpoints;
+BEGIN
+    IF to_regclass('dayu_shadow_execution.settlement_delegation_receipts_v1') IS NOT NULL THEN
+        SELECT (d.checkpoint_after).* INTO before_cp
+        FROM dayu_shadow_execution.settlement_delegation_receipts_v1 d
+        WHERE (d.tenant_id,d.obligation_id)=(p_event.tenant_id,p_event.obligation_id);
+    END IF;
+    IF before_cp.checkpoint_id IS NULL THEN
+        before_cp:=p_current;
+        before_cp.state:='FILLED_SETTLEMENT_PENDING';
+        before_cp.failure_code:=NULL;
+        before_cp.closed_at:=NULL;
+        before_cp.row_version:=p_current.row_version-1;
+        before_cp.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(before_cp);
+    END IF;
+    PERFORM dayu_platform._assert_staged_o28_deadline_predecessor_v1(before_cp,p_event);
+    expected:=before_cp;
+    expected.state:='FAILED_CLOSED';
+    expected.failure_code:='SETTLEMENT_DEADLINE_EXCEEDED';
+    expected.closed_at:=coalesce(before_cp.closed_at,p_event.created_at);
+    expected.row_version:=before_cp.row_version+1;
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    IF expected IS DISTINCT FROM p_current THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SETTLEMENT_DEADLINE_CLOSURE_INVALID';
+    END IF;
+    RETURN before_cp;
+END;
+$body$;
+
 CREATE FUNCTION dayu_platform._guard_staged_deadline_closure_v1() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -66,7 +104,7 @@ BEGIN
             PERFORM dayu_platform._read_staged_settlement_deadline_v1(NEW.tenant_id,NEW.obligation_id,NEW.event_ordinal);
         END IF;
     ELSIF TG_TABLE_NAME='unit_arm_continuation_checkpoints' THEN
-        IF OLD.state='FILLED_SETTLEMENT_PENDING' AND NEW.state='FAILED_CLOSED'
+        IF OLD.state IN ('FILLED_SETTLEMENT_PENDING','SETTLEMENT_DELEGATED') AND NEW.state='FAILED_CLOSED'
            AND NEW.failure_code='SETTLEMENT_DEADLINE_EXCEEDED' AND NEW.arm_code='Q0' THEN
             SELECT o.obligation_id INTO STRICT target FROM dayu_platform.shadow_settlement_obligations o
             WHERE (o.tenant_id,o.experiment_id,o.experiment_version,o.experiment_config_sha256,o.decision_batch_id,
@@ -193,12 +231,7 @@ BEGIN
         =(ob.tenant_id,ob.experiment_id,ob.experiment_version,ob.experiment_config_sha256,ob.decision_batch_id,
           ob.decision_batch_version,ob.decision_batch_sha256,ob.arm_id,ob.arm_code,ob.portfolio_id,ob.portfolio_version,
           ob.portfolio_sha256,ob.unit_id,ob.unit_version,ob.unit_sha256,ob.candidate_id,ob.security_id,ob.execution_window_id);
-    before_cp:=cp;
-    before_cp.state:='FILLED_SETTLEMENT_PENDING';
-    before_cp.failure_code:=NULL;
-    before_cp.closed_at:=NULL;
-    before_cp.row_version:=cp.row_version-1;
-    before_cp.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(before_cp);
+    before_cp:=dayu_platform._read_staged_o15_deadline_before_checkpoint_v1(closed_event,cp);
     expected_trace:=dayu_platform._build_staged_o28_deadline_trace_v1(before_cp,cp,closed_event,failure);
     SELECT a.* INTO STRICT trace FROM dayu_platform.quant_artifacts a
     WHERE (a.tenant_id,a.artifact_id,a.artifact_version,a.schema_name,a.state,a.row_version,a.created_at,a.sealed_at)
@@ -264,11 +297,16 @@ $body$;
 
 ALTER FUNCTION dayu_platform._encode_staged_deadline_event_v1(dayu_platform.shadow_settlement_obligation_events)
 OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._read_staged_o15_deadline_before_checkpoint_v1(
+    dayu_platform.shadow_settlement_obligation_events,dayu_platform.unit_arm_continuation_checkpoints)
+OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._assert_o02_deadline_witness_v1(uuid,uuid,bigint,timestamptz,uuid,character) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._read_staged_settlement_deadline_v1(uuid,uuid,bigint) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform.commit_staged_settlement_deadline_v1(uuid,uuid,uuid,text) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._guard_staged_deadline_closure_v1() OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._encode_staged_deadline_event_v1(dayu_platform.shadow_settlement_obligation_events),
+    dayu_platform._read_staged_o15_deadline_before_checkpoint_v1(
+        dayu_platform.shadow_settlement_obligation_events,dayu_platform.unit_arm_continuation_checkpoints),
     dayu_platform._assert_o02_deadline_witness_v1(uuid,uuid,bigint,timestamptz,uuid,character),
     dayu_platform._read_staged_settlement_deadline_v1(uuid,uuid,bigint),
     dayu_platform.commit_staged_settlement_deadline_v1(uuid,uuid,uuid,text),

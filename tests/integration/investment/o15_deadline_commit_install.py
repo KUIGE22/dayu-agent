@@ -29,11 +29,11 @@ _TRACE_ROOTS = (
     "c9_trace_native_payload_v1", "c9_trace_artifact_id_v1", "c9_trace_content_sha256_v1",
 )
 _SOURCES = (
-    ("staged-o15-deadline-release.sql", "7436ea04eb58664a8f7c5a63e9079afccd8503dbc271033f86c7784df97670de"),
+    ("staged-o15-deadline-release.sql", "ef7851e477a258de77af95268731eff178ec5703a520a4f33addb2a0ae28b05f"),
     ("staged-o02-deadline-artifacts.sql", "7400f4409040637ca45c844f037248fd8f710164f10e6a420f71ef097fb9270e"),
     ("staged-o15-deadline-knowledge.sql", "063c7254f24887eaf5c7f50c8167e3913fcc932a6fd5ddc5ead7569838073809"),
-    ("staged-o28-deadline-checkpoint.sql", "56315b6b5f78112d2508cc13b29789735aef1d290bd183f67c0c252136867287"),
-    ("staged-o15-deadline-commit.sql", "5b9e6525e487ddc48feb22b70b8d933e227b9ce0040da3f30b9711cb690b7c44"),
+    ("staged-o28-deadline-checkpoint.sql", "86ed034534cde3b117d96633962e32bf9991ef7f555247534c32807ba36c4d79"),
+    ("staged-o15-deadline-commit.sql", "edbc299a9132e06a181d7649a2f7b68f92754b6f22fbb15ec758349fe7f5d094"),
 )
 _REVIEWER_ROLE = "dayu_o15_deadline_release_reviewer"
 _FAST_CODEC = "staged-c9-base64-validator.sql"
