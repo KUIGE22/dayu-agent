@@ -110,6 +110,12 @@ def _seed_market_and_funding(conn: Connection, proposal: Row, *, balance: int) -
         DBAPIError: 实体约束或原生函数拒绝。
     """
     digest = market_fee._seed_market_fee(conn, proposal)
+    _seed_opening_funding(conn, proposal, balance=balance)
+    return digest
+
+
+def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> None:
+    """在隔离事务为已持久化的提案组合创建原 O44 开仓链和合成开仓账本。"""
     portfolio: Row = dict(conn.execute(text("""
         SELECT p.* FROM dayu_platform.shadow_portfolios p
         JOIN dayu_platform.trade_proposals q USING (
@@ -141,7 +147,6 @@ def _seed_market_and_funding(conn: Connection, proposal: Row, *, balance: int) -
         """), cash).scalar_one() == cash["cash_account_id"]
     seed_opening_cash_ledger(conn, opening, cash)
     _seed_opening_position(conn, opening, opened)
-    return digest
 
 
 def _seed_opening_position(conn: Connection, authority: Row, portfolio: Row) -> None:
