@@ -361,6 +361,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 - 首笔 BUY 的私有预检从真实执行 claim 读取留存报价、整手数量和原 R19 费用。
   它在同一事务锁定开仓组合、现金和持仓，核对原 O44 经济头及原生开仓分录，
   并比较可用现金与预留上限。当前覆盖开仓后尚无经济效果的单一基础币种组合。
+- 隔离的首笔 BUY 预留计划将领取对应的提案、裁决、报价、费率与持锁前像编码为
+  确定性意图。候选原像用于原 O44 规划，并生成原 O14 的现金预留来源与两腿资源投影。
+  实际 Q66、Q18 和 ADMISSION 写入仍待接入。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
