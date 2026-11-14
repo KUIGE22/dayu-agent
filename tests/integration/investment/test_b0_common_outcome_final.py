@@ -43,7 +43,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "f36e23d5c03f2a4cafa8bb851bc80be1e414a3fe191e42b33dc132d488672e62"
+_PIN = "d4b8df85eed783dd4bff42cb9d4c7e74507b3b46b85f028de2644dbfb4555ab1"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
 _UNIT_OUTCOME_PIN = "8b9eadd4fc592e5e1cccee2bcb7e6b1d9eca0e1ba29223ebaed1d34ddcfa06d7"
 _UNIT_OUTCOME = text(f"""
@@ -270,6 +270,8 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
     """公开 BUY/O15 与实际 Q34/Q37/Q39 同库，校验结果、标签、共享分母和置信度。"""
     # 置信度回归复用本模块的 O33 安装器，推迟导入避免测试收集循环。
     from tests.integration.investment import test_b0_common_outcome_confidence as confidence
+    from tests.integration.investment import test_b0_common_outcome_empirical as empirical
+    from tests.integration.investment import test_b0_common_outcome_reject_avoided_loss as avoided_loss
 
     admin, app = shadow_v6_candidate_pg
     unit, claim, assessment, peer_sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
@@ -281,12 +283,15 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
         confidence.install_outcome_confidence_fixture(conn)
         policy = confidence.prepare_confidence_policy_fixture(conn, unit)
         _, confidence_approved_at = confidence.approve_confidence_fixture(conn, policy)
+        empirical.install_outcome_empirical_fixture(conn)
+        _, empirical_approved_at = empirical.approve_empirical_intervals_fixture(conn, policy)
         conn.exec_driver_sql(codec._pinned(_UNIT_OUTCOME_SOURCE, _UNIT_OUTCOME_PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
         conn.exec_driver_sql(codec._pinned(_PAIR_SOURCE, _PAIR_PIN).decode(), execution_options=archive._NO_PARAMETERS)
         peer_owner.install_peer_no_effect_fixture(conn)
         observation_sql = codec._pinned(peer_observation._SOURCE, peer_observation._SHA).decode()
         conn.exec_driver_sql(observation_sql, execution_options=archive._NO_PARAMETERS)
+        avoided_loss.install_outcome_reject_avoided_loss_fixture(conn)
         peer_checkpoints: dict[str, dict[str, JsonValue]] = {}
         for source in peer_sources:
             checkpoint = peer_owner.commit_peer_no_effect(conn, source.proposal)["checkpoint"]
@@ -305,11 +310,11 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             conn, unit, cost_at_cut=cost_at_cut, forward_count=1,
         )
         assert conn.execute(text("""
-            UPDATE dayu_platform.common_outcome_snapshots SET expected_label_count=1,expected_calibration_metric_count=11
+            UPDATE dayu_platform.common_outcome_snapshots SET expected_label_count=1,expected_calibration_metric_count=16
             WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id AND snapshot_state='DRAFT'
         """), boundary).rowcount == 1
         forward_owner.bind_forward_fixture(conn, {**boundary, **terminal._fields(unit, terminal._UNIT)})
-    assert confidence_approved_at < end
+    assert max(confidence_approved_at, empirical_approved_at) < end
     keys = {**boundary, **terminal._fields(unit, terminal._UNIT), "tenant": unit["tenant_id"]}
     v6._assert_rejected(app, _LABEL, keys, "42501", "permission denied for function generate_assessment_correctness_label_v1")
     v6._assert_rejected(app, _UNIT_OUTCOME, {**keys, "arm_code": "Q0"}, "42501",
@@ -411,6 +416,10 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             assert len({m["input_manifest_sha256"] for m in calibration}) == 1
             confidence_rows = conn.execute(confidence._CALL, keys).scalars().all()
             assert len(confidence_rows) == 9 and all(row["denominator_count"] == 0 for row in confidence_rows)
+            empirical_rows = conn.execute(empirical._CALL, keys).scalars().all()
+            assert len(empirical_rows) == 4 and all(row["denominator_count"] == 0 for row in empirical_rows)
+            avoided = conn.execute(avoided_loss._CALL, keys).scalar_one()
+            assert (avoided["decision_bucket"], avoided["denominator_count"], avoided["metric_value_ppm"]) == ("REJECT", 0, None)
         _reject(rr, keys, "23514", "COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE")
         with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, keys)

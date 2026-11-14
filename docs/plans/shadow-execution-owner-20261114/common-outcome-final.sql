@@ -1,6 +1,6 @@
 -- O33 final admission candidate for the original typed common-outcome relations.
--- The staged partition can authenticate confidence metrics. Pending other
--- native derivations, validation leaves the common snapshot CUT_SEALED.
+-- Staged native metric families are rederived from their exact same-cut sources.
+-- Portfolio and forward owner publication gates still retain CUT_SEALED.
 CREATE FUNCTION dayu_platform._outcome_final_stage_guard_v1()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on
@@ -70,6 +70,8 @@ DECLARE
     binding_count bigint;
     coverage_stamp timestamptz;
     confidence_stamp timestamptz;
+    empirical_stamp timestamptz;
+    veto dayu_platform.assessment_calibration_metrics%ROWTYPE;
     applicable_count bigint;
     bad_bindings boolean;
     bad_units boolean;
@@ -450,7 +452,37 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID';
         END IF;
     END IF;
-    -- Full noncoverage metric membership must be proved before final CAS.
+    SELECT min(m.created_at) INTO empirical_stamp FROM dayu_platform.assessment_calibration_metrics m
+    WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+        =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='EMPIRICAL_OUTCOME_PPM';
+    IF empirical_stamp IS NOT NULL THEN
+        WITH proposed AS MATERIALIZED (
+            SELECT m.* FROM dayu_platform._outcome_empirical_expected_v1(s,empirical_stamp) m
+        ), retained AS MATERIALIZED (
+            SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
+            WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+                =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='EMPIRICAL_OUTCOME_PPM'
+        )
+        SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
+            OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
+        IF bad_metrics THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_EMPIRICAL_METRIC_UNIVERSE_INVALID';
+        END IF;
+    END IF;
+    BEGIN
+        SELECT m.* INTO STRICT veto FROM dayu_platform.assessment_calibration_metrics m
+        WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='REJECT_AVOIDED_LOSS_PPM';
+    EXCEPTION WHEN no_data_found THEN
+        veto:=NULL;
+    WHEN too_many_rows THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_REJECT_METRIC_UNIVERSE_INVALID';
+    END;
+    IF veto.metric_code IS NOT NULL AND veto IS DISTINCT FROM
+        dayu_platform._outcome_reject_avoided_loss_expected_v1(s,veto.created_at) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_REJECT_METRIC_UNIVERSE_INVALID';
+    END IF;
+    -- Publication still requires owner-proven full portfolio and forward outcomes.
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE';
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
