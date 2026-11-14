@@ -3,13 +3,16 @@
 from functools import partial
 from hashlib import sha256
 from json import loads
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Connection, Engine, text
+from psycopg import ClientCursor, Connection as PsycopgConnection
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.storage.postgres_published_briefs import BriefKey, PostgresPublishedBriefs, PublishedBriefError
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_publication as publication
 from tests.integration.investment import test_b0_human_brief_bounded_pause as bounded
@@ -108,6 +111,66 @@ def _approve(
                     assert conn.execute(_REVIEW, release_review).rowcount == 1
     return release_review
 
+
+
+def _verify_application_adapter(admin: Engine, app: Engine, written: _Row, actor: _Row, patch: pytest.MonkeyPatch) -> None:
+    """验证显式读取、一次真实提交丢失回执和独立连接精确恢复。"""
+    tenant, operation, bearer = actor["tenant"], actor["operation"], actor["bearer"]
+    input_id, version, digest = (written[name] for name in ("brief_input_id", "brief_input_version", "brief_input_sha256"))
+    assert isinstance(tenant, UUID) and isinstance(operation, UUID) and isinstance(bearer, bytes)
+    assert isinstance(input_id, UUID) and isinstance(version, int) and isinstance(digest, str)
+    store = PostgresPublishedBriefs(app)
+    key = BriefKey(input_id, version, digest)
+    brief = store.read(tenant, key, bearer)
+    assert brief.body == written["brief_bytes"] and brief.brief_key.sha256 == written["brief_sha256"]
+    assert brief.input_key == key
+    with pytest.raises(PublishedBriefError, match="SHADOW_AUTHORIZATION_DENIED") as denied:
+        store.read(uuid4(), key, bearer)
+    assert bearer.decode() not in str(denied.value)
+    autocommit = PostgresPublishedBriefs(app.execution_options(isolation_level="AUTOCOMMIT"))
+    with pytest.raises(PublishedBriefError, match="PUBLISHED_BRIEF_ENGINE_INVALID"):
+        autocommit.acknowledge(brief, operation, bearer)
+    unsafe = create_engine(app.url, hide_parameters=True, connect_args={"cursor_factory": ClientCursor})
+    try:
+        with pytest.raises(PublishedBriefError, match="PUBLISHED_BRIEF_ENGINE_INVALID"):
+            PostgresPublishedBriefs(unsafe).acknowledge(brief, operation, bearer)
+    finally:
+        unsafe.dispose()
+    bad_input = replace(brief, input_key=replace(key, sha256="f" * 64))
+    with pytest.raises(PublishedBriefError, match="PUBLISHED_BRIEF_RESPONSE_INVALID"):
+        store.acknowledge(bad_input, operation, bearer)
+    with admin.begin() as conn:
+        v6._tenant(conn, actor)
+        assert conn.exec_driver_sql("""
+            SELECT count(*) FROM dayu_shadow_execution.published_brief_acknowledgements_v1
+        """).scalar_one() == 0
+
+    commit = app.dialect.do_commit
+    backends: list[int] = []
+
+    def lose_first_ack(connection: PoolProxiedConnection) -> None:
+        """第一次实际提交后断开响应，记录重试用物理连接。"""
+        commit(connection)
+        driver = connection.driver_connection
+        assert isinstance(driver, PsycopgConnection)
+        backends.append(driver.info.backend_pid)
+        if len(backends) == 1:
+            raise OSError("synthetic application adapter ACK loss")
+
+    with patch.context() as fault:
+        fault.setattr(app.dialect, "do_commit", lose_first_ack)
+        receipt = store.acknowledge(brief, operation, bearer)
+    assert len(backends) == 2 and backends[0] != backends[1]
+    assert receipt == store.acknowledge(brief, operation, bearer)
+    assert (receipt.tenant_id, receipt.actor_id, receipt.operation_id, receipt.brief_key, receipt.input_key) == (
+        tenant, actor["actor"], operation, brief.brief_key, key,
+    )
+    with admin.begin() as conn:
+        v6._tenant(conn, actor)
+        assert conn.execute(text("""
+            SELECT recorded_at,brief_sha256 FROM dayu_shadow_execution.published_brief_acknowledgements_v1
+            WHERE tenant_id=:tenant AND actor_id=:actor AND operation_id=:operation
+        """), actor).all() == [(receipt.recorded_at, brief.brief_key.sha256)]
 
 @pytest.mark.parametrize("case", ["threshold", "portfolio_stop", "no_stop_violation", "unreviewed", "earlier_incident"])
 def test_native_threshold_pause_publication_and_exact_ack(
@@ -239,6 +302,9 @@ def test_native_threshold_pause_publication_and_exact_ack(
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         actor, _ = human._review_actor(conn, tenant)
+    if case == "threshold":
+        _verify_application_adapter(admin, app, written, actor, monkeypatch)
+        return
     with app.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         v6._tenant(conn, actor)

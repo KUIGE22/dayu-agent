@@ -152,6 +152,7 @@
   - `test_b0_calibration_interval_policy.py` 验证截面前审批的有符号 PPM 正确性区间和各决策经验成功区间，复用冻结 Q09 验证器。
   - `test_b0_brief_settlement_knowledge_cut.py` 从真实 BUY/T+1 读取 Q78/Q75 历史，校验结算前开放、结算后关闭及原截点的精确重放。
   - `test_b0_brief_settlement_recovery_prefix.py` 从真实 O15 与原生编解码器回滚向量保留首终态和两种原始时间，校验旧截点、首次失败、反转与时间或时限漂移拒绝。
+  - `test_b0_o15_terminal_clock_proof.py` 通过实际原 O15 的 Q75/Q78 与独立账本核对终态生产时钟，保留不同的经济生效时间并识别 P09 时间等式不成立。
   - `test_b0_human_brief_billing_items.py` 按封存 Q70/Q71 重建费用来源，核对原 Q52/Q51 的 `UNAVAILABLE` 类型回显和只读重放。
   - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
   - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。
@@ -159,13 +160,13 @@
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
   - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。
-  - `test_b0_human_brief_threshold_pause.py` 验证独立审核后按实际 STOP 阈值原子写入 Q69/Q60，绑定全部观察结果并精确确认简报，覆盖缺审、事故优先、孤立 trace 回滚及提交 ACK 恢复。
+  - `test_b0_human_brief_threshold_pause.py` 验证独立审核后按实际 STOP 阈值原子写入 Q69/Q60，绑定全部观察结果并精确确认简报，覆盖缺审、事故优先、孤立 trace 回滚及应用适配器跨连接恢复提交 ACK，拒绝自动提交和客户端参数插值。
   - `test_b0_human_brief_threshold_pause_witness.py` 在独立审核的账本截面上派生原生阈值暂停证据，保留全部观察结果，验证事故优先、未审核拒绝及只读重放。
   - `test_b0_human_brief_policy.py` 绑定全量 Q09 规范策略和简报正文，验证两类已支持的阈值来源及拒绝越界选择器。
   - `test_b0_human_brief_continuation_items.py` 从原 BUY/O15 终态与 Q76 回执核对经证明的续办空集，保留 Q79 与原 Q48 的锁顺序。
   - `test_b0_brief_pending_checkpoint_observation.py` 验证隔离待结算回执及内部开放续办投影，原 O15 结算后从旧 Q78 精确回读。
   - `test_b0_settlement_delegation.py` 复核待结算任务、原 Q77 确认、持久委托和 ACK 丢失恢复。保持冻结 P2a 物理守卫启用，验证委托时钟与原经济时钟，保留直接 A2 结算路径。
-  - `test_b0_human_brief_open_settlement.py` 将真实合成 BUY、委托 Q48/Q76、Q56 显式缺失、三臂比较及开放结算条目接入 Q68；覆盖 P2a 物理守卫启用时原 O15 在首次 Q68 前后结算和旧输入精确回读。
+  - `test_b0_human_brief_open_settlement.py` 将真实合成 BUY、委托 Q48/Q76、Q56 显式缺失、三臂比较及开放结算条目接入 Q68；覆盖 P2a 物理守卫启用时原 O15 在首次 Q68 前后结算、从封存 Q68 复算恢复证据、旧截点只读重放和拒绝条目摘要漂移。
   - `test_b0_ledger_integrity_t1_source.py` 用原结算效果及分录合同复算 T1 账本来源，在回滚夹具中识别失衡和缺行。
   - `test_b0_ledger_integrity_t1_publication.py` 经专用 owner 写入已证实的分录失衡 Q84，恢复原分录后仍可按原字节重放回执。
   - `test_b0_staged_ledger_safety_incident.py` 使用原生 Q84 写入 Q80/Q81 并更新 Q82，核验原延迟守卫、跨租户拒绝和 Q68/Q72 消费。

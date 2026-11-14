@@ -1,16 +1,20 @@
 """从实际模拟成交、独立 Job 及待结算证据封存和重放 OPEN_CONTINUATION。"""
 
-from datetime import timedelta
-from uuid import UUID
+from datetime import datetime, timedelta
+from json import loads
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_brief_pending_checkpoint_observation as pending
+from tests.integration.investment import test_b0_brief_settlement_recovery_prefix as prefix
 from tests.integration.investment import test_b0_buy_fill_review_same_cut as execution
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_eligible_outcome_publication as eligible
@@ -20,6 +24,7 @@ from tests.integration.investment import test_b0_human_brief_outcome_items as ou
 from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
@@ -28,6 +33,92 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 )
 
 pytestmark = pytest.mark.integration
+
+_RECOVERY_SOURCE = prefix._SOURCE.with_name("brief-settlement-recovery-evidence.sql")
+_RECOVERY_PIN = "e9c3e8f27be897db247f7cd526a12a7b733a15f7543d21f0344077ce7799f08a"
+_RECOVERY_ENTRY = "_read_brief_settlement_recovery_evidence_v1"
+_RECOVERY_READ = text(f"""
+    SELECT w.* FROM dayu_platform.{_RECOVERY_ENTRY}(
+        :tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64))) w
+""")
+
+
+def _read_recovery_evidence(
+    admin: Engine, sealed: final._Row, *, check_rejections: bool = False,
+) -> tuple[bytes, str]:
+    """在真正只读的稳定事务中比较精确 Q68 证据，错误定位统一拒绝。"""
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(conn, sealed)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        raw, digest = conn.execute(_RECOVERY_READ, sealed).one()
+        assert isinstance(raw, bytes) and isinstance(digest, str)
+        if check_rejections:
+            with pytest.raises(DBAPIError) as wrong_key, conn.begin_nested():
+                conn.execute(_RECOVERY_READ, {**sealed, "brief_input_sha256": "f" * 64}).one()
+            o44._assert_rejection(wrong_key.value, "23514", "BRIEF_SETTLEMENT_RECOVERY_EVIDENCE_INVALID")
+            with pytest.raises(DBAPIError) as wrong_tenant, conn.begin_nested():
+                conn.execute(_RECOVERY_READ, {**sealed, "tenant_id": uuid4()}).one()
+            o44._assert_rejection(wrong_tenant.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
+        return raw, digest
+
+
+def _verify_recovery_evidence(
+    evidence: tuple[bytes, str], keys: final._Row, sealed: final._Row, unit: final._Row, *, settled: bool,
+) -> None:
+    """独立校验规范字节及原 Q68、Q53、Q78 和两个 O15 时钟。"""
+    raw, digest = evidence
+    decoded: JsonValue = loads(raw)
+    assert isinstance(decoded, dict) and codec._canonical(decoded) == raw
+    assert digest == codec._domain_hash("DAYU_STAGED_BRIEF_SETTLEMENT_RECOVERY_EVIDENCE_V1", raw)
+    assert decoded["schema_name"] == "investment.brief-settlement-recovery-evidence"
+    assert isinstance(input_row := decoded["brief_input"], dict)
+    assert input_row["brief_input_sha256"] == sealed["brief_input_sha256"]
+    assert input_row["item_manifest_root_sha256"] == sealed["item_manifest_root_sha256"]
+    assert isinstance(observed_at := sealed["settlement_observation_cutoff_at"], datetime)
+    assert input_row["settlement_observation_cutoff_at"] == codec._epoch_microseconds(observed_at)
+    assert isinstance(common := decoded["common_outcome"], dict)
+    assert common["outcome_snapshot_sha256"] == keys["outcome_snapshot_sha256"]
+    assert common["as_of_at"] == input_row["settlement_observation_cutoff_at"]
+    assert isinstance(cut := decoded["settlement_cut"], dict) and cut["knowledge_commit_sha256"] == sealed["knowledge_commit_sha256"]
+    assert isinstance(incident_cut := decoded["incident_cut"], dict)
+    assert incident_cut["incident_commit_sha256"] == sealed["incident_commit_sha256"]
+    assert decoded["member_count"] == 1 and isinstance(members := decoded["members"], list)
+    one, = members
+    assert isinstance(one, dict) and one["event_count"] == (4 if settled else 2)
+    assert isinstance(created := one["created_event"], dict)
+    assert created["obligation_id"] == str(unit["obligation_id"]) and created["event_kind"] == "CREATED"
+    assert isinstance(latest := one["latest_event"], dict)
+    if settled:
+        assert latest["event_kind"] == "SETTLED" and one["first_terminal_event"] == latest
+        assert isinstance(available_at := unit["original_available_at"], datetime)
+        assert latest["business_effective_at"] == codec._epoch_microseconds(available_at)
+        assert isinstance(recorded_at := latest["created_at"], str)
+        assert int(recorded_at) > int(codec._epoch_microseconds(available_at))
+    else:
+        assert latest["event_kind"] == "ENQUEUE_CONFIRMED" and one["first_terminal_event"] is None
+
+
+def _assert_recovery_rejects_corrupted_item(admin: Engine, sealed: final._Row) -> None:
+    """在回滚夹具内破坏 Q72 摘要，核对恢复证据拒绝且原截点可恢复。"""
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        v6._tenant(conn, sealed)
+        with conn.begin_nested() as corrupt:
+            conn.exec_driver_sql("""
+                ALTER TABLE dayu_platform.human_decision_brief_input_items
+                DISABLE TRIGGER trg_brief_input_item_seal_v1
+            """)
+            assert conn.execute(text("""
+                UPDATE dayu_platform.human_decision_brief_input_items
+                SET source_sha256=repeat('f',64)
+                WHERE (tenant_id,brief_input_id,brief_input_version,source_kind)
+                    =(:tenant_id,:brief_input_id,:brief_input_version,'COST_SET')
+            """), sealed).rowcount == 1
+            with pytest.raises(DBAPIError) as refused, conn.begin_nested():
+                conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+                conn.execute(_RECOVERY_READ, sealed).one()
+            o44._assert_rejection(refused.value, "23514", "BRIEF_SETTLEMENT_RECOVERY_EVIDENCE_INVALID")
+            corrupt.rollback()
 
 
 @pytest.mark.parametrize("settle_before_first_brief", [False, True])
@@ -64,6 +155,8 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
         conn.exec_driver_sql(codec._pinned(outcomes._SQL, outcomes._PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
         brief.install_human_brief_input_seal_fixture(conn)
+        for source, digest in ((prefix._SOURCE, prefix._PIN), (_RECOVERY_SOURCE, _RECOVERY_PIN)):
+            conn.exec_driver_sql(codec._pinned(source, digest).decode(), execution_options=archive._NO_PARAMETERS)
         conn.exec_driver_sql(codec._pinned(final._UNIT_OUTCOME_SOURCE, final._UNIT_OUTCOME_PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
 
@@ -150,8 +243,14 @@ def test_delegated_buy_seals_open_obligation_and_replays_after_original_settleme
                       AND snapshot.outcome_snapshot_id=:outcome_snapshot_id
                 """), {**keys, "obligation": obligation}).scalar_one() is True
 
+        anchored = {**keys, **sealed}
+        v6._assert_rejected(app, _RECOVERY_READ, anchored, "42501", f"permission denied for function {_RECOVERY_ENTRY}")
+        first_evidence = _read_recovery_evidence(admin, anchored, check_rejections=True)
+        _verify_recovery_evidence(first_evidence, keys, sealed, unit, settled=settle_before_first_brief)
         if not settle_before_first_brief:
+            _assert_recovery_rejects_corrupted_item(admin, anchored)
             execution._settle_buy(admin, app, unit, claim)
+        assert _read_recovery_evidence(admin, anchored) == first_evidence
         with rr.begin() as conn:
             v6._tenant(conn, keys)
             assert dict(conn.execute(brief._SEAL, keys).mappings().one()) == sealed

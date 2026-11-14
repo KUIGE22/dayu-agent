@@ -1,0 +1,206 @@
+"""用隔离数据库应用角色读取原始 Q60 并提交精确确认。"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from re import fullmatch
+from uuid import UUID
+
+from psycopg import Connection as PsycopgConnection
+from psycopg import Cursor as PsycopgCursor
+from psycopg import Error as PsycopgError
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+
+from dayu.investment.storage.db import PLATFORM_APP_ROLE, TENANT_CONTEXT_SETTING
+
+_READ = text("""
+    SELECT b.* FROM dayu_shadow_execution.read_published_brief_v1(
+        :tenant,:input_id,:input_version,:input_sha,:bearer) b
+""")
+_ACK = text("""
+    SELECT a.tenant_id,a.actor_id,a.operation_id,a.recorded_at,
+           a.brief_input_id,a.brief_input_version,a.brief_input_sha256,
+           a.brief_id,a.brief_version,a.brief_sha256
+    FROM dayu_shadow_execution.record_published_brief_acknowledgement_v1(
+        :tenant,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) a
+""")
+_TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant,true)")
+_TRANSACTION = text(f"""
+    SELECT current_setting('{TENANT_CONTEXT_SETTING}',true),current_setting('transaction_isolation'),
+           current_setting('transaction_read_only'),current_user
+""")
+_MAX_BIGINT = (1 << 63) - 1
+_REJECTED = frozenset({
+    ("42501", "SHADOW_AUTHORIZATION_DENIED"),
+    ("23514", "PUBLISHED_BRIEF_READ_TARGET_INVALID"),
+    ("23514", "PUBLISHED_BRIEF_ACK_TARGET_INVALID"),
+    ("23505", "PUBLISHED_BRIEF_ACK_CONFLICT"),
+    ("23505", "SHADOW_REVIEW_ACTION_CONFLICT"),
+})
+
+
+class PublishedBriefError(RuntimeError):
+    """应用简报操作失败，仅携带固定错误代码。"""
+
+
+@dataclass(frozen=True, slots=True)
+class BriefKey:
+    """不可变简报身份，适用于封存 Q68 或发布 Q60。"""
+
+    id: UUID
+    version: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        """验证完整标识、版本和十六进制摘要，拒绝数据库隐式截断。"""
+        if (not isinstance(self.id, UUID) or self.id.int == 0
+            or type(self.version) is not int or not 1 <= self.version <= _MAX_BIGINT
+            or not isinstance(self.sha256, str) or fullmatch("[0-9a-f]{64}", self.sha256) is None):
+            raise PublishedBriefError("PUBLISHED_BRIEF_KEY_INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedBrief:
+    """同一租户已封存输入、发布身份以及数据库返回的规范正文。"""
+
+    tenant_id: UUID
+    input_key: BriefKey
+    brief_key: BriefKey
+    body: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedBriefAcknowledgement:
+    """已提交的应用确认及数据库验证的主体和记录时间。"""
+
+    tenant_id: UUID
+    input_key: BriefKey
+    brief_key: BriefKey
+    operation_id: UUID
+    actor_id: UUID
+    recorded_at: datetime
+
+
+class _CommitUnconfirmed(Exception):
+    """确认事务已提交或结果未知，需要使用原操作键恢复。"""
+
+    def __init__(self, receipt: PublishedBriefAcknowledgement) -> None:
+        """保留事务返回的预期主体和键，支持独立连接读回。"""
+        super().__init__()
+        self.receipt = receipt
+
+
+def _database_failure(error: DBAPIError) -> PublishedBriefError:
+    """映射已有固定拒绝码，其他故障不传播原始参数和数据库详情。"""
+    cause = error.orig
+    if isinstance(cause, PsycopgError):
+        key = cause.sqlstate, cause.diag.message_primary
+        if key in _REJECTED:
+            return PublishedBriefError(key[1])
+    return PublishedBriefError("PUBLISHED_BRIEF_STORAGE_FAILURE")
+
+
+def _validate_authority(tenant_id: UUID, bearer: bytes) -> None:
+    """验证传输格式，实际用户、租户和权限由原数据库授权入口核对。"""
+    if (
+        not isinstance(tenant_id, UUID) or tenant_id.int == 0
+        or type(bearer) is not bytes or fullmatch(rb"[A-Za-z0-9_-]{43}", bearer) is None
+    ):
+        raise PublishedBriefError("SHADOW_AUTHORIZATION_DENIED")
+
+
+class PostgresPublishedBriefs:
+    """显式接线已部署的隔离 Q60 入口，读取和确认使用各自的应用事务。"""
+
+    def __init__(self, engine: Engine) -> None:
+        """绑定关闭参数输出的 PostgreSQL 应用引擎。"""
+        if engine.dialect.name != "postgresql" or engine.dialect.driver != "psycopg" or not engine.hide_parameters or engine.echo:
+            raise PublishedBriefError("PUBLISHED_BRIEF_ENGINE_INVALID")
+        self._engine = engine
+
+    @contextmanager
+    def _transaction(self, tenant: UUID, *, read_only: bool) -> Iterator[Connection]:
+        """固定原应用角色和租户，保持 DBAPI 错误脱敏。"""
+        try:
+            with self._engine.connect() as conn:
+                driver = conn.connection.driver_connection
+                if not isinstance(driver, PsycopgConnection) or driver.autocommit or driver.cursor_factory is not PsycopgCursor:
+                    raise PublishedBriefError("PUBLISHED_BRIEF_ENGINE_INVALID")
+                with conn.begin():
+                    conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY"
+                                         if read_only else "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+                    conn.exec_driver_sql(f"SET LOCAL ROLE {PLATFORM_APP_ROLE}")
+                    conn.execute(_TENANT, {"tenant": str(tenant)}).scalar_one()
+                    expected = str(tenant), "read committed", "on" if read_only else "off", PLATFORM_APP_ROLE
+                    if tuple(conn.execute(_TRANSACTION).one()) != expected:
+                        raise PublishedBriefError("PUBLISHED_BRIEF_STORAGE_FAILURE")
+                    yield conn
+        except DBAPIError as error:
+            raise _database_failure(error) from None
+        except (SQLAlchemyError, OSError):
+            raise PublishedBriefError("PUBLISHED_BRIEF_STORAGE_FAILURE") from None
+
+    def read(self, tenant: UUID, input_key: BriefKey, bearer: bytes) -> PublishedBrief:
+        """按封存 Q68 取回精确的 Q60 字节，读取事务只读。"""
+        _validate_authority(tenant, bearer)
+        with self._transaction(tenant, read_only=True) as conn:
+            row = conn.execute(_READ, {
+                "tenant": tenant, "input_id": input_key.id, "input_version": input_key.version,
+                "input_sha": input_key.sha256, "bearer": bearer,
+            }).mappings().one()
+            source = BriefKey(row["brief_input_id"], row["brief_input_version"], row["brief_input_sha256"])
+            key = BriefKey(row["brief_id"], row["brief_version"], row["brief_sha256"])
+            body = row["brief_bytes"]
+            if source != input_key or type(body) is not bytes or not 1 <= len(body) <= 131072:
+                raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
+            return PublishedBrief(tenant, source, key, body)
+
+    def _acknowledge(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, *, expected_actor: UUID | None = None,
+    ) -> PublishedBriefAcknowledgement:
+        """提交完整 Q60 键并核对原 SQL 返回的持久确认。"""
+        with self._transaction(target.tenant_id, read_only=False) as conn:
+            row = conn.execute(_ACK, {
+                "tenant": target.tenant_id, "operation": operation, "brief_id": target.brief_key.id,
+                "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
+            }).mappings().one()
+            source = BriefKey(row["brief_input_id"], row["brief_input_version"], row["brief_input_sha256"])
+            key = BriefKey(row["brief_id"], row["brief_version"], row["brief_sha256"])
+            actor, timestamp = row["actor_id"], row["recorded_at"]
+            if (
+                (row["tenant_id"], row["operation_id"], source, key)
+                != (target.tenant_id, operation, target.input_key, target.brief_key)
+                or not isinstance(actor, UUID) or actor.int == 0
+                or (expected_actor is not None and expected_actor != actor)
+                or not isinstance(timestamp, datetime) or timestamp.utcoffset() is None
+            ):
+                raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
+            receipt = PublishedBriefAcknowledgement(target.tenant_id, source, key, operation, actor, timestamp)
+            try:
+                conn.commit()
+            except DBAPIError as error:
+                cause = error.orig
+                state = cause.sqlstate if isinstance(cause, PsycopgError) else None
+                if not error.connection_invalidated and state != "40003" and not (state or "").startswith("08"):
+                    raise
+                conn.invalidate()
+                raise _CommitUnconfirmed(receipt) from None
+            except OSError:
+                conn.invalidate()
+                raise _CommitUnconfirmed(receipt) from None
+            return receipt
+
+    def acknowledge(self, target: PublishedBrief, operation: UUID, bearer: bytes) -> PublishedBriefAcknowledgement:
+        """由应用显式确认，提交回执未知时用相同操作键恢复一次。"""
+        _validate_authority(target.tenant_id, bearer)
+        if not isinstance(operation, UUID) or operation.int == 0:
+            raise PublishedBriefError("SHADOW_REVIEW_ACTION_INVALID")
+        try:
+            return self._acknowledge(target, operation, bearer)
+        except _CommitUnconfirmed as original:
+            try:
+                return self._acknowledge(target, operation, bearer, expected_actor=original.receipt.actor_id)
+            except (_CommitUnconfirmed, PublishedBriefError):
+                raise PublishedBriefError("PUBLISHED_BRIEF_ACK_COMMIT_UNCONFIRMED") from None
