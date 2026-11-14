@@ -2,25 +2,43 @@
 
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import sleep
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
-from dayu.investment.domain.identifiers import Principal, TenantId
+from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
+from dayu.investment.domain.jobs import AttemptReceiptOutcome
+from dayu.investment.storage._settlement_job_dispatch import execute_claimed_settlement
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
+from dayu.investment.storage._settlement_job_recovery import read_settled_job_outcome
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_buy_fill_review_same_cut as execution
 from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
+from tests.integration.investment import test_b0_common_outcome_cut as native_cut
 from tests.integration.investment import test_b0_common_outcome_coverage as coverage
+from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
+from tests.integration.investment import test_b0_o15_replay_runtime as original_o15
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
+from tests.integration.investment import test_b0_settlement_job_recovery as recovery
 from tests.integration.investment import test_b0_shadow_buy_checkpoint_progression as guard
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
+from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.settled_observation_fixture import (
+    install_settled_observation_fixture,
+    observe_settled_checkpoint,
+)
+from tests.integration.investment.test_b0_native_treatment_lineage import RetainedA2Fill
+from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
+from tests.integration.investment.test_b0_settlement_job_enqueue import pending_settlement_job as pending_settlement_job
+from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_staged_o15_dispatch_fixture
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
@@ -28,6 +46,19 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/staged-o15-settlement-delegation.sql"
 _PIN = "51fbcf06d288e537beef2768f1d066c6315f6fe7cbf2eef18e78723a78b570c4"
+_FIRST_CLOSE_SQL = _SQL.with_name("staged-o15-p2a-first-close.sql")
+_FIRST_CLOSE_PIN = "b879f1d7293d8691ffdbecd5b3efef8cd0c65e8199bb61aa01d181971f59d897"
+_GUARD_ENABLED = text("""
+    SELECT t.tgenabled FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid='dayu_platform.unit_arm_continuation_checkpoints'::regclass
+      AND t.tgname='fixture_delegation_q48_storage_guard'
+""")
+_CLOCKS = text("""
+    SELECT o.economic_state,o.closed_at,e.event_kind,e.created_at
+    FROM dayu_platform.shadow_settlement_obligations o
+    JOIN dayu_platform.shadow_settlement_obligation_events e USING (tenant_id,obligation_id)
+    WHERE (o.tenant_id,o.obligation_id)=(:tenant_id,:obligation_id) AND e.event_kind='SETTLED'
+""")
 _CALL = text("""
     SELECT d.* FROM dayu_platform.delegate_settlement_continuation_v1(
         :tenant_id,:obligation_id,CAST(:continuation_request_identity_sha256 AS char(64))) d
@@ -54,12 +85,34 @@ def install_settlement_delegation_fixture(conn: Connection) -> None:
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
+def _install_storage_guard(conn: Connection) -> None:
+    """挂载固定 P2a 物理守卫并确认每次更新均执行。"""
+    source = archive._archived_sql(guard._ARCHIVED_STORAGE_GUARD, guard._ARCHIVED_STORAGE_GUARD_SHA)
+    conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
+    conn.exec_driver_sql("""
+        CREATE TRIGGER fixture_delegation_q48_storage_guard BEFORE UPDATE
+        ON dayu_platform.unit_arm_continuation_checkpoints FOR EACH ROW
+        EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1();
+        ALTER TABLE dayu_platform.unit_arm_continuation_checkpoints
+        ENABLE ALWAYS TRIGGER fixture_delegation_q48_storage_guard;
+    """)
+    assert conn.execute(_GUARD_ENABLED).scalar_one() == "A"
+
+
+def install_settlement_first_close_fixture(conn: Connection) -> None:
+    """安装固定摘要的 P2a 时钟适配，要求已挂载守卫和原结算读写入口。"""
+    conn.exec_driver_sql(
+        codec._pinned(_FIRST_CLOSE_SQL, _FIRST_CLOSE_PIN).decode(), execution_options=archive._NO_PARAMETERS,
+    )
+
+
 def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settlement(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """校验原归属、唯一 Q48 更新、弃失 ACK 及独立原 O15 推进。"""
     admin, app = shadow_v6_candidate_pg
     execution._install_lanes(admin)
+    recovery.install_staged_o15_recovery_fixture(admin)
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=36))
     unit, claim = execution._fill_buy(admin, app, monkeypatch)
     keys = {**unit, "tenant": unit["tenant_id"]}
@@ -70,13 +123,7 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         install_settlement_delegation_fixture(conn)
-        source = archive._archived_sql(guard._ARCHIVED_STORAGE_GUARD, guard._ARCHIVED_STORAGE_GUARD_SHA)
-        conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
-        conn.exec_driver_sql("""
-            CREATE TRIGGER fixture_delegation_q48_storage_guard BEFORE UPDATE
-            ON dayu_platform.unit_arm_continuation_checkpoints FOR EACH ROW
-            EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1()
-        """)
+        _install_storage_guard(conn)
         before = dict(conn.execute(_CHECKPOINT, keys).mappings().one())
         assert before["state"] == "FILLED_SETTLEMENT_PENDING" and before["closed_at"] is None
     v6._assert_rejected(app, _CALL, keys, "42501", "permission denied for function delegate_settlement_continuation_v1")
@@ -135,11 +182,32 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
             v6._tenant(conn, keys)
             assert tuple(conn.execute(_SOURCES, keys).one()) == (*original_counts[:-1], 1)
             assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
-            # 该历史只验证挂载的原归属边。原 O15 SETTLED 写入使用独立已验收的现有部署。
-            conn.exec_driver_sql("""
-                DROP TRIGGER fixture_delegation_q48_storage_guard ON dayu_platform.unit_arm_continuation_checkpoints
-            """)
-        execution._settle_buy(admin, app, unit, claim)
+            assert conn.execute(_GUARD_ENABLED).scalar_one() == "A"
+            original_routines = tuple(conn.execute(settlement._READ_ORIGINAL).scalars())
+            assert len(original_routines) == 5
+            sources_before_o15 = original_o15._snapshot(conn, unit)
+        due = unit["original_available_at"]
+        assert isinstance(due, datetime)
+        while (remaining := (due - settlement._clock(admin)).total_seconds()) > 0:
+            sleep(min(remaining, 1))
+        qualified = PostgresJobStore(create_platform_session_factory(app), settlement_only=True)
+        settled_claim = qualified.claim(scope, settlement._SETTLEMENT_WORKER)
+        assert settled_claim is not None and settled_claim.job_id == queued.job_id
+        with pytest.raises(DBAPIError) as original_conflict:
+            execute_claimed_settlement(qualified, scope, settled_claim)
+        coverage._assert_error(original_conflict.value, ("23514", "QUANT_STORAGE_PROFILE_VIOLATION"))
+        with admin.begin() as conn:
+            v6._tenant(conn, keys)
+            assert original_o15._snapshot(conn, unit) == sources_before_o15
+            assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
+            install_settlement_first_close_fixture(conn)
+        receipt = execute_claimed_settlement(qualified, scope, settled_claim)
+        assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
+        recovered = read_settled_job_outcome(
+            qualified, scope, obligation_id=obligation, job_id=queued.job_id, attempt_id=settled_claim.attempt_id,
+            fence=settled_claim.lease.fence, request_identity=identity,
+        )
+        assert recovered is not None and recovered.receipt == receipt and recovered.settlement == receipt.result
         with executor.begin() as witness:
             v6._tenant(witness, keys)
             assert dict(witness.execute(_CALL, keys).mappings().one()) == delegated
@@ -149,4 +217,79 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
             assert (current["state"], current["row_version"], current["last_effect_kind"]) == (
                 "SETTLED", old_version + 2, "SETTLEMENT",
             )
+            assert current["closed_at"] == delegated_at
+            state, closed_at, event, settled_at = conn.execute(_CLOCKS, keys).one()
+            assert state == event == "SETTLED" and closed_at == settled_at
+            assert delegated_at < settled_at < deadline
+            assert conn.execute(_GUARD_ENABLED).scalar_one() == "A"
+            assert tuple(conn.execute(settlement._READ_ORIGINAL).scalars()) == original_routines
             assert conn.execute(_SOURCES, keys).one()[-1] == 1
+
+    three._seed_peer_portfolios(admin, unit)
+    resolution = execution._prepare_sent_cost(admin, app, unit)
+
+    def cost_at_cut(conn: Connection, experiment: Row, stamp: datetime, xid: int) -> Row:
+        """使用同一单位的原 Q52 证据封存非空 CostSet。"""
+        assert all(resolution[name] == value for name, value in experiment.items())
+        cost = billing.seal_prepared_sent_cost_fixture(conn, resolution, stamp, xid)
+        return {name: cost[name] for name in (*single._COST_KEY, "cost_set_sha256")}
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        boundary, _, _ = native_cut.make_draft_in_transaction(conn, unit, cost_at_cut=cost_at_cut, forward_count=1)
+        q0, _, _ = native_cut.owner_cut_rows(conn, boundary)
+        observation = observe_settled_checkpoint(conn, q0, current)
+        assert observation["observed_checkpoint_sha256"] == current["checkpoint_sha256"]
+        assert observation["observed_checkpoint_state"] == "SETTLED"
+        assert observation["observed_at"] >= settled_at
+        assert observe_settled_checkpoint(conn, q0, current) == observation
+    with admin.begin() as witness:
+        v6._tenant(witness, keys)
+        assert observe_settled_checkpoint(witness, q0, current) == observation
+
+
+def test_p2a_first_close_keeps_direct_a2_original_economic_clock(
+    pending_settlement_job: tuple[Engine, Engine, RetainedA2Fill, PostgresJobStore, TenantScope],
+) -> None:
+    """在同一适配和 P2a 守卫下直接结算留存 A2，保留原 Q48 与原经济时间一致。"""
+    admin, app, staged, jobs, scope = pending_settlement_job
+    unit = staged.obligation
+    keys = {**unit, "tenant": unit["tenant_id"]}
+    obligation, identity = unit["obligation_id"], unit["continuation_request_identity_sha256"]
+    assert isinstance(obligation, UUID) and isinstance(identity, str)
+    confirmation.install_staged_o15_confirmation_fixture(admin)
+    install_staged_o15_dispatch_fixture(admin)
+    install_staged_o15_claim_fixture(admin)
+    recovery.install_staged_o15_recovery_fixture(admin)
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        settlement._install_adaptation(conn)
+        install_settled_observation_fixture(conn)
+        install_settlement_delegation_fixture(conn)
+        _install_storage_guard(conn)
+        install_settlement_first_close_fixture(conn)
+        pending = dict(conn.execute(_CHECKPOINT, keys).mappings().one())
+        assert pending["arm_code"] == "A2" and pending["proposal_id"] is not None
+        assert pending["state"] == "FILLED_SETTLEMENT_PENDING" and pending["closed_at"] is None
+
+    queued = enqueue_settlement_job(jobs, scope, obligation, identity)
+    with confirmation.staged_system_engine(admin) as executor, executor.begin() as conn:
+        v6._tenant(conn, keys)
+        assert conn.execute(confirmation._CONFIRM, unit).mappings().one()["job_run_id"] == queued.job_id
+    qualified = PostgresJobStore(create_platform_session_factory(app), settlement_only=True)
+    claim = qualified.claim(scope, settlement._SETTLEMENT_WORKER)
+    assert claim is not None and claim.job_id == queued.job_id
+    receipt = execute_claimed_settlement(qualified, scope, claim)
+    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
+    outcome = read_settled_job_outcome(
+        qualified, scope, obligation_id=obligation, job_id=queued.job_id, attempt_id=claim.attempt_id,
+        fence=claim.lease.fence, request_identity=identity,
+    )
+    assert outcome is not None and outcome.receipt == receipt and outcome.settlement == receipt.result
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        current = dict(conn.execute(_CHECKPOINT, keys).mappings().one())
+        state, closed_at, event, settled_at = conn.execute(_CLOCKS, keys).one()
+        assert current["state"] == state == event == "SETTLED"
+        assert isinstance(settled_at, datetime) and current["closed_at"] == closed_at == settled_at
+        assert conn.execute(_GUARD_ENABLED).scalar_one() == "A"
+        assert conn.execute(_SOURCES, keys).one()[-1] == 0
