@@ -92,6 +92,10 @@ def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """参数为隔离引擎和注入器。验证原账本、非零费用归属和恢复，遇失配抛断言。"""
+    from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
+    from tests.integration.investment import test_b0_common_outcome_mark_grid as grid
+    from tests.integration.investment import test_b0_portfolio_outcome_held as held_outcomes
+
     admin, app = shadow_v6_candidate_pg
     public_cut._install_lanes(admin)
     unit, claim = public_cut._fill_buy(admin, app, monkeypatch)
@@ -99,10 +103,10 @@ def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
     resolution = public_cut._prepare_sent_cost(admin, app, unit)
     public_cut._settle_buy(admin, app, unit, claim)
     with admin.begin() as conn:
-        cash._install(conn)
         final._install_final(conn)
-        for source, digest in _SOURCES:
-            conn.exec_driver_sql(codec._pinned(_PATH / source, digest).decode(), execution_options=archive._NO_PARAMETERS)
+        grid.install_outcome_mark_grid_fixture(conn)
+        held_value.install_held_valuation_fixture(conn)
+        held_outcomes.install_held_portfolio_outcome_fixture(conn)
 
     def cost_at_cut(conn: Connection, keys: _Row, stamp: datetime, xid: int) -> _Row:
         """参数为同截面键和时钟。封存原生 Q70/Q71，父链失配时抛异常。"""
@@ -172,7 +176,7 @@ def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
         assert reader.execute(_PERSISTED_COUNT, request).scalar_one() == 1
         v6._tenant(reader, request)
         reader.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-        assert dict(reader.execute(_OUTCOME, request).mappings().one()) == retained
+        assert dict(reader.execute(held_outcomes._VERIFY, request).mappings().one()) == retained
         with pytest.raises(DBAPIError) as missing, reader.begin_nested():
             reader.execute(_OUTCOME, cuts[2]).one()
         o44._assert_rejection(missing.value, "23514", "CASH_PORTFOLIO_OUTCOME_SOURCE_INVALID")

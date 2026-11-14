@@ -21,6 +21,7 @@ from dayu.investment.domain.portfolio_performance import (
 from tests.integration.investment import test_b0_buy_fill_review_same_cut as execution
 from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_common_outcome_calendar_grid as calendar
+from tests.integration.investment import test_b0_common_outcome_cash_valuation as cash_value
 from tests.integration.investment import test_b0_common_outcome_cut as ingress
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_held_valuation as held
@@ -41,6 +42,15 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 _PATH = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _PIN = "b8da855571da65c4e156b963ba0adda00e3055f2f95cfbfa045a01804ae5b063"
+_VERIFY_SOURCE = "common-outcome-portfolio-verification.sql"
+_VERIFY_PIN = "55044cc2cd83e9c1bdc54166d889bcc921f597adaf544118f7d8df5e670b7b52"
+_VERIFY = text("""
+    SELECT v.* FROM dayu_platform.common_outcome_snapshots s
+    JOIN dayu_platform.common_outcome_ledger_cuts c USING (tenant_id,outcome_snapshot_id,outcome_snapshot_version)
+    CROSS JOIN LATERAL dayu_platform._verify_retained_portfolio_outcome_v1(s,c) v
+    WHERE (c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,c.arm_code)
+        =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:arm_code)
+""")
 _ENTRY = "_generate_held_lot_portfolio_outcome_v1"
 _CALL = text(f"SELECT o.* FROM dayu_platform.{_ENTRY}({arm_cost._ARGS}) o")
 _ROWS = text("""
@@ -60,10 +70,9 @@ _Row = three._Row
 def install_held_portfolio_outcome_fixture(conn: Connection) -> None:
     """按固定摘要安装费用读取器和 O35 持仓函数；漂移时抛出异常。"""
     calendar._install(conn)
-    arm_cost.install_portfolio_arm_cost_fixture(conn)
-    conn.exec_driver_sql(
-        codec._pinned(_PATH / "portfolio-outcome-held.sql", _PIN).decode(), execution_options=archive._NO_PARAMETERS,
-    )
+    cash_value._install(conn)
+    for filename, digest in (*arm_cost._SOURCES, ("portfolio-outcome-held.sql", _PIN), (_VERIFY_SOURCE, _VERIFY_PIN)):
+        conn.exec_driver_sql(codec._pinned(_PATH / filename, digest).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def _oracle(conn: Connection, boundary: _Row, cuts: list[_Row]) -> list[PortfolioMetricResultV1]:
@@ -223,7 +232,13 @@ def test_held_o35_uses_actual_buy_and_o15_ledger_ordered_mark_curve_and_same_cos
         with pytest.raises(DBAPIError) as absent, writer.begin_nested():
             writer.execute(_CALL, arms[0]).one()
         o44._assert_rejection(absent.value, "23514", _INVALID)
+        with pytest.raises(DBAPIError) as missing_valuation, writer.begin_nested():
+            writer.execute(_VERIFY, arms[0]).one()
+        o44._assert_rejection(missing_valuation.value, "23514", "COMMON_OUTCOME_PORTFOLIO_RECEIPT_INVALID")
         valuations = [held._capture(writer, arm) for arm in arms]
+        with pytest.raises(DBAPIError) as missing_outcome, writer.begin_nested():
+            writer.execute(_VERIFY, arms[0]).one()
+        o44._assert_rejection(missing_outcome.value, "23514", "COMMON_OUTCOME_PORTFOLIO_RECEIPT_INVALID")
         assert writer.execute(_ROWS, boundary).all() == []
     v6._assert_rejected(
         app, _CALL, {**arms[0], **tenant}, "42501", f"permission denied for function {_ENTRY}",
@@ -276,4 +291,4 @@ def test_held_o35_uses_actual_buy_and_o15_ledger_ordered_mark_curve_and_same_cos
         assert observer.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one() != writer_pid
         v6._tenant(observer, boundary)
         observer.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-        assert [dict(observer.execute(_CALL, arm).mappings().one()) for arm in arms] == first
+        assert [dict(observer.execute(_VERIFY, arm).mappings().one()) for arm in arms] == first

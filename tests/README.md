@@ -133,9 +133,9 @@
   - `test_b0_common_outcome_mark_grid.py` 校验同一 Q53 的独立审批、原 Q04/Q02 收盘价和同币种无公司行动范围，覆盖错摘要、缺失或重复报价及迟发拒绝。
   - `test_b0_common_outcome_calendar_grid.py` 将独立审核的逐日收盘或休市日历与原开盘工件、附带日历序号的报价和同一 Q53 网格比对，验证漏日、漏报价、错时和未经审批的账本序号选择规则均被拒绝。
   - `test_b0_common_outcome_held_valuation.py` 从公开 BUY 及原 O15 账本写入持仓 Q54，确认待结算数量仅计一次，并在结算后按原截点重放。
-  - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失恢复。
-  - `test_b0_portfolio_outcome_held.py` 从获批的同截面日历、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55。逐点按 Q74 选择完整账本前缀，期末覆盖无交易的 Q85 头，独立对照六项整数结果、峰值回撤和提交重放。
-  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。最终截面仍为 `CUT_SEALED`。
+  - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失后由 O33 的只重验入口恢复。
+  - `test_b0_portfolio_outcome_held.py` 从获批的同截面日历、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55。逐点按 Q74 选择完整账本前缀，期末覆盖无交易的 Q85 头，独立对照六项整数结果与峰值回撤。O33 只重验入口对照留存 Q54/Q55，并验证缺行时不会补写。
+  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57，最终检查逐条复算 Q67。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。最终截面仍为 `CUT_SEALED`。
   - `test_b0_common_outcome_coverage.py` 检查同一 Q39 分母产生的原生覆盖率、弃权率，涵盖独立摘要复算、提交 ACK 丢失恢复及缺少分母拒绝。
   - `test_b0_common_outcome_pairs.py` 验证三个固定方向的 Q58、显式缺失状态、有符号差值、第三笔写入触发整体回滚和提交 ACK 丢失恢复。
   - `test_b0_common_outcome_confidence.py` 从原生 Q57 验证截面前审批的两桶分区、逐决策空桶、加权误差、整数边界和独立连接重放。

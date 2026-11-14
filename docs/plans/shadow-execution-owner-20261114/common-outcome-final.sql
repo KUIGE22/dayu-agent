@@ -1,6 +1,6 @@
 -- O33 final admission candidate for the original typed common-outcome relations.
 -- Staged native metric families are rederived from their exact same-cut sources.
--- Portfolio and forward owner publication gates still retain CUT_SEALED.
+-- Full portfolio and unit owner publication gates still retain CUT_SEALED.
 CREATE FUNCTION dayu_platform._outcome_final_stage_guard_v1()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on
@@ -72,6 +72,7 @@ DECLARE
     confidence_stamp timestamptz;
     empirical_stamp timestamptz;
     veto dayu_platform.assessment_calibration_metrics%ROWTYPE;
+    forward dayu_platform.common_forward_return_snapshots%ROWTYPE;
     applicable_count bigint;
     bad_bindings boolean;
     bad_units boolean;
@@ -379,6 +380,25 @@ BEGIN
     IF bad_bindings OR binding_count IS DISTINCT FROM eligible_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_BINDING_LINEAGE_INVALID';
     END IF;
+    -- Every eligible unit has a forward parent even without an applicable Q57.
+    -- The exact retained row plus Q53 lock keeps the missing writer on replay.
+    FOR forward IN
+        SELECT f.* FROM dayu_platform.common_forward_return_snapshots f
+        WHERE (f.tenant_id,f.outcome_snapshot_id,f.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+        ORDER BY f.unit_id,f.unit_version
+    LOOP
+        IF forward.missing_reason IS NULL THEN
+            PERFORM 1 FROM dayu_platform._verify_common_forward_present_v1(s,forward);
+            IF NOT FOUND THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_FORWARD_RECEIPT_INVALID';
+            END IF;
+        ELSIF forward IS DISTINCT FROM dayu_platform._seal_common_forward_return_snapshot_v1(
+                p_tenant,p_experiment,p_experiment_version,p_experiment_hash,
+                p_snapshot,p_snapshot_version,p_snapshot_hash,forward.unit_id,forward.unit_version,forward.unit_sha256) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_FORWARD_RECEIPT_INVALID';
+        END IF;
+    END LOOP;
     -- Native missing outcomes are checked against their own deterministic Q76/Q85
     -- and authenticated Q67, then O38 is checked against the same Q56 set.
     IF EXISTS (
@@ -488,7 +508,7 @@ BEGIN
        OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_DERIVED_COUNTS_OR_ROOTS_INVALID';
     END IF;
-    -- Publication still requires owner-proven full portfolio and forward outcomes.
+    -- Publication still requires owner-proven full portfolio and unit outcomes.
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE';
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
