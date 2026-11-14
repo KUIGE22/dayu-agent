@@ -48,6 +48,9 @@ _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-
 _PIN = "51fbcf06d288e537beef2768f1d066c6315f6fe7cbf2eef18e78723a78b570c4"
 _FIRST_CLOSE_SQL = _SQL.with_name("staged-o15-p2a-first-close.sql")
 _FIRST_CLOSE_PIN = "b879f1d7293d8691ffdbecd5b3efef8cd0c65e8199bb61aa01d181971f59d897"
+_DEFERRED_SQL = _SQL.with_name("staged-p2a-q0-buy-gen0-settlement-evidence.sql")
+_DEFERRED_PIN = "3f7495aa7c7e34f8a1994de3139a2153c9f9ebb73086d1db85f9537a0ff4b7c6"
+_DEFERRED_ERROR = "SHADOW_P2A_Q0_BUY_GEN0_SETTLEMENT_EVIDENCE_INVALID"
 _GUARD_ENABLED = text("""
     SELECT t.tgenabled FROM pg_catalog.pg_trigger t
     WHERE t.tgrelid='dayu_platform.unit_arm_continuation_checkpoints'::regclass
@@ -106,10 +109,22 @@ def install_settlement_first_close_fixture(conn: Connection) -> None:
     )
 
 
+@pytest.mark.parametrize("deferred", (False, True))
 def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settlement(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, deferred: bool,
 ) -> None:
-    """校验原归属、唯一 Q48 更新、弃失 ACK 及独立原 O15 推进。"""
+    """校验原归属、唯一 Q48 更新、弃失 ACK 及独立原 O15 推进。
+
+    Args:
+        shadow_v6_candidate_pg: 隔离 PostgreSQL 的管理和受限应用引擎。
+        monkeypatch: 注入合成截止窗口及实际提交后的客户端 ACK 丢失。
+        deferred: 连同冻结物理守卫启用 Q0 两边的延迟证据补充。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 提交来源、回执、时钟或回滚状态偏离预期。
+        DBAPIError: 非预期 PostgreSQL 拒绝。
+    """
     admin, app = shadow_v6_candidate_pg
     execution._install_lanes(admin)
     recovery.install_staged_o15_recovery_fixture(admin)
@@ -124,6 +139,11 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
         v6._tenant(conn, keys)
         install_settlement_delegation_fixture(conn)
         _install_storage_guard(conn)
+        if deferred:
+            install_settlement_first_close_fixture(conn)
+            conn.exec_driver_sql(
+                codec._pinned(_DEFERRED_SQL, _DEFERRED_PIN).decode(), execution_options=archive._NO_PARAMETERS,
+            )
         before = dict(conn.execute(_CHECKPOINT, keys).mappings().one())
         assert before["state"] == "FILLED_SETTLEMENT_PENDING" and before["closed_at"] is None
     v6._assert_rejected(app, _CALL, keys, "42501", "permission denied for function delegate_settlement_continuation_v1")
@@ -147,6 +167,40 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
             v6._tenant(conn, keys)
             conn.execute(_CALL, {**keys, "continuation_request_identity_sha256": "0" * 64}).one()
         coverage._assert_error(wrong_request.value, ("23514", _INVALID))
+
+        if deferred:
+            with admin.begin() as conn:
+                assert conn.execute(text("""
+                    SELECT t.tgdeferrable,t.tginitdeferred,t.tgenabled,t.tgtype,t.tgqual IS NOT NULL,
+                           p.prosecdef,pg_catalog.pg_get_userbyid(p.proowner),
+                           pg_catalog.has_function_privilege('dayu_platform_app',p.oid,'EXECUTE')
+                    FROM pg_catalog.pg_trigger t
+                    JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+                    WHERE t.tgrelid='dayu_platform.unit_arm_continuation_checkpoints'::regclass
+                      AND t.tgname='ct_p2a_q0_buy_gen0_settlement_evidence_exact'
+                """)).one() == (True, True, "O", 17, True, True, v6._OWNER, False)
+            with pytest.raises(DBAPIError) as missing_witness, admin.begin() as conn:
+                v6._tenant(conn, keys)
+                assert conn.execute(text("""
+                    WITH planned AS MATERIALIZED (
+                        SELECT pg_catalog.jsonb_populate_record(p,pg_catalog.jsonb_build_object(
+                            'state','SETTLEMENT_DELEGATED','row_version',p.row_version+1,
+                            'closed_at',pg_catalog.clock_timestamp())) AS cp
+                        FROM dayu_platform.unit_arm_continuation_checkpoints p
+                        WHERE (p.tenant_id,p.checkpoint_id,p.checkpoint_version)
+                            =(:tenant_id,:checkpoint_id,:checkpoint_version)
+                    )
+                    UPDATE dayu_platform.unit_arm_continuation_checkpoints p
+                    SET state=(planned.cp).state,row_version=(planned.cp).row_version,
+                        closed_at=(planned.cp).closed_at,
+                        checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(planned.cp)
+                    FROM planned
+                    WHERE (p.tenant_id,p.checkpoint_id,p.checkpoint_version)
+                        =(:tenant_id,:checkpoint_id,:checkpoint_version)
+                    RETURNING p.state
+                """), before).scalar_one() == "SETTLEMENT_DELEGATED"
+            # 物理边合法，只有真实 COMMIT 时才拒绝缺失的委托回执。
+            coverage._assert_error(missing_witness.value, ("23514", _DEFERRED_ERROR))
 
         delegated: Row = {}
         commit = executor.dialect.do_commit
@@ -193,14 +247,46 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
         qualified = PostgresJobStore(create_platform_session_factory(app), settlement_only=True)
         settled_claim = qualified.claim(scope, settlement._SETTLEMENT_WORKER)
         assert settled_claim is not None and settled_claim.job_id == queued.job_id
-        with pytest.raises(DBAPIError) as original_conflict:
-            execute_claimed_settlement(qualified, scope, settled_claim)
-        coverage._assert_error(original_conflict.value, ("23514", "QUANT_STORAGE_PROFILE_VIOLATION"))
-        with admin.begin() as conn:
-            v6._tenant(conn, keys)
-            assert original_o15._snapshot(conn, unit) == sources_before_o15
-            assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
-            install_settlement_first_close_fixture(conn)
+        if deferred:
+            with pytest.raises(DBAPIError) as missing_settlement, admin.begin() as conn:
+                v6._tenant(conn, keys)
+                # 仅在随后回滚的反例中推迟原 FK，以单独观测 P2a 的后置来源证明。
+                conn.exec_driver_sql("""
+                    ALTER TABLE dayu_platform.unit_arm_continuation_checkpoints
+                    ALTER CONSTRAINT fk_checkpoint_last_effect DEFERRABLE INITIALLY DEFERRED
+                """)
+                assert conn.execute(text("""
+                    WITH planned AS MATERIALIZED (
+                        SELECT pg_catalog.jsonb_populate_record(p,pg_catalog.jsonb_build_object(
+                            'state','SETTLED','row_version',p.row_version+1,'last_effect_kind','SETTLEMENT')) AS cp
+                        FROM dayu_platform.unit_arm_continuation_checkpoints p
+                        WHERE (p.tenant_id,p.checkpoint_id,p.checkpoint_version)
+                            =(:tenant_id,:checkpoint_id,:checkpoint_version)
+                    )
+                    UPDATE dayu_platform.unit_arm_continuation_checkpoints p
+                    SET state=(planned.cp).state,row_version=(planned.cp).row_version,
+                        last_effect_kind=(planned.cp).last_effect_kind,
+                        checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(planned.cp)
+                    FROM planned
+                    WHERE (p.tenant_id,p.checkpoint_id,p.checkpoint_version)
+                        =(:tenant_id,:checkpoint_id,:checkpoint_version)
+                    RETURNING p.state
+                """), delegated).scalar_one() == "SETTLED"
+                conn.exec_driver_sql("SET CONSTRAINTS dayu_platform.ct_p2a_q0_buy_gen0_settlement_evidence_exact IMMEDIATE")
+            coverage._assert_error(missing_settlement.value, ("23514", _DEFERRED_ERROR))
+            with admin.begin() as conn:
+                v6._tenant(conn, keys)
+                assert original_o15._snapshot(conn, unit) == sources_before_o15
+                assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
+        else:
+            with pytest.raises(DBAPIError) as original_conflict:
+                execute_claimed_settlement(qualified, scope, settled_claim)
+            coverage._assert_error(original_conflict.value, ("23514", "QUANT_STORAGE_PROFILE_VIOLATION"))
+            with admin.begin() as conn:
+                v6._tenant(conn, keys)
+                assert original_o15._snapshot(conn, unit) == sources_before_o15
+                assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
+                install_settlement_first_close_fixture(conn)
         receipt = execute_claimed_settlement(qualified, scope, settled_claim)
         assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
         recovered = read_settled_job_outcome(
