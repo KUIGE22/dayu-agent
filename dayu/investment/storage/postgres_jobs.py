@@ -1522,20 +1522,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             if locked is None:
                 raise JobLeaseLostError()
             job_id = _rv_uuid(locked.job_row, "id")
-            correlation_row = session.execute(
-                text(
-                    f"SELECT {_CORRELATION_COLS} FROM {_SCHEMA}.agent_run_correlations "
-                    "WHERE tenant_id = :tenant_id AND attempt_id = :attempt_id "
-                    "FOR UPDATE"
-                ),
-                {
-                    "tenant_id": _canonical_uuid(tenant_id.value, "租户标识"),
-                    "attempt_id": str(lease.attempt_id),
-                },
-            ).first()
-            if correlation_row is not None:
-                if _rv_uuid(correlation_row, "job_run_id") != job_id:
-                    raise JobCorrelationInvariantError()
+            if self._correlation_exists_locked(session, tenant_id, job_id, lease.attempt_id):
                 # 未终结 correlation：续满 lease_duration，cancel/deadline
                 # 由 Worker 经 governance/reobserve 收敛，绝不在 heartbeat
                 # generic terminalize。
@@ -2227,26 +2214,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 ).first()
                 if definition_row is None:
                     continue
-                # 第二条独立 statement：取得刷新后的 statement snapshot 并
-                # late lock/re-read correlation；任一已提交 correlation 即
-                # 跳过该候选且零 mutation（reserve 先赢则 generic 转
-                # governance-required/skip）。correlation 的 job_run_id
-                # 必须与候选 job 身份闭合，漂移一律 closed invariant。
-                correlation_row = session.execute(
-                    text(
-                        f"SELECT {_CORRELATION_COLS} FROM {_SCHEMA}.agent_run_correlations "
-                        "WHERE tenant_id = :tenant_id AND attempt_id = :attempt_id "
-                        "FOR UPDATE"
-                    ),
-                    {
-                        "tenant_id": tenant_value,
-                        "attempt_id": str(attempt_id),
-                    },
-                ).first()
-                if _generic_recovery_is_blocked_by_correlation(
-                    correlation_row,
-                    job_id=job_id,
-                ):
+                # 锁定父行后以独立语句重读；若预留已先提交，跳过该候选。
+                if self._correlation_exists_locked(session, tenant_id, job_id, attempt_id):
                     continue
                 locked = _build_locked_from_rows(
                     tenant_id=tenant_id,
@@ -3397,33 +3366,6 @@ def _generic_recovery_job_is_eligible(
         JobState.LEASED.value,
         JobState.CANCEL_REQUESTED.value,
     )
-
-
-def _generic_recovery_is_blocked_by_correlation(
-    correlation_row: _RowLike | None,
-    *,
-    job_id: UUID,
-) -> bool:
-    """在 late-lock 重读后判断 generic recovery 是否必须让位。
-
-    Args:
-        correlation_row: 按 attempt late-lock 得到的可空 correlation 行。
-        job_id: 当前已锁定的候选 job 标识。
-
-    Returns:
-        已有同一 job correlation 时为 ``True``；无 correlation 时为
-        ``False``。
-
-    Raises:
-        JobCorrelationInvariantError: correlation 指向其它 job 时抛出。
-        JobRepositoryFailureError: 行内 job 标识不是 UUID 时抛出。
-    """
-
-    if correlation_row is None:
-        return False
-    if _rv_uuid(correlation_row, "job_run_id") != job_id:
-        raise JobCorrelationInvariantError()
-    return True
 
 
 _TERMINAL_CORRELATION_STATES: frozenset[CorrelationState] = frozenset(

@@ -19,7 +19,15 @@ from dayu.investment.domain.jobs import (
 )
 from dayu.investment.storage._settlement_job_enqueue import SHADOW_SETTLEMENT_JOB_DESCRIPTOR, SettlementJobIdentityError
 from dayu.investment.storage._settlement_job_terminal_readback import read_completed_settlement_job
-from dayu.investment.storage.postgres_jobs import PostgresJobStore, _rv_bytes, _rv_dt, _rv_int, _rv_str, _rv_uuid
+from dayu.investment.storage.postgres_jobs import (
+    PostgresJobStore,
+    _RowLike,
+    _rv_bytes,
+    _rv_dt,
+    _rv_int,
+    _rv_str,
+    _rv_uuid,
+)
 
 _CONFLICT = "SETTLEMENT_CONTINUATION_CLAIM_INVALID"
 _RESULT_SCHEMA = "investment.shadow-settlement-result"
@@ -55,6 +63,25 @@ class _SettlementJobResult:
     settlement_event_sha256: str
     knowledge_ordinal: int
     knowledge_commit_sha256: str
+
+    @classmethod
+    def from_row(cls, obligation: UUID, row: _RowLike) -> "_SettlementJobResult":
+        """从受保护 SQL 的结果行提取结算身份。
+
+        Args:
+            obligation: 已核对的原义务 UUID。
+            row: 原 O15 写入或终态重放返回的持久身份。
+        Returns:
+            同一经济、知识和账本身份。
+        Raises:
+            JobRepositoryFailureError: 持久字段类型非法。
+        """
+        return cls(
+            obligation, _rv_int(row, "economic_commit_ordinal"), _rv_str(row, "economic_manifest_root_sha256"),
+            _rv_str(row, "economic_commit_sha256"), _rv_uuid(row, "ledger_transaction_id"),
+            _rv_str(row, "transaction_fingerprint"), _rv_int(row, "event_ordinal"), _rv_str(row, "event_sha256"),
+            _rv_int(row, "knowledge_commit_ordinal"), _rv_str(row, "knowledge_commit_sha256"),
+        )
 
     def completion_document(self) -> CanonicalJobDocument:
         """生成稳定的原 Job 业务结果，避免将 claim 或授权字段写入结果。"""
@@ -97,12 +124,7 @@ def _commit_claimed_settlement(
             **keys, "attempt_id": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token,
             "obligation_id": obligation, "request_identity": _rv_str(locator, "continuation_request_identity_sha256"),
         }).one()
-        settled = _SettlementJobResult(
-            obligation, _rv_int(row, "economic_commit_ordinal"), _rv_str(row, "economic_manifest_root_sha256"),
-            _rv_str(row, "economic_commit_sha256"), _rv_uuid(row, "ledger_transaction_id"),
-            _rv_str(row, "transaction_fingerprint"), _rv_int(row, "event_ordinal"), _rv_str(row, "event_sha256"),
-            _rv_int(row, "knowledge_commit_ordinal"), _rv_str(row, "knowledge_commit_sha256"),
-        )
+        settled = _SettlementJobResult.from_row(obligation, row)
         store._commit_and_close(session)
         return settled
     except DBAPIError as exc:

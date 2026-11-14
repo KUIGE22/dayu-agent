@@ -347,6 +347,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   需要取消 active Host run 时只写入协作式 `cancel_run()` intent。
 - production descriptor/execution registry 注册并封存 exact-one Source Sync handler，不注册
   research/Agent/Broker handler；其它未注册 handler 仍以稳定的 non-retryable failure 收敛，不调用 Host、模型或 provider。
+- 隔离 shadow 结算候选通过真实 app 领取调用原 O15。若经济已提交但 lease 到期或 Job 被取消，
+  原 JobStore 仍按原规则写终态回执。随后可按原义务、Q77、Job、attempt 和 fence 核对
+  原经济凭证与实际 Job 回执。核对使用持锁事务并回滚，适用于当前初代 `SETTLED` 义务。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，

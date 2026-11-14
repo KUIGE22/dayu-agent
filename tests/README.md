@@ -122,6 +122,7 @@
   - `test_b0_staged_o15_t1_dispatch.py` 验证受保护 O15 入口的 app 权限及实际 Job 领取要求。
   - `test_b0_settlement_job_worker.py` 从真实领取进入原 O15，验证先写 O44 再执行 Q15 CAS，拒绝错令牌和已释放 lease，按同一 claim 重试知识头锁竞争，分别恢复经济提交与 Job 完成丢失的 ACK。结算结果逐字段与留存经济、知识和账本凭证核对。
   - `test_b0_settlement_job_terminal_readback.py` 以应用身份读回原完成回执，覆盖未提交不可见、真实提交后丢失 ACK、错 fence、错结果和跨租户。
+  - `test_b0_settlement_job_recovery.py` 在实际 O15 提交后终止原 lease，验证过期、取消和成功三种原 Job 回执均可与同一经济身份一并读回。覆盖无经济提交、错误请求或 attempt、跨租户、Q48 指向错误 Q66 及重复读回不写行。
   - `test_b0_provider_operation_c1_compat.py` 在 Q32/Q51 空库验证 C1 摘要兼容候选，保留旧编解码器和 Q51 守卫身份，核对同一已发送回执与 UNAVAILABLE 分支。
   - `test_b0_provider_lifecycle_receipt_import.py` 以私有 owner 事务从原 O01 成功结果导入完整 C1 生命周期，要求同一 Q29/Q31 和已消费 ARC 发送授权。隔离授权由夹具建立，覆盖真实提交后的 ACK 丢失、独立重放和历史漂移。
   - `test_b0_retained_a2_review_same_cut.py` 以真实 A2 结算和同一持久 O01 的 C1 回执固定三臂共同截面。私有 Q76 候选从锁定的同截面 Q48 和 Q66/Q74 写入可重放观察。合成 MAX 费用只分给正权重 Q0，Q72 留存该费用的确切计费来源。应用角色实际确认后丢失 ACK，独立连接读回同一动作、指标、观察和费用。共同封存、预算和单位缺失由夹具提供。
