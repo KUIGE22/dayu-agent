@@ -24,6 +24,41 @@ BEGIN
 END;
 $body$;
 
+CREATE TABLE dayu_platform.staged_outcome_final_source_fences_v1 (
+    tenant_id uuid NOT NULL,
+    experiment_id uuid NOT NULL,
+    experiment_version bigint NOT NULL,
+    experiment_config_sha256 character(64) NOT NULL,
+    PRIMARY KEY (tenant_id,experiment_id,experiment_version,experiment_config_sha256),
+    FOREIGN KEY (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+        REFERENCES dayu_platform.quant_experiments (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+        MATCH FULL
+);
+ALTER TABLE dayu_platform.staged_outcome_final_source_fences_v1 ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dayu_platform.staged_outcome_final_source_fences_v1 FORCE ROW LEVEL SECURITY;
+CREATE POLICY outcome_source_fence_owner_v1 ON dayu_platform.staged_outcome_final_source_fences_v1
+TO dayu_platform_function_owner USING (tenant_id=NULLIF(current_setting('app.tenant_id',true),'')::uuid)
+WITH CHECK (tenant_id=NULLIF(current_setting('app.tenant_id',true),'')::uuid);
+REVOKE ALL ON dayu_platform.staged_outcome_final_source_fences_v1
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_platform_function_owner;
+GRANT SELECT,INSERT,UPDATE (experiment_id) ON dayu_platform.staged_outcome_final_source_fences_v1 TO dayu_platform_function_owner;
+
+CREATE FUNCTION dayu_platform._touch_outcome_final_source_fence_v1(
+    p_tenant uuid,p_experiment uuid,p_version bigint,p_hash character(64)
+) RETURNS void
+LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+    INSERT INTO dayu_platform.staged_outcome_final_source_fences_v1
+        (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+    VALUES (p_tenant,p_experiment,p_version,p_hash)
+    ON CONFLICT (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+    DO UPDATE SET experiment_id=EXCLUDED.experiment_id;
+$body$;
+ALTER FUNCTION dayu_platform._touch_outcome_final_source_fence_v1(uuid,uuid,bigint,character)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._touch_outcome_final_source_fence_v1(uuid,uuid,bigint,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform._outcome_final_source_guard_v1()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on
@@ -41,12 +76,14 @@ BEGIN
     IF e.tenant_id IS DISTINCT FROM NULLIF(current_setting('app.tenant_id',true),'')::uuid THEN
         RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
     END IF;
-    UPDATE dayu_platform.quant_experiments q SET row_version=q.row_version
+    PERFORM 1 FROM dayu_platform.quant_experiments q
     WHERE (q.tenant_id,q.experiment_id,q.experiment_version,q.experiment_config_sha256)
-        =(e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256);
+        =(e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256) FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_SOURCE_EXPERIMENT_UNAVAILABLE';
     END IF;
+    PERFORM dayu_platform._touch_outcome_final_source_fence_v1(
+        e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256);
     IF TG_OP='DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
 END;
@@ -106,6 +143,8 @@ BEGIN
     SELECT e.* INTO STRICT q FROM dayu_platform.quant_experiments e
     WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256)
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash) FOR UPDATE;
+    PERFORM dayu_platform._touch_outcome_final_source_fence_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_hash);
     SELECT c.* INTO STRICT s FROM dayu_platform.common_outcome_snapshots c
     WHERE (c.tenant_id,c.experiment_id,c.experiment_version,c.experiment_config_sha256,
            c.outcome_snapshot_id,c.outcome_snapshot_version,c.outcome_snapshot_sha256)
@@ -530,6 +569,8 @@ GRANT EXECUTE ON FUNCTION
     TO dayu_platform_system_executor;
 GRANT SELECT (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256,state),
     UPDATE (row_version) ON dayu_platform.quant_policy_snapshots TO dayu_platform_function_owner;
+GRANT SELECT (tenant_id,experiment_id,experiment_version,experiment_config_sha256), UPDATE (row_version)
+    ON dayu_platform.quant_experiments TO dayu_platform_function_owner;
 GRANT SELECT,UPDATE (row_version) ON dayu_platform.quant_experiment_units TO dayu_platform_function_owner;
 GRANT SELECT (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
     decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
