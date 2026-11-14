@@ -46,11 +46,11 @@ _OWNER = "dayu_platform_function_owner"
 _ROUTINE_CONFIG = ["search_path=pg_catalog, dayu_platform", "row_security=on", "TimeZone=UTC"]
 
 
-def _codec_statements(payload: bytes) -> tuple[tuple[str, str, str], ...]:
+def _codec_statements(payload: bytes, roots: tuple[str, ...] = _ROOTS) -> tuple[tuple[str, str, str], ...]:
     """从已核验的归档提取预览所需的确切函数和签名，归档缺失或变动时抛异常。"""
     matches = _BLOCK.finditer(payload.decode())
     definitions = {m[1]: (m[2], m[3], m[0]) for m in matches}
-    pending = list(_ROOTS)
+    pending = list(roots)
     reached: set[str] = set()
     while pending:
         name = pending.pop()
@@ -68,10 +68,10 @@ def _codec_statements(payload: bytes) -> tuple[tuple[str, str, str], ...]:
     return tuple(statements)
 
 
-def _install_codecs(conn: Connection) -> None:
+def _install_codecs(conn: Connection, roots: tuple[str, ...] = _ROOTS) -> None:
     """仅装配冻结的传递闭包。既有例程按原函数身份复核，漂移时拒绝安装。"""
     source = archive._archived_sql(_CODEC_ARCHIVE, _CODEC_PIN)
-    for signature, body, statement in _codec_statements(source):
+    for signature, body, statement in _codec_statements(source, roots):
         locator = {"signature": signature}
         current = conn.execute(_IDENTITY, locator).one_or_none()
         if current is None:

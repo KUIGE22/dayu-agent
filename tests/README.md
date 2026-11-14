@@ -164,6 +164,7 @@
   - `test_b0_p09_o15_terminal_integration.py` 验证同库旧终态重放、新 BUY 与终态时钟、实际提交 ACK 恢复、原账本和结算后的原生恢复指标。
   - `test_b0_o15_deadline_proof.py` 用真实模拟 BUY 和原 Q77 验证初代未领取结算。数据库行锁跨过原截止时间后才取样，并核对原队列到期记录、分派策略漂移拒绝和观测前后持久行一致。
   - `test_b0_o15_deadline_witness.py` 从同一持锁事务的原生到期源生成 Q21 后像、Q75 普通字段与 O02 失败见证预览。独立复算规范字节、摘要和 UUID，覆盖队列记录到期前后及 Q02、账本、知识链和 Job 未写入。
+  - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
   - `test_b0_p09_human_brief_publication.py` 用合成 BUY、O15 和 Q84/O45 验证事故暂停简报。账本恢复精确回放后，Q69/Q60 原子发布同一封存截点的收益、风险、费用和 P09 恢复证据，覆盖独立审核、应用读回及两次提交 ACK 丢失恢复。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
