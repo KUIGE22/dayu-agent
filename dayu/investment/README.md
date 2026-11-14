@@ -236,6 +236,19 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   和现有文件，供 operator 独立核对。若文件名已发布但同步或回读失败，工具报告
   `MIGRATION_AUTHORITY_ANCHOR_PUBLICATION_UNCONFIRMED`。后续读取必须先同步
   同一文件和目录，再核对文件身份及数据库回执。
+- 隔离的原 `0008_candidate_intake` 库建立可信锚后，可从仓库根目录用显式
+  `shadow_f0` 配置验收候选迁移。升级和回退各使用一个新 UUID。
+
+  ```sh
+  alembic -n shadow_f0 -x dayu_migration_operation="$UP_UUID" upgrade 0010_agent_run_outcomes
+  alembic -n shadow_f0 current
+  alembic -n shadow_f0 -x dayu_migration_operation="$DOWN_UUID" downgrade 0008_candidate_intake
+  ```
+
+  若提交确认丢失，在独立连接以 `dayu_reconcile_operation` 传入原 UUID，仍指定
+  原命令及目标。恢复核对当前前沿和原源码，返回 `COMMITTED` 或
+  `NOT_COMMITTED_RETRY_ALLOWED`。新尝试使用新 UUID。该配置覆盖首次升级和空库回退到原
+  `0008_candidate_intake`。默认 `alembic` 配置和 `dayu-cli init` 继续使用历史图。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema
@@ -299,7 +312,7 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   `LEASE_LOST` decision），零业务状态变更。
 - Agent F0 结果提交复用 C1 原始信封校验，并把十八个持久字段和当前授权三元组交给 O01。
   提交与独立读回均由原 `PostgresJobStore` 持有并结束 Session。提交记录仅在确认提交与关闭后返回。
-  读回缺席仅描述查询快照。当前迁移链尚未安装 O01，现有调用方可运行到原 0008。
+  读回缺席仅描述查询快照。显式 `shadow_f0` 候选迁移安装 O01，默认迁移链仍到原 0008。
 - 活动槽指纹采用 `InvocationAuthoritySlotV1` 的原八字段和独立摘要域。此纯值规则用于核对字节，B4 调用方接线仍待验收。
 - `PostgresJobStore.enqueue()` 是新请求唯一 canonical admission owner：在
   session factory、fingerprint、SQL 与 wakeup publish 前 strict decode/

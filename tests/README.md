@@ -107,7 +107,9 @@
   - `test_b0_o28_research_parent.py` 在原 P1 上通过实际 JobStore 入队与领取，调用 B1 绑定 ARC，再验证合成 PRIMARY Q29 的 Q12、ARC、价格和预算保留父键。实际 O01 按同一 ARC sink 提交并独立读回。
     合成 Q31 使用已持久化的 Q29 和实际 O01 父键。独立连接核对结果字节；分别换用另一实际 Job 的 sink、信封摘要和错误结果摘要时，原生外键拒绝。Q31 由测试夹具写入，Q29 仍处于 `BOUND_HOLD_COMMITTED`。
   - `test_b0_native_assessment_lineage.py` 通过实际 JobStore、ARC 和 O01 提交并读回合成 C1 结果，再以原 `AgentAssessmentV1` 解析器核对独立读出的 Q07/Q08 来源。Q34/Q39 等研究行由夹具写入，实库验证评估与来源、风险引文、A1/A2 键、草稿拒绝，以及应用角色的 RLS 和直接写拒绝。
+  - `test_b0_native_treatment_lineage.py` 从留存 CAUTION、三臂基线和 Q09 调用原分配及处理算法。独立事务复算 Q65 摘要，按已提交的 A2 CAP 组装并复核 C0 提案和风险父键。Q65/Q40/Q41/Q42 由合成夹具写入，原生外键拒绝错接处理摘要。
   - `test_b0_native_cost_population.py` 从独立 PostgreSQL 事务读取原 Q29 费用总体。已绑定 Job、ARC 和 O01 的 PRIMARY 即使尚未发送也计入总体；缺少 PRIMARY、原生 Q86 创世序号无 Q52、缺少 Q88 均拒绝，Q70 保持空集。非空总体的规范原像与冻结归档逐字节一致。
+  - `test_b0_model_cost_knowledge.py` 通过原生创世编解码器写入 Q86/Q87，覆盖实际 ACK 丢失、并发提交或回滚后复用、孤立创世提交拒绝，以及应用权限和自动提交拒绝。
   - `test_b0_outcome_ledger_cut_readback.py` 在独立只读重复读事务核对原收益截面的经济账本尾项和五条物理外键。原 O15 实际提交后，历史截面排除后续结算及其他组合。测试覆盖尾项读取和边界键。
   - `test_b0_shadow_prepare_authorization.py` 在原 v6 上运行冻结的私有 prepare 认证候选。真实应用登录验证准备权限与执行权限分别准入、九个原生认证字段、跨租户和撤权后的拒绝，以及相关持久行保持一致。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
@@ -121,6 +123,7 @@
   - `test_b0_f0_inverse_preflight.py` 在原 0008 和隔离 F0 物理表上验证 B5 回退前的空表检查。持同一 P10A 事务锁并锁定五表后，拒绝任何关联或结果行，包括非活动旧关联。真实等待用例分别观察并发 writer 提交和回滚，核对新语句快照、锁释放及原数据保留。此检查目前为独立迁移组件。
   - `test_b0_f0_inverse_ddl.py` 在隔离 PG16.14 上验证候选 F0 的物理逆迁移，恢复原 guard、ACL 和策略，核对 14 个 ARC 墓碑。外来视图依赖、实际 B1/O01 非空数据及独立连接的组织表锁均在首条 DDL 前拒绝。预检之后出现新的触发器依赖时，原生 RESTRICT 拒绝，整笔事务回滚。
   - `test_b0_f0_retirement.py` 在同一根事务持久化 DOWN 尝试、执行逆迁移、切换版本行并追加 R，覆盖提交前后丢失确认。独立连接按原 UUID 核对原 I 和数据前像，或同一 R 和完整原 0008 目录。覆盖旧尝试、权限漂移及数据前像漂移。版本行切换由隔离夹具执行。
+  - `test_b0_f0_alembic.py` 使用显式 `shadow_f0` 调用真实 Alembic 版本更新和同根回执回调。在独立连接验证升降级提交前后丢失确认及正常查询，覆盖非法目标、恢复结果清理和已加载源码漂移拒绝。`test_b0_f0_upgrade_ddl.py` 另验收独立升级组件、冻结 O01 SQL 和真实 B1/O01 提交重放。
   - `test_b0_f0_baseline_receipt.py` 在原 0008 的独占 PG16.14 中跨后端核对 B 基线规范字节，绑定八份原迁移源码、目录和 ARC 原始列槽。验证默认值、列授权及墓碑偏离导致拒绝，回滚后可重读原字节。此用例使用首次安装的基线，回执留在内存。
   - `test_b0_f0_migration_attempt.py` 在独占 PG16.14 验证首次 0008→候选 0010 的尝试文件。绑定已提交 P、B 基线和四表有序权限前像，在首条 DDL 前同步文件。覆盖 DDL 回滚后的独立读回、同 UUID 冲突、原像漂移及拒绝非法行形状。
     `tests/investment/test_f0_migration_attempt.py` 覆盖规范字节、独占文件、短写及三处 fsync 故障，复核路径、权限和请求身份。

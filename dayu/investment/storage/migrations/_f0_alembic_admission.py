@@ -1,0 +1,109 @@
+"""解析候选 Alembic 的闭集请求并核对当前迁移前沿。"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from sqlalchemy.engine import Connection
+
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_alembic_operation import F0AlembicOperation
+from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
+from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources
+from dayu.investment.storage.migrations._f0_reconcile_install import _verify_f0_first_install, reconcile_f0_first_upgrade
+from dayu.investment.storage.migrations._f0_retire_authority import reconcile_f0_retirement
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
+from dayu.investment.storage.migrations._migration_authority_history import AuthorityReceipt
+from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness
+
+_DAG = "MIGRATION_DAG_ORACLE_MISMATCH"
+_CONFLICT = "MIGRATION_AUTHORITY_IDENTITY_CONFLICT"
+_OPERATION = "dayu_migration_operation"
+_RECONCILE = "dayu_reconcile_operation"
+_RESULT = "dayu_migration_result"
+_TARGETS = frozenset((_PREDECESSOR, _F0_REVISION))
+
+
+@dataclass(frozen=True, slots=True)
+class F0AlembicRequest:
+    """闭集参数，区分正常 UUID 和独立确认恢复。"""
+
+    operation: UUID | None
+    reconciliation: UUID | None
+
+
+def read_f0_alembic_request(attributes: Mapping[str, str | UUID | None], arguments: Sequence[str]) -> F0AlembicRequest:
+    """读取两个受控 x 参数或程序属性，重复、混用和非规范 UUID 均拒绝。"""
+    resolved: dict[str, UUID] = {}
+    try:
+        for argument in arguments:
+            name, equal, raw = argument.partition("=")
+            if name not in {_OPERATION, _RECONCILE} or not equal or name in resolved:
+                raise ValueError
+            value = UUID(raw)
+            if str(value) != raw:
+                raise ValueError
+            resolved[name] = value
+        for name in (_OPERATION, _RECONCILE):
+            if name in attributes:
+                attribute = attributes[name]
+                if type(attribute) is not UUID or name in resolved:
+                    raise ValueError
+                resolved[name] = attribute
+        if len(resolved) > 1:
+            raise ValueError
+    except ValueError:
+        raise PlatformMigrationAdmissionError(_DAG) from None
+    return F0AlembicRequest(resolved.get(_OPERATION), resolved.get(_RECONCILE))
+
+
+def _assert_current(
+    connection: Connection, lock: MigrationLockWitness, anchor: Path, carrier: CarrierIdentity,
+    history: tuple[AuthorityReceipt, ...], head: str, sources: F0MigrationAttemptSources,
+) -> None:
+    """按实际版本和前沿核对可见目录，漂移时拒绝 NOOP 或查询。"""
+    terminal = history[-1]
+    if head == _F0_REVISION:
+        _verify_f0_first_install(connection, lock, anchor, carrier, terminal.operation_id, sources, history)
+    elif terminal.node == "R":
+        if reconcile_f0_retirement(connection, lock, anchor, terminal.operation_id, sources, sources) != "COMMITTED":
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+    elif terminal.node == "P":
+        capture_f0_baseline_receipt(connection, lock)
+    else:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+
+
+def prepare_f0_alembic_operation(
+    connection: Connection, lock: MigrationLockWitness, anchor: Path, carrier: CarrierIdentity,
+    history: tuple[AuthorityReceipt, ...], heads: tuple[str, ...], target: str | None,
+    request: F0AlembicRequest, sources: F0MigrationAttemptSources,
+) -> F0AlembicOperation | None:
+    """只准入已验证的原 0008 与候选 0010 的相邻路径及实际端点查询。"""
+    if len(heads) != 1 or heads[0] not in _TARGETS or (target is not None and target not in _TARGETS):
+        raise PlatformMigrationAdmissionError(_DAG)
+    head = heads[0]
+    if target is None or target == head:
+        if request.operation is not None:
+            raise PlatformMigrationAdmissionError(_DAG)
+        _assert_current(connection, lock, anchor, carrier, history, head, sources)
+        return None
+    if request.operation is None:
+        raise PlatformMigrationAdmissionError(_DAG)
+    if (head, history[-1].node) not in {(_PREDECESSOR, "P"), (_F0_REVISION, "I")}:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return F0AlembicOperation(connection, lock, anchor, request.operation, target, sources)
+
+
+def reconcile_f0_alembic_operation(
+    connection: Connection, lock: MigrationLockWitness, anchor: Path, target: str | None,
+    operation: UUID, sources: F0MigrationAttemptSources,
+) -> str:
+    """通过实际 resolved target 选择已持久化 UP/DOWN，不执行 Alembic 迁移步骤。"""
+    if target == _F0_REVISION:
+        return reconcile_f0_first_upgrade(connection, lock, anchor, operation, sources)
+    if target == _PREDECESSOR:
+        return reconcile_f0_retirement(connection, lock, anchor, operation, sources, sources)
+    raise PlatformMigrationAdmissionError(_DAG)

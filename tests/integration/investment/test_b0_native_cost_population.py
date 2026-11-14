@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Connection, Engine, text
 
+from dayu.investment.storage._model_cost_knowledge import ensure_model_cost_knowledge_genesis
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
@@ -199,30 +200,6 @@ def _read_latest_cost(conn: Connection, boundary: Row, member: Row) -> tuple[UUI
     return invocation_id, amount
 
 
-def _seed_knowledge_genesis(conn: Connection, unit: Row) -> None:
-    """参数为连接和实验单位键。写入按原生编解码器推导的合成 Q86/Q87 创世，失败时传播异常。"""
-    columns = ", ".join(_EXPERIMENT)
-    conn.execute(text(f"""
-        WITH scope AS (
-            SELECT {columns}, pg_catalog.transaction_timestamp() AS stamp,
-                   pg_catalog.jsonb_populate_record(NULL::dayu_platform.cost_resolution_knowledge_heads,
-                       pg_catalog.to_jsonb(e)) AS typed
-            FROM dayu_platform.quant_experiments e WHERE {_filter('e', _EXPERIMENT)}
-        ), genesis AS (
-            INSERT INTO dayu_platform.cost_resolution_knowledge_commits ({columns}, {', '.join(_COMMIT)}, created_at)
-            SELECT {columns}, 0,
-                   pg_catalog.encode(pg_catalog.sha256(dayu_platform.knowledge_cost_genesis_root_preimage_v1(typed)), 'hex'),
-                   pg_catalog.encode(pg_catalog.sha256(dayu_platform.knowledge_cost_genesis_commit_preimage_v1(typed)), 'hex'),
-                   stamp FROM scope
-            RETURNING *
-        )
-        INSERT INTO dayu_platform.cost_resolution_knowledge_heads (
-            {columns}, {', '.join(f'head_{key}' for key in _COMMIT)}, row_version, updated_at
-        )
-        SELECT {columns}, {', '.join(_COMMIT)}, 0, created_at FROM genesis
-    """), unit)
-
-
 def _assert_population_golden(conn: Connection) -> None:
     """参数为安装原生编解码器的连接。与独立归档向量比较非空总体全字节，漂移时抛断言。"""
     one = UUID(int=1)
@@ -265,7 +242,10 @@ def test_frozen_cost_population_counts_real_primary_without_inventing_resolution
         genesis._insert(conn, genesis._RECEIPT, opening)
         unit, _ = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
         phase._set_batch_phase(conn, unit, "FROZEN")
-        _seed_knowledge_genesis(conn, unit)
+        tenant, experiment, version, config = (unit[key] for key in _EXPERIMENT)
+        assert isinstance(tenant, UUID) and isinstance(experiment, UUID)
+        assert isinstance(version, int) and isinstance(config, str)
+        ensure_model_cost_knowledge_genesis(conn, tenant, experiment, version, config)
 
     reader = admin.execution_options(isolation_level="REPEATABLE READ")
     with reader.begin() as conn:

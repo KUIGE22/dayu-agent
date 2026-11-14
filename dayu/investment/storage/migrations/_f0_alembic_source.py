@@ -1,0 +1,180 @@
+"""准入显式候选 Alembic 图，并绑定实际受控源码的四份摘要。"""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import sys
+from types import CodeType, FunctionType
+
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
+
+from dayu.investment.storage.migrations import _f0_alembic_operation
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline import (
+    _DIRECTORY_FLAGS,
+    _assert_loaded_function_namespace,
+    _assert_loaded_functions,
+    _file_identity,
+    _read_frozen_source,
+    _same_function_code,
+    assert_historical_migration_scripts,
+)
+from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
+
+_PROFILE = "shadow_f0"
+_DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
+_DIRECTORY = Path(__file__).resolve().parent
+_EXTENSION = _DIRECTORY / "f0_versions"
+_REVISION_FILE = _EXTENSION / f"{_F0_REVISION}.py"
+_CONTEXT_MANAGERS = {
+    "_f0_migration_attempt.py": ("_attempt_directory",),
+    "_migration_authority_anchor.py": ("open_authority_anchor",),
+}
+
+# 每项为相对路径、冻结字节数和 SHA-256，按逻辑使用顺序绑定至尝试文件。
+_ENVIRONMENT: tuple[tuple[str, int, str], ...] = (
+    ("env.py", 13610, "f2da0a3a9fc9a79b2f56ab643d0108872575f478d81c09619f42d4596d17680d"),
+    ("_f0_alembic_admission.py", 5300, "65bc1b9705d20bf5bc319ef87fdbf4ad649ed03b8726c20ad0eeedc12d7caf3f"),
+    ("_migration_lock.py", 6603, "67b91943cfbd21445447d291593275f9150a49a2c51af12cfc0e8ea2e52bd461"),
+)
+_CALLBACK: tuple[tuple[str, int, str], ...] = (
+    ("f0_versions/0010_agent_run_outcomes.py", 589, "05daf332658bca184bfa0bc274ce61485c9a658791995c7a9bd1c431433ba001"),
+    ("f0_versions/__init__.py", 68, "ebd069f5c0ac5e01d647b51836452c2ade0705acc5d6c949a640d740523df13d"),
+    ("_f0_alembic_operation.py", 4878, "818c9aca8c37c8de994f38ea95beae3a1003ad1ab642e772954db9908151675f"),
+    ("_f0_install_authority.py", 10983, "0441d2525bc9c0f5f527bcb69170fc870a139ca2bbb2755d0d6d58d8cef44ece"),
+    ("_f0_prepare_migration_attempt.py", 4712, "e12593f4ff0254dbae6934a443ee3086ae1ef70a5afcfb21da1aa42857ac7ca6"),
+    ("_f0_migration_attempt.py", 19847, "e9badb4519900f75eb41596c8337e4ecd0ac6c5f78778c00d7c6464ff771aaaa"),
+    ("_f0_migration_preimage.py", 8009, "76b6d75528f31d77bc96ce341c4aa934947d66ca6efe9fe8bae3b0ef47da6829"),
+    ("_f0_reconcile_install.py", 4166, "a1bdd75a691572076523d4695acc5ee4da37b7f61753cabdac00c4a85a87308c"),
+    ("_f0_retire_authority.py", 10730, "0d0acb6964dd540020508959eeed33c5bbaaa49eab2a742e7bf13c2836c8bd88"),
+    ("_migration_authority_history.py", 15934, "2a15998564f270aeba99a73d5ad6742a033b9a35a855cfab1aee6ebe7f935511"),
+    ("_migration_authority_carrier.py", 18863, "2890881b997b16e84ff41a2ece1c0f4d32da59b3993bbc4c2dffd083979aec39"),
+    ("_migration_authority_provision.py", 8728, "03a727e8a3946e61f7d0e7816fff1f644edb442d62d1fa9f9ad3f4e7872b916f"),
+    ("_migration_authority_anchor.py", 11383, "0e6e1209f1ec469b9a2eb3eb05f72933666ecb85fa32a03282ac5a8f06d49b01"),
+    ("_migration_authority_catalog.py", 13065, "2a37123eb8134592f90be591d9b3000f9c960911aeac8f4a898ab965b2f6a193"),
+    ("_migration_authority_roles.py", 12928, "a9db919e9befb259c5be0bc505d442b3c938d1344b983b1af1b263e8fef27984"),
+)
+_ORACLE: tuple[tuple[str, int, str], ...] = (
+    ("_f0_baseline.py", 26495, "cc63032ef9b3be1062894bb54faa9862483c7f8e46130e2b9671e3a42df41f8b"),
+    ("_f0_baseline_acl.py", 11644, "363b9f03fd5b76c99741b449d7fc7b4d5ade29d41c77676a814925f4ec5d153e"),
+    ("_f0_baseline_acl_expected.py", 2548, "56a4919149539a7996053ab11c5a4f46ca6cba864e1d235be50b607fec5f3aed"),
+    ("_f0_baseline_columns.py", 19792, "d4de8395987599c1ae18452859a8b5bc69f29051d4d7de8ded28a60b1c09b4c5"),
+    ("_f0_baseline_early_keys.py", 62246, "3bb0882b927244927c3755745d6535a792666e9f93d43659aa4f0be532658967"),
+    ("_f0_baseline_keys.py", 10345, "49deba72a33f4bc4095a45a144c6bf52b0a6c6dc0fe4eeae2308ef92f1cad940"),
+    ("_f0_baseline_later_checks.py", 20285, "7764066775283326dee2a7223020dbaa2695678ce13527e03e8b5ce3e1934f75"),
+    ("_f0_baseline_later_columns.py", 7831, "8450072fb1bb36de350f279699bfa6be4e1e8a1d0a48adf6aa43f94cba2fd1e0"),
+    ("_f0_baseline_later_keys.py", 16397, "1a8c73b6f7265b1083b0b94815f05b3595124e08a7cdb28f8735f9cb6189bbc6"),
+    ("_f0_baseline_policies.py", 3130, "9a2dac024a9845efcc8e115ce974bbf22902f224391b66d9cd02ed593a5d86d0"),
+    ("_f0_baseline_receipt.py", 10266, "becb089a6398681f1160e2a9ef2e0b708c1b017b1f4c6d5c123a59dea5d1d6d5"),
+    ("_f0_baseline_relations.py", 16619, "3afc9ba63679ba207584f0c5e339324c3262426fbf3a382374e42f421b9860e8"),
+    ("_f0_baseline_routine_expected.py", 8273, "299777c0ba4e41f0713f12b6f88ac709265d81a5e7ad6e14fab53ade053811f6"),
+    ("_f0_baseline_routines.py", 8227, "26bc6a132e10d46fd4877024c2efe2d3795fa2ef8c0c9b8af91657c2d94b6343"),
+    ("_f0_arc_slots.py", 17645, "1ff455d54b1963612fb268a512170fd32af508d1f13285a341687a44b38ef35a"),
+    ("_f0_installed_arc.py", 19484, "d4a480264aa900e5d265cd89b5bdd216ad668875d1c00703d941f5829ffabc65"),
+    ("_f0_installed_receipt.py", 18797, "4e8107bb113e7bee0290861ee4b1b43e6b3f9243c013ec78d9a68e68e65d6614"),
+    ("_f0_outcome_catalog.py", 31034, "a97bd762cd3db12f21ef6e2681376a8e79c2978340f4855c37bd66b65b1c5f20"),
+    ("_f0_retired_endpoint.py", 5769, "6ce0987ea3b6eff4fc0f3ce3d914e9807b103037370f8720e96773a84c811354"),
+)
+_BODY: tuple[tuple[str, int, str], ...] = (
+    ("_f0_upgrade_ddl.py", 5423, "b489504f57db72501e8c051de53b9feb52b4eaecc10946c72625dd117ed077d4"),
+    ("_f0_inverse_ddl.py", 13957, "e230e3957d7fe8b691a9a1fbe9fa59a3cc4c9d45ebdde2fb1ac01dd227579673"),
+    ("_f0_inverse_preflight.py", 2302, "461cf109dcce704ca2100704ed0a3debc4a8d935a4af6b95da66a4c246476c66"),
+    ("_f0_outcome_v1_sql.py", 54262, "1e5e69361492e2f4ef2b492c37f9bcf235a3366a1bbf738750c3fc267ecc2cbf"),
+    ("_f0_outcome_schema.py", 12453, "3064c5d55a26b2e5e6e624fd9fba0fbbcf0831d966d70bc33bdc9860bc07d204"),
+    ("_f0_correlation_guard.py", 6511, "ddcbc504b78db1515a611929550bd0e3cc0e26748f5f08bc1e6fde69a16202ad"),
+    ("_f0_correlation_schema.py", 15098, "c8a2866ca2a41ace98dad2ae4d96bfa00182045586dea4305bbcd9cb7d906479"),
+    ("_f0_correlation_v2.py", 26341, "ea8d7ec7a027af66361a72da45f147bcb5a16e9891429ad5497084193cd780b9"),
+    ("_f0_correlation_v2_sql.py", 141326, "316537fd61d07230b96acc479e5ac7fdd4104a14c7ffeab913679781e7ee1bbf"),
+    ("_f0_parent_security.py", 13938, "0ac583d4adff909806537a199ca8cdc42aec7e8bcf807eec09262e393100d681"),
+    ("_f0_lease_release_guard.py", 5820, "ddaf477064286e18b4e58e9d28d4e2c07ab855b0e47cb8b44876bacc3d8eb640"),
+    ("_f0_predecessor.py", 4747, "46959022fea5a9690e5a8060f96866adc4053bd854c266bb6106f1b1052c5ccc"),
+    ("_f0_backfill.py", 6885, "8e6b0bbc156d79f0cd5eac40993c8c31724f008a129b8667ef6b381a27e6c1db"),
+)
+
+
+def _frozen(relative: str, size: int, digest: str) -> bytes:
+    """从固定目录读取单一冻结文件，拒绝文件或目录替换。"""
+    path = _DIRECTORY / relative
+    fd = os.open(path.parent, _DIRECTORY_FLAGS)
+    try:
+        before = os.fstat(fd)
+        data = _read_frozen_source(fd, path.name, size, digest)
+        if _file_identity(before) != _file_identity(path.parent.stat(follow_symlinks=False)):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        return data
+    finally:
+        os.close(fd)
+
+
+def _bundle(files: tuple[tuple[str, int, str], ...]) -> str:
+    """按固定文件名和摘要生成一组源码的身份，文件字节有漂移时拒绝。"""
+    manifest = bytearray()
+    for relative, size, digest in files:
+        content = _frozen(relative, size, digest)
+        if "/" not in relative and relative != "env.py":
+            module = sys.modules.get(f"{__package__}.{Path(relative).stem}")
+            if module is None:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            _assert_loaded_function_namespace(
+                vars(module), content, _DIRECTORY / relative,
+                context_managers=_CONTEXT_MANAGERS.get(relative, ()),
+            )
+        manifest.extend(f"{relative} {size} {digest}\n".encode("ascii"))
+    return sha256(manifest).hexdigest()
+
+
+def assert_f0_alembic_environment(namespace: dict[str, JsonValue | FunctionType]) -> None:
+    """核对当前 Alembic env 已加载的函数代码，拒绝与冻结文件偏离。"""
+    relative, size, digest = _ENVIRONMENT[0]
+    _assert_loaded_function_namespace(namespace, _frozen(relative, size, digest), _DIRECTORY / relative)
+
+
+def _assert_operation_methods() -> None:
+    """核对当前类的版本步骤与回调方法，拒绝旧缓存或替换。"""
+    relative, size, digest = _CALLBACK[2]
+    compiled = compile(
+        _frozen(relative, size, digest), str(_DIRECTORY / relative), "exec", dont_inherit=True,
+        optimize=sys.flags.optimize,
+    )
+    operation = _f0_alembic_operation.F0AlembicOperation
+    body = next((code for code in compiled.co_consts if isinstance(code, CodeType) and code.co_name == operation.__name__), None)
+    if body is None:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    for code in body.co_consts:
+        if isinstance(code, CodeType):
+            loaded = vars(operation).get(code.co_name)
+            if (
+                not isinstance(loaded, FunctionType) or loaded.__globals__ is not vars(_f0_alembic_operation)
+                or not _same_function_code(loaded.__code__, code)
+            ):
+                raise PlatformMigrationAdmissionError(_DRIFT)
+
+
+def assert_f0_alembic_sources(script: ScriptDirectory | None) -> F0MigrationAttemptSources:
+    """校验真实 Alembic 的唯一候选后继及原八份迁移，返回持久操作所需源码身份。"""
+    if script is None or Path(script.dir).absolute() != _DIRECTORY:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    try:
+        if {path.name for path in _EXTENSION.iterdir() if path.suffix in {".py", ".pyc", ".pyo"}} != {
+            _REVISION_FILE.name, "__init__.py",
+        }:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        sources = F0MigrationAttemptSources(*(_bundle(group) for group in (_ENVIRONMENT, _CALLBACK, _ORACLE, _BODY)))
+        _assert_operation_methods()
+        assert_historical_migration_scripts(script, extension_path=_REVISION_FILE)
+        revision = script.get_revision(_F0_REVISION)
+        if (
+            revision is None or revision.revision != _F0_REVISION or revision.down_revision != _PREDECESSOR
+            or revision.branch_labels or revision.dependencies is not None
+            or vars(revision.module).get("F0AlembicOperation") is not _f0_alembic_operation.F0AlembicOperation
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        relative, size, digest = _CALLBACK[0]
+        _assert_loaded_functions(revision.module, _frozen(relative, size, digest), _REVISION_FILE)
+        return sources
+    except (CommandError, OSError, ValueError):
+        raise PlatformMigrationAdmissionError(_DRIFT) from None

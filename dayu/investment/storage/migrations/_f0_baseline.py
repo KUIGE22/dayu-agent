@@ -17,6 +17,7 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy.engine import Connection
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage import db as storage_db
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineSchemaACL
@@ -275,16 +276,31 @@ def _assert_loaded_functions(module: ModuleType, source: bytes, path: Path) -> N
     Raises:
         PlatformMigrationAdmissionError: 本地函数集合、模块归属或代码不符。
     """
+    _assert_loaded_function_namespace(vars(module), source, path)
+
+
+def _assert_loaded_function_namespace(
+    namespace: dict[str, JsonValue | FunctionType], source: bytes, path: Path,
+    *, context_managers: tuple[str, ...] = (),
+) -> None:
+    """校验源码与已加载函数命名空间；Alembic env 无需注册到 sys.modules。"""
     compiled = compile(source, str(path), "exec", dont_inherit=True, optimize=sys.flags.optimize)
     expected = {
         code.co_name: code for code in compiled.co_consts
         if isinstance(code, CodeType) and code.co_flags & CO_OPTIMIZED and code.co_name.isidentifier()
     }
-    namespace = vars(module)
     actual = {
         name: function for name, function in namespace.items()
         if isinstance(function, FunctionType) and function.__globals__ is namespace
     }
+    for name in context_managers:
+        wrapper = namespace.get(name)
+        if not isinstance(wrapper, FunctionType) or wrapper.__module__ != namespace.get("__name__"):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        wrapped = vars(wrapper).get("__wrapped__")
+        if not isinstance(wrapped, FunctionType) or wrapped.__globals__ is not namespace:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        actual[name] = wrapped
     if actual.keys() != expected.keys() or any(
         not _same_function_code(actual[name].__code__, code) for name, code in expected.items()
     ):
@@ -431,11 +447,14 @@ def _assert_source_health_dependency(source: bytes) -> None:
     _assert_loaded_functions(module, source, path)
 
 
-def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
+def assert_historical_migration_scripts(
+    script: ScriptDirectory | None, *, extension_path: Path | None = None,
+) -> None:
     """在允许 Alembic 处理请求前核对实际 script 目录、历史图头及本地函数代码。
 
     Args:
         script: 当前 Alembic 环境实际持有的脚本目录。
+        extension_path: 已由调用方单独核验的唯一扩展脚本绝对路径。
 
     Returns:
         无。校验源码、图头、顶层函数代码、有限本地依赖及 0006–0008 的固定全局值。
@@ -444,13 +463,19 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
     """
     try:
-        if (
-            script is None or script.sourceless or script.recursive_version_locations
-            or Path(script.versions).absolute() != _VERSIONS
-        ):
+        if script is None or script.sourceless or script.recursive_version_locations:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        if extension_path is None:
+            if Path(script.versions).absolute() != _VERSIONS:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+        elif tuple(Path(path).absolute() for path in script.version_locations) != (_VERSIONS, extension_path.parent):
             raise PlatformMigrationAdmissionError(_DRIFT)
         sources = _check_historical_sources(_VERSIONS)
         nodes = tuple(script.walk_revisions())
+        if extension_path is not None:
+            if not nodes or Path(nodes[0].path).absolute() != extension_path:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            nodes = nodes[1:]
         actual = tuple(
             (node.revision, node.down_revision, node.branch_labels, node.dependencies, Path(node.path).absolute())
             for node in nodes

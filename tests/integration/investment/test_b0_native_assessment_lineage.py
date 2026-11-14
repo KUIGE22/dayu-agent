@@ -1,6 +1,6 @@
 """在隔离 PostgreSQL 中沿 O01 合成结果核对原评估解析器及 P1 父键。"""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from json import loads
@@ -23,6 +23,7 @@ from dayu.contracts.agent_execution import (
     parse_run_outcome_envelope_v1,
 )
 from dayu.investment.domain.agent_assessment import (
+    AssessmentDecisionV1,
     AssessmentExpectedContext,
     AssessmentParseError,
     AssessmentRejectionCode,
@@ -65,6 +66,21 @@ _Q39 = "unit_primary_treatment_bindings"
 _Q63 = "agent_assessment_claims"
 _Q64 = "agent_assessment_risk_flags"
 _Q08 = "quant_evidence_bundle_items"
+
+
+@dataclass(frozen=True, slots=True)
+class AssessmentChain:
+    """保存原生评估父链的键及来源，用于独立读取。"""
+
+    portfolio: Row
+    opening: Row
+    scope: Row
+    policy: Row
+    binding: Row
+    result: Row
+    item: Row
+    parsed: ParsedAgentAssessmentV1
+    raw: bytes
 
 
 def _digest(label: str) -> str:
@@ -133,7 +149,7 @@ def _read_assessment_context(conn: Connection, unit: Row) -> tuple[AssessmentExp
     ), values
 
 
-def _fixture_raw(context: AssessmentExpectedContext) -> bytes:
+def _fixture_raw(context: AssessmentExpectedContext, decision: AssessmentDecisionV1) -> bytes:
     """参数为实际读回的上下文。将独立黄金向量绑定至来源身份并返回字节，形态失配时抛断言。"""
     payload: dict[str, JsonValue] = loads(assessment_golden.GOLDEN)
     payload.update(
@@ -155,6 +171,15 @@ def _fixture_raw(context: AssessmentExpectedContext) -> bytes:
         "evidence_version": source.evidence_version, "evidence_sha256": source.evidence_sha256,
         "claim_target": "RISK_FLAG:VALUATION_RISK",
     })
+    payload["decision"] = decision.value
+    if decision is AssessmentDecisionV1.CAUTION:
+        claims = payload["claims"]
+        assert isinstance(claims, list)
+        claims.append({"claim_id": "C0001", "claim_ordinal": 1, "display_text": "估值存在不确定性",
+                       "kind": "UNCERTAINTY", "citation_ordinals": [len(items)]})
+        items.append({"citation_ordinal": len(items), "bundle_item_ordinal": 0, "evidence_id": str(source.evidence_id),
+                      "evidence_version": source.evidence_version, "evidence_sha256": source.evidence_sha256,
+                      "claim_target": "CLAIM:C0001"})
     return _canonical(payload)
 
 
@@ -309,9 +334,8 @@ def _bind_both_arms(conn: Connection, evidence: Row, assessment: Row, arms: Row,
     return row
 
 
-def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6_pg: tuple[Engine, Engine]) -> None:
-    """参数为隔离管理和应用引擎。核对 O01 原字节、原解析器和评估父链，偏离时测试失败。"""
-    engine, app = shadow_v6_pg
+def seed_assessment_chain(engine: Engine, app: Engine, decision: AssessmentDecisionV1) -> AssessmentChain:
+    """在隔离引擎中提交指定评估并持久化其父键，失配时传播异常。"""
     with engine.begin() as conn:
         install_fixture_research_routines(conn)
     portfolio, opening = genesis._parents_and_genesis(engine)
@@ -326,13 +350,13 @@ def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6
                    "cost_recipient_sha256": _digest(arm)}
             phase._insert(conn, phase._ARMS, row)
             arms.update({f"{arm.lower()}_arm_id": row["arm_id"], f"{arm.lower()}_arm_code": arm})
-        scope, _ = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
+        scope, policy = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
         _seed_source_item(conn, portfolio, scope)
     arc = enqueue_and_reserve(engine, app, scope)
     with engine.begin() as conn:
         context, _ = _read_assessment_context(conn, scope)
         invocation = seed_bound_research_invocation(conn, scope, arc)
-    raw = _fixture_raw(context)
+    raw = _fixture_raw(context, decision)
     envelope, usage_hash = _typed_outcome(arc, invocation, raw)
     generic = commit_generic_fixture(app, arc, envelope=envelope)
     assert generic["host_outcome"] == "RESULT_COMMITTED" and generic["result_document_bytes"] == envelope.result_canonical_bytes
@@ -344,7 +368,7 @@ def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6
         retained = _durable_raw(conn, result)
         assert retained == raw and result["usage_observation_sha256"] == usage_hash
         parsed = parse_agent_assessment_v1(retained, context)
-        assert parsed.normalized_bytes == raw and parsed.assessment.decision.value == "SUPPORT"
+        assert parsed.normalized_bytes == raw and parsed.assessment.decision is decision
         wrong_item = replace(context.bundle_items[0], evidence_sha256=_digest("wrong-item"))
         with pytest.raises(AssessmentParseError) as mismatched:
             parse_agent_assessment_v1(retained, replace(context, bundle_items=(wrong_item,)))
@@ -354,6 +378,15 @@ def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6
         evidence = _insert_evidence(conn, invocation, result, retained, parsed, now)
         assessment = _insert_assessment(conn, evidence, item, parsed, now)
         binding = _bind_both_arms(conn, evidence, assessment, arms, now)
+    return AssessmentChain(portfolio, opening, scope, policy, binding, result, item, parsed, raw)
+
+
+def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6_pg: tuple[Engine, Engine]) -> None:
+    """参数为隔离管理和应用引擎。核对 O01 原字节、原解析器和评估父链，偏离时测试失败。"""
+    engine, app = shadow_v6_pg
+    chain = seed_assessment_chain(engine, app, AssessmentDecisionV1.SUPPORT)
+    binding, scope, result = chain.binding, chain.scope, chain.result
+    raw, parsed, item = chain.raw, chain.parsed, chain.item
     engine.dispose()
     with engine.begin() as observer:
         row = observer.execute(text(f"""
