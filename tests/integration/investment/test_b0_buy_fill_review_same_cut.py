@@ -32,6 +32,7 @@ from tests.integration.investment import test_b0_buy_combined_public_deployment 
 from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_buy_fill_write as fill
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
+from tests.integration.investment import test_b0_common_outcome_cut as native_cut
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_human_review_same_cut as human
 from tests.integration.investment import test_b0_native_assessment_lineage as assessment
@@ -239,6 +240,7 @@ def _install_lanes(admin: Engine) -> None:
         settlement._install_adaptation(conn)
         install_fixture_research_routines(conn)
         install_research_owner_coinstall_fixture(conn)
+        native_cut.install_common_outcome_cut_fixture(conn)
         billing.install_sent_cost_fixture(conn)
         human._install_review(conn)
         install_settled_observation_fixture(conn)
@@ -387,7 +389,6 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
     three._seed_peer_portfolios(admin, unit)
     tenant, obligation = unit["tenant_id"], unit["obligation_id"]
     assert isinstance(tenant, UUID) and isinstance(obligation, UUID)
-    experiment = terminal._fields(unit, three._EXPERIMENT)
     resolution = _prepare_sent_cost(admin, app, unit)
     _settle_buy(admin, app, unit, claim)
 
@@ -398,20 +399,19 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
         return terminal._fields(cost, (*single._COST_KEY, "cost_set_sha256"))
 
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
-        phase.snapshots._set_tenant(conn, tenant)
-        boundary, cuts, stamp = three._seal_fixture_cut(
+        boundary, window_end, cost_xid = native_cut.make_draft_in_transaction(
             conn,
-            experiment,
             unit,
-            ordinals=(4, 1, 1),
-            tail_kinds=("T1_RELEASE", "OPENING", "OPENING"),
-            post_settlement=True,
-            forward_count=1,
             cost_at_cut=cost_at_cut,
+            forward_count=1,
         )
+        cuts = native_cut.owner_cut_rows(conn, boundary)
+        stamp = cuts[0]["cut_observed_at"]
+        assert isinstance(stamp, datetime) and stamp >= window_end
+        assert [cut["economic_commit_ordinal"] for cut in cuts] == [4, 1, 1]
         mark = _durable_mark(conn, claim)
         points = _value_same_cut(conn, boundary, unit, cuts, mark)
-        times = _actual_grid(conn, cuts[0], stamp)
+        times = _actual_grid(conn, cuts[0], window_end)
         assert points[0].valuation_points[-1].cash_minor == 726
         assert points[0].valuation_points[-1].market_value_minor == 1644
         human._seal_common(
@@ -424,6 +424,7 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
             valuations=points,
             observe_settled=observe_settled_checkpoint,
             point_times=times,
+            valuation_end=window_end,
         )
         target, draft = human._seal_brief_inputs(conn, boundary, stamp)
         actor, authority = human._review_actor(conn, tenant)
@@ -437,8 +438,8 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
         assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", 4, 4)
         assert retained.ledger_transaction_id == cuts[0]["ledger_transaction_id"]
         assert retained.economic_commit_sha256 == cuts[0]["economic_commit_sha256"]
-        assert retained.settled_at <= stamp
-        assert _actual_grid(conn, cuts[0], stamp) == times
+        assert retained.settled_at <= window_end <= stamp
+        assert _actual_grid(conn, cuts[0], window_end) == times
         point_document: list[JsonValue] = [
             [when.isoformat(), asdict(value)] for when, value in zip(times, points[0].valuation_points, strict=True)
         ]
@@ -455,7 +456,7 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
         ).one()
         assert digest == three._digest("POINTS", canonical_json_bytes(point_document))
         assert isinstance(start, datetime) and isinstance(seconds, int)
-        assert end == stamp and start == stamp - timedelta(seconds=seconds) and start <= _OPENING_AT
+        assert end == window_end and start == window_end - timedelta(seconds=seconds) and start <= _OPENING_AT
         created_at = resolution["created_at"]
         assert isinstance(created_at, datetime) and times[2] <= created_at <= retained.settled_at <= stamp
         linked = human._read_linked_metrics(conn, params, boundary)
@@ -486,10 +487,11 @@ def test_same_cut_review_links_actual_buy_settlement_and_nonempty_cost(
         )
         durable_cost: Row = dict(conn.execute(_COST_CUT, boundary).mappings().one())
         xid = cuts[0]["cut_transaction_snapshot_xid"]
-        assert durable_cost["cut_transaction_snapshot_xid"] == xid
-        assert durable_cost["cut_observed_at"] == stamp
+        assert durable_cost["cut_transaction_snapshot_xid"] == cost_xid == xid
+        assert durable_cost["cut_observed_at"] == window_end
+        root = conn.execute(native_cut._HEAD, boundary).one()[2]
         assert conn.execute(_READ_CUTS, boundary).all() == [
-            (arm, xid, stamp, stamp, three._ordered_root(cuts)) for arm in ("Q0", "A1", "A2")
+            (arm, xid, stamp, window_end, root) for arm in ("Q0", "A1", "A2")
         ]
         _, charges = population._read_cost_population_at_cut(conn, durable_cost)
         assert charges == ((resolution["invocation_id"], Decimal(100)),)
