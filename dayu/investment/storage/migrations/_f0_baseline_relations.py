@@ -268,8 +268,8 @@ def read_f0_baseline_relations(
         exact_policies = read_f0_baseline_policies(name, enabled, policies)
         exact_triggers = read_f0_baseline_triggers(name, triggers)
         if name == "organizations":
-            routines = read_f0_baseline_routines(raw_routines)
             schema_acl = read_f0_baseline_schema_acl(raw_schema_acl, owner_oid)
+            routines = read_f0_baseline_routines(raw_routines, schema_acl)
         if schema_acl is None or any(policy.role_oid != schema_acl.app_oid for policy in exact_policies):
             raise PlatformMigrationAdmissionError(_DRIFT)
         acl = read_f0_baseline_table_acl(name, table_acl, schema_acl, tuple(column.name for column in columns))

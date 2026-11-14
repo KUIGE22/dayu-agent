@@ -4,6 +4,11 @@ from dataclasses import dataclass
 
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline_acl import (
+    F0BaselineGrant,
+    F0BaselineSchemaACL,
+    _raw_acl,
+)
 from dayu.investment.storage.migrations._f0_baseline_routine_expected import (
     _EXPECTED_ROUTINES,
     _EXPECTED_TRIGGERS,
@@ -33,18 +38,13 @@ COALESCE((
         AND p.procost = 100 AND p.prorows = 0
         AND CASE WHEN p.pronargs = 0 THEN p.proargnames IS NULL
                  ELSE p.pronargs = 1 AND p.proargnames = ARRAY['v'] END,
-        p.proacl IS NULL,
-        ARRAY(
-            SELECT CASE
-                WHEN grant_row.grantor <> p.proowner OR grant_row.is_grantable
-                  OR grant_row.privilege_type <> 'EXECUTE' THEN NULL
-                WHEN grant_row.grantee = p.proowner THEN 'owner'
-                WHEN grant_row.grantee = 0::oid THEN 'public'
-                WHEN grantee.rolname = 'dayu_platform_app' THEN 'app'
-            END
-            FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS grant_row
-            LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = grant_row.grantee
-        )
+        p.proowner::bigint, p.proacl::pg_catalog.text,
+        COALESCE((
+            SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+                g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
+            ) ORDER BY g.grantee)
+            FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS g
+        ), '[]'::jsonb)
     ) ORDER BY p.proname COLLATE pg_catalog."C", p.proargtypes)
     FROM pg_catalog.pg_proc AS p
     JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
@@ -73,7 +73,7 @@ COALESCE((
 
 @dataclass(frozen=True, slots=True)
 class F0BaselineRoutine:
-    """已核函数的目录 OID、签名及冻结函数体摘要。"""
+    """已核函数身份及同一快照中的原 ACL 与有效执行授权。"""
 
     oid: int
     name: str
@@ -81,6 +81,9 @@ class F0BaselineRoutine:
     body_sha256: str
     default_acl: bool
     execute_grantees: tuple[str, ...]
+    owner_oid: int
+    raw_acl: str | None
+    effective_grants: tuple[F0BaselineGrant, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,17 +97,39 @@ class F0BaselineTrigger:
     event_mask: int
 
 
-def read_f0_baseline_routines(raw: JsonValue) -> tuple[F0BaselineRoutine, ...]:
-    """核对目录投影 raw 中的平台函数。返回完整固定签名及身份，漂移时拒绝。"""
+def _execute_grants(
+    raw: JsonValue, owner: int, expected: tuple[int, ...],
+) -> tuple[F0BaselineGrant, ...]:
+    """核对同一快照观察的执行授权。仅在预期包含 PUBLIC 时接受 OID 0。"""
+    if not isinstance(raw, list) or len(raw) != len(expected):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    grants: list[F0BaselineGrant] = []
+    for row, expected_grantee in zip(raw, sorted(expected), strict=True):
+        if not isinstance(row, list) or len(row) != 4:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        grantor, grantee, privilege, grantable = row
+        if (
+            type(grantor) is not int or grantor != owner
+            or type(grantee) is not int or grantee != expected_grantee
+            or privilege != "EXECUTE" or grantable is not False
+        ):
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        grants.append(F0BaselineGrant(grantor, grantee, "EXECUTE", grantable))
+    return tuple(grants)
+
+
+def read_f0_baseline_routines(raw: JsonValue, schema_acl: F0BaselineSchemaACL) -> tuple[F0BaselineRoutine, ...]:
+    """核对当前目录投影的平台函数及同快照角色身份。定义或授权漂移时拒绝。"""
     if not isinstance(raw, list) or len(raw) != len(_ROUTINES):
         raise PlatformMigrationAdmissionError(_DRIFT)
     actual: dict[tuple[str, str], F0BaselineRoutine] = {}
     for row in raw:
-        if not isinstance(row, list) or len(row) != 12:
+        if not isinstance(row, list) or len(row) != 13:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        oid, name, args, language, digest, result, strict, volatility, parallel, exact, default_acl, grants = row
+        oid, name, args, language, digest, result, strict, volatility, parallel, exact, owner, raw_acl, grants = row
         if (
             type(oid) is not int or not 0 < oid <= _OID_MAX
+            or type(owner) is not int or owner != schema_acl.owner_oid
             or type(name) is not str or type(args) is not str or type(digest) is not str
             or type(strict) is not bool or exact is not True or (name, args) in actual
         ):
@@ -113,19 +138,21 @@ def read_f0_baseline_routines(raw: JsonValue) -> tuple[F0BaselineRoutine, ...]:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if args:
             expected_grants = ("app", "owner")
+            expected_grantees = (schema_acl.app_oid, owner)
         elif name in {"guard_evidence_append_only", "evidence_link_digest_insert",
                       "guard_job_runs_request_identity_immutable"}:
             expected_grants = ("owner",)
+            expected_grantees = (owner,)
         else:
             expected_grants = ("owner", "public")
+            expected_grantees = (owner, 0)
         uses_default = expected_grants == ("owner", "public")
-        if (
-            default_acl is not uses_default or not isinstance(grants, list)
-            or len(grants) != len(expected_grants)
-            or not all(grant in grants for grant in expected_grants)
-        ):
+        if (raw_acl is None) is not uses_default:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        actual[name, args] = F0BaselineRoutine(oid, name, args, digest, uses_default, expected_grants)
+        actual[name, args] = F0BaselineRoutine(
+            oid, name, args, digest, uses_default, expected_grants, owner,
+            None if raw_acl is None else _raw_acl(raw_acl), _execute_grants(grants, owner, expected_grantees),
+        )
     return tuple(actual[key] for key in sorted(actual))
 
 

@@ -87,6 +87,25 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
             (schema.app_oid, "USAGE"), (schema.audit_oid, "USAGE"),
         }
         assert len({schema.owner_oid, schema.app_oid, schema.audit_oid}) == 3
+        assert query_all(connection, """
+            SELECT p.oid::pg_catalog.int8, p.proowner::pg_catalog.int8, p.proacl::pg_catalog.text
+            FROM pg_catalog.pg_proc AS p
+            WHERE p.pronamespace = 'dayu_platform'::pg_catalog.regnamespace
+            ORDER BY p.oid
+        """) == sorted((row.oid, row.owner_oid, row.raw_acl) for row in baseline.routines)
+        assert query_all(connection, """
+            SELECT p.oid::pg_catalog.int8, g.grantor::pg_catalog.int8, g.grantee::pg_catalog.int8,
+                g.privilege_type, g.is_grantable
+            FROM pg_catalog.pg_proc AS p CROSS JOIN LATERAL
+                pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS g
+            WHERE p.pronamespace = 'dayu_platform'::pg_catalog.regnamespace
+            ORDER BY p.oid, g.grantee
+        """) == sorted(
+            (row.oid, grant.grantor_oid, grant.grantee_oid, grant.privilege, grant.grantable)
+            for row in baseline.routines for grant in row.effective_grants
+        )
+        assert any(row.default_acl and row.raw_acl is None and row.effective_grants[0].grantee_oid == 0
+                   for row in baseline.routines)
         assert sum(len(table.acl.grants) for table in tables) == 351
         assert sum(len(table.acl.columns) for table in tables) == 74
         assert all(
@@ -305,6 +324,9 @@ def test_baseline_retains_native_acl_order_separately_from_grant_meaning(origina
     pytest.param((
         "GRANT EXECUTE ON FUNCTION dayu_platform.guard_evidence_append_only() TO PUBLIC",
     ), id="routine-acl"),
+    pytest.param((
+        "ALTER FUNCTION dayu_platform.guard_evidence_append_only() OWNER TO dayu_platform_audit",
+    ), id="routine-owner"),
     pytest.param((
         "CREATE OR REPLACE FUNCTION dayu_platform.job_leases_single_release() RETURNS trigger "
         "LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;'",
