@@ -1,6 +1,7 @@
 """在原 P1 验证现金组合 Q55 和同截面原始 Q70/Q71 归因。"""
 
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -28,7 +29,7 @@ pytestmark = pytest.mark.integration
 _PATH = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _SOURCES = (
     ("portfolio-outcome-arm-cost.sql", "1798544a124e1ba014782b8792fc7bfb20b67e6482ae4500c444bb82e6948803"),
-    ("portfolio-outcome-cash.sql", "25671d3b9bddd4768b9036411ac5c162562f9e47a8e171557ebd9a3002e6da55"),
+    ("portfolio-outcome-cash.sql", "e5f1470ea663a1c4489f3ae211d137a2575a33fa8f69829fde1ab270597e9556"),
 )
 _ARGS = ingress._CUT_ARGS + ",CAST(:arm_code AS varchar),CAST(:ledger_cut_sha256 AS char(64))"
 _OUTCOME = text(f"SELECT o.* FROM dayu_platform._generate_cash_only_portfolio_outcome_v1({_ARGS}) o")
@@ -38,6 +39,20 @@ _COST = text("""
     CROSS JOIN LATERAL dayu_platform._portfolio_outcome_arm_cost_v1(s,c) m
     WHERE s.tenant_id=:tenant_id AND s.outcome_snapshot_id=:outcome_snapshot_id AND c.arm_code=:arm_code
 """)
+_PERSISTED_COUNT = text("""
+    SELECT count(*) FROM dayu_platform.portfolio_outcomes
+    WHERE (tenant_id,outcome_snapshot_id,outcome_snapshot_version)
+        =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version)
+""")
+_ENDPOINTS = text("""
+    SELECT t.created_at,q.return_observation_start_at,q.as_of_at,t.transaction_fingerprint,
+           q.return_anchor_identity_sha256,q.evaluation_policy_sha256,q.cost_set_sha256
+    FROM dayu_platform.common_outcome_ledger_cuts c
+    JOIN dayu_platform.common_outcome_snapshots q USING (tenant_id,outcome_snapshot_id,outcome_snapshot_version)
+    JOIN dayu_platform.shadow_ledger_transactions t USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+    WHERE (c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,c.arm_code)
+        =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:arm_code)
+""")
 _ACK = "synthetic O35 cash outcome commit acknowledgement loss"
 _Row = three._Row
 
@@ -46,6 +61,31 @@ def install_portfolio_arm_cost_fixture(conn: Connection) -> None:
     """安装固定摘要的原 Q70/Q71 读取器，摘要失配时抛异常。"""
     source, digest = _SOURCES[0]
     conn.exec_driver_sql(codec._pinned(_PATH / source, digest).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def _assert_late_window_rejected(
+    rr: Engine, unit: _Row, cost_at_cut: Callable[[Connection, _Row, datetime, int], _Row],
+) -> None:
+    """持久开仓早于合法截点窗口时，验证真实 Q54 保留并且没有 Q55。"""
+    with rr.begin() as conn, conn.begin_nested() as scratch:
+        v6._tenant(conn, {"tenant": unit["tenant_id"]})
+        assert conn.execute(text("""
+            UPDATE dayu_platform.quant_policy_snapshots SET return_window_seconds=60
+            WHERE tenant_id=:tenant_id
+        """), unit).rowcount == 1
+        boundary, _, _ = ingress.make_draft_in_transaction(conn, unit, cost_at_cut=cost_at_cut, forward_count=0)
+        cuts = ingress.owner_cut_rows(conn, boundary)
+        a1 = cuts[1]
+        opening, window_start, terminal_at, *_ = conn.execute(_ENDPOINTS, a1).one()
+        assert isinstance(opening, datetime) and isinstance(window_start, datetime) and isinstance(terminal_at, datetime)
+        assert opening < window_start == terminal_at - timedelta(seconds=60)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert conn.execute(cash._CAPTURE, a1).mappings().one()["cash_minor"] == Decimal(1000)
+        with pytest.raises(DBAPIError) as late, conn.begin_nested():
+            conn.execute(_OUTCOME, a1).one()
+        o44._assert_rejection(late.value, "23514", "CASH_PORTFOLIO_OUTCOME_INCEPTION_UNAVAILABLE")
+        assert conn.execute(_PERSISTED_COUNT, a1).scalar_one() == 0
+        scratch.rollback()
 
 
 def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
@@ -70,8 +110,9 @@ def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
         cost = billing.seal_prepared_sent_cost_fixture(conn, resolution, stamp, xid)
         return terminal._fields(cost, (*single._COST_KEY, "cost_set_sha256"))
 
-    boundary, _, _ = ingress.make_draft(admin, unit, cost_at_cut=cost_at_cut)
     rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    _assert_late_window_rejected(rr, unit, cost_at_cut)
+    boundary, _, _ = ingress.make_draft(admin, unit, cost_at_cut=cost_at_cut)
     with rr.begin() as conn:
         v6._tenant(conn, {"tenant": unit["tenant_id"]})
         cuts = ingress.owner_cut_rows(conn, boundary)
@@ -116,6 +157,19 @@ def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
     ))
     with rr.begin() as reader:
         assert reader.connection.driver_connection is not backend
+        opening, window_start, terminal_at, fingerprint, anchor, policy, cost_set = reader.execute(_ENDPOINTS, request).one()
+        assert isinstance(opening, datetime) and isinstance(window_start, datetime) and isinstance(terminal_at, datetime)
+        assert window_start <= opening < terminal_at
+        assert retained["input_manifest_sha256"] == codec._domain_hash(
+            "DAYU_OUTCOME_CASH_PORTFOLIO_INPUT_V1",
+            codec._canonical([
+                str(snapshot["portfolio_snapshot_sha256"]), str(snapshot["input_manifest_sha256"]),
+                str(request["ledger_cut_sha256"]), anchor, fingerprint,
+                codec._epoch_microseconds(opening), codec._epoch_microseconds(terminal_at),
+                policy, cost_set, str(retained["arm_cost_entry_manifest_root_sha256"]), 1,
+            ]),
+        )
+        assert reader.execute(_PERSISTED_COUNT, request).scalar_one() == 1
         v6._tenant(reader, request)
         reader.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
         assert dict(reader.execute(_OUTCOME, request).mappings().one()) == retained

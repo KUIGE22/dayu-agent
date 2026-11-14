@@ -13,7 +13,7 @@ DECLARE
     expected dayu_platform.portfolio_outcomes%ROWTYPE;
     stored dayu_platform.portfolio_outcomes%ROWTYPE;
     cost record;
-    opening_at timestamptz;
+    opening dayu_platform.shadow_ledger_transactions%ROWTYPE;
     invalid constant text:='CASH_PORTFOLIO_OUTCOME_SOURCE_INVALID';
 BEGIN
     IF p_tenant IS NULL OR p_tenant IS DISTINCT FROM NULLIF(current_setting('app.tenant_id',true),'')::uuid
@@ -40,16 +40,25 @@ BEGIN
     WHERE (v.tenant_id,v.experiment_id,v.experiment_version,v.experiment_config_sha256,
            v.outcome_snapshot_id,v.outcome_snapshot_version,v.outcome_snapshot_sha256,v.arm_id,v.arm_code,v.ledger_cut_sha256)
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash,p_snapshot,p_snapshot_version,p_snapshot_hash,cut.arm_id,p_arm,p_cut_hash);
-    SELECT t.created_at INTO STRICT opening_at FROM dayu_platform.shadow_ledger_transactions t
-    WHERE (t.tenant_id,t.portfolio_id,t.portfolio_version,t.ledger_transaction_id,t.transaction_version)
-        =(cut.tenant_id,cut.portfolio_id,cut.portfolio_version,cut.ledger_transaction_id,cut.transaction_version)
-      AND isfinite(t.created_at) AND t.created_at<=common.return_observation_end_at;
-    -- Q54's owner verifies the single historical OPENING. The baseline is
-    -- the window start or the portfolio's creation, whichever is later.
+    -- Q54 校验唯一原生开仓；Q55 用同一笔开仓和实际 Q53 经济时点固定收益区间。
     IF valuation IS DISTINCT FROM dayu_platform._generate_cash_only_shadow_portfolio_snapshot_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_hash,p_snapshot,p_snapshot_version,p_snapshot_hash,p_arm,p_cut_hash)
        OR valuation.created_at<common.cut_sealed_at OR valuation.market_value_minor<>0 OR valuation.reserved_minor<>0 THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT t.* INTO STRICT opening FROM dayu_platform.shadow_ledger_transactions t
+    WHERE (t.tenant_id,t.portfolio_id,t.portfolio_version,t.ledger_transaction_id,t.transaction_version,t.transaction_fingerprint,
+           t.economic_commit_ordinal,t.economic_transaction_ordinal,t.economic_manifest_root_sha256,t.economic_commit_sha256)
+        =(cut.tenant_id,cut.portfolio_id,cut.portfolio_version,cut.ledger_transaction_id,cut.transaction_version,cut.transaction_fingerprint,
+          cut.last_transaction_economic_commit_ordinal,cut.last_economic_transaction_ordinal,
+          cut.last_transaction_economic_manifest_root_sha256,cut.last_transaction_economic_commit_sha256)
+      AND t.transaction_kind='OPENING';
+    IF NOT isfinite(opening.created_at) OR NOT isfinite(common.as_of_at)
+       OR opening.created_at>=common.as_of_at THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF common.return_observation_start_at>opening.created_at THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='CASH_PORTFOLIO_OUTCOME_INCEPTION_UNAVAILABLE';
     END IF;
     SELECT * INTO STRICT cost FROM dayu_platform._portfolio_outcome_arm_cost_v1(common,cut);
     -- Positive starting cash and genuine zero cash are both flat in this
@@ -63,9 +72,9 @@ BEGIN
         'effective_cost_basis',cost.cost_basis,'billing_status',cost.bill_state,'created_at',NULL));
     expected.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_CASH_PORTFOLIO_INPUT_V1',
         jsonb_build_array(valuation.portfolio_snapshot_sha256,valuation.input_manifest_sha256,p_cut_hash,
-            common.return_anchor_identity_sha256,dayu_platform.knowledge_timestamp_json_v1(common.return_observation_start_at)::jsonb,
-            dayu_platform.knowledge_timestamp_json_v1(greatest(opening_at,common.return_observation_start_at))::jsonb,
-            dayu_platform.knowledge_timestamp_json_v1(common.return_observation_end_at)::jsonb,
+            common.return_anchor_identity_sha256,opening.transaction_fingerprint,
+            dayu_platform.knowledge_timestamp_json_v1(opening.created_at)::jsonb,
+            dayu_platform.knowledge_timestamp_json_v1(common.as_of_at)::jsonb,
             common.evaluation_policy_sha256,common.cost_set_sha256,cost.entry_root,expected.algorithm_version));
     SELECT o.* INTO stored FROM dayu_platform.portfolio_outcomes o
     WHERE (o.tenant_id,o.experiment_id,o.experiment_version,o.experiment_config_sha256,
