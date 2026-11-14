@@ -61,7 +61,7 @@ _READ_COST_SET = text(f"""
 """)
 
 
-def install_cost_set_guard(conn: Connection) -> None:
+def install_cost_set_guard(conn: Connection, *, install_genesis_codecs: bool = True) -> None:
     """安装固定归档中的成本编解码器、守卫、两条触发器和最小列权限。"""
     functions = archive._archived_sql(f"{native._CODEC_DIR}/cost-provider-functions.sql", native._FUNCTIONS_SHA)
     end = functions.index(b"CREATE FUNCTION dayu_platform.provider_bill_pending_preimage_v1")
@@ -78,6 +78,8 @@ def install_cost_set_guard(conn: Connection) -> None:
     conn.exec_driver_sql(grants.decode(), execution_options=archive._NO_PARAMETERS)
     triggers = archive._archived_sql(f"{native._CODEC_DIR}/cost-provider-triggers.sql", _TRIGGERS_SHA)
     conn.exec_driver_sql(b"\n".join(triggers.splitlines()[:2]).decode(), execution_options=archive._NO_PARAMETERS)
+    if not install_genesis_codecs:
+        return
     knowledge = archive._archived_sql(native._KNOWLEDGE, native._KNOWLEDGE_SHA)
     start = knowledge.index(b"CREATE FUNCTION dayu_platform.knowledge_cost_genesis_root_preimage_v1")
     end = knowledge.index(b"CREATE FUNCTION dayu_platform.knowledge_cost_manifest_preimage_v1")
@@ -91,29 +93,19 @@ def empty_cost_set_rows(conn: Connection, experiment: _Row, stamp: datetime, xid
     assert isinstance(version, int) and isinstance(config, str)
     conn.execute(text("SELECT pg_catalog.set_config('app.tenant_id', :tenant, true)"), {"tenant": str(tenant)})
     genesis = ensure_model_cost_knowledge_genesis(conn, tenant, experiment_id, version, config)
-    allocation = dict(conn.execute(text(f"""
-        SELECT horizon_id, cost_base_currency, cost_allocation_policy_version, cost_allocation_policy_sha256,
-               cost_recipient_manifest_sha256, shared_pool_recipient_id, shared_pool_recipient_sha256
-        FROM dayu_platform.quant_experiments e WHERE {native._filter('e', native._EXPERIMENT)}
-    """), experiment).mappings().one())
-    cut: _Row = {
+    authority: _Row = {
         **experiment, "cost_knowledge_commit_ordinal": 0,
         "cost_knowledge_manifest_root_sha256": genesis.manifest_root_sha256,
         "cost_knowledge_commit_sha256": genesis.commit_sha256,
-        "horizon_id": allocation["horizon_id"], "evaluation_version": 1, "idempotency_request_id": uuid4(),
-        "cost_set_id": uuid4(), "cost_set_version": 1, "cost_cutoff_at": stamp,
-        "cost_knowledge_cut_id": uuid4(), "cost_knowledge_cut_version": 1,
-        "cost_knowledge_cut_sha256": sha256(b"fixture.Q88.cut.identity").hexdigest(),
     }
-    request = conn.execute(_REQUEST, cut).scalar_one()
-    assert isinstance(request, bytes)
-    cut["request_identity_sha256"] = sha256(request).hexdigest()
+    cut, allocation = cost_cut_fixture_row(conn, authority, stamp, xid, evaluation=1)
     population = native._population_preimage(conn, cut, [])
     domain, scope, body = population.split(b"\0", maxsplit=2)
     assert domain == native._POPULATION_DOMAIN and body == b'{"declared_count":0,"members":[]}'
     entry = b"\0".join((b"DAYU_MODEL_COST_ENTRY_MANIFEST_V1", scope, body))
     cost: _Row = {
-        **cut, **allocation, "expected_invocation_count": 0, "expected_entry_count": 0,
+        **{key: value for key, value in cut.items() if key not in ("cut_observed_at", "cut_transaction_snapshot_xid")},
+        **allocation, "expected_invocation_count": 0, "expected_entry_count": 0,
         "invocation_population_manifest_root_sha256": sha256(population).hexdigest(),
         "entry_manifest_root_sha256": sha256(entry).hexdigest(), "total_effective_cost_minor": 0,
         "state": "SEALED", "row_version": 1, "created_at": stamp, "sealed_at": stamp,
@@ -121,7 +113,29 @@ def empty_cost_set_rows(conn: Connection, experiment: _Row, stamp: datetime, xid
     content = conn.execute(_SET_CONTENT, cost).scalar_one()
     assert isinstance(content, bytes)
     cost["cost_set_sha256"] = sha256(content).hexdigest()
-    return {**cut, "cut_observed_at": stamp, "created_at": stamp, "cut_transaction_snapshot_xid": xid}, cost
+    return cut, cost
+
+
+def cost_cut_fixture_row(
+    conn: Connection, authority: _Row, stamp: datetime, xid: int, *, evaluation: int,
+) -> tuple[_Row, _Row]:
+    """将夹具 Q88 绑定到指定真实 Q86，同时按原编解码器生成请求摘要。"""
+    allocation = dict(conn.execute(text(f"""
+        SELECT horizon_id, cost_base_currency, cost_allocation_policy_version, cost_allocation_policy_sha256,
+               cost_recipient_manifest_sha256, shared_pool_recipient_id, shared_pool_recipient_sha256
+        FROM dayu_platform.quant_experiments e WHERE {native._filter('e', native._EXPERIMENT)}
+    """), authority).mappings().one())
+    cut: _Row = {
+        **{key: authority[key] for key in (*native._EXPERIMENT, *native._COMMIT)},
+        "horizon_id": allocation["horizon_id"], "evaluation_version": evaluation, "idempotency_request_id": uuid4(),
+        "cost_set_id": uuid4(), "cost_set_version": 1, "cost_cutoff_at": stamp,
+        "cost_knowledge_cut_id": uuid4(), "cost_knowledge_cut_version": 1,
+        "cost_knowledge_cut_sha256": sha256(b"fixture.Q88.cut.identity").hexdigest(),
+    }
+    request = conn.execute(_REQUEST, cut).scalar_one()
+    assert isinstance(request, bytes)
+    cut["request_identity_sha256"] = sha256(request).hexdigest()
+    return {**cut, "cut_observed_at": stamp, "created_at": stamp, "cut_transaction_snapshot_xid": xid}, allocation
 
 
 def read_empty_cost_set(conn: Connection, snapshot: _Row) -> tuple[UUID, str, str, str, str]:

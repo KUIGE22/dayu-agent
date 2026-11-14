@@ -1,6 +1,7 @@
 """用隔离 PostgreSQL 的 Q39、Q22/Q23 和 Q09 驱动原三臂处理计算并核对 Q65。"""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from decimal import Decimal
 from json import dumps, loads
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import o15_admission_history as admission
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_native_assessment_lineage as research
+from tests.integration.investment import test_b0_o15_replay_runtime as o15
 from tests.integration.investment import test_b0_o44_planner_bytes as planner
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
@@ -58,6 +60,20 @@ _EVIDENCE = (*research._EVIDENCE, "evidence_state", "consumption_disposition", "
 _PORTFOLIO_FILTER = " AND ".join(f"{key}=:{key}" for key in _PORTFOLIO)
 
 
+@dataclass(frozen=True, slots=True)
+class RetainedA2Execution:
+    """保留真实 O15 结算及合成研究和 FILL 输入的独立回读键。"""
+
+    chain: research.AssessmentChain
+    portfolios: tuple[Row, ...]
+    proposal: Row
+    admission: admission.AdmissionHistory
+    fill: Row
+    obligation: Row
+    before_settlement: Row
+    settled_result: str
+
+
 def _id(row: Mapping[str, c0.FixtureValue], key: str) -> UUID:
     """读取原生 UUID 列，类型失配时抛断言。"""
     value = row[key]
@@ -79,42 +95,46 @@ def _str(row: Mapping[str, c0.FixtureValue], key: str) -> str:
     return value
 
 
+def _open_with_o44(conn: Connection, portfolio: Row) -> tuple[Row, Row]:
+    """对隔离组合用原 O44 创建创世及开仓头，返回已推进组合和开仓回执。"""
+    planned = dict(conn.execute(runtime._PLAN, {**portfolio, **runtime._GENESIS.params()}).mappings().one())
+    portfolio = {**portfolio, **{head: planned[field] for head, field in zip(genesis._HEAD, genesis._AUTHORITY, strict=True)}}
+    conn.execute(runtime._SET_HEAD, portfolio)
+    assert runtime._append(conn, portfolio, runtime._GENESIS) == planned
+    return runtime._advance(conn, portfolio, runtime._OPENING)
+
+
 def _seed_portfolio(conn: Connection, chain: research.AssessmentChain, arm: str) -> Row:
     """复制隔离创世夹具的形状，为同一证券写入该臂自己的组合、现金与持仓。"""
-    opening_authority = None
+    assert arm in {"Q0", "A1", "A2"}
+    window = chain.scope["execution_window_id"]
     if arm == "Q0":
-        portfolio = chain.portfolio
+        portfolio, opening_authority = chain.portfolio, chain.opening
     else:
-        keys: Row = {
-            "arm_id": chain.binding[f"{arm.lower()}_arm_id"], "arm_code": arm, "portfolio_id": uuid4(),
-            "portfolio_sha256": research._digest(f"portfolio:{arm}"),
-            "head_economic_manifest_root_sha256": research._digest(f"economic-manifest:{arm}"),
-            "head_economic_commit_sha256": research._digest(f"economic-commit:{arm}"),
-        }
-        portfolio = {**chain.portfolio, **keys}
-        genesis._insert(conn, genesis._PORTFOLIO, portfolio)
-        planned = dict(conn.execute(runtime._PLAN, {**portfolio, **runtime._GENESIS.params()}).mappings().one())
-        portfolio.update({head: planned[field] for head, field in zip(genesis._HEAD, genesis._AUTHORITY, strict=True)})
-        conn.execute(runtime._SET_HEAD, portfolio)
-        assert runtime._append(conn, portfolio, runtime._GENESIS) == planned
-        portfolio, opening_authority = runtime._advance(conn, portfolio, runtime._OPENING)
-        lot: Row = dict(conn.execute(text("""
+        opening_lot: Row = dict(conn.execute(text("""
             SELECT * FROM dayu_platform.shadow_position_lots WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
         """), chain.portfolio).mappings().one())
+        portfolio = {
+            **chain.portfolio, "arm_id": chain.binding[f"{arm.lower()}_arm_id"], "arm_code": arm,
+            "portfolio_id": uuid4(), "portfolio_sha256": research._digest(f"portfolio:{arm}"),
+            "head_economic_commit_ordinal": 0, "row_version": 0,
+        }
+        genesis._insert(conn, genesis._PORTFOLIO, portfolio)
         opening._insert_resource(conn, opening._LOT, {
-            **lot, **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
+            **opening_lot, **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
         })
+        window = uuid4()
         phase._insert(conn, phase._SLOTS, {
             **{name: chain.scope[name] for name in phase._UNIT_KEY},
             **{name: portfolio[name] for name in ("arm_id", "arm_code")},
-            "decision_slot_id": uuid4(), "execution_window_id": uuid4(),
+            "decision_slot_id": uuid4(), "execution_window_id": window,
             "slot_policy_sha256": research._digest(f"slot-policy:{arm}"),
             "slot_sha256": research._digest(f"slot:{arm}"), "created_at": phase._STAMP,
         })
+        portfolio, opening_authority = _open_with_o44(conn, portfolio)
     cash = admission.seed_cash(conn, portfolio)
-    if opening_authority is not None:
-        seed_opening_cash_ledger(conn, opening_authority, cash)
-    return {**chain.scope, **{name: portfolio[name] for name in genesis._IDENTITY}}
+    seed_opening_cash_ledger(conn, opening_authority, cash)
+    return {**chain.scope, **portfolio, "execution_window_id": window}
 
 
 def _allocation(conn: Connection, row: c0.FixtureRow) -> AllocationLine:
@@ -377,12 +397,21 @@ def _install_execution_fixtures(conn: Connection) -> None:
         GRANT SELECT, INSERT ON dayu_platform.shadow_projection_receipts,
             dayu_platform.shadow_ledger_transactions, dayu_platform.shadow_ledger_postings TO {v6._OWNER};
         GRANT UPDATE (projection_receipt_sha256) ON dayu_platform.shadow_projection_receipts TO {v6._OWNER};
+        GRANT SELECT, INSERT ON dayu_platform.execution_effect_bundles, dayu_platform.settlement_knowledge_commits,
+            dayu_platform.shadow_settlement_obligation_events TO {v6._OWNER};
+        GRANT UPDATE (event_sha256) ON dayu_platform.shadow_settlement_obligation_events TO {v6._OWNER};
+        GRANT SELECT, UPDATE ON dayu_platform.shadow_settlement_obligations,
+            dayu_platform.unit_arm_continuation_checkpoints, dayu_platform.settlement_knowledge_heads TO {v6._OWNER};
         GRANT SELECT, UPDATE (row_version) ON dayu_platform.shadow_reservations,
-            dayu_platform.shadow_cash_accounts, dayu_platform.shadow_position_lots TO {v6._OWNER};
-        GRANT SELECT ON dayu_platform.execution_effect_bundles, dayu_platform.shadow_admission_receipts,
+            dayu_platform.shadow_cash_accounts, dayu_platform.shadow_position_lots,
+            dayu_platform.shadow_orders TO {v6._OWNER};
+        GRANT UPDATE ON dayu_platform.shadow_position_lots TO {v6._OWNER};
+        GRANT SELECT ON dayu_platform.shadow_admission_receipts,
             dayu_platform.shadow_admission_reservation_memberships, dayu_platform.shadow_orders,
             dayu_platform.shadow_order_events, dayu_platform.shadow_fills, dayu_platform.shadow_fee_accruals,
-            dayu_platform.shadow_settlement_obligations TO {v6._OWNER};
+            dayu_platform.quant_artifacts, dayu_platform.quant_policy_snapshots, dayu_platform.risk_verdicts,
+            dayu_platform.baseline_allocation_batches, dayu_platform.baseline_allocation_lines,
+            dayu_platform.quant_experiment_units TO {v6._OWNER};
     """)
 
 
@@ -504,14 +533,11 @@ def _assert_retained_ledger(admin: Engine, app: Engine, history: admission.Admis
         """), ledger).scalar_one() == before_replay
 
 
-def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(
-    shadow_v6_candidate_pg: tuple[Engine, Engine],
-) -> None:
-    """核对原分配与 reducer 计算，三臂持久化后的父键和 C0 字节必须一致。"""
-    admin, app = shadow_v6_candidate_pg
+def seed_retained_a2_execution(admin: Engine, app: Engine) -> RetainedA2Execution:
+    """运行留存 A2 研究、提案、原账本和 O15，返回已提交的原生键。"""
     with admin.begin() as conn:
         _install_execution_fixtures(conn)
-    chain = research.seed_assessment_chain(admin, app, AssessmentDecisionV1.CAUTION)
+    chain = research.seed_assessment_chain(admin, app, AssessmentDecisionV1.CAUTION, open_portfolio=_open_with_o44)
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, chain.scope["tenant_id"])
         portfolios = tuple(_seed_portfolio(conn, chain, arm) for arm in ("Q0", "A1", "A2"))
@@ -563,3 +589,59 @@ def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(
     params = _issue_retained_proposal(admin, app, proposal)
     history = _admit_with_original_ledger(admin, params)
     _assert_retained_ledger(admin, app, history)
+
+    with admin.begin() as conn:
+        phase.snapshots._set_tenant(conn, history.effect["tenant_id"])
+        admitted = dict(conn.execute(genesis._READ_PORTFOLIO, history.effect).mappings().one())
+        opening_lot: Row = dict(conn.execute(text("""
+            SELECT * FROM dayu_platform.shadow_position_lots
+            WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id AND security_id=:security_id
+              AND creation_origin='OPENING'
+        """), history.effect).mappings().one())
+        baseline = _baseline(conn, history.effect)
+        price = _integer(baseline, "reference_price_minor")
+        obligation, fill, before_settlement = o15.seed_fill_obligation(
+            conn, admitted, history.effect, opening_lot, history.admission, history, price_minor=price, ledger_as_owner=True,
+        )
+        assert (fill["quantity"], fill["price_minor"], fill["notional_minor"]) == (2, 20, 40)
+    with admin.begin() as conn:
+        o15._assert_order_at_cas(conn)
+        settled = o15._settle(conn, obligation)
+    admin.dispose()
+    with admin.begin() as conn:
+        o15._assert_committed_settlement(conn, obligation)
+        fill_ledger = conn.execute(text("""
+            SELECT t.transaction_kind, t.transaction_amount_minor,
+                   count(*), sum(p.debit), sum(p.credit)
+            FROM dayu_platform.shadow_ledger_transactions t JOIN dayu_platform.shadow_ledger_postings p
+                USING (tenant_id, ledger_transaction_id, transaction_version, transaction_fingerprint)
+            WHERE t.tenant_id=:tenant_id AND t.portfolio_id=:portfolio_id AND t.economic_commit_ordinal=3
+            GROUP BY t.economic_transaction_ordinal, t.transaction_kind, t.transaction_amount_minor
+            ORDER BY t.economic_transaction_ordinal
+        """), obligation).all()
+        assert fill_ledger == [("FILL_CASH", 40, 2, 40, 40), ("FILL_POSITION", 2, 2, 2, 2), ("T1_CREATE", 2, 2, 2, 2)]
+        assert conn.execute(text("""
+            SELECT l.quantity, l.settled_quantity, l.unit_cost_minor, c.balance_minor, c.reserved_minor,
+                   r.state, r.filled_amount, r.remaining_amount
+            FROM dayu_platform.shadow_position_lots l
+            JOIN dayu_platform.shadow_cash_accounts c USING (tenant_id, portfolio_id, portfolio_version)
+            JOIN dayu_platform.shadow_reservations r ON r.tenant_id=c.tenant_id AND r.cash_account_id=c.cash_account_id
+            WHERE l.tenant_id=:tenant_id AND l.lot_id=:lot_id AND r.reservation_id=:reservation_id
+        """), {**obligation, "reservation_id": history.reservation["reservation_id"]}).one() == (
+            2, 2, 20, 960, 0, "CONSUMED", 40, 0,
+        )
+        committed = o15._snapshot(conn, obligation)
+        assert o15._settle(conn, obligation) == settled
+        assert o15._snapshot(conn, obligation) == committed
+        conn.exec_driver_sql("DROP TRIGGER fixture_o15_receipts_before_head ON dayu_platform.shadow_portfolios")
+    return RetainedA2Execution(chain, portfolios, proposal, history, fill, obligation, before_settlement, settled)
+
+
+def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(
+    shadow_v6_candidate_pg: tuple[Engine, Engine],
+) -> None:
+    """在独占数据库运行三臂计算及 A2 的成交和原 O15 结算。"""
+    admin, app = shadow_v6_candidate_pg
+    execution = seed_retained_a2_execution(admin, app)
+    assert execution.obligation["arm_code"] == "A2"
+    assert execution.before_settlement["head_economic_commit_ordinal"] == 3

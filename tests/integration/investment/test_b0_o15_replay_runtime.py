@@ -12,9 +12,9 @@ from json import dumps, loads
 from uuid import uuid4
 
 import pytest
-from psycopg.errors import CheckViolation
+from psycopg.errors import CheckViolation, ForeignKeyViolation
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, create_engine, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
@@ -26,7 +26,7 @@ from tests.integration.investment import test_b0_opening_cash_lot_identity as op
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment.admission_projection_recipe import install_admission_projection_recipe
 from tests.integration.investment.conftest import _cleanup_cluster, _create_database, _start_cluster
-from tests.integration.investment.o15_admission_history import seed_admission_history, seed_cash
+from tests.integration.investment.o15_admission_history import AdmissionHistory, seed_admission_history, seed_cash
 from tests.integration.investment.o15_fill_history import finish_fill_history, prepare_fill_history
 from tests.integration.investment.o15_fill_manifest import seed_opening_cash_ledger
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
@@ -214,7 +214,7 @@ def _seed_admission_receipt(conn: Connection, risk: _Row, effect: _Row) -> _Row:
 
 
 def _seed_execution_parents(
-    conn: Connection, admission: _Row, fill_effect: _Row, *, accepted_order: _Row | None,
+    conn: Connection, admission: _Row, fill_effect: _Row, *, accepted_order: _Row | None, price_minor: int = _PRICE,
 ) -> _Row:
     """参数为连接、Q43、成交效果与可选的已接纳订单。写入合成 Q44/Q46，异常向上传播。"""
     scope = _fields(admission, _SCOPE)
@@ -227,9 +227,10 @@ def _seed_execution_parents(
     ))
     fill_time = fill_effect["created_at"]
     assert isinstance(fill_time, datetime)
+    quantity = int(str(sizing["ordered_quantity"]))
     filled_state: _Row = {
         **_effect_fields(fill_effect, "last_"),
-        "filled_quantity": _QUANTITY, "state": "FILLED", "projection_sha256": _DIGEST("o15-order-projection"),
+        "filled_quantity": quantity, "state": "FILLED", "projection_sha256": _DIGEST("o15-order-projection"),
         "row_version": 1, "closed_at": fill_time,
     }
     if accepted_order is None:
@@ -259,7 +260,7 @@ def _seed_execution_parents(
         **scope, **order, "fill_id": uuid4(), "fill_ordinal": 0,
         **_fields(fill_effect, _EFFECT_ID), "fill_side": "BUY",
         "bundle_effect_kind": "FILL", "bundle_effect_ordinal": fill_effect["effect_ordinal"],
-        "quantity": _QUANTITY, "price_minor": _PRICE, "notional_minor": _QUANTITY * _PRICE,
+        "quantity": quantity, "price_minor": price_minor, "notional_minor": quantity * price_minor,
         "market_snapshot_sha256": _DIGEST("o15-market"), "simulation_policy_sha256": _DIGEST("o15-simulation"),
         "occurred_at": fill_time,
     }
@@ -441,76 +442,97 @@ def _seed_obligation(engine: Engine, *, full_history: bool = False) -> _Row:
         admitted = genesis._cas_head(conn, opened, admission_auth)
         assert admitted is not None
 
-        fill_auth = runtime._append(conn, admitted, _FILL)
-        fill_effect = reservation.seed_effect(conn, risk, fill_auth, effect_kind="FILL", effect_ordinal=1)
-        accepted_order = admission_history.order if admission_history is not None else None
-        fill = _seed_execution_parents(conn, admission_receipt, fill_effect, accepted_order=accepted_order)
-        fill_time = fill["occurred_at"]
-        assert isinstance(fill_time, datetime)
-        enqueued_at = fill_time + timedelta(seconds=1)
-        due = _database_clock(conn) - timedelta(minutes=1)
-        deadline = due + timedelta(hours=1)
-        assert enqueued_at < due
-        lot: _Row = {
-            **opening_lot, "lot_id": uuid4(), "creation_origin": "EXECUTION", "settled_quantity": 0,
-            "quantity": _QUANTITY, "lot_creation_sha256": _DIGEST("o15-execution-lot"),
-            "projection_sha256": _DIGEST("o15-execution-lot-projection"),
-            "acquired_market_date": fill_time.date().isoformat(), "created_at": fill_time,
-            **_fields(fill, (*_ORDER_KEY, *_FILL_KEY), "creating_"),
-            **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-        }
-        opening._insert_resource(conn, opening._LOT, lot)
-        receipt = runtime._append(conn, admitted, _FILL, subject_kind="LOT", subject_id=lot["lot_id"])
-        scope = _fields(risk, _SCOPE)
-        proposal_line = dict(conn.execute(text("""
-            SELECT line_ordinal AS proposal_line_ordinal, line_sha256 AS proposal_line_sha256
-            FROM dayu_platform.trade_proposal_lines WHERE tenant_id=:tenant_id AND proposal_id=:proposal_id
-        """), risk).mappings().one())
-        checkpoint: _Row = {
-            **scope, **_fields(risk, ("proposal_id", "proposal_version", "proposal_sha256")), **proposal_line,
-            "checkpoint_id": uuid4(), "checkpoint_version": 1, "supersession_version": 0,
-            "row_version": 1 if full_history else 0,
-            "state": "FILLED_SETTLEMENT_PENDING", "checkpoint_sha256": _DIGEST("o15-checkpoint"),
-            **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-            "created_at": fill_time,
-        }
-        _insert(conn, "unit_arm_continuation_checkpoints", checkpoint)
-        obligation: _Row = {
-            **scope, **_fields(fill, (*_ORDER_KEY, *_FILL_KEY)), **_fields(lot, ("lot_id", "lot_creation_sha256")),
-            **_fields(receipt, ("projection_receipt_id", "projection_receipt_version", "observed_row_version",
-                                "observed_projection_sha256", "projection_receipt_sha256"), "lot_"),
-            **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-            **_seed_job(conn, portfolio["tenant_id"], due, deadline, enqueued_at),
-            "obligation_id": uuid4(), "quantity": _QUANTITY, "due_market_date": due.date().isoformat(),
-            "calendar_snapshot_sha256": _seed_calendar(conn, portfolio["tenant_id"], due),
-            "original_available_at": due, "deadline_at": deadline, "continuation_generation": 0,
-            "continuation_template_bytes": b"fixture-o15-template",
-            "continuation_template_sha256": sha256(b"fixture-o15-template").hexdigest(),
-            "generation_chain_root_sha256": _DIGEST("o15-job-generation"),
-            "enqueue_state": "CONFIRMED", "economic_state": "PENDING_T1",
-            "continuation_sha256": _DIGEST("o15-confirmed-obligation"), "row_version": 1, "created_at": fill_time,
-        }
-        if admission_history is not None:
-            fill_plan = prepare_fill_history(conn, fill_effect, fill, lot, obligation, admission_history)
-            transaction = fill_plan.t1_transaction
-        else:
-            fill_plan = None
-            transaction: _Row = {
-                **_fields(fill_auth, reservation._ECONOMIC_TRIPLE), **_fields(portfolio, genesis._IDENTITY),
-                **_effect_fields(fill_effect, "effect_"), "ledger_transaction_id": uuid4(),
-                "transaction_version": 1, "transaction_fingerprint": _DIGEST("o15-initial-t1-ledger"),
-                "transaction_kind": "T1_CREATE", "economic_transaction_ordinal": 2, "transaction_amount_minor": _QUANTITY,
-                "security_id": risk["security_id"], "currency": "USD", "created_at": fill_time,
-            }
-        _insert(conn, "shadow_ledger_transactions", transaction)
-        obligation.update(_fields(transaction, ("ledger_transaction_id", "transaction_version", "transaction_fingerprint")))
-        _insert(conn, "shadow_settlement_obligations", obligation)
-        _seed_knowledge(conn, obligation, enqueued_at)
-        if admission_history is not None:
-            assert fill_plan is not None
-            finish_fill_history(conn, fill_plan, fill_effect, fill, lot, obligation, checkpoint, admission_history)
-        assert genesis._cas_head(conn, admitted, fill_auth) is not None
+        obligation, _, _ = seed_fill_obligation(conn, admitted, risk, opening_lot, admission_receipt, admission_history)
     return obligation
+
+
+def seed_fill_obligation(
+    conn: Connection, admitted: _Row, risk: _Row, opening_lot: _Row,
+    admission_receipt: _Row, admission_history: AdmissionHistory | None, *, price_minor: int = _PRICE,
+    ledger_as_owner: bool = False,
+) -> tuple[_Row, _Row, _Row]:
+    """参数为已接纳组合、裁决和历史。构造合成 FILL/Q21，返回义务、成交及完整 FILL 头。"""
+    fill_auth = runtime._append(conn, admitted, _FILL)
+    fill_effect = reservation.seed_effect(conn, risk, fill_auth, effect_kind="FILL", effect_ordinal=1)
+    accepted_order = admission_history.order if admission_history is not None else None
+    fill = _seed_execution_parents(conn, admission_receipt, fill_effect, accepted_order=accepted_order, price_minor=price_minor)
+    quantity = fill["quantity"]
+    assert type(quantity) is int
+    fill_time = fill["occurred_at"]
+    assert isinstance(fill_time, datetime)
+    enqueued_at = fill_time + timedelta(seconds=1)
+    due = _database_clock(conn) - timedelta(minutes=1)
+    deadline = due + timedelta(hours=1)
+    assert enqueued_at < due
+    lot: _Row = {
+        **opening_lot, "lot_id": uuid4(), "creation_origin": "EXECUTION", "settled_quantity": 0,
+        "quantity": quantity, "unit_cost_minor": price_minor, "lot_creation_sha256": _DIGEST("o15-execution-lot"),
+        "projection_sha256": _DIGEST("o15-execution-lot-projection"),
+        "acquired_market_date": fill_time.date().isoformat(), "created_at": fill_time,
+        **_fields(fill, (*_ORDER_KEY, *_FILL_KEY), "creating_"),
+        **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
+    }
+    opening._insert_resource(conn, opening._LOT, lot)
+    receipt = runtime._append(conn, admitted, _FILL, subject_kind="LOT", subject_id=lot["lot_id"])
+    scope = _fields(risk, _SCOPE)
+    proposal_line = dict(conn.execute(text("""
+        SELECT line_ordinal AS proposal_line_ordinal, line_sha256 AS proposal_line_sha256
+        FROM dayu_platform.trade_proposal_lines WHERE tenant_id=:tenant_id AND proposal_id=:proposal_id
+    """), risk).mappings().one())
+    checkpoint: _Row = {
+        **scope, **_fields(risk, ("proposal_id", "proposal_version", "proposal_sha256")), **proposal_line,
+        "checkpoint_id": uuid4(), "checkpoint_version": 1, "supersession_version": 0,
+        "row_version": 1 if admission_history is not None else 0,
+        "state": "FILLED_SETTLEMENT_PENDING", "checkpoint_sha256": _DIGEST("o15-checkpoint"),
+        **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
+        "created_at": fill_time,
+    }
+    _insert(conn, "unit_arm_continuation_checkpoints", checkpoint)
+    obligation: _Row = {
+        **scope, **_fields(fill, (*_ORDER_KEY, *_FILL_KEY)), **_fields(lot, ("lot_id", "lot_creation_sha256")),
+        **_fields(receipt, ("projection_receipt_id", "projection_receipt_version", "observed_row_version",
+                            "observed_projection_sha256", "projection_receipt_sha256"), "lot_"),
+        **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
+        **_seed_job(conn, admitted["tenant_id"], due, deadline, enqueued_at),
+        "obligation_id": uuid4(), "quantity": quantity, "due_market_date": due.date().isoformat(),
+        "calendar_snapshot_sha256": _seed_calendar(conn, admitted["tenant_id"], due),
+        "original_available_at": due, "deadline_at": deadline, "continuation_generation": 0,
+        "continuation_template_bytes": b"fixture-o15-template",
+        "continuation_template_sha256": sha256(b"fixture-o15-template").hexdigest(),
+        "generation_chain_root_sha256": _DIGEST("o15-job-generation"),
+        "enqueue_state": "CONFIRMED", "economic_state": "PENDING_T1",
+        "continuation_sha256": _DIGEST("o15-confirmed-obligation"), "row_version": 1, "created_at": fill_time,
+    }
+    if admission_history is not None:
+        fill_plan = prepare_fill_history(conn, fill_effect, fill, lot, obligation, admission_history)
+        transaction = fill_plan.t1_transaction
+    else:
+        fill_plan = None
+        transaction: _Row = {
+            **_fields(fill_auth, reservation._ECONOMIC_TRIPLE), **_fields(admitted, genesis._IDENTITY),
+            **_effect_fields(fill_effect, "effect_"), "ledger_transaction_id": uuid4(),
+            "transaction_version": 1, "transaction_fingerprint": _DIGEST("o15-initial-t1-ledger"),
+            "transaction_kind": "T1_CREATE", "economic_transaction_ordinal": 2, "transaction_amount_minor": quantity,
+            "security_id": risk["security_id"], "currency": "USD", "created_at": fill_time,
+        }
+    obligation.update(_fields(transaction, ("ledger_transaction_id", "transaction_version", "transaction_fingerprint")))
+    if ledger_as_owner:
+        with pytest.raises(IntegrityError) as missing_parent, conn.begin_nested():
+            _insert(conn, "shadow_settlement_obligations", obligation)
+        assert isinstance(missing_parent.value.orig, ForeignKeyViolation)
+        assert missing_parent.value.orig.diag.constraint_name == "fk_obligation_ledger_transaction"
+    # 现有 Q21 的即时外键要求 T1_CREATE 事务先存在。
+    _insert(conn, "shadow_ledger_transactions", transaction)
+    _insert(conn, "shadow_settlement_obligations", obligation)
+    _seed_knowledge(conn, obligation, enqueued_at)
+    if admission_history is not None:
+        assert fill_plan is not None
+        finish_fill_history(
+            conn, fill_plan, fill_effect, fill, lot, obligation, checkpoint, admission_history, ledger_as_owner=ledger_as_owner,
+        )
+    filled_portfolio = genesis._cas_head(conn, admitted, fill_auth)
+    assert filled_portfolio is not None
+    return obligation, fill, filled_portfolio
 
 
 def _settle(conn: Connection, obligation: _Row) -> str:

@@ -62,6 +62,14 @@ _FEE_LEAF = text("""
        = (u.tenant_id, u.policy_snapshot_id, u.policy_snapshot_version, u.policy_snapshot_sha256)
     WHERE f.tenant_id = :tenant_id AND f.fill_id = :fill_id AND f.fill_ordinal = :fill_ordinal
 """)
+_POST_FILL_LEDGER = text("""
+    SELECT cardinality(dayu_platform._post_ledger_transaction_v1_internal(
+        ARRAY(SELECT json_populate_record(NULL::dayu_platform.shadow_ledger_transactions, item)
+              FROM json_array_elements(CAST(:transactions AS json)) AS item),
+        ARRAY(SELECT json_populate_record(NULL::dayu_platform.shadow_ledger_postings, item)
+              FROM json_array_elements(CAST(:postings AS json)) AS item)
+    ))
+""")
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,16 +241,27 @@ def _advance_resources(conn: Connection, effect: Row, fill: Row, admission: Admi
 
 def finish_fill_history(
     conn: Connection, plan: FillHistory, effect: Row, fill: Row, lot: Row, obligation: Row, checkpoint: Row,
-    admission: AdmissionHistory,
+    admission: AdmissionHistory, *, ledger_as_owner: bool = False,
 ) -> None:
     """在 Q21 和 Q48 后完成原 FILL 账本、费用、事件和清单。失败时传播数据库异常。"""
-    for transaction in plan.transactions[:-1]:
-        _insert(conn, "shadow_ledger_transactions", transaction)
-    for posting in plan.postings:
-        _insert(conn, "shadow_ledger_postings", posting)
     fee = _seed_fee(conn, fill, _seed_zero_fee_policy(conn, fill))
     order_event = _seed_order_event(conn, fill)
     _advance_resources(conn, effect, fill, admission)
+    if ledger_as_owner:
+        apply_fill_manifest(
+            conn, effect, fill, fee, order_event, lot, obligation, checkpoint, admission, plan.transactions, plan.postings,
+            proposed_postings=True,
+        )
+        conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        assert conn.execute(_POST_FILL_LEDGER, {
+            "transactions": dumps(plan.transactions, default=str), "postings": dumps(plan.postings, default=str),
+        }).scalar_one() == len(plan.transactions)
+        conn.exec_driver_sql("RESET ROLE")
+    else:
+        for transaction in plan.transactions[:-1]:
+            _insert(conn, "shadow_ledger_transactions", transaction)
+        for posting in plan.postings:
+            _insert(conn, "shadow_ledger_postings", posting)
     apply_fill_manifest(
         conn, effect, fill, fee, order_event, lot, obligation, checkpoint, admission, plan.transactions, plan.postings,
     )

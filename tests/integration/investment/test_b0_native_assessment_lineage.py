@@ -1,5 +1,6 @@
 """在隔离 PostgreSQL 中沿 O01 合成结果核对原评估解析器及 P1 父键。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
@@ -334,7 +335,10 @@ def _bind_both_arms(conn: Connection, evidence: Row, assessment: Row, arms: Row,
     return row
 
 
-def seed_assessment_chain(engine: Engine, app: Engine, decision: AssessmentDecisionV1) -> AssessmentChain:
+def seed_assessment_chain(
+    engine: Engine, app: Engine, decision: AssessmentDecisionV1,
+    *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None,
+) -> AssessmentChain:
     """在隔离引擎中提交指定评估并持久化其父键，失配时传播异常。"""
     with engine.begin() as conn:
         install_fixture_research_routines(conn)
@@ -343,7 +347,10 @@ def seed_assessment_chain(engine: Engine, app: Engine, decision: AssessmentDecis
     with engine.begin() as conn:
         phase.snapshots._set_tenant(conn, portfolio["tenant_id"])
         genesis._insert(conn, genesis._PORTFOLIO, portfolio)
-        genesis._insert(conn, genesis._RECEIPT, opening)
+        if open_portfolio is None:
+            genesis._insert(conn, genesis._RECEIPT, opening)
+        else:
+            portfolio, opening = open_portfolio(conn, portfolio)
         experiment = {key: portfolio[key] for key in phase._EXPERIMENT_KEY}
         for arm in ("A1", "A2"):
             row = {**phase._arm(experiment), "arm_code": arm, "cost_allocation_weight_ppm": 0,

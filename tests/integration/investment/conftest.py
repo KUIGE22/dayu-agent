@@ -224,7 +224,7 @@ def _image_present() -> bool:
 
 
 def _wait_postgres_ready(container_name: str) -> None:
-    """bounded 等待容器内 PostgreSQL 可接受连接。
+    """等待容器内最终 PostgreSQL 实例在 TCP 端口接受连接。
 
     Args:
         container_name: 待检查容器名。
@@ -239,7 +239,8 @@ def _wait_postgres_ready(container_name: str) -> None:
     deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         completed = subprocess.run(
-            ["docker", "exec", container_name, "pg_isready", "-U", "postgres"],
+            # 官方镜像初始化阶段的临时实例只监听 Unix socket。TCP 才表示最终实例已就绪。
+            ["docker", "exec", container_name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
             capture_output=True,
             text=True,
             check=False,

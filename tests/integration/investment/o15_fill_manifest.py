@@ -57,6 +57,11 @@ _RESOURCE = text("""
     WHERE tenant_id=:tenant_id AND ledger_transaction_id=:ledger_transaction_id
       AND transaction_version=:transaction_version AND posting_ordinal=:posting_ordinal
 """)
+_PROPOSED_RESOURCE = text("""
+    SELECT dayu_platform._ledger_resource_projection_v2(
+        json_populate_record(NULL::dayu_platform.shadow_ledger_postings, CAST(:row AS json)), 'FILL', :role
+    )::text
+""")
 _RESERVATION_BASIS = text("""
     SELECT dayu_platform._ledger_reservation_effect_basis_v2(
         :tenant_id, :execution_effect_bundle_id, :effect_bundle_version,
@@ -107,6 +112,7 @@ def _json(raw: str) -> _Document:
 
 def _transaction_plan(
     conn: Connection, fill: _Row, fee: _Row, transactions: tuple[_Row, ...], postings: tuple[_Row, ...],
+    *, proposed_postings: bool = False,
 ) -> tuple[list[JsonValue], list[JsonValue], list[JsonValue]]:
     """从已写分录构造原角色计划及两类账本成员，数据库拒绝或分录不齐时抛异常。"""
     plans: list[JsonValue] = []
@@ -122,10 +128,13 @@ def _transaction_plan(
             identity["fee_ordinal"] = codec._wire_value(fee["fee_ordinal"])
         dr, cr = (p for p in postings if p["ledger_transaction_id"] == tx["ledger_transaction_id"])
         assert dr["posting_ordinal"] == 0 and cr["posting_ordinal"] == 1
-        resource: _Document = {
-            leg: _json(conn.execute(_RESOURCE, {**post, "role": role}).scalar_one())
-            for leg, post in (("debit", dr), ("credit", cr))
-        }
+        resource: _Document = {}
+        for leg, post in (("debit", dr), ("credit", cr)):
+            if proposed_postings:
+                raw = conn.execute(_PROPOSED_RESOURCE, {"row": json.dumps(post, default=str), "role": role}).scalar_one()
+            else:
+                raw = conn.execute(_RESOURCE, {**post, "role": role}).scalar_one()
+            resource[leg] = _json(raw)
         plan: _Document = {
             "economic_transaction_ordinal": ordinal,
             "role": role,
@@ -183,10 +192,13 @@ def _reservation_delta(
 def apply_fill_manifest(
     conn: Connection, effect: _Row, fill: _Row, fee: _Row, order_event: _Row, lot: _Row, obligation: _Row,
     checkpoint: _Row, admission: AdmissionHistory, transactions: tuple[_Row, ...], postings: tuple[_Row, ...],
+    *, proposed_postings: bool = False,
 ) -> None:
     """封存一笔完整合成 BUY 的 14 类成员。原函数独立核对成员及账本，失败时传播异常。"""
     operation = _wire(effect, (*_SCOPE, *_FX))
-    plan, tx_members, posting_members = _transaction_plan(conn, fill, fee, transactions, postings)
+    plan, tx_members, posting_members = _transaction_plan(
+        conn, fill, fee, transactions, postings, proposed_postings=proposed_postings,
+    )
     cash = admission.cash
     after_balance, after_reserved, after_version = conn.execute(_READ_CASH, cash).one()
     checkpoint_version = checkpoint["row_version"]

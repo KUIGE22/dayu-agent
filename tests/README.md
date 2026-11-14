@@ -102,6 +102,7 @@
   - `test_b0_human_review_same_cut.py` 在原 O15 提交结算后，将三臂指标和冻结守卫核验的零调用成本接到同一 Q68/Q72，再通过应用角色提交确认。独立连接在 ACK 丢失后读回同一身份、时间、Q55 指标和 Q85 账本截面。Q53/Q68 封存及 A1/A2 缺失状态由合成夹具构造。
   - `test_b0_same_cut_portfolio_metrics.py` 通过原 Q74 历史截面读取成交、账本与费用，再用合成估值调用原组合指标计算核。从 Q10/Q11 实库读取三臂和共享池权重，用独立 SQL 核对非零模型费用分摊。仅本臂份额计入 Q0 指标，后续原 O15 结算后历史截面的结果一致。费用金额和收件方身份字节由夹具提供。
   - `test_b0_cut_sealed_metrics_persistence.py` 以原 O15 的结算前 Q74 和原 Q70 零成本人口，在合成单臂 `CUT_SEALED` 夹具下持久化 Q85、Q54 和 Q55。冻结 Q70/Q71 守卫拒绝错误人口根。独立连接沿 Q53→Q70→Q88→Q86 重算请求、人口和成本摘要，在原 O15 后续结算后复验。Q88 身份由夹具提供。
+  - `test_b0_nonempty_cost_knowledge.py` 验证原费用编解码器和 Q70/Q71 守卫接受单个 NO_SEND PRIMARY 的零金额分摊。两个持久 Q88 截点分别排除和纳入后续 Q52，篡改费用摘要使提交回滚。该用例用同一合成 `UNAVAILABLE` 操作复现 C1 和冻结计费 SQL 的摘要差异。部分费用行和身份由夹具提供。
   - `test_b0_three_arm_outcome_persistence.py` 在原 P1 上为 Q0/A1/A2 共用同一合成观察窗口和零调用成本集。原生账本尾项绑定三份 Q85，夹具将 Q53 从 `DRAFT` 切到 `CUT_SEALED`，再写入 Q54/Q55。独立连接复核跨臂父键拒绝及原 O15 后续结算后的历史读回。
   - `test_b0_three_arm_terminal_outcome.py` 在原 O15 结算后创建新的三臂 Q85。以原 Q66 核对 Q0 的 Q48 终态和同截面经济身份，拒绝更早序号，再持久化 Q76、Q56 和显式零来源 Q67，验证原生外键及独立读回。
   - `test_b0_o28_no_effect_runtime.py` 在原 P1 用 Q0 合成零增量 ADMISSION 写入 Q43、Q48、Q66。复用 O44 和原账本计划校验器，验证空计划、提交前后 11 组经济表行一致，并覆盖重算外层摘要后的 checkpoint 清单错接拒绝。行写入由夹具完成。
@@ -110,6 +111,9 @@
   - `test_b0_native_assessment_lineage.py` 通过实际 JobStore、ARC 和 O01 提交并读回合成 C1 结果，再以原 `AgentAssessmentV1` 解析器核对独立读出的 Q07/Q08 来源。Q34/Q39 等研究行由夹具写入，实库验证评估与来源、风险引文、A1/A2 键、草稿拒绝，以及应用角色的 RLS 和直接写拒绝。
   - `test_b0_native_treatment_lineage.py` 从留存 CAUTION、三臂基线和 Q09 调用原分配及处理算法。独立事务复算 Q65 摘要，按已提交的 A2 CAP 组装并复核 C0 提案和风险父键。Q65/Q40/Q41/Q42 由合成夹具写入，原生外键拒绝错接处理摘要。
     留存 A2 提案通过原 v6 请求入口签发、重放和领取。执行入口在 producer 缺失时拒绝，经济表快照一致。另一个合成 ADMISSION 事务按该裁决调用原 O44 和私有 O14，验证 40 个最小货币单位的现金预留、平衡分录、重放及应用角色直调拒绝。
+    A2 的合成成交沿同一裁决写入数量 2、单价 20。原 O14 写入两笔新成交事务和六条分录，其中 T1_CREATE 父行由夹具按原摘要预置。原 O15 写入 T1_RELEASE 并推进经济头，独立重放返回同一结果。
+  - `test_b0_shadow_post_lock_buy_preflight.py` 在真实 v6 请求与领取上复用原 claim 锁和授权检查，随后读取留存提案并重算 C0。验证错误令牌、等待期间撤权、应用角色直调私有入口拒绝，以及经济表保持一致。
+  - `test_b0_shadow_settlement_readback.py` 从独立只读事务按完整原生键核对原 O15 的检查点、经济回执、知识提交和账本分录。Q0 覆盖未结算、错租户和分录摘要漂移，A2 覆盖真实释放前后的尾项及 Q76 读回。Q76 由夹具写入。
   - `test_b0_native_cost_population.py` 从独立 PostgreSQL 事务读取原 Q29 费用总体。已绑定 Job、ARC 和 O01 的 PRIMARY 即使尚未发送也计入总体；缺少 PRIMARY、原生 Q86 创世序号无 Q52、缺少 Q88 均拒绝，Q70 保持空集。非空总体的规范原像与冻结归档逐字节一致。
   - `test_b0_model_cost_knowledge.py` 通过原生创世编解码器写入 Q86/Q87，覆盖实际 ACK 丢失、并发提交或回滚后复用、孤立创世提交拒绝，以及应用权限和自动提交拒绝。
   - `test_b0_outcome_ledger_cut_readback.py` 在独立只读重复读事务核对原收益截面的经济账本尾项和五条物理外键。原 O15 实际提交后，历史截面排除后续结算及其他组合。测试覆盖尾项读取和边界键。

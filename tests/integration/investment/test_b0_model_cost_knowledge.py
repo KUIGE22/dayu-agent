@@ -53,6 +53,9 @@ def _install(conn: Connection) -> None:
             b"ON SCHEMA dayu_platform", b"ON TABLE dayu_platform.cost_resolution_knowledge_commits ",
             b"ON TABLE dayu_platform.cost_resolution_knowledge_heads ",
             b"ON TABLE dayu_platform.model_invocation_cost_resolutions ",
+            b"ON TABLE dayu_platform.agent_research_invocations ", b"ON TABLE dayu_platform.configured_cost_estimates ",
+            b"ON TABLE dayu_platform.model_budget_reservations ", b"ON TABLE dayu_platform.organizations ",
+            b"ON TABLE dayu_platform.provider_bill_matches ", b"ON TABLE dayu_platform.quant_experiments ",
         )
     ))
     conn.exec_driver_sql(selected.decode(), execution_options=archive._NO_PARAMETERS)
