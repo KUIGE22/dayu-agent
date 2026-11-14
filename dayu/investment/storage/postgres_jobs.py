@@ -839,11 +839,12 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         job_id: UUID,
         attempt_id: UUID,
     ) -> bool:
-        """在已锁定 job/attempt/lease 后，同事务 late lock/re-read 该
-        attempt 是否已有已提交 correlation，并验证跨 job 身份闭合。
+        """在已锁定 Job、attempt 和 lease 的事务中检查已提交的 correlation。
 
-        锁定 correlation 后必须验证其 ``job_run_id`` 与当前锁定的
-        ``job_id`` 一致；跨 job 同 tenant 的 identity 漂移一律 closed
+        调用方已锁定 Job、attempt 和 lease。correlation 的预留也先锁定
+        同一 Job，因此在后续语句中读取已提交身份即可，适用于只有 SELECT
+        权限的 app 角色。必须验证其 ``job_run_id`` 与已锁定的 ``job_id``
+        一致；跨 job 同 tenant 的 identity 漂移一律 closed
         invariant（绝不静默按 governance/generic 处理）。
 
         Args:
@@ -865,9 +866,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
 
         row = session.execute(
             text(
-                f"SELECT {_CORRELATION_COLS} FROM {_SCHEMA}.agent_run_correlations "
-                "WHERE tenant_id = :tenant_id AND attempt_id = :attempt_id "
-                "FOR UPDATE"
+                f"SELECT job_run_id FROM {_SCHEMA}.agent_run_correlations "
+                "WHERE tenant_id = :tenant_id AND attempt_id = :attempt_id"
             ),
             {
                 "tenant_id": _canonical_uuid(tenant_id.value, "租户标识"),

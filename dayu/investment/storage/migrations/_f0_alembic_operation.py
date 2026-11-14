@@ -13,8 +13,10 @@ from alembic.runtime.migration import MigrationContext, MigrationInfo
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_baseline import _SOURCES
 from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_empty_start import capture_f0_empty_bridge, read_f0_empty_version_creation
 from dayu.investment.storage.migrations._f0_install_authority import (
     F0InstallAuthorityWitness,
     bind_f0_install_authority,
@@ -25,6 +27,7 @@ from dayu.investment.storage.migrations._f0_migration_attempt import (
     _DOWN_TARGETS, F0MigrationAttempt, F0MigrationAttemptSources,
 )
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import (
+    prepare_f0_empty_upgrade_attempt,
     prepare_f0_retained_upgrade_attempt,
     prepare_f0_upgrade_attempt,
 )
@@ -81,8 +84,11 @@ class F0AlembicOperation:
     sources: F0MigrationAttemptSources
     installed_sources: F0MigrationAttemptSources | None = None
     retained_start: AuthorityReceipt | None = None
+    empty_start: bool = False
     _start: F0MigrationAttempt | None = field(default=None, init=False)
     _bridge: F0BaselineReceipt | None = field(default=None, init=False)
+    _history_steps: int = field(default=0, init=False)
+    _empty_version_oid: int | None = field(default=None, init=False)
     _installed: tuple[F0InstallAuthorityWitness, F0UpgradeDdlWitness] | None = field(default=None, init=False)
     _retiring: F0RetirementWitness | None = field(default=None, init=False)
     _boundary: F0RetirementBoundary | None = field(default=None, init=False)
@@ -90,22 +96,29 @@ class F0AlembicOperation:
     _finished: bool = field(default=False, init=False)
 
     def prepare_start(self) -> None:
-        """在运行冻结 0008 升级脚本之前同步 0007 的原尝试。"""
-        if self.retained_start is None:
+        """在运行冻结历史脚本之前同步 EMPTY 或 0007 的原尝试。"""
+        if self.retained_start is None and not self.empty_start:
             return
         if self.target != _F0_REVISION or self._start is not None:
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        if self.empty_start:
+            if self.retained_start is not None:
+                raise PlatformMigrationAdmissionError(_CONFLICT)
+            self._start = prepare_f0_empty_upgrade_attempt(
+                self.connection, self.lock, self.anchor, self.operation_id, self.sources,
+            )
+            return
         self._start = prepare_f0_retained_upgrade_attempt(
             self.connection, self.lock, self.anchor, self.operation_id, self.sources,
         )
-        if self._start.trusted_prior_receipt_id != self.retained_start.receipt_id:
+        if self.retained_start is None or self._start.trusted_prior_receipt_id != self.retained_start.receipt_id:
             raise PlatformMigrationAdmissionError(_CONFLICT)
 
     def upgrade(self) -> None:
         """在候选版本 CAS 前持久化 UP 尝试并安装原组件，任何失败传播给根事务。"""
         if self.target != _F0_REVISION or self._installed is not None or self._finished:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        if self.retained_start is None:
+        if self.retained_start is None and not self.empty_start:
             attempt, baseline = prepare_f0_upgrade_attempt(
                 self.connection, self.lock, self.anchor, self.operation_id, self.sources, allow_retired=True,
             )
@@ -136,6 +149,9 @@ class F0AlembicOperation:
         """在 Alembic 已更新版本行后写回执并核对真实目标。"""
         if self._finished or current_f0_alembic_operation(ctx.connection) is not self or step.is_stamp:
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        if self.empty_start and self._history_steps < len(_SOURCES):
+            self._after_empty_history(step, heads)
+            return
         if step.is_upgrade and step.up_revision_id == _PREDECESSOR and set(heads) == {_PREDECESSOR}:
             if self.retained_start is None or self._start is None or self._bridge is not None:
                 raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -164,6 +180,23 @@ class F0AlembicOperation:
             self._lower_version_applied = True
             return
         raise PlatformMigrationAdmissionError(_CONFLICT)
+
+    def _after_empty_history(self, step: MigrationInfo, heads: Collection[str]) -> None:
+        """逐步核对空库历史升级的真实 Alembic CAS，在 0008 读取原生 B。"""
+        source = _SOURCES[self._history_steps]
+        if (
+            self._start is None or self._bridge is not None or not step.is_upgrade
+            or step.up_revision_id != source.revision or set(heads) != {source.revision}
+            or step.down_revision_ids != (() if source.down_revision is None else (source.down_revision,))
+        ):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        if self._history_steps == 0:
+            self._empty_version_oid = read_f0_empty_version_creation(self.connection, self.lock)
+        self._history_steps += 1
+        if self._history_steps == len(_SOURCES):
+            self._bridge = capture_f0_empty_bridge(self.connection, self.lock, self._start.start_catalog_bytes)
+            if self._bridge._baseline.version.relation_oid != self._empty_version_oid:
+                raise PlatformMigrationAdmissionError(_CONFLICT)
 
     def require_finished(self) -> None:
         """拒绝未经过实际迁移脚本和 CAS 后回执的异常返回。"""

@@ -16,6 +16,7 @@ from dayu.investment.storage.migrations._f0_arc_slots import _ADDED, _original, 
 from dayu.investment.storage.migrations._f0_baseline import _SOURCES
 from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED, _PREDECESSOR
+from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, _EMPTY_PREIMAGE
 from dayu.investment.storage.migrations._f0_migration_preimage import (
     F0MigrationPreimage,
     validate_f0_migration_preimage,
@@ -119,11 +120,20 @@ _RETIRE_0007_ALEMBIC_SOURCES = F0MigrationAttemptSources(
     "6c96ac9371432836733b93fb342353e88ad809f3ef1eb4ba82bacdd617f097c3",
     "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
 )
+_REUP_0007_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "d2807a03f51e7db6bacd156662538ee1a9753a2e1cacbbf21c1930b6b8b3ea0b",
+    "0d87b71bc0c9a69e2e4989d2ec4a6964322fa93009bf401f4623f57fcfa04545",
+    "84c8c4a4c162d5cd6ff9ab11fdf9e604adb9c8a638082ab523bdba4f0154e0eb",
+    "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
+)
+_PRE_EMPTY_ALEMBIC_SOURCES = (
+    _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES, _RETIRE_0007_ALEMBIC_SOURCES, _REUP_0007_ALEMBIC_SOURCES,
+)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
     """只承认当前核验源包及固定的前代源包。"""
-    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES, _RETIRE_0007_ALEMBIC_SOURCES):
+    for candidate in (current, *_PRE_EMPTY_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -269,7 +279,10 @@ def _wire(attempt: F0MigrationAttempt) -> dict[str, JsonValue]:
         "operation_id": str(attempt.operation_id),
         "direction": "DOWN" if down else "UP",
         "resolved_target": attempt.resolved_target,
-        "admitted_start_state": {"head": _F0_REVISION if down else attempt.upgrade_start_head, "version_table_present": True},
+        "admitted_start_state": {
+            "head": _F0_REVISION if down else attempt.upgrade_start_head,
+            "version_table_present": down or attempt.upgrade_start_head != _EMPTY,
+        },
         "trusted_prior_receipt_id": str(attempt.trusted_prior_receipt_id),
         "anchor": json.loads(_encode_anchor(attempt.carrier, attempt.operator_euid)),
         "sources": attempt.source_hashes.receipt_fields(),
@@ -294,6 +307,23 @@ def _installed_start_catalog(value: JsonValue, carrier: CarrierIdentity) -> byte
     return raw
 
 
+def _empty_start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
+    """校验 P 前沿空库 attempt 的闭合目录和 public schema 身份。"""
+    start = _object(value, {
+        "database_oid", "head", "version_table_present", "platform_schema_present", "platform_roles", "public_schema",
+    })
+    schema = _object(start["public_schema"], {"oid", "owner_oid", "raw_acl"})
+    if (
+        start["database_oid"] != carrier.database_oid or not _oid(start["database_oid"])
+        or start["head"] != _EMPTY or start["version_table_present"] is not False
+        or start["platform_schema_present"] is not False or start["platform_roles"] != []
+        or not _oid(schema["oid"]) or not _oid(schema["owner_oid"])
+        or (schema["raw_acl"] is not None and type(schema["raw_acl"]) is not str)
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return canonical_json_bytes(start)
+
+
 def _decode(
     raw: bytes, operation_id: UUID, resolved_target: str, carrier: CarrierIdentity,
     source_hashes: F0MigrationAttemptSources, owner: int,
@@ -314,8 +344,9 @@ def _decode(
             or (down and prior_is_provision)
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
-            or type(head) is not str or state["version_table_present"] is not True
-            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR,) if prior_is_provision else _DOWN_TARGETS))
+            or type(head) is not str or state["version_table_present"] is not (head != _EMPTY)
+            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR, _EMPTY) if prior_is_provision else _DOWN_TARGETS))
+            or (head == _EMPTY and source_hashes in _PRE_EMPTY_ALEMBIC_SOURCES)
             or data["sources"] != source_fields
             or any(not _digest(source_fields[k])
                    for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))
@@ -325,12 +356,14 @@ def _decode(
         anchor = canonical_json_bytes(data["anchor"]) + b"\n"
         if _decode_anchor(anchor, owner) != carrier:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        catalog = (
-            _installed_start_catalog(data["start_catalog"], carrier) if down
-            else _start_catalog(data["start_catalog"], carrier, head=head, retired=not prior_is_provision)
-        )
+        if down:
+            catalog = _installed_start_catalog(data["start_catalog"], carrier)
+        elif head == _EMPTY:
+            catalog = _empty_start_catalog(data["start_catalog"], carrier)
+        else:
+            catalog = _start_catalog(data["start_catalog"], carrier, head=head, retired=not prior_is_provision)
         preimage = validate_f0_migration_preimage(data["authority_preimage"])
-        if down and preimage.receipt_fields()[_ARC] != []:
+        if (down and preimage.receipt_fields()[_ARC] != []) or (head == _EMPTY and preimage != _EMPTY_PREIMAGE):
             raise PlatformMigrationAdmissionError(_CONFLICT)
         attempt = F0MigrationAttempt(
             operation_id, carrier, prior, source_hashes,

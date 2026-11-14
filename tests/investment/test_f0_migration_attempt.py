@@ -15,7 +15,9 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations import _f0_migration_attempt as attempt_store
 from dayu.investment.storage.migrations._f0_arc_slots import _ORIGINAL
 from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED
+from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, _EMPTY_PREIMAGE
 from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _PRE_EMPTY_ALEMBIC_SOURCES,
     F0MigrationAttempt,
     F0MigrationAttemptSources,
     read_f0_migration_attempt,
@@ -111,6 +113,34 @@ def _read(
 ) -> F0MigrationAttempt:
     """以测试配置调用显式 UUID 读回。"""
     return read_f0_migration_attempt(anchor, operation, resolved_target=target, carrier=carrier, source_hashes=sources)
+
+
+@pytest.mark.parametrize("old_sources", _PRE_EMPTY_ALEMBIC_SOURCES)
+def test_empty_attempt_refuses_source_releases_without_empty_support(
+    anchor: Path, attempt: F0MigrationAttempt, old_sources: F0MigrationAttemptSources,
+) -> None:
+    """核对兼容旧摘要时仍拒绝该版本从未生成的 EMPTY 尝试。"""
+    empty = replace(
+        attempt,
+        upgrade_start_head=_EMPTY,
+        authority_preimage=_EMPTY_PREIMAGE,
+        start_catalog_bytes=canonical_json_bytes({
+            "database_oid": _CARRIER.database_oid, "head": _EMPTY, "version_table_present": False,
+            "platform_schema_present": False, "platform_roles": [],
+            "public_schema": {"oid": 2200, "owner_oid": 6171, "raw_acl": None},
+        }),
+    )
+    write_f0_migration_attempt(anchor, empty)
+    target = _target(anchor)
+    assert _read(anchor) == empty
+    forged = json.loads(target.read_bytes())
+    forged["sources"] = old_sources.receipt_fields()
+    target.write_bytes(canonical_json_bytes(forged))
+    with pytest.raises(PlatformMigrationAdmissionError, match=_CONFLICT):
+        read_f0_migration_attempt(
+            anchor, _OPERATION, resolved_target=_F0_REVISION, carrier=_CARRIER,
+            source_hashes=_SOURCES, allow_previous_alembic=True,
+        )
 
 
 def test_attempt_round_trip_exact_bytes_and_sync_order(

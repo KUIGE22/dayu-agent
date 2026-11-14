@@ -12,6 +12,7 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_alembic_operation import F0AlembicOperation
 from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_empty_start import read_f0_empty_start
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     _DOWN_TARGETS,
     F0MigrationAttemptSources,
@@ -118,6 +119,17 @@ def prepare_f0_alembic_operation(
     request: F0AlembicRequest, sources: F0MigrationAttemptSources,
 ) -> F0AlembicOperation | None:
     """准入候选 0010 安装、回退到 0008 或 0007，以及核对实际端点。"""
+    if not heads:
+        if history[-1].node != "P" or (target is not None and target != _F0_REVISION):
+            raise PlatformMigrationAdmissionError(_DAG)
+        if target is None:
+            if request.operation is not None:
+                raise PlatformMigrationAdmissionError(_DAG)
+            read_f0_empty_start(connection, lock, carrier)
+            return None
+        if request.operation is None:
+            raise PlatformMigrationAdmissionError(_DAG)
+        return F0AlembicOperation(connection, lock, anchor, request.operation, target, sources, empty_start=True)
     if len(heads) != 1 or heads[0] not in _TARGETS or (target is not None and target not in _TARGETS):
         raise PlatformMigrationAdmissionError(_DAG)
     head = heads[0]

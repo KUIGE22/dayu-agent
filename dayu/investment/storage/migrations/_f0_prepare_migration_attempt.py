@@ -11,6 +11,7 @@ from sqlalchemy.engine import Connection
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_arc_slots import read_f0_retired_arc
 from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt, capture_f0_baseline_receipt
+from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, _EMPTY_PREIMAGE, read_f0_empty_start
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     F0MigrationAttempt,
     F0MigrationAttemptSources,
@@ -114,6 +115,26 @@ def prepare_f0_retained_upgrade_attempt(
     return attempt
 
 
+def prepare_f0_empty_upgrade_attempt(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
+    operation_id: UUID, source_hashes: F0MigrationAttemptSources,
+) -> F0MigrationAttempt:
+    """在版本表和业务 schema 都不存在时，先同步锚定 P 的空库原像。"""
+    carrier = _read_anchor_identity(anchor_path)
+    history = read_locked_migration_authority_history(connection, lock, carrier)
+    terminal = history[-1]
+    if terminal.node != "P" or operation_id == terminal.operation_id:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    start = read_f0_empty_start(connection, lock, carrier)
+    attempt = F0MigrationAttempt(
+        operation_id, carrier, terminal.receipt_id, source_hashes, start, _EMPTY_PREIMAGE,
+        os.geteuid(), upgrade_start_head=_EMPTY, _lock=lock,
+    )
+    write_f0_migration_attempt(anchor_path, attempt)
+    assert_migration_lock(connection, lock)
+    return attempt
+
+
 def require_f0_first_upgrade_retry_preimage(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
     operation_id: UUID, source_hashes: F0MigrationAttemptSources,
@@ -143,11 +164,15 @@ def require_f0_first_upgrade_retry_preimage(
     if terminal.receipt_id != attempt.trusted_prior_receipt_id:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     try:
-        start = (
-            read_f0_reup_start(connection, lock, carrier, terminal) if attempt.upgrade_start_head == _RETAINED
-            else read_f0_upgrade_baseline(connection, lock, carrier, terminal).catalog_bytes
-        )
-        preimage = read_f0_migration_preimage(connection, lock, expected_head=attempt.upgrade_start_head)
+        if attempt.upgrade_start_head == _EMPTY:
+            start = read_f0_empty_start(connection, lock, carrier)
+            preimage = _EMPTY_PREIMAGE
+        else:
+            start = (
+                read_f0_reup_start(connection, lock, carrier, terminal) if attempt.upgrade_start_head == _RETAINED
+                else read_f0_upgrade_baseline(connection, lock, carrier, terminal).catalog_bytes
+            )
+            preimage = read_f0_migration_preimage(connection, lock, expected_head=attempt.upgrade_start_head)
     except PlatformMigrationAdmissionError as exc:
         raise PlatformMigrationAdmissionError(_CONFLICT) from exc
     if start != attempt.start_catalog_bytes or preimage != attempt.authority_preimage:

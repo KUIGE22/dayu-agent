@@ -15,6 +15,7 @@ from dayu.investment.storage.migrations._f0_baseline_receipt import (
     F0BaselineReceipt,
 )
 from dayu.investment.storage.migrations._f0_correlation_v2 import F0CorrelationV2PrivateWitness
+from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, capture_f0_empty_bridge
 from dayu.investment.storage.migrations._f0_installed_receipt import (
     F0InstalledReceiptEvidence,
     capture_f0_installed_receipt_evidence,
@@ -120,7 +121,10 @@ def bind_f0_install_authority(
         or connection.exec_driver_sql("SHOW fsync").scalar_one() != "on"
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    if attempt.upgrade_start_head == _RETAINED:
+    if attempt.upgrade_start_head == _EMPTY:
+        if terminal.node != "P" or capture_f0_empty_bridge(connection, lock, attempt.start_catalog_bytes) != baseline:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+    elif attempt.upgrade_start_head == _RETAINED:
         if capture_f0_reup_bridge(connection, lock, attempt.start_catalog_bytes, terminal) != baseline:
             raise PlatformMigrationAdmissionError(_CONFLICT)
     elif (
@@ -140,7 +144,7 @@ def f0_install_catalog_bytes(
     installed: JsonValue = json.loads(evidence.catalog_bytes)
     if (
         evidence.observed_head != _F0_REVISION or evidence.database_oid != attempt.carrier.database_oid
-        or (attempt.upgrade_start_head == _RETAINED) != (baseline_catalog is not None)
+        or (attempt.upgrade_start_head in (_EMPTY, _RETAINED)) != (baseline_catalog is not None)
         or evidence.baseline_sha256 != sha256(
             attempt.start_catalog_bytes if baseline_catalog is None else baseline_catalog,
         ).hexdigest()
@@ -174,7 +178,7 @@ def _install_receipts(
         (None, evidence.function_owner_catalog_bytes, b1_private.function_owner_oid),
         (None, evidence.executor_catalog_bytes, b1_private.executor_oid),
         (baseline, f0_install_catalog_bytes(
-            witness.attempt, evidence, baseline if witness.attempt.upgrade_start_head == _RETAINED else None,
+            witness.attempt, evidence, baseline if witness.attempt.upgrade_start_head in (_EMPTY, _RETAINED) else None,
         ), lock.database_oid),
     )
     rows: list[AuthorityReceipt] = []

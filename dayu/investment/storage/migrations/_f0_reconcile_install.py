@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, assert_f0_empty_bridge
 from dayu.investment.storage.migrations._f0_install_authority import f0_install_catalog_bytes
 from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_installed_receipt_evidence
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
@@ -41,8 +42,12 @@ def _verify_f0_first_install(
         or any(row.operation_id != operation_id for row in history[-4:])
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    retained = attempt.upgrade_start_head == _RETAINED
-    if retained:
+    from_earlier_head = attempt.upgrade_start_head in (_EMPTY, _RETAINED)
+    if attempt.upgrade_start_head == _EMPTY:
+        if prior.node != "P":
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        assert_f0_empty_bridge(attempt.start_catalog_bytes, baseline.after_catalog)
+    elif attempt.upgrade_start_head == _RETAINED:
         assert_f0_reup_bridge(attempt.start_catalog_bytes, baseline.after_catalog, prior)
     elif (
         baseline.after_catalog != attempt.start_catalog_bytes
@@ -55,7 +60,9 @@ def _verify_f0_first_install(
     if (
         evidence.function_owner_catalog_bytes != owner.after_catalog
         or evidence.executor_catalog_bytes != executor.after_catalog
-        or f0_install_catalog_bytes(attempt, evidence, baseline.after_catalog if retained else None) != installed.after_catalog
+        or f0_install_catalog_bytes(
+            attempt, evidence, baseline.after_catalog if from_earlier_head else None,
+        ) != installed.after_catalog
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)
