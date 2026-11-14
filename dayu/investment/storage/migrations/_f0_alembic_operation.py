@@ -24,7 +24,7 @@ from dayu.investment.storage.migrations._f0_install_authority import (
 )
 from dayu.investment.storage.migrations._f0_inverse_ddl import apply_f0_inverse_ddl
 from dayu.investment.storage.migrations._f0_migration_attempt import (
-    _DOWN_TARGETS, F0MigrationAttempt, F0MigrationAttemptSources,
+    _DOWN_TARGETS, _LOWER_RETAINED, F0MigrationAttempt, F0MigrationAttemptSources,
 )
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import (
     prepare_f0_empty_upgrade_attempt,
@@ -35,6 +35,7 @@ from dayu.investment.storage.migrations._f0_retire_authority import (
     F0RetirementBoundary,
     F0RetirementWitness,
     capture_f0_retirement_boundary,
+    capture_f0_retirement_evidence_boundary,
     prepare_f0_retirement,
     write_f0_retirement,
 )
@@ -92,7 +93,7 @@ class F0AlembicOperation:
     _installed: tuple[F0InstallAuthorityWitness, F0UpgradeDdlWitness] | None = field(default=None, init=False)
     _retiring: F0RetirementWitness | None = field(default=None, init=False)
     _boundary: F0RetirementBoundary | None = field(default=None, init=False)
-    _lower_version_applied: bool = field(default=False, init=False)
+    _retirement_target_applied: bool = field(default=False, init=False)
     _finished: bool = field(default=False, init=False)
 
     def prepare_start(self) -> None:
@@ -164,9 +165,12 @@ class F0AlembicOperation:
             write_f0_install_authority(self.connection, self.lock, authority, staged.b1_private, staged.outcome_private)
             self._finished = True
             return
-        if step.is_upgrade or self._retiring is None:
+        if step.is_upgrade or self._retiring is None or self._retirement_target_applied:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        if step.up_revision_id == _F0_REVISION and set(heads) == {_PREDECESSOR} and self._boundary is None:
+        if (
+            step.up_revision_id == _F0_REVISION and step.down_revision_ids == (_PREDECESSOR,)
+            and set(heads) == {_PREDECESSOR} and self._boundary is None
+        ):
             if self.target == _PREDECESSOR:
                 write_f0_retirement(self.connection, self.lock, self._retiring)
                 self._finished = True
@@ -175,9 +179,22 @@ class F0AlembicOperation:
             return
         if (
             step.up_revision_id == _PREDECESSOR and self._boundary is not None
-            and self.target == _RETAINED and set(heads) == {_RETAINED} and not self._lower_version_applied
+            and step.down_revision_ids == (_RETAINED,) and set(heads) == {_RETAINED}
         ):
-            self._lower_version_applied = True
+            if self.target == _RETAINED:
+                self._retirement_target_applied = True
+                return
+            if self.target == _LOWER_RETAINED:
+                self._boundary = capture_f0_retirement_evidence_boundary(
+                    self.connection, self.lock, self._retiring, self._boundary,
+                )
+                return
+        if (
+            self.target == _LOWER_RETAINED and self._boundary is not None
+            and self._boundary.evidence_catalog_bytes is not None and step.up_revision_id == _RETAINED
+            and step.down_revision_ids == (_LOWER_RETAINED,) and set(heads) == {_LOWER_RETAINED}
+        ):
+            self._retirement_target_applied = True
             return
         raise PlatformMigrationAdmissionError(_CONFLICT)
 
@@ -200,7 +217,7 @@ class F0AlembicOperation:
 
     def require_finished(self) -> None:
         """拒绝未经过实际迁移脚本和 CAS 后回执的异常返回。"""
-        if self._lower_version_applied and self._retiring is not None and self._boundary is not None:
+        if self._retirement_target_applied and self._retiring is not None and self._boundary is not None:
             write_f0_retirement(self.connection, self.lock, self._retiring, boundary=self._boundary)
             self._finished = True
         if not self._finished:

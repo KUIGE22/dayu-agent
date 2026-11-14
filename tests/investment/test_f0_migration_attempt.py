@@ -17,6 +17,7 @@ from dayu.investment.storage.migrations._f0_arc_slots import _ORIGINAL
 from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED
 from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, _EMPTY_PREIMAGE
 from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _EMPTY_ALEMBIC_SOURCES,
     _PRE_EMPTY_ALEMBIC_SOURCES,
     F0MigrationAttempt,
     F0MigrationAttemptSources,
@@ -115,11 +116,15 @@ def _read(
     return read_f0_migration_attempt(anchor, operation, resolved_target=target, carrier=carrier, source_hashes=sources)
 
 
-@pytest.mark.parametrize("old_sources", _PRE_EMPTY_ALEMBIC_SOURCES)
-def test_empty_attempt_refuses_source_releases_without_empty_support(
-    anchor: Path, attempt: F0MigrationAttempt, old_sources: F0MigrationAttemptSources,
+@pytest.mark.parametrize(
+    ("old_sources", "supported"),
+    (*(pytest.param(sources, False) for sources in _PRE_EMPTY_ALEMBIC_SOURCES),
+     pytest.param(_EMPTY_ALEMBIC_SOURCES, True, id="previous-empty-release")),
+)
+def test_empty_attempt_accepts_only_source_releases_with_empty_support(
+    anchor: Path, attempt: F0MigrationAttempt, old_sources: F0MigrationAttemptSources, supported: bool,
 ) -> None:
-    """核对兼容旧摘要时仍拒绝该版本从未生成的 EMPTY 尝试。"""
+    """兼容支持空库的上一版来源，拒绝更旧来源生成的 EMPTY 尝试。"""
     empty = replace(
         attempt,
         upgrade_start_head=_EMPTY,
@@ -135,12 +140,18 @@ def test_empty_attempt_refuses_source_releases_without_empty_support(
     assert _read(anchor) == empty
     forged = json.loads(target.read_bytes())
     forged["sources"] = old_sources.receipt_fields()
-    target.write_bytes(canonical_json_bytes(forged))
-    with pytest.raises(PlatformMigrationAdmissionError, match=_CONFLICT):
-        read_f0_migration_attempt(
+    target.write_bytes(attempt_store._canonical(forged))
+    if supported:
+        assert read_f0_migration_attempt(
             anchor, _OPERATION, resolved_target=_F0_REVISION, carrier=_CARRIER,
             source_hashes=_SOURCES, allow_previous_alembic=True,
-        )
+        ) == replace(empty, source_hashes=old_sources)
+    else:
+        with pytest.raises(PlatformMigrationAdmissionError, match=_CONFLICT):
+            read_f0_migration_attempt(
+                anchor, _OPERATION, resolved_target=_F0_REVISION, carrier=_CARRIER,
+                source_hashes=_SOURCES, allow_previous_alembic=True,
+            )
 
 
 def test_attempt_round_trip_exact_bytes_and_sync_order(

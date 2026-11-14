@@ -15,9 +15,12 @@ from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
 from dayu.investment.storage.migrations._f0_install_authority import _native_graph
+from dayu.investment.storage.migrations._f0_installed_receipt import _record, _records
 from dayu.investment.storage.migrations._f0_inverse_preflight import assert_f0_inverse_data_empty
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     _DOWN_TARGETS,
+    _LOWER_RETAINED,
+    _RETAINED,
     F0MigrationAttempt,
     F0MigrationAttemptSources,
     _canonical,
@@ -31,7 +34,8 @@ from dayu.investment.storage.migrations._f0_retired_endpoint import (
     assert_f0_retired_boundary,
     read_f0_retired_endpoint,
 )
-from dayu.investment.storage.migrations._f0_retained_0007 import read_f0_retained_0007
+from dayu.investment.storage.migrations._f0_retained_0006 import read_f0_retained_0006
+from dayu.investment.storage.migrations._f0_retained_0007 import _REMOVED, read_f0_retained_0007
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     _BRANCHES,
     _F0_REVISION,
@@ -76,6 +80,7 @@ class F0RetirementBoundary:
 
     catalog_bytes: bytes
     _witness: F0RetirementWitness = field(repr=False, compare=False)
+    evidence_catalog_bytes: bytes | None = None
 
 
 def _verify_current_install(
@@ -140,18 +145,57 @@ def capture_f0_retirement_boundary(
     return F0RetirementBoundary(catalog, witness)
 
 
+def _project_evidence_boundary(boundary_0008: bytes) -> bytes:
+    """重建已验证 0008 边界经原 0008 逆迁移后的唯一 0007 目录。"""
+    catalog = _record(loads(boundary_0008))
+    relations: list[JsonValue] = [row for row in _records(catalog["relations"]) if row["name"] != _REMOVED]
+    return canonical_json_bytes({
+        **catalog,
+        "relations": relations,
+        "version": {**_record(catalog["version"]), "head": _RETAINED},
+        "boundary_0008_sha256": sha256(boundary_0008).hexdigest(),
+        "resolved_target": _RETAINED,
+    })
+
+
+def capture_f0_retirement_evidence_boundary(
+    connection: Connection, lock: MigrationLockWitness, witness: F0RetirementWitness, boundary: F0RetirementBoundary,
+) -> F0RetirementBoundary:
+    """在 0007 CAS 后绑定实际目录与保留数据，再进入冻结 0007 逆迁移。"""
+    if (
+        witness._lock is not lock or boundary._witness is not witness or boundary.evidence_catalog_bytes is not None
+        or witness.attempt.resolved_target != _LOWER_RETAINED
+        or read_f0_migration_preimage(connection, lock, expected_head=_RETAINED) != witness.attempt.authority_preimage
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    evidence = read_f0_retained_0007(connection, lock, boundary.catalog_bytes)
+    if evidence != _project_evidence_boundary(boundary.catalog_bytes):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return F0RetirementBoundary(boundary.catalog_bytes, witness, evidence)
+
+
 def _retired_catalog(
     connection: Connection, lock: MigrationLockWitness, attempt: F0MigrationAttempt, installed: AuthorityReceipt,
-    boundary_0008: bytes | None,
+    boundary_0008: bytes | None, boundary_0007: bytes | None,
 ) -> bytes:
     """从实际退休端点及经核验的 0008 边界重建 R 后像。"""
     baseline = _verified_baseline(attempt, installed)
     fields: dict[str, JsonValue]
-    if attempt.resolved_target == _PREDECESSOR and boundary_0008 is None:
+    target = attempt.resolved_target
+    if target == _PREDECESSOR and boundary_0008 is None and boundary_0007 is None:
         fields = loads(read_f0_retired_endpoint(connection, lock, baseline, installed.after_catalog))
-    elif attempt.resolved_target != _PREDECESSOR and boundary_0008 is not None:
+    elif target in {_RETAINED, _LOWER_RETAINED} and boundary_0008 is not None:
         assert_f0_retired_boundary(boundary_0008, baseline, installed.after_catalog, lock.database_oid)
-        fields = loads(read_f0_retained_0007(connection, lock, boundary_0008))
+        if target == _RETAINED and boundary_0007 is None:
+            fields = loads(read_f0_retained_0007(connection, lock, boundary_0008))
+        elif (
+            target == _LOWER_RETAINED and boundary_0007 is not None
+            and boundary_0007 == _project_evidence_boundary(boundary_0008)
+        ):
+            fields = loads(read_f0_retained_0006(connection, lock, boundary_0007))
+            fields["boundary_0007"] = loads(boundary_0007)
+        else:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
         fields["boundary_0008"] = loads(boundary_0008)
     else:
         raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -191,7 +235,10 @@ def write_f0_retirement(
         or read_f0_migration_preimage(connection, lock, expected_head=attempt.resolved_target) != attempt.authority_preimage
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    after = _retired_catalog(connection, lock, attempt, installed, None if boundary is None else boundary.catalog_bytes)
+    after = _retired_catalog(
+        connection, lock, attempt, installed, None if boundary is None else boundary.catalog_bytes,
+        None if boundary is None else boundary.evidence_catalog_bytes,
+    )
     receipt = AuthorityReceipt(
         "R", uuid4(), attempt.operation_id, installed.receipt_id, _KIND, _OBJECT,
         carrier.database_oid, lock.backend_pid, lock.top_xid8, installed.after_catalog, after,
@@ -241,11 +288,13 @@ def reconcile_f0_retirement(
                 raise PlatformMigrationAdmissionError(_CONFLICT)
             boundary_value = retirement.get("boundary_0008")
             boundary = canonical_json_bytes(boundary_value) if isinstance(boundary_value, dict) else None
+            evidence_value = retirement.get("boundary_0007")
+            evidence = canonical_json_bytes(evidence_value) if isinstance(evidence_value, dict) else None
             if (
                 not isinstance(catalog, dict)
                 or catalog.get("attempt_sha256") != sha256(_canonical(_wire(original))).hexdigest()
                 or catalog.get("sources") != install_sources.receipt_fields()
-                or _retired_catalog(connection, lock, attempt, installed, boundary) != terminal.after_catalog
+                or _retired_catalog(connection, lock, attempt, installed, boundary, evidence) != terminal.after_catalog
             ):
                 raise PlatformMigrationAdmissionError(_CONFLICT)
             return "COMMITTED"

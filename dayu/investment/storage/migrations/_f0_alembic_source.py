@@ -38,20 +38,20 @@ _CONTEXT_MANAGERS = {
 
 # 每项为相对路径、冻结字节数和 SHA-256，按逻辑使用顺序绑定至尝试文件。
 _ENVIRONMENT: tuple[tuple[str, int, str], ...] = (
-    ("env.py", 14570, "01ec430afbe122f30df253ba00f9345e84a682b75a5ed20f0d8840df4cad2504"),
-    ("_f0_alembic_admission.py", 8578, "8fc63aa0ac8a04601780f1adc376e3996e9e2ac4b45ef894ff5ac4ebb9136ac9"),
+    ("env.py", 14683, "9a56780d5f08bd949f9af4c7005cdb81d4392c963f3927a6523af97a14e4f296"),
+    ("_f0_alembic_admission.py", 8728, "face4132d0ae5cde705996401ca90903082824538d03b61f4392a378a4d73f4b"),
     ("_migration_lock.py", 6603, "67b91943cfbd21445447d291593275f9150a49a2c51af12cfc0e8ea2e52bd461"),
 )
 _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("f0_versions/0010_agent_run_outcomes.py", 1010, "157bb9756033af43e8debac0b73e24e700e36dbd739c989dc45df03f64f8b9ae"),
     ("f0_versions/__init__.py", 68, "ebd069f5c0ac5e01d647b51836452c2ade0705acc5d6c949a640d740523df13d"),
-    ("_f0_alembic_operation.py", 10851, "9b4af73321bfd7498a84a0e1ca9e3b9c218a1f0252db2c6f5d85495e36fe92cb"),
+    ("_f0_alembic_operation.py", 11679, "e7e85ce308b087a528ce40c747fc3f7f2d8df2e67b093f4274b4552c9c3fc652"),
     ("_f0_install_authority.py", 12275, "639bb342a21ccddb0662579aee06da2e976835be11124f2490b8637547a77f8c"),
     ("_f0_prepare_migration_attempt.py", 8908, "5b51c3fb5cb43210faa79f14eb1b7d9ac947b617f8389af0ad97ca0835c7564d"),
-    ("_f0_migration_attempt.py", 24543, "98dba81d7aa65306b9daae8e5f5f2e45ce8212fdc11a75ea69e12e4c59ae65b9"),
-    ("_f0_migration_preimage.py", 8028, "2095e17e5f7305fc2436e1e28ee854183db631197aaf9c307f49a0813f5d1e0e"),
+    ("_f0_migration_attempt.py", 25203, "468ecb3f500523ff15fcb41e2f8b22f8d97fe3bf362d930669f315bc0b1bf117"),
+    ("_f0_migration_preimage.py", 8041, "23148f8c11f84e22080c71de56b16327d89bfaf2a9ece05871fbd545fc6824f5"),
     ("_f0_reconcile_install.py", 5680, "3b2499d4cbc4f714dab37d8307e4edc670543787c45371fc397e52219d8855f2"),
-    ("_f0_retire_authority.py", 13403, "1088417581c9b068b9c62e46c68cf38937c54ead8224135be1c812463cbb4abe"),
+    ("_f0_retire_authority.py", 15968, "c88be7c9c86f927d2d6e8faf3626a00c7ba0748086e7efdef313bd466cde68b4"),
     ("_migration_authority_history.py", 15934, "2a15998564f270aeba99a73d5ad6742a033b9a35a855cfab1aee6ebe7f935511"),
     ("_migration_authority_carrier.py", 18863, "2890881b997b16e84ff41a2ece1c0f4d32da59b3993bbc4c2dffd083979aec39"),
     ("_migration_authority_provision.py", 8728, "03a727e8a3946e61f7d0e7816fff1f644edb442d62d1fa9f9ad3f4e7872b916f"),
@@ -62,6 +62,7 @@ _CALLBACK: tuple[tuple[str, int, str], ...] = (
 _ORACLE: tuple[tuple[str, int, str], ...] = (
     ("_f0_empty_start.py", 5185, "b43a26f2ef613122378d7213c7da4d3e5eb56965b6f37ff1a65cee1ee6f4e01c"),
     ("_f0_reup_0007.py", 5381, "6b1d998da461a5ab826674b78d042b66ddb8f6db26ea03945c521442c29338fb"),
+    ("_f0_retained_0006.py", 12769, "5562aeafe2b6536c93ddc431988dc4e8b1e37de8213f3811348169be983d4149"),
     ("_f0_retained_0007.py", 9035, "e8848b2e655dc165959ee9531a21c404ad33ddc0e473dbe0562c5934f1a3ee29"),
     ("_f0_baseline.py", 26495, "cc63032ef9b3be1062894bb54faa9862483c7f8e46130e2b9671e3a42df41f8b"),
     ("_f0_baseline_acl.py", 11644, "363b9f03fd5b76c99741b449d7fc7b4d5ade29d41c77676a814925f4ec5d153e"),

@@ -11,6 +11,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 from sqlalchemy.pool import NullPool
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import DEFAULT_ORGANIZATION_ID, PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR, _RELATIONS
@@ -32,7 +33,7 @@ _COMPANY = text("SELECT to_jsonb(c)::text FROM dayu_platform.companies c WHERE c
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 
 
-def _catalog(connection: Connection, lock: MigrationLockWitness | None = None) -> tuple[tuple[object, ...], ...]:
+def _catalog(connection: Connection, lock: MigrationLockWitness | None = None) -> tuple[tuple[JsonValue, ...], ...]:
     """在迁移锁下读取完整目录投影，保留全部物理 OID 和 ACL。"""
     if lock is None:
         acquire_migration_lock(connection)

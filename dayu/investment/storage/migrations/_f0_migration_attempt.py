@@ -45,7 +45,8 @@ _DIRECTORY = "attempts"
 _ARC = "agent_run_correlations"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _RETAINED = "0007_strict_evidence"
-_DOWN_TARGETS = frozenset((_PREDECESSOR, _RETAINED))
+_LOWER_RETAINED = "0006_job_request_identity"
+_DOWN_TARGETS = frozenset((_PREDECESSOR, _RETAINED, _LOWER_RETAINED))
 _CANDIDATE_INTAKE = "candidate_intake_receipts"
 _RECORD_FIELDS = {
     "format_version", "operation_id", "direction", "resolved_target", "admitted_start_state",
@@ -129,11 +130,19 @@ _REUP_0007_ALEMBIC_SOURCES = F0MigrationAttemptSources(
 _PRE_EMPTY_ALEMBIC_SOURCES = (
     _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES, _RETIRE_0007_ALEMBIC_SOURCES, _REUP_0007_ALEMBIC_SOURCES,
 )
+# 72623b6 已允许 EMPTY 安装，尚未启用 0006 回退。
+_EMPTY_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "3af97a90e2b68602c06a290aca793eede3a99806cb98520fc76a86e81e64aefc",
+    "ba290acfc5b981dc5c4a455218bb49465d384ad350b4e581901d124c5b6ec407",
+    "0facc401ede32c02a8d495d056c3963d4836834062d6d6f4358a33ecb00c91fd",
+    "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
+)
+_PRE_0006_ALEMBIC_SOURCES = (*_PRE_EMPTY_ALEMBIC_SOURCES, _EMPTY_ALEMBIC_SOURCES)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
     """只承认当前核验源包及固定的前代源包。"""
-    for candidate in (current, *_PRE_EMPTY_ALEMBIC_SOURCES):
+    for candidate in (current, *_PRE_0006_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -345,8 +354,9 @@ def _decode(
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
             or type(head) is not str or state["version_table_present"] is not (head != _EMPTY)
-            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR, _EMPTY) if prior_is_provision else _DOWN_TARGETS))
+            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR, _EMPTY) if prior_is_provision else (_PREDECESSOR, _RETAINED)))
             or (head == _EMPTY and source_hashes in _PRE_EMPTY_ALEMBIC_SOURCES)
+            or (resolved_target == _LOWER_RETAINED and source_hashes in _PRE_0006_ALEMBIC_SOURCES)
             or data["sources"] != source_fields
             or any(not _digest(source_fields[k])
                    for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))

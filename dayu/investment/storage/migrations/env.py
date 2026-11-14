@@ -60,6 +60,7 @@ from dayu.investment.storage.migrations._f0_alembic_source import (
 )
 from dayu.investment.storage.migrations._f0_baseline import assert_historical_migration_scripts
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_migration_attempt import _LOWER_RETAINED
 from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
 from dayu.investment.storage.migrations._migration_authority_history import _HISTORICAL_TARGETS
 from dayu.investment.storage.migrations._migration_authority_provision import (
@@ -245,7 +246,7 @@ def _run_historical(connection: Connection, lock: MigrationLockWitness, migratio
             catalog = loads(terminal.after_catalog)
             retired_target = catalog.get("resolved_target") if isinstance(catalog, dict) else None
             if retired_target != _PREDECESSOR and (
-                retired_target != _RETAINED or heads != (_RETAINED,)
+                retired_target not in {_RETAINED, _LOWER_RETAINED} or heads != (retired_target,)
                 or "destination_rev" in migration.opts or migration.opts.get("dont_mutate") is not True
             ):
                 raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_IDENTITY_CONFLICT")

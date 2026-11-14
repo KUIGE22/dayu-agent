@@ -15,6 +15,7 @@ from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESS
 from dayu.investment.storage.migrations._f0_empty_start import read_f0_empty_start
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     _DOWN_TARGETS,
+    _LOWER_RETAINED,
     F0MigrationAttemptSources,
     known_f0_alembic_sources,
     read_f0_migration_attempt,
@@ -118,7 +119,7 @@ def prepare_f0_alembic_operation(
     history: tuple[AuthorityReceipt, ...], heads: tuple[str, ...], target: str | None,
     request: F0AlembicRequest, sources: F0MigrationAttemptSources,
 ) -> F0AlembicOperation | None:
-    """准入候选 0010 安装、回退到 0008 或 0007，以及核对实际端点。"""
+    """准入候选 0010 安装、受支持的回退和实际端点核对。"""
     if not heads:
         if history[-1].node != "P" or (target is not None and target != _F0_REVISION):
             raise PlatformMigrationAdmissionError(_DAG)
@@ -139,6 +140,8 @@ def prepare_f0_alembic_operation(
         _assert_current(connection, lock, anchor, carrier, history, head, sources)
         return None
     if request.operation is None:
+        raise PlatformMigrationAdmissionError(_DAG)
+    if head == _LOWER_RETAINED or (target == _LOWER_RETAINED and head != _F0_REVISION):
         raise PlatformMigrationAdmissionError(_DAG)
     if (head == _RETAINED and target != _F0_REVISION) or (target == _RETAINED and head != _F0_REVISION):
         raise PlatformMigrationAdmissionError(_DAG)
