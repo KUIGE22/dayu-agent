@@ -87,7 +87,9 @@
   - `test_b0_o44_reservation_runtime.py` 在同一套 P1 物理结构上构造 CASH 和 QUANTITY 两条合成父链，核对 Q18、原资源、Q42 风险裁决、Q66 效果和 Q74 回执。首次写入在 Q15 CAS 前执行，失配逐项拒绝。真实 COMMIT 后丢弃客户端确认，独立连接在当前头和 Q18 指向后续效果后都能读回同一原回执。
   - `test_b0_o15_replay_runtime.py` 在独占 PG16.14 安装封存的原 395 函数、O44 候选和冻结 009 投影函数。合成历史包含期初现金、原 O14 写入的 ADMISSION 预约账本及一笔零费用 BUY FILL。ADMISSION 的四个 Q66 投影根、效果摘要和 Q16 后像由 009 及原生行前像计算，夹具写入后在 Q15 CAS 前用 009 对照实际行。FILL 前史由夹具写入并使用原生账本摘要，Q66 的 FILL 效果身份由夹具预置。未改动的 O15 首次调用通过原全历史校验并提交，客户端丢失 ACK 后，独立连接在当前或后继头读回同一结果。Q15 CAS 观察器核对两条 Q74 回执已写入，ADMISSION 历史缺口和 FILL 清单摘要失配均使整笔事务回滚。
   - `test_b0_admission_projection_recipe.py` 在同一物理结构上核对冻结 009 的 owner 权限、四个规范根、独立计算的现金摘要、原 O14 预约账本及实际 Q16/Q17 后像。提交后在独立只读事务核对展开与回读一致，篡改预约金额后即使重算有效行摘要仍拒绝。 `test_b0_admission_projection_overflow.py` 运行封存前三个溢出探针，并直接验证原字符串编码器的 384 MiB 边界，四个预期 SQLSTATE 均实际返回。归档的原第四个探针在递归 JSON 包装过程中发生容器 OOM。
-  - `test_b0_shadow_execution_v6_boundary.py` 在独占 PG16.14 原样安装 P1、395 例程和七份 v6 SQL。用真实应用角色、合成认证链和专用 READY Job 验证认证查询、Job 原权限对请求签发的拒绝及撤权后的入口拒绝。独立连接逐行比较 Job、请求与经济表快照。
+  - `test_b0_shadow_execution_v6_boundary.py` 在独占 PG16.14 原样安装 P1、395 例程和七份 v6 SQL。原权限配置拒绝请求签发。候选配置下由真实应用角色签发、原 Store 领取，核对有效 claim 到达缺失 producer 拒绝、错误 fence/token 拒绝、等待锁期间撤权后拒绝及请求和经济表快照。owner 只能锁定同租户专用 Job，直接改写失败。存在宽泛 owner 策略时安装预检拒绝并保留原目录。
+  - `test_b0_shadow_buy_population.py` 在隔离候选配置上以原签发入口绑定 Q40/Q41/Q42，在独立只读事务比对三张完整原生行。验证私有权限、请求摘要与实际提案不一致、草稿、声明人口不符、缺失裁决及数量偏离。测试使用合成行。
+  - `test_b0_shadow_prepare_authorization.py` 在原 v6 上运行冻结的私有 prepare 认证候选。真实应用登录验证准备权限与执行权限分别准入、九个原生认证字段、跨租户和撤权后的拒绝，以及相关持久行保持一致。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_correlation_guard.py` 验证原守卫就地替换、首次完整签发、签发字段冻结、已消费或已关闭状态无法重新打开、独立观察更新及回滚。

@@ -1,22 +1,31 @@
-"""在隔离 PostgreSQL 验证冻结 v6 请求在原生基线的权限边界。"""
+"""在隔离 PostgreSQL 验证冻结 v6 请求的原生权限边界和候选 Job 权限。"""
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
+from queue import Queue
 from secrets import token_urlsafe
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.sql.elements import TextClause
 
+from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.jobs import (
     JobEnqueueRequest,
     JobHandlerDescriptor,
     build_canonical_document,
     job_enqueue_request_fingerprint,
 )
+from dayu.investment.storage.db import create_platform_session_factory
+from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_o44_planner_bytes as pins
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as physical
@@ -45,6 +54,8 @@ _V6_PINS = {
     "006_finalizer.sql": "38fe68ef59844f82d9954468ad8fda37014efdcf4f0c6b58a26caea9d52e9a36",
     "007_grants.sql": "5050bca2eed30ae51b36ca7cb7a565a978b409623f070283426dff5c5978a963",
 }
+_CANDIDATE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/job-owner-access.sql"
+_CANDIDATE_SHA = "bece54368c933f5a45e44006da18b03427466834a43ae845b8a5478e17809f65"
 _PURPOSE = "investment.shadow.simulation.execute"
 _DESCRIPTOR = JobHandlerDescriptor(
     job_type=f"{_PURPOSE}.v1",
@@ -65,13 +76,36 @@ _ISSUE = text("""
         :tenant, :request, :job, :proposal, :proposal_version, CAST(:proposal_sha AS char(64)), :bearer
     )
 """)
+_EXECUTE = text("""
+    SELECT dayu_shadow_execution.execute_request_v1(
+        :tenant, :request, :job, :attempt, CAST(:fence AS bigint), :lease_token
+    )
+""")
+_REQUESTS = "dayu_shadow_execution.shadow_execution_requests"
+_JOBS = "dayu_platform.job_runs"
+_ATTEMPTS = "dayu_platform.job_attempts"
+_LEASES = "dayu_platform.job_leases"
+_EVENTS = "dayu_platform.job_events"
+_OWNER = "dayu_platform_function_owner"
+_LOCK_WAIT_SECONDS = 5
+_JOB_SECURITY = text("""
+    SELECT c.relname, c.relacl::text,
+           ARRAY(SELECT a.attacl::text FROM pg_catalog.pg_attribute AS a
+                 WHERE a.attrelid=c.oid AND a.attnum>0 ORDER BY a.attnum),
+           ARRAY(SELECT to_jsonb(p)::text FROM pg_catalog.pg_policy AS p
+                 WHERE p.polrelid=c.oid ORDER BY p.polname)
+    FROM pg_catalog.pg_class AS c
+    WHERE c.oid IN ('dayu_platform.job_definitions'::regclass, 'dayu_platform.job_runs'::regclass,
+                    'dayu_platform.job_attempts'::regclass, 'dayu_platform.job_leases'::regclass)
+    ORDER BY c.relname
+""")
 _UNCHANGED_RELATIONS = (
-    "dayu_shadow_execution.shadow_execution_requests",
+    _REQUESTS,
     "dayu_platform.job_definitions",
-    "dayu_platform.job_runs",
-    "dayu_platform.job_attempts",
-    "dayu_platform.job_leases",
-    "dayu_platform.job_events",
+    _JOBS,
+    _ATTEMPTS,
+    _LEASES,
+    _EVENTS,
     "dayu_platform.shadow_portfolios",
     "dayu_platform.shadow_position_lots",
     "dayu_platform.shadow_projection_receipts",
@@ -86,9 +120,8 @@ _UNCHANGED_RELATIONS = (
 )
 
 
-@pytest.fixture
-def shadow_v6_pg() -> Iterator[tuple[Engine, Engine]]:
-    """无参数。按固定摘要安装原字节，产出管理和应用引擎，缺件或安装失败时抛异常。"""
+def _shadow_v6_database(candidate: bytes | None = None) -> Iterator[tuple[Engine, Engine]]:
+    """参数为已核验的候选 SQL。产出独占管理和应用引擎，缺件或安装失败时抛异常。"""
     bootstrap = archive._archived_sql(archive._BOOTSTRAP, archive._BOOTSTRAP_SHA)
     native = archive._archived_sql(_NATIVE, _NATIVE_SHA)
     sources = [archive._archived_sql(f"{_V6}/{name}", pin) for name, pin in _V6_PINS.items()]
@@ -107,6 +140,8 @@ def shadow_v6_pg() -> Iterator[tuple[Engine, Engine]]:
             with admin.begin() as conn:
                 for source in sources:
                     conn.exec_driver_sql(source.decode(), execution_options=archive._NO_PARAMETERS)
+                if candidate is not None:
+                    conn.exec_driver_sql(candidate.decode(), execution_options=archive._NO_PARAMETERS)
             login = create_temporary_login(cluster, database, member_of="")
             with admin.begin() as conn:
                 conn.exec_driver_sql(f'ALTER ROLE "{login.role}" NOINHERIT')
@@ -114,6 +149,7 @@ def shadow_v6_pg() -> Iterator[tuple[Engine, Engine]]:
                     f'GRANT dayu_platform_app TO "{login.role}" WITH INHERIT FALSE, SET TRUE, ADMIN FALSE'
                 )
             app = create_engine(login.dsn, hide_parameters=True)
+            event.listen(app, "begin", _assume_app_role)
             try:
                 yield admin, app
             finally:
@@ -124,8 +160,22 @@ def shadow_v6_pg() -> Iterator[tuple[Engine, Engine]]:
         _cleanup_cluster(cluster.container_name, cluster.network_name, cluster.owner_label)
 
 
-def _seed_request(admin: Engine) -> tuple[dict[str, SqlScalar], UUID]:
-    """参数为管理引擎。写入合成授权、提案和 READY Job，返回调用参数与 grant ID，写入失败时抛异常。"""
+@pytest.fixture
+def shadow_v6_pg() -> Iterator[tuple[Engine, Engine]]:
+    """无参数。产出冻结原生基线引擎，缺件或安装失败时抛异常。"""
+    yield from _shadow_v6_database()
+
+
+@pytest.fixture
+def shadow_v6_candidate_pg() -> Iterator[tuple[Engine, Engine]]:
+    """无参数。另起数据库安装固定候选权限，返回引擎，摘要或安装失败时抛异常。"""
+    yield from _shadow_v6_database(pins._pinned(_CANDIDATE, _CANDIDATE_SHA))
+
+
+def _seed_request(
+    admin: Engine, *, request_proposal_sha: str | None = None,
+) -> tuple[dict[str, SqlScalar], UUID]:
+    """参数为管理引擎和可选请求提案 SHA。写入合成授权、原生提案和 READY Job，返回调用参数与 grant ID，失败时抛异常。"""
     portfolio, receipt = genesis._parents_and_genesis(admin)
     tenant = portfolio["tenant_id"]
     assert isinstance(tenant, UUID)
@@ -140,7 +190,7 @@ def _seed_request(admin: Engine) -> tuple[dict[str, SqlScalar], UUID]:
             "tenant": tenant, "actor": actor, "token": token, "bearer": raw_bearer,
             "request": request_id, "definition": definition, "job": job,
             "proposal": proposal["proposal_id"], "proposal_version": proposal["proposal_version"],
-            "proposal_sha": proposal["proposal_sha256"],
+            "proposal_sha": proposal["proposal_sha256"] if request_proposal_sha is None else request_proposal_sha,
         }
         conn.execute(text("""
             INSERT INTO dayu_platform.users (id, tenant_id, subject, display_name, status)
@@ -190,10 +240,73 @@ def _seed_request(admin: Engine) -> tuple[dict[str, SqlScalar], UUID]:
     return params, grant.role_permission
 
 
-def _tenant_role(conn: Connection, params: dict[str, SqlScalar]) -> None:
-    """参数为应用连接和请求参数。在当前事务设置角色及租户，失败时传播数据库异常。"""
+def _assume_app_role(conn: Connection) -> None:
+    """参数为应用连接。在每个应用事务内启用应用角色，无返回值，失败时传播数据库异常。"""
     conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
-    conn.execute(text("SELECT set_config('app.tenant_id', :tenant, true)"), {"tenant": str(params["tenant"])})
+
+
+def _tenant(conn: Connection, params: dict[str, SqlScalar]) -> None:
+    """参数为应用连接和请求参数。设置当前事务租户，无返回值，失败时传播数据库异常。"""
+    phase.snapshots._set_tenant(conn, params["tenant"])
+
+
+def _assert_rejected(
+    app: Engine, entry: TextClause, params: dict[str, SqlScalar], sqlstate: str, message: str,
+) -> None:
+    """参数为应用引擎、入口、绑定值和预期错误。验证独立事务拒绝，无返回值，漂移时抛断言。"""
+    with pytest.raises(DBAPIError) as denied:
+        with app.begin() as conn:
+            _tenant(conn, params)
+            conn.execute(entry, params).one_or_none()
+    runtime._assert_rejection(denied.value, sqlstate, message)
+
+
+def _revoke_permission(admin: Engine, role_permission: UUID) -> None:
+    """参数为管理引擎与授权关联 ID。撤销真实授权，无返回值，失败时传播数据库异常。"""
+    with admin.begin() as conn:
+        conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+        removed = conn.execute(
+            text("DELETE FROM dayu_platform.role_permissions WHERE id=:id RETURNING id"),
+            {"id": role_permission},
+        ).scalar_one()
+        assert removed == role_permission
+
+
+def _execute_waiting(app: Engine, params: dict[str, SqlScalar], backends: Queue[int]) -> None:
+    """参数为应用引擎、执行参数和 PID 队列。发出执行请求，无返回值，失败时传播数据库异常。"""
+    with app.begin() as conn:
+        _tenant(conn, params)
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
+        pid = conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        assert isinstance(pid, int)
+        backends.put(pid)
+        conn.execute(_EXECUTE, params).one()
+
+
+def _assert_revoke_during_lock_wait(
+    admin: Engine, app: Engine, params: dict[str, SqlScalar], role_permission: UUID,
+) -> None:
+    """参数为引擎、执行参数和授权 ID。验证执行锁等待期间提交撤权，无返回值，漂移时抛断言。"""
+    blocking = text("SELECT :locker = ANY(pg_catalog.pg_blocking_pids(:waiting))")
+    backends: Queue[int] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with admin.begin() as locker, admin.connect() as observer:
+            assert locker.execute(text("""
+                SELECT id FROM dayu_platform.job_runs WHERE tenant_id=:tenant AND id=:job FOR UPDATE
+            """), params).scalar_one() == params["job"]
+            locker_pid = locker.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            result = pool.submit(_execute_waiting, app, params, backends)
+            pids = {"locker": locker_pid, "waiting": backends.get(timeout=_LOCK_WAIT_SECONDS)}
+            deadline = monotonic() + _LOCK_WAIT_SECONDS
+            while observer.execute(blocking, pids).scalar_one() is not True:
+                assert not result.done() and monotonic() < deadline, "未观察到执行连接等待合成 Job 行锁"
+                sleep(0.02)
+            # 撤权由第三个连接提交，执行连接仍被原 Job 行锁阻塞。
+            _revoke_permission(admin, role_permission)
+            assert observer.execute(blocking, pids).scalar_one() is True
+        with pytest.raises(DBAPIError) as revoked:
+            result.result(timeout=_LOCK_WAIT_SECONDS)
+        runtime._assert_rejection(revoked.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
 
 
 def _snapshot(admin: Engine) -> dict[str, tuple[str, ...]]:
@@ -207,12 +320,76 @@ def _snapshot(admin: Engine) -> dict[str, tuple[str, ...]]:
         }
 
 
+def _assert_candidate_owner_rls(admin: Engine, params: dict[str, SqlScalar]) -> None:
+    """参数为管理引擎和合成请求。核验 owner 可见范围和锁列写入拒绝，无返回值，漂移时抛断言。"""
+    other_tenant, local_definition, remote_definition, local_job, remote_job = (uuid4() for _ in range(5))
+    controls = {
+        **params, "other_tenant": other_tenant, "local_definition": local_definition,
+        "remote_definition": remote_definition, "local_job": local_job, "remote_job": remote_job,
+    }
+    with admin.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO dayu_platform.organizations (id, slug, display_name, status)
+            VALUES (:other_tenant, 'shadow-v6-other-tenant', 'Synthetic control tenant', 'active')
+        """), controls)
+        conn.execute(text("""
+            INSERT INTO dayu_platform.job_definitions (
+                id, tenant_id, job_type, payload_schema_name, payload_schema_version,
+                max_attempts, retry_base_seconds, retry_max_seconds, lease_duration_seconds, status
+            )
+            SELECT ctl.id, ctl.tenant_id, ctl.job_type, source.payload_schema_name, source.payload_schema_version,
+                   source.max_attempts, source.retry_base_seconds, source.retry_max_seconds,
+                   source.lease_duration_seconds, source.status
+            FROM dayu_platform.job_definitions AS source CROSS JOIN (VALUES
+                (:local_definition, :tenant, 'synthetic.unrelated.v1'),
+                (:remote_definition, :other_tenant, :job_type)
+            ) AS ctl(id, tenant_id, job_type)
+            WHERE source.id=:definition
+        """), {**controls, "job_type": _DESCRIPTOR.job_type})
+        conn.execute(text("""
+            INSERT INTO dayu_platform.job_runs (
+                id, tenant_id, definition_id, idempotency_key, request_fingerprint, payload_bytes, payload_sha256,
+                state, available_at, deadline_at, created_at, updated_at, original_available_at,
+                request_payload_schema_name, request_payload_schema_version
+            )
+            SELECT ctl.id, ctl.tenant_id, ctl.definition_id, source.idempotency_key, source.request_fingerprint,
+                   source.payload_bytes, source.payload_sha256, 'ready', source.available_at, source.deadline_at,
+                   source.created_at, source.created_at, source.original_available_at,
+                   source.request_payload_schema_name, source.request_payload_schema_version
+            FROM dayu_platform.job_runs AS source CROSS JOIN (VALUES
+                (:local_job, :tenant, :local_definition), (:remote_job, :other_tenant, :remote_definition)
+            ) AS ctl(id, tenant_id, definition_id)
+            WHERE source.id=:job
+        """), controls)
+    before = _snapshot(admin)
+    assert len(before[_JOBS]) == 3
+    with admin.begin() as conn:
+        _tenant(conn, params)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {_OWNER}")
+        assert conn.exec_driver_sql("SELECT id FROM dayu_platform.job_definitions").scalars().all() == [
+            params["definition"],
+        ]
+        assert conn.exec_driver_sql("SELECT id FROM dayu_platform.job_runs FOR UPDATE").scalars().all() == [
+            params["job"],
+        ]
+    for table in (_JOBS, _ATTEMPTS, _LEASES):
+        with pytest.raises(DBAPIError) as denied:
+            with admin.begin() as conn:
+                _tenant(conn, params)
+                conn.exec_driver_sql(f"SET LOCAL ROLE {_OWNER}")
+                conn.execute(text(f"UPDATE {table} SET version=version WHERE tenant_id=:tenant"), params)
+        runtime._assert_rejection(
+            denied.value, "42501", f'new row violates row-level security policy for table "{table.split(".")[-1]}"',
+        )
+    assert _snapshot(admin) == before
+
+
 def test_v6_request_issuance_is_blocked_by_native_job_acl(shadow_v6_pg: tuple[Engine, Engine]) -> None:
     """用独占引擎核验授权查询、原生发行拒绝、撤权与整行不变，漂移时抛断言。"""
     admin, app = shadow_v6_pg
     params, role_permission = _seed_request(admin)
     with app.begin() as conn:
-        _tenant_role(conn, params)
+        _tenant(conn, params)
         assert conn.execute(_LOOKUP, params).one_or_none() is None
         assert conn.execute(text("""
             SELECT state, current_attempt_number,
@@ -222,24 +399,96 @@ def test_v6_request_issuance_is_blocked_by_native_job_acl(shadow_v6_pg: tuple[En
             FROM dayu_platform.job_runs WHERE tenant_id=:tenant AND id=:job
         """), params).one() == ("ready", 0, True, True, True)
     before = _snapshot(admin)
-    assert before["dayu_shadow_execution.shadow_execution_requests"] == ()
-    assert before["dayu_platform.job_attempts"] == ()
-    assert before["dayu_platform.job_leases"] == ()
+    assert before[_REQUESTS] == ()
+    assert before[_ATTEMPTS] == ()
+    assert before[_LEASES] == ()
     assert before["dayu_platform.execution_effect_bundles"] == ()
     assert before["dayu_platform.shadow_ledger_transactions"] == ()
-    with pytest.raises(DBAPIError) as denied:
-        with app.begin() as conn:
-            _tenant_role(conn, params)
-            conn.execute(_ISSUE, params).one()
-    runtime._assert_rejection(denied.value, "42501", "permission denied for table job_runs")
+    _assert_rejected(app, _ISSUE, params, "42501", "permission denied for table job_runs")
     assert _snapshot(admin) == before
 
-    with admin.begin() as conn:
-        conn.execute(text("DELETE FROM dayu_platform.role_permissions WHERE id=:id"), {"id": role_permission})
+    _revoke_permission(admin, role_permission)
     for entry in (_LOOKUP, _ISSUE):
-        with pytest.raises(DBAPIError) as revoked:
-            with app.begin() as conn:
-                _tenant_role(conn, params)
-                conn.execute(entry, params).one_or_none()
-        runtime._assert_rejection(revoked.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
+        _assert_rejected(app, entry, params, "42501", "SHADOW_AUTHORIZATION_DENIED")
     assert _snapshot(admin) == before
+
+
+def test_v6_candidate_rejects_broad_predecessor_job_policy(shadow_v6_pg: tuple[Engine, Engine]) -> None:
+    """用冻结原生引擎验证宽泛 owner 策略阻断候选安装。无返回值，漂移或策略权限变动时抛断言。"""
+    admin, _ = shadow_v6_pg
+    candidate = pins._pinned(_CANDIDATE, _CANDIDATE_SHA)
+    with admin.begin() as conn:
+        conn.exec_driver_sql(f"""
+            CREATE POLICY synthetic_broad_owner ON {_JOBS}
+            FOR ALL TO {_OWNER} USING (true) WITH CHECK (true)
+        """)
+        before = conn.execute(_JOB_SECURITY).all()
+        assert len(before) == 4
+    with pytest.raises(DBAPIError) as denied:
+        with admin.begin() as conn:
+            conn.exec_driver_sql(candidate.decode(), execution_options=archive._NO_PARAMETERS)
+    runtime._assert_rejection(denied.value, "55000", "SHADOW_JOB_OWNER_BASELINE_DRIFT")
+    with admin.connect() as conn:
+        assert conn.execute(_JOB_SECURITY).all() == before
+
+
+def test_v6_candidate_claim_stops_before_missing_producer(shadow_v6_candidate_pg: tuple[Engine, Engine]) -> None:
+    """用独占候选引擎核验发行、领取、错误凭据、等待期间撤权和缺失 producer，漂移时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    params, role_permission = _seed_request(admin)
+    before = _snapshot(admin)
+    assert before[_REQUESTS] == ()
+    with app.begin() as conn:
+        _tenant(conn, params)
+        assert conn.execute(_LOOKUP, params).one_or_none() is None
+        assert conn.execute(_ISSUE, params).scalar_one() == params["request"]
+    with app.begin() as conn:
+        _tenant(conn, params)
+        assert conn.execute(_LOOKUP, params).scalar_one() == params["request"]
+    issued = _snapshot(admin)
+    assert len(issued[_REQUESTS]) == 1
+    assert issued == {**before, _REQUESTS: issued[_REQUESTS]}
+
+    scope = Principal(tenant_id=TenantId(str(params["tenant"])), user_id="synthetic-shadow-worker").to_scope()
+    worker = PostgresJobStore(create_platform_session_factory(app))
+    claim = worker.claim(scope, "synthetic-shadow-worker")
+    assert claim is not None
+    assert (claim.job_id, claim.definition_id, claim.attempt_number, claim.lease.fence) == (
+        params["job"], params["definition"], 1, 1,
+    )
+    assert claim.descriptor == _DESCRIPTOR
+    execution: dict[str, SqlScalar] = {
+        "tenant": params["tenant"], "request": params["request"], "job": claim.job_id,
+        "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token,
+    }
+    claimed = _snapshot(admin)
+    assert len(claimed[_ATTEMPTS]) == len(claimed[_LEASES]) == len(claimed[_EVENTS]) == 1
+    assert claimed[_JOBS] != issued[_JOBS]
+    assert claimed == {**issued, **{name: claimed[name] for name in (_JOBS, _ATTEMPTS, _LEASES, _EVENTS)}}
+    lease_hash = sha256(claim.lease.raw_token.encode()).hexdigest()
+    with admin.connect() as conn:
+        assert conn.execute(text("""
+            SELECT to_regprocedure('dayu_shadow_execution._produce_proposal_effects_v1(uuid,uuid,uuid,uuid,bigint)')
+        """)).scalar_one() is None
+        assert conn.execute(text("""
+            SELECT j.state, a.state, a.fence, l.fence, l.released_at,
+                   a.lease_token_sha256, l.token_sha256, a.lease_expires_at>clock_timestamp()
+            FROM dayu_platform.job_runs j
+            JOIN dayu_platform.job_attempts a ON (a.tenant_id, a.job_run_id)=(j.tenant_id, j.id)
+            JOIN dayu_platform.job_leases l ON (l.tenant_id, l.job_run_id, l.attempt_id)=(a.tenant_id, a.job_run_id, a.id)
+            WHERE j.tenant_id=:tenant AND j.id=:job AND a.id=:attempt
+        """), execution).one() == (
+            "leased", "leased", claim.lease.fence, claim.lease.fence, None,
+            lease_hash, lease_hash, True,
+        )
+    _assert_rejected(app, _EXECUTE, execution, "55000", "SHADOW_PRODUCER_UNAVAILABLE")
+    assert _snapshot(admin) == claimed
+    _assert_rejected(app, _EXECUTE, {**execution, "fence": claim.lease.fence + 1}, "55000", "SHADOW_CLAIM_LOST")
+    assert _snapshot(admin) == claimed
+    replacement = "1" if claim.lease.raw_token.startswith("0") else "0"
+    wrong_token = replacement + claim.lease.raw_token[1:]
+    _assert_rejected(app, _EXECUTE, {**execution, "lease_token": wrong_token}, "55000", "SHADOW_CLAIM_LOST")
+    assert _snapshot(admin) == claimed
+    _assert_revoke_during_lock_wait(admin, app, execution, role_permission)
+    assert _snapshot(admin) == claimed
+    _assert_candidate_owner_rls(admin, params)
