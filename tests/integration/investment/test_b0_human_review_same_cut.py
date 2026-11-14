@@ -113,13 +113,14 @@ def _seal_common(
     terminal_scopes: Mapping[str, _Row] | None = None,
     valuations: tuple[PortfolioMetricInputsV1, ...] | None = None,
     observe_settled: Callable[[Connection, _Row, _Row], _Row] | None = None,
+    point_times: tuple[datetime, ...] | None = None,
 ) -> None:
     """封存共同截面，已结算臂使用原 O15 终态，其他臂使用显式缺失夹具。"""
     scopes = {"Q0": unit} if terminal_scopes is None else terminal_scopes
     points = three._valuations(conn, unit, cuts) if valuations is None else valuations
     for cut, inputs in zip(cuts, points, strict=True):
         result = compute_portfolio_metrics_v1(inputs, limits=metrics._LIMITS)
-        three._write_metrics(conn, boundary, cut, inputs, result, stamp, foreign_cut=None)
+        three._write_metrics(conn, boundary, cut, inputs, result, stamp, foreign_cut=None, point_times=point_times)
     eligibility = dict(conn.execute(text(f"""
         SELECT {', '.join(terminal._ELIGIBILITY)} FROM dayu_platform.quant_experiment_units
         WHERE {' AND '.join(f'{key}=:{key}' for key in _UNIT)} FOR UPDATE

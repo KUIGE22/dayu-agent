@@ -311,7 +311,8 @@ def _read_arm_cost(
 
 
 def _write_metrics(conn: Connection, boundary: _Row, cut: _Row, inputs: PortfolioMetricInputsV1,
-                   result: PortfolioMetricResultV1, window_end: datetime, *, foreign_cut: SqlScalar) -> None:
+                   result: PortfolioMetricResultV1, window_end: datetime, *, foreign_cut: SqlScalar,
+                   point_times: tuple[datetime, ...] | None = None) -> None:
     """参数为原生截面和核结果。验证跨臂拒绝并写入 Q54/Q55，失配时抛异常。"""
     keys = {**boundary, **{key: cut[key] for key in genesis._IDENTITY}}
     point = inputs.valuation_points[-1]
@@ -321,7 +322,12 @@ def _write_metrics(conn: Connection, boundary: _Row, cut: _Row, inputs: Portfoli
         WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
     """), boundary).one()
     count = len(inputs.valuation_points)
-    timestamps = (*[start + timedelta(seconds=index) for index in range(count - 1)], window_end)
+    if point_times is None:
+        timestamps = (*[start + timedelta(seconds=index) for index in range(count - 1)], window_end)
+    else:
+        assert len(point_times) == count and point_times[-1] == window_end
+        assert start <= point_times[0] and all(left < right for left, right in zip(point_times, point_times[1:]))
+        timestamps = point_times
     points: list[JsonValue] = [
         [when.isoformat(), asdict(value)] for when, value in zip(timestamps, inputs.valuation_points, strict=True)
     ]
