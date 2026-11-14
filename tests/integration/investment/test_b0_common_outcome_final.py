@@ -43,7 +43,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "3fc2d6fc2f5bec9e99423af5a7c6b84703f75525cde84e124cb0c7e2b0104c24"
+_PIN = "369f76c3b4fac2de342662520ad3daafbad53a9b60e28b0153aaf9f8078022a2"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
 _UNIT_OUTCOME_PIN = "8b9eadd4fc592e5e1cccee2bcb7e6b1d9eca0e1ba29223ebaed1d34ddcfa06d7"
 _UNIT_OUTCOME = text(f"""
@@ -420,7 +420,7 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             assert len(empirical_rows) == 4 and all(row["denominator_count"] == 0 for row in empirical_rows)
             avoided = conn.execute(avoided_loss._CALL, keys).scalar_one()
             assert (avoided["decision_bucket"], avoided["denominator_count"], avoided["metric_value_ppm"]) == ("REJECT", 0, None)
-        _reject(rr, keys, "23514", "COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE")
+        _reject(rr, keys, "55000", "COMMON_OUTCOME_PORTFOLIO_VERIFIER_UNAVAILABLE")
         with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, keys)
             trial = conn.begin_nested()

@@ -58,7 +58,7 @@ def install_ineligible_unit_outcome_fixture(conn: Connection) -> None:
     conn.exec_driver_sql(codec._pinned(_SOURCE, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
-def _common_draft(admin: Engine, unit: _Row) -> _Row:
+def _common_draft(admin: Engine, unit: _Row, *, metric_count: int = 0) -> _Row:
     """先用真实人口根封存 Q10，再保存合成日窗与原生空成本的 Q53 DRAFT。"""
     with admin.begin() as conn:
         v6._tenant(conn, unit)
@@ -95,7 +95,7 @@ def _common_draft(admin: Engine, unit: _Row) -> _Row:
             "materialized_unit_count": 1, "materialized_unit_manifest_root_sha256": root,
             "expected_portfolio_snapshot_count": 3, "expected_portfolio_outcome_count": 3,
             "expected_unit_outcome_count": 3, "expected_forward_snapshot_count": 0, "expected_label_count": 0,
-            "expected_pair_comparison_count": 3, "expected_calibration_metric_count": 0,
+            "expected_pair_comparison_count": 3, "expected_calibration_metric_count": metric_count,
             "row_version": 0, "snapshot_bytes": raw, "created_at": stamp,
         })
     return {**unit, **keys, "arm_code": "Q0"}

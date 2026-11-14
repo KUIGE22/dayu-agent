@@ -125,6 +125,8 @@
   - `test_b0_ineligible_proposal_finalization.py` 经 O49 的 Q65 生成并封存三臂原生 Q40/Q41，再封存 Q13 双根。覆盖独立 C0 摘要、末端 CAS 失败整批回滚和 ACK 重放。
   - `test_b0_ineligible_checkpoints.py` 在同库执行 O49、O26 和 O49 第二阶段，验证三臂 Q48 的 Q13 双根、Q41 外键、第三笔写入后回滚及提交 ACK 重放。
   - `test_b0_ineligible_unit_transitions.py` 用原始 Q12 和 O26/O49 回执推进到 `OUTCOME_PENDING`，核对两次真实提交的 ACK 恢复和原生状态约束。
+  - `test_b0_ineligible_opening_outcomes.py` 在三臂原生 O44 开仓与原 Q85 上生成零持仓 Q54/Q55。
+  - `test_b0_unit_outcome_realized.py` 用同截面批准的估值方法、原 BUY/O15 和两臂原生否决生成三条有符号单元指标，独立复算输入、配对和提交重放。
   - `test_b0_unit_outcome_ineligible.py` 从真实待输出 Q12、O26 双根与 O49 三臂检查点生成 Q56，验证零副作用、Q58 三组不可比较及断线重放。
   - `test_b0_same_unit_peer_veto.py` 基于公开 Q0 BUY 的同一 Q12 和唯一 PRIMARY 保留 REJECT，重算 A1/A2 处理、提案和风险零增量。对照臂父行由合成夹具在原表约束下写入。
   - `test_b0_f0_alembic_reup_0006.py` 从可核对的旧版 0006 退休回执经原 0007、0008 和候选 0010 再升级，验证提交 ACK 恢复和中途失败整体回滚。
@@ -138,7 +140,8 @@
   - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失后由 O33 的只重验入口恢复。
   - `test_b0_portfolio_outcome_held.py` 从获批的同截面日历、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55。逐点按 Q74 选择完整账本前缀，期末覆盖无交易的 Q85 头，独立对照六项整数结果与峰值回撤。O33 只重验入口对照留存 Q54/Q55，并验证缺行时不会补写。
   - `test_b0_outcome_source_fence.py` 在 Q12 物化前安装 O33 来源守卫，验证原 Q10 版本不变，并确认并发来源提交触发陈旧 RR 重试。
-  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57，最终检查逐条复算 Q67。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。最终截面仍为 `CUT_SEALED`。
+  - `test_b0_common_outcome_publication.py` 用原三臂现金开仓、O26/O49/O10 和 O36/O39 实际封存七个根。覆盖独立根复算、ACK 丢失恢复、封存前后应用视图及禁止修改。
+  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57，最终检查逐条复算 Q67。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。旧夹具缺少原生组合复验器，最终仍为 `CUT_SEALED`。
   - `test_b0_common_outcome_coverage.py` 检查同一 Q39 分母产生的原生覆盖率、弃权率，涵盖独立摘要复算、提交 ACK 丢失恢复及缺少分母拒绝。
   - `test_b0_common_outcome_pairs.py` 验证三个固定方向的 Q58、显式缺失状态、有符号差值、第三笔写入触发整体回滚和提交 ACK 丢失恢复。
   - `test_b0_common_outcome_confidence.py` 从原生 Q57 验证截面前审批的两桶分区、逐决策空桶、加权误差、整数边界和独立连接重放。
@@ -146,6 +149,8 @@
   - `test_b0_common_outcome_reject_avoided_loss.py` 核验 Q58 的 REJECT 避损只使用本单元的原生 VETO 父链，覆盖空分母、并列胜出、来源漂移和 ACK 恢复。
   - `test_b0_calibration_confidence_policy.py` 在实际冻结 Q09 验证器下核对独立审批、连续完整分区、审批时间和语义摘要。
   - `test_b0_calibration_interval_policy.py` 验证截面前审批的有符号 PPM 正确性区间和各决策经验成功区间，复用冻结 Q09 验证器。
+  - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
+  - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。
   - `test_b0_common_forward_present.py` 从同一 Q53 的四个获批收盘报价生成原生 Q67，核对标的、基准及超额收益和提交 ACK 丢失后的精确读回。
   - `test_b0_assessment_positive_outcome.py` 经 SYSTEM 的 O41 入口将原生 Q67 接入同截面 Q57 与 O39。用实际合成 BUY/O15 和 PRIMARY REJECT 核对预备案区间、单个非空置信度桶、加权误差及整笔提交 ACK 丢失后在新连接重放。
   - `test_b0_common_forward_endpoint_proof.py` 在保留的市场工件和共同截面上核对标的及基准的四个原始报价端点，包括原始字节、时间、重复和权限拒绝。

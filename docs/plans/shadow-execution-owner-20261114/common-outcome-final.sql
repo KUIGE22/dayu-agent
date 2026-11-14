@@ -1,6 +1,58 @@
 -- O33 final admission candidate for the original typed common-outcome relations.
 -- Staged native metric families are rederived from their exact same-cut sources.
--- Full portfolio and unit owner publication gates still retain CUT_SEALED.
+-- Verify the complete native child population before the only final CAS.
+CREATE FUNCTION dayu_platform._outcome_snapshot_state_guard_v1()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+DECLARE
+    mutable_fields text[];
+    invalid constant text:='COMMON_OUTCOME_SNAPSHOT_TRANSITION_INVALID';
+BEGIN
+    IF TG_OP='INSERT' THEN
+        IF (NEW.snapshot_state,NEW.row_version)=('DRAFT',0) THEN RETURN NEW; END IF;
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF TG_OP<>'UPDATE' OR OLD.snapshot_state='SEALED' THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF (OLD.snapshot_state,OLD.row_version,NEW.snapshot_state,NEW.row_version)=('DRAFT',0,'DRAFT',0) THEN
+        RETURN NEW;
+    END IF;
+    IF CURRENT_USER<>'dayu_platform_function_owner' THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF (OLD.snapshot_state,OLD.row_version)=('CUT_SEALED',1) AND NEW IS NOT DISTINCT FROM OLD THEN
+        RETURN NEW;
+    END IF;
+    IF (OLD.snapshot_state,OLD.row_version,NEW.snapshot_state,NEW.row_version)=('DRAFT',0,'CUT_SEALED',1)
+       AND isfinite(NEW.cut_sealed_at) AND NEW.cut_sealed_at>=greatest(OLD.cutoff_at,OLD.cost_cutoff_at) THEN
+        mutable_fields:=ARRAY['snapshot_state','row_version','cut_sealed_at','ledger_cut_manifest_root_sha256'];
+    ELSIF (OLD.snapshot_state,OLD.row_version,NEW.snapshot_state,NEW.row_version)=('CUT_SEALED',1,'SEALED',2)
+       AND isfinite(NEW.sealed_at) AND NEW.sealed_at>=greatest(OLD.cut_sealed_at,OLD.as_of_at) THEN
+        mutable_fields:=ARRAY['snapshot_state','row_version','sealed_at',
+            'portfolio_snapshot_manifest_root_sha256','portfolio_outcome_manifest_root_sha256',
+            'unit_outcome_manifest_root_sha256','forward_snapshot_manifest_root_sha256','label_manifest_root_sha256',
+            'pair_comparison_manifest_root_sha256','calibration_metric_manifest_root_sha256'];
+    END IF;
+    IF mutable_fields IS NULL OR (to_jsonb(NEW)-mutable_fields) IS DISTINCT FROM (to_jsonb(OLD)-mutable_fields) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN NEW;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._outcome_snapshot_state_guard_v1() OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._outcome_snapshot_state_guard_v1()
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+CREATE TRIGGER outcome_snapshot_state_guard_v1 BEFORE INSERT OR UPDATE OR DELETE
+    ON dayu_platform.common_outcome_snapshots FOR EACH ROW
+    EXECUTE FUNCTION dayu_platform._outcome_snapshot_state_guard_v1();
+CREATE TRIGGER outcome_snapshot_no_truncate_v1 BEFORE TRUNCATE
+    ON dayu_platform.common_outcome_snapshots FOR EACH STATEMENT
+    EXECUTE FUNCTION dayu_shadow_execution._immutable_request_v1();
+ALTER TABLE dayu_platform.common_outcome_snapshots ENABLE ALWAYS TRIGGER outcome_snapshot_state_guard_v1;
+ALTER TABLE dayu_platform.common_outcome_snapshots ENABLE ALWAYS TRIGGER outcome_snapshot_no_truncate_v1;
+
 CREATE FUNCTION dayu_platform._outcome_final_stage_guard_v1()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on
@@ -98,6 +150,14 @@ SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
     s dayu_platform.common_outcome_snapshots%ROWTYPE;
+    sealed dayu_platform.common_outcome_snapshots%ROWTYPE;
+    written dayu_platform.common_outcome_snapshots%ROWTYPE;
+    cut dayu_platform.common_outcome_ledger_cuts%ROWTYPE;
+    member dayu_platform.unit_outcomes%ROWTYPE;
+    rebuilt dayu_platform.unit_outcomes%ROWTYPE;
+    member_hash character(64);
+    last_source_at timestamptz;
+    invalid_source_at boolean;
     q dayu_platform.quant_experiments%ROWTYPE;
     actual bigint[];
     expected bigint[];
@@ -145,13 +205,17 @@ BEGIN
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash) FOR UPDATE;
     PERFORM dayu_platform._touch_outcome_final_source_fence_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_hash);
+    PERFORM 1 FROM dayu_platform.quant_experiment_units u
+    WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256)
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash)
+    ORDER BY u.decision_batch_id,u.decision_batch_version,u.unit_id,u.unit_version FOR SHARE;
     SELECT c.* INTO STRICT s FROM dayu_platform.common_outcome_snapshots c
     WHERE (c.tenant_id,c.experiment_id,c.experiment_version,c.experiment_config_sha256,
            c.outcome_snapshot_id,c.outcome_snapshot_version,c.outcome_snapshot_sha256)
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash,
           p_snapshot,p_snapshot_version,p_snapshot_hash) FOR UPDATE;
-    IF s.snapshot_state IS DISTINCT FROM 'CUT_SEALED' OR s.row_version IS DISTINCT FROM 1
-       OR q.state IS DISTINCT FROM 'FROZEN' THEN
+    IF (ROW(s.snapshot_state,s.row_version) IN (ROW('CUT_SEALED',1),ROW('SEALED',2))
+        AND q.state='FROZEN' AND isfinite(s.cut_sealed_at)) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_FINAL_REQUIRES_CUT_SEALED';
     END IF;
     PERFORM 1 FROM dayu_platform._seal_common_outcome_cut_v1(
@@ -164,7 +228,6 @@ BEGIN
         SELECT u.* FROM dayu_platform.quant_experiment_units u
         WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256)
             =(s.tenant_id,s.experiment_id,s.experiment_version,s.experiment_config_sha256)
-        ORDER BY u.decision_batch_id,u.unit_id,u.unit_version FOR SHARE
     ),
     cuts AS MATERIALIZED (
         SELECT c.* FROM dayu_platform.common_outcome_ledger_cuts c
@@ -225,6 +288,8 @@ BEGIN
             candidate_id,security_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256)
         WHERE u.eligibility_result='ELIGIBLE' AND r.role='PRIMARY' AND e.consumption_disposition='USABLE'
           AND e.evidence_state IN ('VALIDATED','ABSTAINED') AND a.state='SEALED'
+          AND isfinite(e.created_at) AND isfinite(a.sealed_at)
+          AND e.created_at<=a.sealed_at AND a.sealed_at<=s.cut_sealed_at
     ),
     bindings AS MATERIALIZED (
         SELECT b.*,u.eligibility_result
@@ -302,6 +367,7 @@ BEGIN
         (SELECT count(*) FROM applicable),
         EXISTS (
             SELECT 1 FROM bindings b WHERE b.eligibility_result IS DISTINCT FROM 'ELIGIBLE'
+            OR NOT isfinite(b.created_at) OR b.created_at>s.cut_sealed_at
             OR (b.assessment_present AND NOT EXISTS (
                 SELECT 1 FROM applicable a WHERE
                     (a.tenant_id,a.assessment_execution_evidence_id,a.evidence_version,a.evidence_sha256,
@@ -399,9 +465,21 @@ BEGIN
                     (to_jsonb(x)-ARRAY['created_at','label_sha256']) OR l.created_at<x.created_at
                 FROM dayu_platform._outcome_label_expected_v1(s,l.unit_id,l.unit_version,l.unit_sha256) AS x
             ) OR l.label_sha256 IS DISTINCT FROM dayu_platform._outcome_label_hash_v1(l)
-        )
+        ),
+        (SELECT max(t.created_at) FROM (
+            SELECT created_at FROM portfolio_snapshots UNION ALL SELECT created_at FROM portfolio_outcomes
+            UNION ALL SELECT created_at FROM unit_outcomes UNION ALL SELECT created_at FROM forwards
+            UNION ALL SELECT created_at FROM labels UNION ALL SELECT created_at FROM pairs
+            UNION ALL SELECT created_at FROM metrics
+        ) t),
+        (SELECT bool_or(NOT isfinite(t.created_at) OR t.created_at<s.cut_sealed_at) FROM (
+            SELECT created_at FROM portfolio_snapshots UNION ALL SELECT created_at FROM portfolio_outcomes
+            UNION ALL SELECT created_at FROM unit_outcomes UNION ALL SELECT created_at FROM forwards
+            UNION ALL SELECT created_at FROM labels UNION ALL SELECT created_at FROM pairs
+            UNION ALL SELECT created_at FROM metrics
+        ) t)
     INTO actual,roots,unit_count,eligible_count,binding_count,applicable_count,bad_bindings,
-         bad_units,bad_portfolios,bad_pairs,bad_forward,bad_labels;
+         bad_units,bad_portfolios,bad_pairs,bad_forward,bad_labels,last_source_at,invalid_source_at;
 
     expected:=ARRAY[s.expected_portfolio_snapshot_count,s.expected_portfolio_outcome_count,
         s.expected_unit_outcome_count,s.expected_forward_snapshot_count,s.expected_label_count,
@@ -438,22 +516,39 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_FORWARD_RECEIPT_INVALID';
         END IF;
     END LOOP;
-    -- Native missing outcomes are checked against their own deterministic Q76/Q85
-    -- and authenticated Q67, then O38 is checked against the same Q56 set.
-    IF EXISTS (
-        SELECT 1 FROM dayu_platform.unit_outcomes o
+    -- Each branch invokes only the owner for its own typed source.
+    FOR member IN
+        SELECT o.* FROM dayu_platform.unit_outcomes o
         WHERE (o.tenant_id,o.outcome_snapshot_id,o.outcome_snapshot_version)
             =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
-          AND CASE WHEN o.itt_state='OUTCOME_MISSING' THEN (
-            SELECT (to_jsonb(o)-ARRAY['created_at','outcome_sha256']) IS DISTINCT FROM
-                (to_jsonb(x)-ARRAY['created_at','outcome_sha256'])
-                OR NOT isfinite(o.created_at) OR o.created_at<x.created_at
-                OR o.outcome_sha256 IS DISTINCT FROM dayu_platform._unit_missing_outcome_hash_v1(o)
-            FROM dayu_platform._unit_missing_outcome_expected_v1(s,o.unit_id,o.unit_version,o.unit_sha256,o.arm_code) x
-          ) ELSE false END
-    ) THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
-    END IF;
+        ORDER BY o.decision_batch_id,o.unit_id,o.unit_version,array_position(arms,o.arm_code::text)
+    LOOP
+        CASE member.itt_state
+        WHEN 'OUTCOME_MISSING' THEN
+            rebuilt:=dayu_platform._unit_missing_outcome_expected_v1(s,member.unit_id,member.unit_version,
+                member.unit_sha256,member.arm_code);
+            member_hash:=dayu_platform._unit_missing_outcome_hash_v1(member);
+        WHEN 'INELIGIBLE_WITH_REASON' THEN
+            rebuilt:=dayu_platform._unit_ineligible_outcome_expected_v1(s,member.unit_id,member.unit_version,
+                member.unit_sha256,member.arm_code);
+            member_hash:=dayu_platform._unit_ineligible_outcome_hash_v1(member);
+        WHEN 'ELIGIBLE_TRADE','ELIGIBLE_NO_TRADE' THEN
+            rebuilt:=dayu_platform._unit_realized_outcome_expected_v1(s,member.unit_id,member.unit_version,
+                member.unit_sha256,member.arm_code);
+            member_hash:=dayu_platform._unit_realized_outcome_hash_v1(member);
+        ELSE
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END CASE;
+        IF rebuilt.unit_id IS NULL OR NOT isfinite(member.created_at) OR member.created_at<rebuilt.created_at
+           OR member.outcome_sha256 IS DISTINCT FROM member_hash THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        rebuilt.created_at:=member.created_at;
+        rebuilt.outcome_sha256:=member_hash;
+        IF rebuilt IS DISTINCT FROM member THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+    END LOOP;
     IF EXISTS (
         SELECT 1 FROM dayu_platform.pair_deltas p
         JOIN dayu_platform.unit_outcomes l ON
@@ -547,11 +642,66 @@ BEGIN
        OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_DERIVED_COUNTS_OR_ROOTS_INVALID';
     END IF;
-    -- Publication still requires owner-proven full portfolio and unit outcomes.
-    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE';
+    -- The retained-only verifier requires both rows before using any writer replay.
+    IF to_regprocedure('dayu_platform._verify_retained_portfolio_outcome_v1(dayu_platform.common_outcome_snapshots,dayu_platform.common_outcome_ledger_cuts)') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='COMMON_OUTCOME_PORTFOLIO_VERIFIER_UNAVAILABLE';
+    END IF;
+    FOR cut IN
+        SELECT c.* FROM dayu_platform.common_outcome_ledger_cuts c
+        WHERE (c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+        ORDER BY array_position(arms,c.arm_code::text)
+    LOOP
+        PERFORM dayu_platform._verify_retained_portfolio_outcome_v1(s,cut);
+    END LOOP;
+    -- The native QPOP digest checks the exact materialized cohort, not just its cardinality.
+    IF to_regprocedure('dayu_platform.experiment_frozen_unit_population_root_v1(uuid,uuid,bigint)') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='COMMON_OUTCOME_POPULATION_VERIFIER_UNAVAILABLE';
+    END IF;
+    IF dayu_platform.experiment_frozen_unit_population_root_v1(p_tenant,p_experiment,p_experiment_version)
+        IS DISTINCT FROM s.materialized_unit_manifest_root_sha256::text THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_POPULATION_AUTHORITY_INVALID';
+    END IF;
+    sealed:=s;
+    sealed.snapshot_state:='SEALED';
+    sealed.row_version:=2;
+    sealed.sealed_at:=CASE WHEN s.snapshot_state='SEALED' THEN s.sealed_at ELSE clock_timestamp() END;
+    sealed.portfolio_snapshot_manifest_root_sha256:=roots[1];
+    sealed.portfolio_outcome_manifest_root_sha256:=roots[2];
+    sealed.unit_outcome_manifest_root_sha256:=roots[3];
+    sealed.forward_snapshot_manifest_root_sha256:=roots[4];
+    sealed.label_manifest_root_sha256:=roots[5];
+    sealed.pair_comparison_manifest_root_sha256:=roots[6];
+    sealed.calibration_metric_manifest_root_sha256:=roots[7];
+    IF invalid_source_at IS DISTINCT FROM false OR NOT isfinite(sealed.sealed_at)
+       OR sealed.sealed_at<greatest(s.cut_sealed_at,last_source_at,s.as_of_at) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_DERIVED_TIME_INVALID';
+    END IF;
+    IF s.snapshot_state='SEALED' THEN
+        IF sealed IS DISTINCT FROM s THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_DERIVED_COUNTS_OR_ROOTS_INVALID';
+        END IF;
+        RETURN s;
+    END IF;
+    UPDATE dayu_platform.common_outcome_snapshots c
+    SET snapshot_state=sealed.snapshot_state,row_version=sealed.row_version,sealed_at=sealed.sealed_at,
+        portfolio_snapshot_manifest_root_sha256=sealed.portfolio_snapshot_manifest_root_sha256,
+        portfolio_outcome_manifest_root_sha256=sealed.portfolio_outcome_manifest_root_sha256,
+        unit_outcome_manifest_root_sha256=sealed.unit_outcome_manifest_root_sha256,
+        forward_snapshot_manifest_root_sha256=sealed.forward_snapshot_manifest_root_sha256,
+        label_manifest_root_sha256=sealed.label_manifest_root_sha256,
+        pair_comparison_manifest_root_sha256=sealed.pair_comparison_manifest_root_sha256,
+        calibration_metric_manifest_root_sha256=sealed.calibration_metric_manifest_root_sha256
+    WHERE (c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version)
+        =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND c IS NOT DISTINCT FROM s
+    RETURNING c.* INTO written;
+    IF NOT FOUND OR written IS DISTINCT FROM sealed THEN
+        RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='COMMON_OUTCOME_FINAL_RETRY';
+    END IF;
+    RETURN written;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
-WHEN serialization_failure THEN
+WHEN serialization_failure OR deadlock_detected THEN
     RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='COMMON_OUTCOME_FINAL_RETRY';
 END;
 $body$;
@@ -571,6 +721,10 @@ GRANT SELECT (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapsh
     UPDATE (row_version) ON dayu_platform.quant_policy_snapshots TO dayu_platform_function_owner;
 GRANT SELECT (tenant_id,experiment_id,experiment_version,experiment_config_sha256), UPDATE (row_version)
     ON dayu_platform.quant_experiments TO dayu_platform_function_owner;
+GRANT UPDATE (sealed_at,portfolio_snapshot_manifest_root_sha256,portfolio_outcome_manifest_root_sha256,
+    unit_outcome_manifest_root_sha256,forward_snapshot_manifest_root_sha256,label_manifest_root_sha256,
+    pair_comparison_manifest_root_sha256,calibration_metric_manifest_root_sha256)
+    ON dayu_platform.common_outcome_snapshots TO dayu_platform_function_owner;
 GRANT SELECT,UPDATE (row_version) ON dayu_platform.quant_experiment_units TO dayu_platform_function_owner;
 GRANT SELECT (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
     decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,

@@ -99,12 +99,14 @@ def _approve_fixture_visibility(conn: Connection, keys: Row) -> None:
         manifests[f"{label}_manifest_root_sha256"] = three._digest(
             f"FIXTURE_NATIVE_VIEW_VISIBILITY_{label}", codec._canonical(list(hashes)),
         )
+    conn.exec_driver_sql("ALTER TABLE dayu_platform.common_outcome_snapshots DISABLE TRIGGER outcome_snapshot_state_guard_v1")
     assignments = ", ".join(f"{name}=:{name}" for name in manifests)
     assert conn.execute(text(f"""
         UPDATE dayu_platform.common_outcome_snapshots
         SET {assignments}, snapshot_state='SEALED', sealed_at=pg_catalog.clock_timestamp(), row_version=2
         WHERE {_FILTER} AND snapshot_state='CUT_SEALED' AND row_version=1
     """), {**keys, **manifests}).rowcount == 1
+    conn.exec_driver_sql("ALTER TABLE dayu_platform.common_outcome_snapshots ENABLE ALWAYS TRIGGER outcome_snapshot_state_guard_v1")
 
 
 def _native_cut(admin: Engine, app: Engine, patch: pytest.MonkeyPatch) -> Row:
