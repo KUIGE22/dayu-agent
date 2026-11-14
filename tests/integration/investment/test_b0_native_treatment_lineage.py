@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from json import dumps, loads
 from uuid import UUID, uuid4
@@ -218,7 +219,9 @@ def _assessment(conn: Connection, keys: Row) -> c0.FixtureRow:
     """), keys).mappings().one())
 
 
-def _calculate(conn: Connection, baseline: c0.FixtureRow, source: c0.FixtureRow) -> treatment.UnverifiedTreatmentCalculationV1:
+def _calculate(
+    conn: Connection, baseline: c0.FixtureRow, source: c0.FixtureRow, *, allocation: AllocationLine | None = None,
+) -> treatment.UnverifiedTreatmentCalculationV1:
     """将持久父行映射到原纯计算器的封闭输入，并重新核对原分配结果。"""
     experiment = treatment.ExperimentIdentityV1(
         _id(baseline, "experiment_id"), _integer(baseline, "experiment_version"), _str(baseline, "experiment_config_sha256"))
@@ -264,7 +267,7 @@ def _calculate(conn: Connection, baseline: c0.FixtureRow, source: c0.FixtureRow)
                 treatment.AssessmentStateV1(_str(source, "assessment_state")), treatment.AssessmentDecisionV1(_str(source, "decision")),
             ),
         )
-    line = _allocation(conn, baseline)
+    line = _allocation(conn, baseline) if allocation is None else allocation
     assert (line.input.current_quantity, line.target_quantity, line.cash_ceiling_minor, line.delta_quantity, line.side.value) == (
         baseline["current_quantity"], baseline["baseline_target_quantity"], baseline["required_cash_minor"],
         baseline["delta_quantity"], baseline["side"],
@@ -274,6 +277,7 @@ def _calculate(conn: Connection, baseline: c0.FixtureRow, source: c0.FixtureRow)
 
 def _project(
     baseline: c0.FixtureRow, source: c0.FixtureRow, result: treatment.UnverifiedTreatmentCalculationV1,
+    *, stamp: datetime = phase._STAMP,
 ) -> c0.FixtureRow:
     """生成受控 Q65 全列及已采用 C0 算法的内容摘要。"""
     row: c0.FixtureRow = {
@@ -282,7 +286,7 @@ def _project(
         "treatment_line_id": uuid4(), "treatment_line_version": 1,
         "current_quantity": result.current_quantity, "baseline_target_quantity": result.baseline_target_quantity,
         "treated_target_quantity": result.treated_target_quantity, "treatment_reason": result.treatment_reason.value,
-        "fallback_marker": result.fallback_marker, "closed_reason": None, "created_at": phase._STAMP,
+        "fallback_marker": result.fallback_marker, "closed_reason": None, "created_at": stamp,
     }
     row.update({key: None for key in (*_EVIDENCE, "primary_invocation_id", "primary_invocation_version", "primary_intent_sha256",
                                       "a1_binding_id", "a1_binding_sha256", "a2_binding_id", "a2_binding_sha256")})
@@ -304,8 +308,11 @@ def _insert(conn: Connection, row: c0.FixtureRow) -> None:
     """), row)
 
 
-def _seal_proposal(conn: Connection, baseline: c0.FixtureRow, retained: c0.FixtureRow) -> Row:
-    """以已提交 Q65 的 CAP 数量和已提交 Q23 构造 C0 摘要，写入受控 Q40/Q41/Q42。"""
+def _seal_proposal(
+    conn: Connection, baseline: c0.FixtureRow, retained: c0.FixtureRow,
+    *, risk_input: c0.FixtureRow | None = None, stamp: datetime = phase._STAMP,
+) -> Row:
+    """由实际 Q65/Q23 构造 C0 摘要并写入受控 Q40/Q41/Q42，父键不符时拒绝。"""
     proposal_key: Row = {"tenant_id": _id(retained, "tenant_id"), "proposal_id": uuid4(), "proposal_version": 1}
     scope = {name: retained[name] for name in (*genesis._IDENTITY, *phase._BATCH_KEY[4:], *_BASELINE)}
     seed = {
@@ -326,8 +333,9 @@ def _seal_proposal(conn: Connection, baseline: c0.FixtureRow, retained: c0.Fixtu
     }
     expected = {**{key: baseline[key] for key in c0._EXPECTED_KEYS},
                 "baseline_line_ordinal": baseline["line_ordinal"], "baseline_line_sha256": baseline["line_sha256"]}
-    risk_input = {"lot_size": baseline["lot_size"], "portfolio_snapshot_sha256": research._digest("portfolio-snapshot"),
-                  "market_snapshot_sha256": research._digest("market-snapshot"), "risk_policy_sha256": research._digest("risk-policy")}
+    if risk_input is None:
+        risk_input = {"lot_size": baseline["lot_size"], "portfolio_snapshot_sha256": research._digest("portfolio-snapshot"),
+                      "market_snapshot_sha256": research._digest("market-snapshot"), "risk_policy_sha256": research._digest("risk-policy")}
     calculated = construct_proposal_v1(c0._record(anchor), c0._record(seed), (c0._record(expected),), (
         PopulationLineInputV1(c0._record(retained, "created_at", "treatment_line_sha256"), c0._record(line), c0._record(risk_input)),
     ))
@@ -336,17 +344,17 @@ def _seal_proposal(conn: Connection, baseline: c0.FixtureRow, retained: c0.Fixtu
     line_sha = calculated.ordered_lines[0].sha256
     c0._insert(conn, c0._PROPOSAL, {
         **seed, "proposal_sha256": proposal_sha, "expected_line_count": 1, "state": "SEALED", "row_version": 1,
-        "created_at": phase._STAMP, "sealed_at": phase._STAMP,
+        "created_at": stamp, "sealed_at": stamp,
         **dict(zip(c0._ROOTS, (calculated.input_fingerprint.sha256, calculated.manifests.units.sha256,
                               calculated.manifests.securities.sha256, calculated.manifests.baseline_treatment.sha256,
                               calculated.manifests.lines.sha256), strict=True)),
     })
     with pytest.raises(IntegrityError) as rejected, conn.begin_nested():
         c0._insert(conn, c0._LINE, {**line, "proposal_sha256": proposal_sha, "line_sha256": line_sha,
-                                  "treatment_line_sha256": research._digest("wrong-treatment"), "created_at": phase._STAMP})
+                                  "treatment_line_sha256": research._digest("wrong-treatment"), "created_at": stamp})
     assert isinstance(rejected.value.orig, ForeignKeyViolation)
     assert rejected.value.orig.diag.constraint_name == "fk_proposal_line_treatment"
-    c0._insert(conn, c0._LINE, {**line, "proposal_sha256": proposal_sha, "line_sha256": line_sha, "created_at": phase._STAMP})
+    c0._insert(conn, c0._LINE, {**line, "proposal_sha256": proposal_sha, "line_sha256": line_sha, "created_at": stamp})
     target, current = _integer(retained, "treated_target_quantity"), _integer(retained, "current_quantity")
     risk = {
         **parent, **risk_input, "proposal_sha256": proposal_sha, "proposal_line_ordinal": 0, "proposal_line_sha256": line_sha,
@@ -354,7 +362,7 @@ def _seal_proposal(conn: Connection, baseline: c0.FixtureRow, retained: c0.Fixtu
         "accepted_delta_quantity": target - current, "reason_code": "ACCEPTED",
     }
     verdict = construct_risk_content_v1(c0._record(risk), proposal=calculated)
-    c0._insert(conn, c0._RISK, {**risk, "verdict_sha256": verdict.sha256, "created_at": phase._STAMP})
+    c0._insert(conn, c0._RISK, {**risk, "verdict_sha256": verdict.sha256, "created_at": stamp})
     return proposal_key
 
 
@@ -435,7 +443,7 @@ def _issue_retained_proposal(admin: Engine, app: Engine, proposal: Row) -> Row:
     tenant = params["tenant"]
     assert isinstance(tenant, UUID)
     scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-retained-a2-worker").to_scope()
-    claim = PostgresJobStore(create_platform_session_factory(app)).claim(scope, "synthetic-retained-a2-worker")
+    claim = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True).claim(scope, "synthetic-retained-a2-worker")
     assert claim is not None and claim.job_id == params["job"] and claim.descriptor == v6._DESCRIPTOR
     execution = {**params, "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
     before = v6._snapshot(admin)

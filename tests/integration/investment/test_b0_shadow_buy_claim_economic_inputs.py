@@ -211,7 +211,7 @@ def _issued_claim(admin: Engine, app: Engine, balance: int) -> tuple[Row, UUID]:
         v6._tenant(conn, params)
         assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
     scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
-    claim = PostgresJobStore(create_platform_session_factory(app)).claim(scope, _WORKER)
+    claim = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True).claim(scope, _WORKER)
     assert claim is not None and claim.job_id == params["job"] and claim.descriptor == v6._DESCRIPTOR
     return {**params, "attempt": claim.attempt_id, "fence": claim.lease.fence,
             "lease_token": claim.lease.raw_token}, role_permission

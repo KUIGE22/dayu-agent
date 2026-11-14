@@ -1027,6 +1027,12 @@ class JobHandlerDescriptor:
             raise JobInputError("retry_max_seconds 必须不小于 retry_base_seconds")
 
 
+SHADOW_EXECUTION_JOB_DESCRIPTOR = JobHandlerDescriptor(
+    "investment.shadow.simulation.execute.v1", "shadow_execution_request.v1", 1, 3, 1, 5, 30,
+)
+"""原 v6 公开执行入口接受的完整 immutable Job definition。"""
+
+
 @dataclass(frozen=True, slots=True)
 class JobEnqueueRequest:
     """job 入队请求。

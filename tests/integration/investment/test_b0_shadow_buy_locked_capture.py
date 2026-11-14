@@ -113,6 +113,7 @@ def _seed(
 
 def _issued_locked_capture(
     admin: Engine, app: Engine, *, next_open: datetime = sources._NEXT_OPEN,
+    issue_only: bool = False,
     source_callback: Callable[[Connection, Row, dict[str, JsonValue | bytes]], None] | None = None,
 ) -> tuple[Row, dict[str, JsonValue | bytes], str]:
     """发布合成配置和来源，通过原入口领取对应 BUY。
@@ -121,6 +122,7 @@ def _issued_locked_capture(
         admin: 隔离管理引擎。
         app: 受限应用引擎。
         next_open: 合成日历的下一市场开盘时间。
+        issue_only: 在真实签发后把领取交给调用方。
         source_callback: 领取前在隔离库补足合成已批准来源。
     Returns:
         实际领取绑定、合成来源和配置摘要。
@@ -153,8 +155,12 @@ def _issued_locked_capture(
             binding._scope_publisher(conn, release)
             conn.execute(binding._PUBLISH, release).one()
             conn.execute(binding._ACTIVATE, binding._activate_params(release, expected=(None, None, None))).one()
-    claim = sources._issue_and_claim(app, params)
-    return claim, captures, digest
+    if issue_only:
+        with app.begin() as conn:
+            v6._tenant(conn, params)
+            assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
+        return params, captures, digest
+    return sources._issue_and_claim(app, params), captures, digest
 
 
 def test_locked_buy_capture_seals_and_replays_without_economic_writes(

@@ -150,7 +150,8 @@ def test_shared_owner_preserves_original_research_and_settlement_boundaries(
         )
     other_scope = Principal(tenant_id=TenantId(str(other_tenant)), user_id=_WORKER).to_scope()
     foreign = _claim(admin, store, other_scope, _DESCRIPTOR, "synthetic-coinstall-foreign")
-    simulation = _claim(admin, store, scope, v6._DESCRIPTOR, "synthetic-coinstall-simulation")
+    simulation_store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
+    simulation = _claim(admin, simulation_store, scope, v6._DESCRIPTOR, "synthetic-coinstall-simulation")
 
     raw_token = research.lease.raw_token
     params = {

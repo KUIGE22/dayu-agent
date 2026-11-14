@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
 from dayu.investment.domain.identifiers import TenantId, TenantScope
 from dayu.investment.domain.jobs import (
+    SHADOW_EXECUTION_JOB_DESCRIPTOR,
     SHADOW_SETTLEMENT_JOB_TYPE,
     AgentRunCorrelation,
     AgentRunCorrelationObservation,
@@ -94,6 +95,16 @@ from dayu.investment.storage.protocols import AgentRunOutcomeStoreProtocol, JobS
 
 _SCHEMA = PLATFORM_SCHEMA_NAME
 _AGENT_OUTCOME_MAX_FENCE = 9223372036854775807
+
+_QUEUE_SCOPE = (
+    "AND (d.job_type = :settlement_job_type) = :settlement_only "
+    "AND CASE WHEN :shadow_execution_only THEN "
+    "  (d.job_type, d.payload_schema_name, d.payload_schema_version, d.max_attempts, "
+    "   d.retry_base_seconds, d.retry_max_seconds, d.lease_duration_seconds) "
+    "  = (:shadow_job_type, :shadow_payload_schema, :shadow_payload_version, :shadow_max_attempts, "
+    "     :shadow_retry_base, :shadow_retry_max, :shadow_lease_seconds) "
+    "ELSE d.job_type <> :shadow_job_type END "
+)
 
 # 各查询统一列序常量（供 helper 索引，避免重组 tuple）。
 _DEFINITION_COLS = (
@@ -625,6 +636,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
     Args:
         session_factory: 平台 SQLAlchemy ``sessionmaker`` 工厂。
         settlement_only: 是否将领取和批量收敛限定为初代结算工作队列。
+        shadow_execution_only: 是否将同一范围限定为原 v6 影子执行队列。
     """
 
     def __init__(
@@ -632,12 +644,14 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         session_factory: sessionmaker[Session],
         *,
         settlement_only: bool = False,
+        shadow_execution_only: bool = False,
     ) -> None:
         """初始化仓储及固定的领取与批量收敛范围。
 
         Args:
             session_factory: 平台 SQLAlchemy ``sessionmaker`` 工厂。
-            settlement_only: 仅处理结算工作队列，默认处理其余 Job。
+            settlement_only: 仅领取和批量收敛结算工作。
+            shadow_execution_only: 仅领取和批量收敛原 v6 影子工作。
 
         Returns:
             无。
@@ -646,10 +660,27 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobInputError: 队列范围参数类型非法。
         """
 
-        if type(settlement_only) is not bool:
-            raise JobInputError("结算工作队列范围必须是 bool")
+        if type(settlement_only) is not bool or type(shadow_execution_only) is not bool:
+            raise JobInputError("专用工作队列范围必须是 bool")
+        if settlement_only and shadow_execution_only:
+            raise JobInputError("每个仓储只接收一个工作队列")
         self._session_factory = session_factory
+
         self._settlement_only = settlement_only
+        self._shadow_execution_only = shadow_execution_only
+        descriptor = SHADOW_EXECUTION_JOB_DESCRIPTOR
+        self._queue_parameters = {
+            "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
+            "settlement_only": settlement_only,
+            "shadow_execution_only": shadow_execution_only,
+            "shadow_job_type": descriptor.job_type,
+            "shadow_payload_schema": descriptor.payload_schema_name,
+            "shadow_payload_version": descriptor.payload_schema_version,
+            "shadow_max_attempts": descriptor.max_attempts,
+            "shadow_retry_base": descriptor.retry_base_seconds,
+            "shadow_retry_max": descriptor.retry_max_seconds,
+            "shadow_lease_seconds": descriptor.lease_duration_seconds,
+        }
 
     # ------------------------------------------------------------------
     # 基础事务与 event 基础设施
@@ -1285,15 +1316,14 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 f"JOIN {_SCHEMA}.job_definitions d ON (d.tenant_id, d.id) = (j.tenant_id, j.definition_id) "
                 "WHERE j.tenant_id = :tenant_id AND j.state = :state "
                 "AND j.deadline_at <= :clock_now "
-                "AND (d.job_type = :settlement_job_type) = :settlement_only "
+                f"{_QUEUE_SCOPE}"
                 "FOR UPDATE OF j SKIP LOCKED"
             ),
             {
                 "tenant_id": tenant_value,
                 "state": JobState.READY.value,
                 "clock_now": clock_now,
-                "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
-                "settlement_only": self._settlement_only,
+                **self._queue_parameters,
             },
         ).fetchall()
         for row in rows:
@@ -1365,7 +1395,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 f"{_SCHEMA}.is_settlement_claim_confirmed_v1(j.tenant_id, j.id, :clock_now) "
                 "ELSE FALSE END "
                 if self._settlement_only
-                else "AND d.job_type <> :settlement_job_type "
+                else "AND d.status = 'active' " if self._shadow_execution_only else ""
             )
             job_row = session.execute(
                 text(
@@ -1373,7 +1403,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     f"JOIN {_SCHEMA}.job_definitions d ON (d.tenant_id, d.id) = (j.tenant_id, j.definition_id) "
                     "WHERE j.tenant_id = :tenant_id AND j.state = :state "
                     "AND j.available_at <= :clock_now AND j.deadline_at > :clock_now "
-                    f"{admission}"
+                    f"{_QUEUE_SCOPE}{admission}"
                     "ORDER BY j.available_at, j.id "
                     "FOR UPDATE OF j SKIP LOCKED LIMIT 1"
                 ),
@@ -1381,7 +1411,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "tenant_id": tenant_value,
                     "state": JobState.READY.value,
                     "clock_now": clock_now,
-                    "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
+                    **self._queue_parameters,
                 },
             ).first()
             if job_row is None:
@@ -1414,6 +1444,15 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     self._commit_and_close(session)
                     return None
             descriptor = _row_definition(definition_row)
+            if self._shadow_execution_only:
+                _, clock_now = _clock(session)
+                if (
+                    descriptor != SHADOW_EXECUTION_JOB_DESCRIPTOR
+                    or _rv_str(definition_row, "status") != JobDefinitionState.ACTIVE.value
+                    or clock_now >= _rv_dt(job_row, "deadline_at")
+                ):
+                    self._commit_and_close(session)
+                    return None
             attempt_number = _rv_int(job_row, "current_attempt_number") + 1
             fence = attempt_number
             attempt_id = uuid4()
@@ -2177,7 +2216,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "WHERE a.tenant_id = :tenant_id AND a.state = :attempt_state "
                     "AND j.state IN (:job_leased, :job_cancel_requested) "
                     "AND a.lease_expires_at <= :clock_now "
-                    "AND (d.job_type = :settlement_job_type) = :settlement_only "
+                    f"{_QUEUE_SCOPE}"
                     "AND NOT EXISTS ("
                     f"  SELECT 1 FROM {_SCHEMA}.agent_run_correlations c "
                     "  WHERE c.tenant_id = a.tenant_id AND c.attempt_id = a.id"
@@ -2190,8 +2229,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "job_leased": JobState.LEASED.value,
                     "job_cancel_requested": JobState.CANCEL_REQUESTED.value,
                     "clock_now": clock_now,
-                    "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
-                    "settlement_only": self._settlement_only,
+                    **self._queue_parameters,
                 },
             ).fetchall()
             for row in rows:

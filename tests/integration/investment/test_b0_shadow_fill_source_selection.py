@@ -276,7 +276,7 @@ def _issue_and_claim(app: Engine, params: Row) -> Row:
         assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
     worker = "synthetic-fill-source-selection"
     scope = Principal(tenant_id=TenantId(str(tenant)), user_id=worker).to_scope()
-    claim = PostgresJobStore(create_platform_session_factory(app)).claim(scope, worker)
+    claim = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True).claim(scope, worker)
     assert claim is not None and claim.job_id == params["job"] and claim.descriptor == v6._DESCRIPTOR
     return {**params, "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
 

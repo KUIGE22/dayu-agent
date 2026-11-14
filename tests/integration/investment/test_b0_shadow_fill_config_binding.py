@@ -423,7 +423,7 @@ def test_protected_fill_config_publish_activate_and_bind_real_v6_request(
     try:
         worker = "synthetic-fill-config-worker"
         scope = Principal(tenant_id=TenantId(str(tenant)), user_id=worker).to_scope()
-        store = PostgresJobStore(create_platform_session_factory(app))
+        store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
         for params, expected in (
             (legacy, _UNAVAILABLE), (first, "SYNTHETIC_PRODUCER_REACHED"), (second, "SYNTHETIC_PRODUCER_REACHED"),
         ):

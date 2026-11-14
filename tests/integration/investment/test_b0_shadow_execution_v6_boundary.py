@@ -467,7 +467,7 @@ def test_v6_candidate_claim_stops_before_missing_producer(shadow_v6_candidate_pg
     assert issued == {**before, _REQUESTS: issued[_REQUESTS]}
 
     scope = Principal(tenant_id=TenantId(str(params["tenant"])), user_id="synthetic-shadow-worker").to_scope()
-    worker = PostgresJobStore(create_platform_session_factory(app))
+    worker = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
     claim = worker.claim(scope, "synthetic-shadow-worker")
     assert claim is not None
     assert (claim.job_id, claim.definition_id, claim.attempt_number, claim.lease.fence) == (

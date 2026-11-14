@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from dayu.investment.domain.identifiers import TenantScope
 from dayu.investment.domain.jobs import (
+    SHADOW_EXECUTION_JOB_DESCRIPTOR,
     AttemptReceiptOutcome,
     AttemptState,
     CanonicalJobDocument,
@@ -23,7 +24,6 @@ from dayu.investment.domain.jobs import (
     JobClaim,
     JobCompletion,
     JobDeadlineExceededError,
-    JobHandlerDescriptor,
     JobInputError,
     JobLeaseLostError,
     JobRepositoryFailureError,
@@ -45,7 +45,7 @@ from dayu.investment.storage.postgres_jobs import (
     _row_receipt,
 )
 
-_PAYLOAD_SCHEMA = "shadow_execution_request.v1"
+_PAYLOAD_SCHEMA = SHADOW_EXECUTION_JOB_DESCRIPTOR.payload_schema_name
 _RESULT_SCHEMA = "shadow_execution_result.v1"
 _PERSISTED_INVALID = "SHADOW_BUSINESS_PERSISTED_INVALID"
 _REPOSITORY_FAILURE = "SHADOW_BUSINESS_REPOSITORY_FAILURE"
@@ -58,9 +58,6 @@ _TRANSACTION_KEYS = frozenset({
     "ledger_transaction_id", "transaction_version", "transaction_fingerprint",
     "economic_commit_ordinal", "economic_transaction_ordinal",
 })
-SHADOW_EXECUTION_JOB_DESCRIPTOR = JobHandlerDescriptor(
-    "investment.shadow.simulation.execute.v1", _PAYLOAD_SCHEMA, 1, 3, 1, 5, 30,
-)
 _EXECUTE = text("""
     SELECT r.tenant_id,r.request_id,r.job_run_id,r.proposal_id,r.proposal_version,r.proposal_sha256,
            pg_catalog.array_to_json(r.effects)::text AS effects_json,
