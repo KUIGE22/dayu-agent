@@ -23,6 +23,7 @@ from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as reservation
 from tests.integration.investment import test_b0_opening_cash_lot_identity as opening
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
+from tests.integration.investment.admission_projection_recipe import install_admission_projection_recipe
 from tests.integration.investment.conftest import _cleanup_cluster, _create_database, _start_cluster
 from tests.integration.investment.o15_admission_history import seed_admission_history, seed_cash
 from tests.integration.investment.o15_fill_history import finish_fill_history, prepare_fill_history
@@ -156,6 +157,7 @@ def normal_settlement_pg() -> Iterator[Engine]:
                 conn.exec_driver_sql("RESET dayu.bootstrap_profile")
                 conn.exec_driver_sql(native.decode(), execution_options=archive._NO_PARAMETERS)
             with engine.begin() as conn:
+                install_admission_projection_recipe(conn)
                 # 为隔离运行补原 owner 的表权，保留原 FORCE RLS 和私有函数 ACL。
                 writable = (
                     "shadow_portfolios", "shadow_position_lots", "shadow_settlement_obligations",

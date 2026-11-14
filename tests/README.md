@@ -85,7 +85,8 @@
   - `test_b0_o44_planner_bytes.py` 用封存 codec 和原 Q15/Q74 夹具核对 O44 纯规划器。创世与开仓的规范字节在 `bytea_output=hex` 和 `escape` 下均与独立计算一致，NULL 操作类型须拒绝。
   - `test_b0_o44_replay.py` 和 `test_b0_o44_replay_runtime.py` 在独占 PG16.14 安装封存 P1 物理结构和 O44 候选，核对私有 owner、Q74 外键及强制 RLS。合成新提交和重放拒绝确定性 UUID 或操作类型有误的自洽前驱。LOT 首次写入在 Q15 CAS 前执行，首次和重放均逐项拒绝与锚点不一致的操作类型、清单和时间。真实 COMMIT 后注入客户端异常，独立连接在当前或后继头读回原 ECONOMIC_COMMIT 和 LOT 回执。归档目录缺失时可设置 `DAYU_O44_ARCHIVE_ROOT`，测试仍核对文件 SHA-256。
   - `test_b0_o44_reservation_runtime.py` 在同一套 P1 物理结构上构造 CASH 和 QUANTITY 两条合成父链，核对 Q18、原资源、Q42 风险裁决、Q66 效果和 Q74 回执。首次写入在 Q15 CAS 前执行，失配逐项拒绝。真实 COMMIT 后丢弃客户端确认，独立连接在当前头和 Q18 指向后续效果后都能读回同一原回执。
-  - `test_b0_o15_replay_runtime.py` 在独占 PG16.14 安装封存的原 395 函数和 O44 候选。合成历史包含期初现金、原 O14 写入的 ADMISSION 预约账本及一笔零费用 BUY FILL。FILL 前史由夹具写入并使用原生账本摘要，Q66 的 FILL 效果身份由夹具预置。未改动的 O15 首次调用通过原全历史校验并提交，客户端丢失 ACK 后，独立连接在当前或后继头读回同一结果。Q15 CAS 观察器核对两条 Q74 回执已写入，ADMISSION 历史缺口和 FILL 清单摘要失配均使整笔事务回滚。
+  - `test_b0_o15_replay_runtime.py` 在独占 PG16.14 安装封存的原 395 函数、O44 候选和冻结 009 投影函数。合成历史包含期初现金、原 O14 写入的 ADMISSION 预约账本及一笔零费用 BUY FILL。ADMISSION 的四个 Q66 投影根、效果摘要和 Q16 后像由 009 及原生行前像计算，夹具写入后在 Q15 CAS 前用 009 对照实际行。FILL 前史由夹具写入并使用原生账本摘要，Q66 的 FILL 效果身份由夹具预置。未改动的 O15 首次调用通过原全历史校验并提交，客户端丢失 ACK 后，独立连接在当前或后继头读回同一结果。Q15 CAS 观察器核对两条 Q74 回执已写入，ADMISSION 历史缺口和 FILL 清单摘要失配均使整笔事务回滚。
+  - `test_b0_admission_projection_recipe.py` 在同一物理结构上核对冻结 009 的 owner 权限、四个规范根、独立计算的现金摘要、原 O14 预约账本及实际 Q16/Q17 后像。提交后在独立只读事务核对展开与回读一致，篡改预约金额后即使重算有效行摘要仍拒绝。 `test_b0_admission_projection_overflow.py` 运行封存前三个溢出探针，并直接验证原字符串编码器的 384 MiB 边界，四个预期 SQLSTATE 均实际返回。归档的原第四个探针在递归 JSON 包装过程中发生容器 OOM。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_correlation_guard.py` 验证原守卫就地替换、首次完整签发、签发字段冻结、已消费或已关闭状态无法重新打开、独立观察更新及回滚。

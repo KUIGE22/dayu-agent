@@ -12,6 +12,11 @@ from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as physical
 from tests.integration.investment import test_b0_opening_cash_lot_identity as opening
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
+from tests.integration.investment.admission_projection_recipe import (
+    AdmissionProjection,
+    assert_admission_projection_actual,
+    plan_admission_projection,
+)
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 from dayu.investment.domain.evidence import JsonValue
 
@@ -59,6 +64,7 @@ class AdmissionHistory:
     member: Row
     cash: Row
     order: Row
+    projection: AdmissionProjection
 
 
 def fields(row: Row, names: tuple[str, ...], prefix: str = "") -> Row:
@@ -110,12 +116,6 @@ _RESERVATION_ID_FIELDS = (
     "position_lot_creation_sha256", "resource_identity_sha256", "initial_amount", "created_at",
     *(f"created_{name}" for name in (*_EFFECT_LINEAGE, "effect_bundle_id", "effect_bundle_version")),
 )
-_HASH_EFFECT = text("""
-    SELECT dayu_platform._economic_hash_v1_internal('DAYU_EFFECT_BUNDLE_SOURCE_V1',
-      convert_to(dayu_platform._economic_q066_hash_json_v1_internal(
-        json_populate_record(NULL::dayu_platform.execution_effect_bundles, CAST(:effect AS json))
-      ), 'UTF8'))::text
-""")
 _RESERVATION_RECEIPT_ID = text("SELECT dayu_platform._economic_uuid_v1_internal(convert_to(:seed, 'UTF8'))")
 _POST_LEDGER = text("""
     SELECT cardinality(dayu_platform._post_ledger_transaction_v1_internal(
@@ -176,10 +176,6 @@ def _new_effect(risk: Row, authority: Row) -> Row:
         "expected_cash_updated_count": 1,
         "expected_lot_created_count": 0, "expected_lot_updated_count": 0,
         "expected_child_count": 6,
-        "cash_projection_before_root_sha256": phase._named_digest("o15-admission-cash-before"),
-        "cash_projection_after_root_sha256": phase._named_digest("o15-admission-cash-after"),
-        "lot_projection_before_root_sha256": phase._named_digest("o15-admission-lot-before"),
-        "lot_projection_after_root_sha256": phase._named_digest("o15-admission-lot-after"),
         "created_at": authority["created_at"],
     }
 
@@ -378,9 +374,8 @@ def seed_admission_history(
         child_manifest_bytes=manifest,
         child_manifest_root_sha256=planner._domain_hash("DAYU_EFFECT_CHILD_MANIFEST_V2", manifest),
     )
-    effect["effect_bundle_sha256"] = conn.execute(_HASH_EFFECT, {
-        "effect": dumps({**effect, "child_manifest_bytes": "\\x" + manifest.hex()}, default=str),
-    }).scalar_one()
+    projection = plan_admission_projection(conn, effect, cash, opening_lot, _CASH_REQUIRED)
+    effect = projection.effect
     physical._insert(conn, physical._EFFECTS, effect)
 
     reservation.update(effect_lineage(effect, "created_"), **effect_lineage(effect, "last_"))
@@ -399,10 +394,14 @@ def seed_admission_history(
     admission, order = _write_admission_order(conn, effect, member)
     tx.update(effect_lineage(effect, "effect_"))
     assert conn.execute(_POST_LEDGER, {"tx": dumps(tx, default=str), "posts": dumps(posts, default=str)}).scalar_one() == 1
+    cash_after = projection.cash
+    mutable_columns = (*effect_lineage(effect, "last_"), "reserved_minor", "row_version", "ledger_cursor",
+                       "projection_sha256")
+    assignments = ", ".join(f"{column}=:{column}" for column in mutable_columns)
     updated = conn.execute(text(f"""
-        UPDATE {_CASH_TABLE} SET reserved_minor=:amount, row_version=row_version+1
+        UPDATE {_CASH_TABLE} SET {assignments}
         WHERE tenant_id=:tenant_id AND cash_account_id=:cash_account_id
-    """), {**cash, "amount": _CASH_REQUIRED})
+    """), cash_after)
     assert updated.rowcount == 1
-    return AdmissionHistory(effect, admission, reservation, member,
-                            {**cash, "reserved_minor": _CASH_REQUIRED, "row_version": 1}, order)
+    assert_admission_projection_actual(conn, projection)
+    return AdmissionHistory(effect, admission, reservation, member, cash_after, order, projection)
