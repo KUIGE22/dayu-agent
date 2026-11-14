@@ -1,0 +1,124 @@
+"""在原 P1 验证现金组合 Q55 和同截面原始 Q70/Q71 归因。"""
+
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
+from sqlalchemy.exc import DBAPIError
+
+from tests.integration.investment import test_b0_buy_fill_review_same_cut as public_cut
+from tests.integration.investment import test_b0_common_outcome_cash_valuation as cash
+from tests.integration.investment import test_b0_common_outcome_cut as ingress
+from tests.integration.investment import test_b0_common_outcome_final as final
+from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
+from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_o44_replay_runtime as o44
+from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
+from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
+from tests.integration.investment import test_b0_three_arm_terminal_outcome as terminal
+from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
+    shadow_v6_candidate_pg as shadow_v6_candidate_pg,
+)
+
+pytestmark = pytest.mark.integration
+_PATH = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
+_SOURCES = (
+    ("portfolio-outcome-arm-cost.sql", "1798544a124e1ba014782b8792fc7bfb20b67e6482ae4500c444bb82e6948803"),
+    ("portfolio-outcome-cash.sql", "25671d3b9bddd4768b9036411ac5c162562f9e47a8e171557ebd9a3002e6da55"),
+)
+_ARGS = ingress._CUT_ARGS + ",CAST(:arm_code AS varchar),CAST(:ledger_cut_sha256 AS char(64))"
+_OUTCOME = text(f"SELECT o.* FROM dayu_platform._generate_cash_only_portfolio_outcome_v1({_ARGS}) o")
+_COST = text("""
+    SELECT m.* FROM dayu_platform.common_outcome_snapshots s
+    JOIN dayu_platform.common_outcome_ledger_cuts c USING (tenant_id,outcome_snapshot_id,outcome_snapshot_version,outcome_snapshot_sha256)
+    CROSS JOIN LATERAL dayu_platform._portfolio_outcome_arm_cost_v1(s,c) m
+    WHERE s.tenant_id=:tenant_id AND s.outcome_snapshot_id=:outcome_snapshot_id AND c.arm_code=:arm_code
+""")
+_ACK = "synthetic O35 cash outcome commit acknowledgement loss"
+_Row = three._Row
+
+
+def install_portfolio_arm_cost_fixture(conn: Connection) -> None:
+    """安装固定摘要的原 Q70/Q71 读取器，摘要失配时抛异常。"""
+    source, digest = _SOURCES[0]
+    conn.exec_driver_sql(codec._pinned(_PATH / source, digest).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def test_cash_portfolio_outcome_uses_original_cost_set_and_replays(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """参数为隔离引擎和注入器。验证原账本、非零费用归属和恢复，遇失配抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    public_cut._install_lanes(admin)
+    unit, claim = public_cut._fill_buy(admin, app, monkeypatch)
+    three._seed_peer_portfolios(admin, unit)
+    resolution = public_cut._prepare_sent_cost(admin, app, unit)
+    public_cut._settle_buy(admin, app, unit, claim)
+    with admin.begin() as conn:
+        cash._install(conn)
+        final._install_final(conn)
+        for source, digest in _SOURCES:
+            conn.exec_driver_sql(codec._pinned(_PATH / source, digest).decode(), execution_options=archive._NO_PARAMETERS)
+
+    def cost_at_cut(conn: Connection, keys: _Row, stamp: datetime, xid: int) -> _Row:
+        """参数为同截面键和时钟。封存原生 Q70/Q71，父链失配时抛异常。"""
+        assert terminal._fields(resolution, three._EXPERIMENT) == keys
+        cost = billing.seal_prepared_sent_cost_fixture(conn, resolution, stamp, xid)
+        return terminal._fields(cost, (*single._COST_KEY, "cost_set_sha256"))
+
+    boundary, _, _ = ingress.make_draft(admin, unit, cost_at_cut=cost_at_cut)
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as conn:
+        v6._tenant(conn, {"tenant": unit["tenant_id"]})
+        cuts = ingress.owner_cut_rows(conn, boundary)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        snapshot = dict(conn.execute(cash._CAPTURE, cuts[1]).mappings().one())
+        assert snapshot["cash_minor"] == Decimal(1000)
+        owned = conn.execute(_COST, cuts[0]).mappings().one()
+        assert (owned["invocation_count"], owned["entry_count"], owned["amount_minor"],
+                owned["cost_basis"], owned["bill_state"]) == (1, 1, Decimal(100), "MAX", "UNAVAILABLE")
+        assert owned["allocation_state"] == "ARM_ALLOCATED"
+
+    request = {**cuts[1], "tenant": unit["tenant_id"]}
+    v6._assert_rejected(app, _OUTCOME, request, "42501", "permission denied for function _generate_cash_only_portfolio_outcome_v1")
+    retained: _Row = {}
+    commit = rr.dialect.do_commit
+    with rr.connect() as writer:
+        backend = writer.connection.driver_connection
+
+        def lose_ack(connection: PoolProxiedConnection) -> None:
+            """参数为指定连接。先实际提交再模拟 ACK 丢失，提交失败向上传递。"""
+            commit(connection)
+            if connection.driver_connection is backend:
+                raise OSError(_ACK)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rr.dialect, "do_commit", lose_ack)
+            with pytest.raises(OSError, match=_ACK), writer.begin():
+                v6._tenant(writer, request)
+                writer.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+                with pytest.raises(DBAPIError) as wrong, writer.begin_nested():
+                    writer.execute(_OUTCOME, {**request, "ledger_cut_sha256": cuts[2]["ledger_cut_sha256"]}).one()
+                o44._assert_rejection(wrong.value, "23514", "CASH_PORTFOLIO_OUTCOME_SOURCE_INVALID")
+                retained.update(writer.execute(_OUTCOME, request).mappings().one())
+        writer.invalidate()
+
+    assert retained["portfolio_snapshot_sha256"] == snapshot["portfolio_snapshot_sha256"]
+    assert retained["source_cost_set_expected_invocation_count"] == 1
+    assert (retained["arm_cost_allocation_state"], retained["arm_cost_entry_count"],
+            retained["effective_cost_basis"], retained["billing_status"]) == ("ARM_EMPTY_ZERO_WEIGHT", 0, None, None)
+    assert all(retained[key] == 0 for key in (
+        "return_ppm", "drawdown_ppm", "turnover_ppm", "exposure_ppm", "fee_minor", "model_cost_minor",
+    ))
+    with rr.begin() as reader:
+        assert reader.connection.driver_connection is not backend
+        v6._tenant(reader, request)
+        reader.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert dict(reader.execute(_OUTCOME, request).mappings().one()) == retained
+        with pytest.raises(DBAPIError) as missing, reader.begin_nested():
+            reader.execute(_OUTCOME, cuts[2]).one()
+        o44._assert_rejection(missing.value, "23514", "CASH_PORTFOLIO_OUTCOME_SOURCE_INVALID")
