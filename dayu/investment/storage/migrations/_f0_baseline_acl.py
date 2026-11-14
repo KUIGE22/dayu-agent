@@ -8,6 +8,8 @@ from dayu.investment.storage.migrations._f0_baseline_acl_expected import _APP_TA
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _MAX_OID = 2**32 - 1
+# 三个已核角色的名称每个至多 63 字节；为 PostgreSQL 的双层数组转义保留余量。
+_MAX_RAW_ACL_CHARS = 4096
 _OWNER_TABLE_PRIVILEGES = ("DELETE", "INSERT", "REFERENCES", "SELECT", "TRIGGER", "TRUNCATE", "UPDATE")
 _OWNER_SCHEMA_PRIVILEGES = ("CREATE", "USAGE")
 _APP = "dayu_platform_app"
@@ -15,7 +17,7 @@ _AUDIT = "dayu_platform_audit"
 
 TABLE_ACL_SQL = """
 pg_catalog.jsonb_build_array(
-    c.relacl IS NULL,
+    c.relacl::pg_catalog.text,
     COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
             g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
@@ -24,7 +26,7 @@ pg_catalog.jsonb_build_array(
     ), '[]'::jsonb),
     COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
-            a.attnum, a.attname::text,
+            a.attnum, a.attname::text, a.attacl::pg_catalog.text,
             COALESCE((
                 SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
                     g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
@@ -33,7 +35,7 @@ pg_catalog.jsonb_build_array(
             ), '[]'::jsonb)
         ) ORDER BY a.attnum)
         FROM pg_catalog.pg_attribute AS a
-        WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL
+        WHERE a.attrelid = c.oid AND (a.attnum > 0 OR a.attacl IS NOT NULL)
     ), '[]'::jsonb)
 )
 """
@@ -59,7 +61,7 @@ COALESCE((
 
 SCHEMA_ACL_SQL = f"""
 pg_catalog.jsonb_build_array(
-    n.oid::bigint, n.nspowner::bigint, n.nspacl IS NULL,
+    n.oid::bigint, n.nspowner::bigint, n.nspacl::pg_catalog.text,
     COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
             g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
@@ -96,27 +98,47 @@ class F0BaselineColumnACL:
 
 
 @dataclass(frozen=True, slots=True)
+class F0BaselineAttributeACL:
+    """物理列及 PostgreSQL 的原 ACL 数组文本，SQL NULL 保持为空。"""
+
+    number: int
+    name: str
+    raw_acl: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class F0BaselineTableACL:
-    """已校验的表授权和列授权。"""
+    """已校验的表、列授权，以及按物理列序保留的原 ACL 数组。"""
 
     grants: tuple[F0BaselineGrant, ...]
     columns: tuple[F0BaselineColumnACL, ...]
+    raw_acl: str | None
+    attribute_acls: tuple[F0BaselineAttributeACL, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class F0BaselineSchemaACL:
-    """schema、owner、app 和 audit 角色及显式 schema 授权。"""
+    """原 schema、角色、有效授权和同一快照的原始 ACL 证据。"""
 
     oid: int
     owner_oid: int
     app_oid: int
     audit_oid: int
     grants: tuple[F0BaselineGrant, ...]
+    raw_acl: str | None
+    default_acls_absent: bool
 
 
 def _oid(value: JsonValue) -> int:
     """读取 value 的实际正 OID，类型或边界不符时拒绝。"""
     if type(value) is not int or not 0 < value <= _MAX_OID:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    return value
+
+
+def _raw_acl(value: JsonValue) -> str:
+    """读取 PostgreSQL 的有界 ACL 数组文本。缺失或类型不符时拒绝。"""
+    if type(value) is not str or not 2 <= len(value) <= _MAX_RAW_ACL_CHARS:
         raise PlatformMigrationAdmissionError(_DRIFT)
     return value
 
@@ -160,8 +182,8 @@ def read_f0_baseline_schema_acl(raw: JsonValue, owner_oid: int) -> F0BaselineSch
     """
     if not isinstance(raw, list) or len(raw) != 6:
         raise PlatformMigrationAdmissionError(_DRIFT)
-    oid, owner, uses_default, grants, defaults_absent, roles = raw
-    if _oid(owner) != owner_oid or uses_default is not False or defaults_absent is not True:
+    oid, owner, raw_acl, grants, defaults_absent, roles = raw
+    if _oid(owner) != owner_oid or defaults_absent is not True:
         raise PlatformMigrationAdmissionError(_DRIFT)
     app, audit = read_f0_baseline_runtime_roles(roles)
     if len({owner_oid, app, audit}) != 3:
@@ -169,7 +191,9 @@ def read_f0_baseline_schema_acl(raw: JsonValue, owner_oid: int) -> F0BaselineSch
     expected = tuple((owner_oid, privilege) for privilege in _OWNER_SCHEMA_PRIVILEGES) + (
         (app, "USAGE"), (audit, "USAGE"),
     )
-    return F0BaselineSchemaACL(_oid(oid), owner_oid, app, audit, _grants(grants, owner_oid, expected))
+    return F0BaselineSchemaACL(
+        _oid(oid), owner_oid, app, audit, _grants(grants, owner_oid, expected), _raw_acl(raw_acl), defaults_absent,
+    )
 
 
 def read_f0_baseline_runtime_roles(roles: JsonValue) -> tuple[int, int]:
@@ -202,16 +226,16 @@ def read_f0_baseline_table_acl(
         column_names: 已核原始物理列序。
 
     Returns:
-        已核且排序的实际权限。
+        已核且排序的实际权限，以及每个物理列的原 ACL 数组。
 
     Raises:
         PlatformMigrationAdmissionError: 多余、缺失或越权的 ACL。
     """
     if not isinstance(raw, list) or len(raw) != 3:
         raise PlatformMigrationAdmissionError(_DRIFT)
-    uses_default, grants, column_grants = raw
+    raw_acl, grants, column_grants = raw
     expected_columns = _APP_UPDATE_COLUMNS.get(table, ())
-    if uses_default is not False or not isinstance(column_grants, list) or len(column_grants) != len(expected_columns):
+    if not isinstance(column_grants, list) or len(column_grants) != len(column_names):
         raise PlatformMigrationAdmissionError(_DRIFT)
     expected = (
         tuple((schema.owner_oid, privilege) for privilege in _OWNER_TABLE_PRIVILEGES)
@@ -219,18 +243,23 @@ def read_f0_baseline_table_acl(
         + ((schema.audit_oid, "SELECT"),)
     )
     columns: list[F0BaselineColumnACL] = []
-    for row in column_grants:
-        if not isinstance(row, list) or len(row) != 3:
+    attributes: list[F0BaselineAttributeACL] = []
+    for slot, (row, expected_name) in enumerate(zip(column_grants, column_names, strict=True), 1):
+        if not isinstance(row, list) or len(row) != 4:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        number, name, privileges = row
-        if (
-            type(number) is not int or not 0 < number <= len(column_names)
-            or type(name) is not str or name != column_names[number - 1]
-        ):
+        number, name, raw_attribute_acl, privileges = row
+        if type(number) is not int or number != slot or type(name) is not str or name != expected_name:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        columns.append(F0BaselineColumnACL(number, name, _grants(
-            privileges, schema.owner_oid, ((schema.app_oid, "UPDATE"),),
-        )))
+        attribute_acl = None if raw_attribute_acl is None else _raw_acl(raw_attribute_acl)
+        attributes.append(F0BaselineAttributeACL(number, name, attribute_acl))
+        if attribute_acl is None:
+            _grants(privileges, schema.owner_oid, ())
+        else:
+            columns.append(F0BaselineColumnACL(number, name, _grants(
+                privileges, schema.owner_oid, ((schema.app_oid, "UPDATE"),),
+            )))
     if sorted(column.name for column in columns) != sorted(expected_columns):
         raise PlatformMigrationAdmissionError(_DRIFT)
-    return F0BaselineTableACL(_grants(grants, schema.owner_oid, expected), tuple(columns))
+    return F0BaselineTableACL(
+        _grants(grants, schema.owner_oid, expected), tuple(columns), _raw_acl(raw_acl), tuple(attributes),
+    )

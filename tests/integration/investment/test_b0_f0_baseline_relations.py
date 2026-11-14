@@ -95,6 +95,26 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
             == (schema.owner_oid, schema.app_oid, "UPDATE")
             for table in tables for column in table.acl.columns
         )
+        assert (schema.raw_acl, schema.default_acls_absent) == query_all(connection, """
+            SELECT n.nspacl::pg_catalog.text, NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_default_acl AS d
+                WHERE d.defaclnamespace = n.oid
+                   OR (d.defaclnamespace = 0 AND d.defaclrole = n.nspowner)
+            )
+            FROM pg_catalog.pg_namespace AS n WHERE n.oid = 'dayu_platform'::pg_catalog.regnamespace
+        """)[0]
+        assert query_all(connection, """
+            SELECT c.oid::pg_catalog.int8, c.relacl::pg_catalog.text,
+                a.attnum, a.attname::pg_catalog.text, a.attacl::pg_catalog.text
+            FROM pg_catalog.pg_class AS c
+            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+            WHERE c.relnamespace = 'dayu_platform'::pg_catalog.regnamespace AND c.relkind = 'r' AND a.attnum > 0
+            ORDER BY c.relname COLLATE pg_catalog."C", a.attnum
+        """) == [
+            (table.relation_oid, table.acl.raw_acl, column.number, column.name, column.raw_acl)
+            for table in tables for column in table.acl.attribute_acls
+        ]
+        assert sum(column.raw_acl is None for table in tables for column in table.acl.attribute_acls) == 401
         securities = next(table for table in tables if table.name == "securities")
         candidate = next(table for table in tables if table.name == "candidate_intake_receipts")
         security_key = next(key for key in candidate.constraints if key.name == "fk_candidate_intake_receipts_security")
@@ -118,6 +138,29 @@ def test_baseline_relation_population_binds_actual_table_and_rowtype_oids(origin
              True, True, True)
             for table in tables
         ]
+
+
+def test_baseline_retains_native_acl_order_separately_from_grant_meaning(original_pg: Engine) -> None:
+    """参数为独占原 0008。核对重排 ACL 后的原始字节与权限，失配时抛断言。"""
+    with original_pg.connect() as connection, connection.begin() as transaction:
+        witness = acquire_migration_lock(connection)
+        before = next(table for table in read_f0_baseline(connection, witness).relations
+                      if table.name == "candidate_intake_receipts")
+        connection.exec_driver_sql(
+            "REVOKE SELECT, INSERT ON TABLE dayu_platform.candidate_intake_receipts FROM dayu_platform_app",
+        )
+        connection.exec_driver_sql(
+            "GRANT SELECT, INSERT ON TABLE dayu_platform.candidate_intake_receipts TO dayu_platform_app",
+        )
+        after = next(table for table in read_f0_baseline(connection, witness).relations
+                     if table.relation_oid == before.relation_oid)
+        assert before.acl.grants == after.acl.grants and before.acl.columns == after.acl.columns
+        assert before.acl.raw_acl != after.acl.raw_acl
+        assert after.acl.raw_acl == connection.exec_driver_sql("""
+            SELECT relacl::pg_catalog.text FROM pg_catalog.pg_class
+            WHERE oid = 'dayu_platform.candidate_intake_receipts'::pg_catalog.regclass
+        """).scalar_one()
+        transaction.rollback()
 
 
 @pytest.mark.parametrize("statements", (
