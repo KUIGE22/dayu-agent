@@ -1,7 +1,7 @@
 """在原 P1 物理结构验证 O15 调用顺序、回滚和提交确认丢失后的终态回读。
 
-ACK 用例以原私有写入函数生成合成已提交结算，随后直接调用原 O15
-终态分支。历史 ADMISSION/FILL 输入只构造了本用例所需的父链。
+完整历史用例通过原 O15 首次调用提交合成结算，原 O15 终态分支
+负责恢复。另有用例覆盖缺少历史子清单和 FILL 清单摘要漂移的回滚。
 """
 
 import re
@@ -9,7 +9,6 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from json import dumps
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -25,6 +24,9 @@ from tests.integration.investment import test_b0_o44_reservation_runtime as rese
 from tests.integration.investment import test_b0_opening_cash_lot_identity as opening
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment.conftest import _cleanup_cluster, _create_database, _start_cluster
+from tests.integration.investment.o15_admission_history import seed_admission_history, seed_cash
+from tests.integration.investment.o15_fill_history import finish_fill_history, prepare_fill_history
+from tests.integration.investment.o15_fill_manifest import seed_opening_cash_ledger
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
 pytestmark = pytest.mark.integration
@@ -92,12 +94,13 @@ _PROJECTION_AT_CAS = """
     FOR EACH ROW WHEN (OLD.head_economic_commit_ordinal IS DISTINCT FROM NEW.head_economic_commit_ordinal)
     EXECUTE FUNCTION dayu_platform._fixture_o15_receipts_before_head();
 """
-_COMMIT_SETTLEMENT = Path(__file__).with_name("fixtures") / "q15_q74_genesis/o15-committed-winner.sql"
 _SNAPSHOT_TABLES = (
     "shadow_portfolios", "shadow_position_lots", "shadow_projection_receipts",
     "shadow_settlement_obligations", "shadow_settlement_obligation_events",
     "settlement_knowledge_heads", "settlement_knowledge_commits", "unit_arm_continuation_checkpoints",
     "execution_effect_bundles", "shadow_ledger_transactions", "shadow_ledger_postings",
+    "shadow_cash_accounts", "shadow_reservations", "shadow_orders", "shadow_order_events",
+    "shadow_fills", "shadow_fee_accruals",
 )
 _CALL_O15 = text(f"""
     SELECT row_to_json(result)::jsonb::text FROM {_SCHEMA}.{_O15}(:tenant_id, :obligation_id) AS result
@@ -178,7 +181,9 @@ def normal_settlement_pg() -> Iterator[Engine]:
                     GRANT SELECT ON dayu_platform.quant_artifacts, dayu_platform.shadow_fee_accruals,
                         dayu_platform.shadow_fills, dayu_platform.shadow_order_events,
                         dayu_platform.shadow_admission_reservation_memberships, dayu_platform.quant_policy_snapshots,
-                        dayu_platform.shadow_admission_receipts
+                        dayu_platform.shadow_admission_receipts, dayu_platform.risk_verdicts,
+                        dayu_platform.baseline_allocation_batches, dayu_platform.baseline_allocation_lines,
+                        dayu_platform.quant_experiment_units
                     TO {_OWNER}
                 """)
             yield engine
@@ -188,50 +193,77 @@ def normal_settlement_pg() -> Iterator[Engine]:
         _cleanup_cluster(cluster.container_name, cluster.network_name, cluster.owner_label)
 
 
-def _seed_execution_parents(conn: Connection, risk: _Row, admission: _Row, fill_effect: _Row) -> _Row:
-    """参数为连接、风险与效果父行。写入合成 Q43/Q44/Q46 并返回成交身份，异常向上传播。"""
-    scope = _fields(risk, _SCOPE)
-    sizing: _Row = {
+def _seed_admission_receipt(conn: Connection, risk: _Row, effect: _Row) -> _Row:
+    """参数为连接、风险与效果。为不完整历史用例插入 Q43 并返回该行，异常向上传播。"""
+    row: _Row = {
+        **_fields(risk, _SCOPE),
         "current_quantity": 10, "accepted_target_quantity": 12, "accepted_delta_quantity": _QUANTITY,
         "side": "BUY", "ordered_quantity": _QUANTITY, "lot_size": 1,
-    }
-    admission_identity: _Row = {
-        "admission_id": uuid4(), "effect_key_sha256": admission["effect_key_sha256"],
+        "admission_id": uuid4(), "effect_key_sha256": effect["effect_key_sha256"],
         "reservation_manifest_root_sha256": _DIGEST("o15-admission-members"),
-    }
-    _insert(conn, "shadow_admission_receipts", {
-        **scope, **sizing, **admission_identity,
-        **_fields(admission, (*_EFFECT_ID, "effect_kind", "effect_ordinal", "proposal_id",
-                              "proposal_version", "proposal_sha256", "risk_verdict_id", "verdict_sha256")),
+        **_fields(effect, (*_EFFECT_ID, "effect_kind", "effect_ordinal", "proposal_id",
+                           "proposal_version", "proposal_sha256", "risk_verdict_id", "verdict_sha256")),
         "expected_reservation_member_count": 0, "admission_fingerprint": _DIGEST("o15-admission"),
-        "created_at": phase._STAMP,
-    })
-    order: _Row = {"order_id": uuid4(), "order_version": 1, "order_sha256": _DIGEST("o15-order")}
-    _insert(conn, "shadow_orders", {
-        **scope, **sizing, **order, **_fields(admission_identity, ("admission_id",)),
-        "admission_effect_key_sha256": admission_identity["effect_key_sha256"],
-        "admission_reservation_manifest_root_sha256": admission_identity["reservation_manifest_root_sha256"],
-        **_effect_fields(admission, "created_"), **_effect_fields(fill_effect, "last_"),
+        "created_at": effect["created_at"],
+    }
+    _insert(conn, "shadow_admission_receipts", row)
+    return row
+
+
+def _seed_execution_parents(
+    conn: Connection, admission: _Row, fill_effect: _Row, *, accepted_order: _Row | None,
+) -> _Row:
+    """参数为连接、Q43、成交效果与可选的已接纳订单。写入合成 Q44/Q46，异常向上传播。"""
+    scope = _fields(admission, _SCOPE)
+    sizing = _fields(admission, (
+        "current_quantity", "accepted_target_quantity", "accepted_delta_quantity", "side",
+        "ordered_quantity", "lot_size",
+    ))
+    admission_identity = _fields(admission, (
+        "admission_id", "effect_key_sha256", "reservation_manifest_root_sha256",
+    ))
+    fill_time = fill_effect["created_at"]
+    assert isinstance(fill_time, datetime)
+    filled_state: _Row = {
+        **_effect_fields(fill_effect, "last_"),
         "filled_quantity": _QUANTITY, "state": "FILLED", "projection_sha256": _DIGEST("o15-order-projection"),
-        "row_version": 1, "created_at": phase._STAMP, "closed_at": phase._STAMP,
-    })
+        "row_version": 1, "closed_at": fill_time,
+    }
+    if accepted_order is None:
+        order: _Row = {"order_id": uuid4(), "order_version": 1, "order_sha256": _DIGEST("o15-order")}
+        _insert(conn, "shadow_orders", {
+            **scope, **sizing, **order, **_fields(admission_identity, ("admission_id",)),
+            "admission_effect_key_sha256": admission_identity["effect_key_sha256"],
+            "admission_reservation_manifest_root_sha256": admission_identity["reservation_manifest_root_sha256"],
+            **_effect_fields(admission, "created_"), **filled_state, "created_at": admission["created_at"],
+        })
+    else:
+        order = _fields(accepted_order, _ORDER_KEY)
+        assignments = ", ".join(f"{name}=:{name}" for name in filled_state)
+        result = conn.execute(text(f"""
+            UPDATE dayu_platform.shadow_orders SET {assignments}
+            WHERE tenant_id=:tenant_id AND order_id=:order_id AND order_version=:order_version
+              AND order_sha256=:order_sha256 AND state='ACCEPTED' AND row_version=:prior_row_version
+            RETURNING order_id
+        """), {
+            **scope, **order, **filled_state, "prior_row_version": accepted_order["row_version"],
+        }).scalar_one()
+        assert result == order["order_id"]
     fill: _Row = {
         **scope, **order, "fill_id": uuid4(), "fill_ordinal": 0,
         **_fields(fill_effect, _EFFECT_ID), "fill_side": "BUY",
         "bundle_effect_kind": "FILL", "bundle_effect_ordinal": fill_effect["effect_ordinal"],
         "quantity": _QUANTITY, "price_minor": _PRICE, "notional_minor": _QUANTITY * _PRICE,
         "market_snapshot_sha256": _DIGEST("o15-market"), "simulation_policy_sha256": _DIGEST("o15-simulation"),
-        "occurred_at": phase._STAMP,
+        "occurred_at": fill_time,
     }
     # 原 FILL 源摘要排除 effect_bundle_sha256 和自身摘要。三个 numeric 列以十进制字符串编码。
-    preimage = {key: planner._wire_value(value) for key, value in fill.items()
-                if key not in ("effect_bundle_sha256", "occurred_at")}
+    preimage = {key: planner._wire_value(value) for key, value in fill.items() if key != "effect_bundle_sha256"}
     for key in ("quantity", "price_minor", "notional_minor"):
         preimage[key] = str(fill[key])
-    preimage["occurred_at"] = planner._epoch_microseconds(phase._STAMP)
     fill["fill_sha256"] = planner._domain_hash("DAYU_SHADOW_FILL_SOURCE_LEAF_V1", planner._canonical(preimage))
     _insert(conn, "shadow_fills", fill)
-    return _fields(fill, (*_ORDER_KEY, *_FILL_KEY))
+    return fill
 
 
 def _seed_calendar(conn: Connection, tenant: SqlScalar, due: datetime) -> str:
@@ -255,10 +287,15 @@ def _seed_calendar(conn: Connection, tenant: SqlScalar, due: datetime) -> str:
     return digest
 
 
-def _seed_job(conn: Connection, tenant: SqlScalar, due: datetime, deadline: datetime) -> _Row:
-    """参数为连接、租户与时间窗。写入合成 Job 和 Q77，返回对应 Q21 字段，异常向上传播。"""
+def _seed_job(
+    conn: Connection, tenant: SqlScalar, due: datetime, deadline: datetime, enqueued_at: datetime,
+) -> _Row:
+    """参数为连接、租户、时间窗和入队时间。写入合成 Job 与 Q77，异常向上传播。"""
     definition_id, job_id, receipt_id = uuid4(), uuid4(), uuid4()
-    _insert(conn, "job_definitions", {"id": definition_id, "tenant_id": tenant, **_JOB, "status": "active"})
+    _insert(conn, "job_definitions", {
+        "id": definition_id, "tenant_id": tenant, **_JOB, "status": "active",
+        "created_at": phase._STAMP, "updated_at": phase._STAMP,
+    })
     payload = b'{"fixture":"o15 settlement"}'
     job: _Row = {
         "idempotency_key": "fixture-o15-settlement",
@@ -272,6 +309,7 @@ def _seed_job(conn: Connection, tenant: SqlScalar, due: datetime, deadline: date
         **job, "id": job_id, "tenant_id": tenant, "definition_id": definition_id, "state": "ready", "available_at": due,
         "original_available_at": due, "request_payload_schema_name": _JOB["payload_schema_name"],
         "request_payload_schema_version": _JOB["payload_schema_version"],
+        "created_at": enqueued_at, "updated_at": enqueued_at,
     })
     receipt_sha = _DIGEST("o15-job-receipt")
     _insert(conn, "settlement_job_request_receipts", {
@@ -280,7 +318,7 @@ def _seed_job(conn: Connection, tenant: SqlScalar, due: datetime, deadline: date
         "canonical_job_document_schema_name": _JOB["payload_schema_name"],
         "canonical_job_document_schema_version": _JOB["payload_schema_version"],
         "request_identity_sha256": identity, "request_receipt_id": receipt_id, "request_receipt_version": 1,
-        "request_receipt_sha256": receipt_sha, "created_at": phase._STAMP,
+        "request_receipt_sha256": receipt_sha, "created_at": enqueued_at,
     })
     return {
         **{f"continuation_{name}": value for name, value in _JOB.items()},
@@ -292,8 +330,8 @@ def _seed_job(conn: Connection, tenant: SqlScalar, due: datetime, deadline: date
     }
 
 
-def _seed_knowledge(conn: Connection, obligation: _Row) -> None:
-    """参数为连接和初始 Q21。以原预像生成 Q75/Q78/Q79 前缀，数据库拒绝时传播异常。"""
+def _seed_knowledge(conn: Connection, obligation: _Row, enqueued_at: datetime) -> None:
+    """参数为连接、初始 Q21 和入队时间。以原预像生成知识前缀，数据库拒绝时传播异常。"""
     scope = _fields(obligation, _EXPERIMENT)
     head_params: _Row = {**scope, "updated_at": phase._STAMP, "row_version": 0, "head_knowledge_commit_ordinal": 0}
     prior: _Row = {**scope, "knowledge_commit_ordinal": 0, "created_at": phase._STAMP}
@@ -310,13 +348,15 @@ def _seed_knowledge(conn: Connection, obligation: _Row) -> None:
                                "calendar_snapshot_sha256", "continuation_generation",
                                "continuation_request_identity_sha256", "generation_chain_root_sha256",
                                "original_available_at", "deadline_at")),
-        "business_effective_at": phase._STAMP,
-        "new_economic_state": "PENDING_T1", "created_at": phase._STAMP,
+        "new_economic_state": "PENDING_T1",
     }
     prior_event: _Row = {}
-    for ordinal, kind in enumerate(("CREATED", "ENQUEUE_CONFIRMED")):
+    for ordinal, (kind, event_time) in enumerate((
+        ("CREATED", obligation["created_at"]), ("ENQUEUE_CONFIRMED", enqueued_at),
+    )):
         event: _Row = {
             **base_event, "event_ordinal": ordinal, "event_kind": kind,
+            "business_effective_at": event_time, "created_at": event_time,
             "prior_event_ordinal": prior_event.get("event_ordinal"), "prior_event_sha256": prior_event.get("event_sha256"),
             "prior_row_version": prior_event.get("new_row_version"),
             "prior_continuation_sha256": prior_event.get("new_continuation_sha256"),
@@ -352,7 +392,9 @@ def _seed_knowledge(conn: Connection, obligation: _Row) -> None:
         _insert(conn, "settlement_knowledge_commits", commit)
         _insert(conn, "shadow_settlement_obligation_events", {**event, **_fields(commit, _KNOWLEDGE)})
         prior, prior_event = commit, event
-    _insert(conn, "settlement_knowledge_heads", {**head_params, **_fields(prior, _KNOWLEDGE, "head_"), "row_version": 2})
+    _insert(conn, "settlement_knowledge_heads", {
+        **head_params, **_fields(prior, _KNOWLEDGE, "head_"), "row_version": 2, "updated_at": enqueued_at,
+    })
 
 
 def _row_json(row: _Row) -> str:
@@ -360,58 +402,77 @@ def _row_json(row: _Row) -> str:
     return dumps({k: ("\\x" + v.hex() if isinstance(v, bytes) else v) for k, v in row.items()}, default=str)
 
 
-def _seed_obligation(engine: Engine) -> _Row:
-    """参数为隔离引擎。创建结算前的合成 Q15/Q17/Q21/Q48/Q66/Q75/Q77/Q78/Q79，异常向上传播。"""
+def _database_clock(conn: Connection) -> datetime:
+    """从隔离数据库取得当前时刻并转成 UTC。数据库或类型错误向上传播。"""
+    stamp = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
+    assert isinstance(stamp, datetime) and stamp.tzinfo is not None
+    return stamp.astimezone(UTC)
+
+
+def _seed_obligation(engine: Engine, *, full_history: bool = False) -> _Row:
+    """参数为隔离引擎与历史范围。创建合成结算父链，异常向上传播。"""
     portfolio, _ = runtime._genesis(engine)
     with engine.begin() as conn:
         phase.snapshots._set_tenant(conn, portfolio["tenant_id"])
-        opened, _ = runtime._advance(conn, portfolio, runtime._OPENING)
+        opened, opening_auth = runtime._advance(conn, portfolio, runtime._OPENING)
         opening_lot = runtime._lot(conn, opened)
         risk = reservation.seed_risk_chain(conn, opened, opening_lot, side="BUY")
-        admitted, admission_auth = runtime._advance(conn, opened, _ADMISSION)
-        admission = reservation.seed_effect(conn, risk, admission_auth)
-        filled, fill_auth = runtime._advance(conn, admitted, _FILL)
+        cash = seed_cash(conn, opened) if full_history else None
+        if cash is not None:
+            seed_opening_cash_ledger(conn, opening_auth, cash)
+        admission_auth = runtime._append(conn, opened, _ADMISSION)
+        if cash is not None:
+            admission_history = seed_admission_history(
+                conn, opened, risk, admission_auth, opening_lot, operation=_ADMISSION, cash=cash,
+            )
+            admission_receipt = admission_history.admission
+        else:
+            admission_history = None
+            admission = reservation.seed_effect(conn, risk, admission_auth)
+            admission_receipt = _seed_admission_receipt(conn, risk, admission)
+        admitted = genesis._cas_head(conn, opened, admission_auth)
+        assert admitted is not None
+
+        fill_auth = runtime._append(conn, admitted, _FILL)
         fill_effect = reservation.seed_effect(conn, risk, fill_auth, effect_kind="FILL", effect_ordinal=1)
-        fill = _seed_execution_parents(conn, risk, admission, fill_effect)
-        due = datetime.now(UTC) - timedelta(minutes=1)
+        accepted_order = admission_history.order if admission_history is not None else None
+        fill = _seed_execution_parents(conn, admission_receipt, fill_effect, accepted_order=accepted_order)
+        fill_time = fill["occurred_at"]
+        assert isinstance(fill_time, datetime)
+        enqueued_at = fill_time + timedelta(seconds=1)
+        due = _database_clock(conn) - timedelta(minutes=1)
         deadline = due + timedelta(hours=1)
+        assert enqueued_at < due
         lot: _Row = {
             **opening_lot, "lot_id": uuid4(), "creation_origin": "EXECUTION", "settled_quantity": 0,
             "quantity": _QUANTITY, "lot_creation_sha256": _DIGEST("o15-execution-lot"),
             "projection_sha256": _DIGEST("o15-execution-lot-projection"),
-            "acquired_market_date": (due.date() - timedelta(days=1)).isoformat(),
+            "acquired_market_date": fill_time.date().isoformat(), "created_at": fill_time,
             **_fields(fill, (*_ORDER_KEY, *_FILL_KEY), "creating_"),
             **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
         }
         opening._insert_resource(conn, opening._LOT, lot)
-        receipt = runtime._append(conn, filled, _FILL, subject_kind="LOT", subject_id=lot["lot_id"])
-        initial_ledger: _Row = {
-            **_fields(fill_auth, reservation._ECONOMIC_TRIPLE), **_fields(portfolio, genesis._IDENTITY),
-            **_effect_fields(fill_effect, "effect_"), "ledger_transaction_id": uuid4(),
-            "transaction_version": 1, "transaction_fingerprint": _DIGEST("o15-initial-t1-ledger"),
-            "transaction_kind": "T1_CREATE", "economic_transaction_ordinal": 2, "transaction_amount_minor": _QUANTITY,
-            "security_id": risk["security_id"], "currency": "USD", "created_at": phase._STAMP,
-        }
-        _insert(conn, "shadow_ledger_transactions", initial_ledger)
+        receipt = runtime._append(conn, admitted, _FILL, subject_kind="LOT", subject_id=lot["lot_id"])
         scope = _fields(risk, _SCOPE)
         proposal_line = dict(conn.execute(text("""
             SELECT line_ordinal AS proposal_line_ordinal, line_sha256 AS proposal_line_sha256
             FROM dayu_platform.trade_proposal_lines WHERE tenant_id=:tenant_id AND proposal_id=:proposal_id
         """), risk).mappings().one())
-        _insert(conn, "unit_arm_continuation_checkpoints", {
+        checkpoint: _Row = {
             **scope, **_fields(risk, ("proposal_id", "proposal_version", "proposal_sha256")), **proposal_line,
-            "checkpoint_id": uuid4(), "checkpoint_version": 1, "supersession_version": 0, "row_version": 0,
+            "checkpoint_id": uuid4(), "checkpoint_version": 1, "supersession_version": 0,
+            "row_version": 1 if full_history else 0,
             "state": "FILLED_SETTLEMENT_PENDING", "checkpoint_sha256": _DIGEST("o15-checkpoint"),
             **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-            "created_at": phase._STAMP,
-        })
+            "created_at": fill_time,
+        }
+        _insert(conn, "unit_arm_continuation_checkpoints", checkpoint)
         obligation: _Row = {
-            **scope, **fill, **_fields(lot, ("lot_id", "lot_creation_sha256")),
+            **scope, **_fields(fill, (*_ORDER_KEY, *_FILL_KEY)), **_fields(lot, ("lot_id", "lot_creation_sha256")),
             **_fields(receipt, ("projection_receipt_id", "projection_receipt_version", "observed_row_version",
                                 "observed_projection_sha256", "projection_receipt_sha256"), "lot_"),
-            **_fields(initial_ledger, ("ledger_transaction_id", "transaction_version", "transaction_fingerprint")),
             **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-            **_seed_job(conn, portfolio["tenant_id"], due, deadline),
+            **_seed_job(conn, portfolio["tenant_id"], due, deadline, enqueued_at),
             "obligation_id": uuid4(), "quantity": _QUANTITY, "due_market_date": due.date().isoformat(),
             "calendar_snapshot_sha256": _seed_calendar(conn, portfolio["tenant_id"], due),
             "original_available_at": due, "deadline_at": deadline, "continuation_generation": 0,
@@ -419,10 +480,28 @@ def _seed_obligation(engine: Engine) -> _Row:
             "continuation_template_sha256": sha256(b"fixture-o15-template").hexdigest(),
             "generation_chain_root_sha256": _DIGEST("o15-job-generation"),
             "enqueue_state": "CONFIRMED", "economic_state": "PENDING_T1",
-            "continuation_sha256": _DIGEST("o15-confirmed-obligation"), "row_version": 1, "created_at": phase._STAMP,
+            "continuation_sha256": _DIGEST("o15-confirmed-obligation"), "row_version": 1, "created_at": fill_time,
         }
+        if admission_history is not None:
+            fill_plan = prepare_fill_history(conn, fill_effect, fill, lot, obligation, admission_history)
+            transaction = fill_plan.t1_transaction
+        else:
+            fill_plan = None
+            transaction: _Row = {
+                **_fields(fill_auth, reservation._ECONOMIC_TRIPLE), **_fields(portfolio, genesis._IDENTITY),
+                **_effect_fields(fill_effect, "effect_"), "ledger_transaction_id": uuid4(),
+                "transaction_version": 1, "transaction_fingerprint": _DIGEST("o15-initial-t1-ledger"),
+                "transaction_kind": "T1_CREATE", "economic_transaction_ordinal": 2, "transaction_amount_minor": _QUANTITY,
+                "security_id": risk["security_id"], "currency": "USD", "created_at": fill_time,
+            }
+        _insert(conn, "shadow_ledger_transactions", transaction)
+        obligation.update(_fields(transaction, ("ledger_transaction_id", "transaction_version", "transaction_fingerprint")))
         _insert(conn, "shadow_settlement_obligations", obligation)
-        _seed_knowledge(conn, obligation)
+        _seed_knowledge(conn, obligation, enqueued_at)
+        if admission_history is not None:
+            assert fill_plan is not None
+            finish_fill_history(conn, fill_plan, fill_effect, fill, lot, obligation, checkpoint, admission_history)
+        assert genesis._cas_head(conn, admitted, fill_auth) is not None
     return obligation
 
 
@@ -466,28 +545,64 @@ def test_o15_original_late_history_failure_rolls_back(normal_settlement_pg: Engi
     with engine.begin() as conn:
         _assert_order_at_cas(conn)
         before = _snapshot(conn, obligation)
+    _assert_history_rejected(engine, obligation, before, expected_body_line=221)
+
+
+def _assert_history_rejected(
+    engine: Engine, obligation: _Row, before: dict[str, tuple[str, ...]], *, expected_body_line: int,
+) -> None:
+    """参数为隔离引擎、义务、快照和原全历史失败位置。检查拒绝与完整回滚，失配时抛断言。"""
     with pytest.raises(DBAPIError) as caught, engine.begin() as operator:
         _settle(operator, obligation)
     error = caught.value.orig
     assert isinstance(error, CheckViolation)
     assert error.diag.message_primary == "LEDGER_POSTING_CONSTRAINT_VIOLATION"
     assert error.diag.context is not None
-    assert "_ledger_effect_operation_v2(uuid,uuid,bigint) line 221" in error.diag.context
+    assert f"_ledger_effect_operation_v2(uuid,uuid,bigint) line {expected_body_line}" in error.diag.context
     assert "_normal_settlement_economic_v1_internal(uuid,uuid) line 76" in error.diag.context
     with engine.begin() as independent:
         assert _snapshot(independent, obligation) == before
 
 
+def _assert_committed_settlement(conn: Connection, obligation: _Row) -> None:
+    """参数为独立连接和义务。核对已提交的两个头及当前结算，缺少绑定时抛断言。"""
+    phase.snapshots._set_tenant(conn, obligation["tenant_id"])
+    result = conn.execute(text("""
+        SELECT o.economic_state, cp.state, l.settled_quantity,
+               q15.head_economic_commit_ordinal, kh.head_knowledge_commit_ordinal,
+               e.event_kind, tx.transaction_kind
+        FROM dayu_platform.shadow_settlement_obligations o
+        JOIN dayu_platform.shadow_portfolios q15 USING (
+            tenant_id, experiment_id, experiment_version, experiment_config_sha256,
+            arm_id, arm_code, portfolio_id, portfolio_version, portfolio_sha256
+        )
+        JOIN dayu_platform.settlement_knowledge_heads kh USING (
+            tenant_id, experiment_id, experiment_version, experiment_config_sha256
+        )
+        JOIN dayu_platform.shadow_settlement_obligation_events e USING (tenant_id, obligation_id)
+        JOIN dayu_platform.unit_arm_continuation_checkpoints cp
+          ON cp.tenant_id=o.tenant_id AND cp.portfolio_id=o.portfolio_id AND cp.unit_id=o.unit_id
+        JOIN dayu_platform.shadow_position_lots l ON l.tenant_id=o.tenant_id AND l.lot_id=o.lot_id
+        JOIN dayu_platform.shadow_ledger_transactions tx
+          ON tx.tenant_id=o.tenant_id AND tx.portfolio_id=o.portfolio_id
+         AND ROW(tx.economic_commit_ordinal, tx.economic_manifest_root_sha256, tx.economic_commit_sha256)
+           = ROW(q15.head_economic_commit_ordinal, q15.head_economic_manifest_root_sha256, q15.head_economic_commit_sha256)
+        WHERE o.tenant_id=:tenant_id AND o.obligation_id=:obligation_id
+          AND ROW(e.knowledge_commit_ordinal, e.knowledge_manifest_root_sha256, e.knowledge_commit_sha256)
+            = ROW(kh.head_knowledge_commit_ordinal, kh.head_knowledge_manifest_root_sha256, kh.head_knowledge_commit_sha256)
+    """), obligation).one()
+    assert tuple(result) == ("SETTLED", "SETTLED", _QUANTITY, 4, 4, "SETTLED", "T1_RELEASE")
+
+
 @pytest.mark.parametrize("later_head", (False, True), ids=("current-head", "later-head"))
-def test_o15_outer_replays_committed_winner_after_ack_loss(
+def test_o15_first_call_commit_ack_loss_with_full_history(
     normal_settlement_pg: Engine, monkeypatch: pytest.MonkeyPatch, later_head: bool,
 ) -> None:
-    """原写入函数组合真实提交后丢确认，原 O15 终态分支读回完整已提交结果。"""
+    """原 O15 验证完整合成历史并提交，丢失 ACK 后由独立连接恢复。"""
     engine = normal_settlement_pg
-    obligation = _seed_obligation(engine)
+    obligation = _seed_obligation(engine, full_history=True)
     with engine.begin() as conn:
         _assert_order_at_cas(conn)
-        conn.exec_driver_sql(_COMMIT_SETTLEMENT.read_text(), execution_options=archive._NO_PARAMETERS)
         before = _snapshot(conn, obligation)
 
     original_commit = engine.dialect.do_commit
@@ -505,14 +620,11 @@ def test_o15_outer_replays_committed_winner_after_ack_loss(
         with monkeypatch.context() as patch:
             patch.setattr(engine.dialect, "do_commit", commit_then_lose_ack)
             with pytest.raises(OSError, match=f"^{_ACK_LOSS}$"), operator.begin():
-                phase.snapshots._set_tenant(operator, obligation["tenant_id"])
-                operator.exec_driver_sql(f"SET LOCAL ROLE {_OWNER}")
-                winner = operator.execute(text("""
-                    SELECT dayu_platform._fixture_o15_commit_winner(:tenant_id, :obligation_id)::jsonb::text
-                """), obligation).scalar_one()
+                winner = _settle(operator, obligation)
         assert winner is not None
         operator.invalidate()
         with observer.begin():
+            _assert_committed_settlement(observer, obligation)
             committed = _snapshot(observer, obligation)
             assert _settle(observer, obligation) == winner
             assert _snapshot(observer, obligation) == committed
@@ -525,7 +637,11 @@ def test_o15_outer_replays_committed_winner_after_ack_loss(
                 )
                 phase.snapshots._set_tenant(observer, obligation["tenant_id"])
                 portfolio = dict(observer.execute(genesis._READ_PORTFOLIO, obligation).mappings().one())
-                runtime._advance(observer, portfolio, runtime._Operation("REVERSAL", 5))
+                successor = runtime._append(
+                    observer, portfolio, runtime._Operation("REVERSAL", 5),
+                    overrides={"operation_time": _database_clock(observer)},
+                )
+                assert genesis._cas_head(observer, portfolio, successor) is not None
             with observer.begin():
                 advanced = _snapshot(observer, obligation)
                 assert [row[1] for row in observer.execute(genesis._ANCESTRY, obligation)] == [5, 4, 3, 2, 1, 0]
@@ -542,3 +658,21 @@ def test_o15_outer_replays_committed_winner_after_ack_loss(
     }
     with engine.begin() as independent:
         assert _snapshot(independent, obligation) == (advanced if later_head else committed)
+
+
+def test_o15_fill_manifest_digest_drift_rolls_back(normal_settlement_pg: Engine) -> None:
+    """完整历史中的 FILL 清单摘要失配时，原 O15 撤销本次结算的全部写入。"""
+    engine = normal_settlement_pg
+    obligation = _seed_obligation(engine, full_history=True)
+    with engine.begin() as conn:
+        _assert_order_at_cas(conn)
+        result = conn.execute(text("""
+            UPDATE dayu_platform.execution_effect_bundles
+            SET child_manifest_root_sha256=:bad_root
+            WHERE tenant_id=:tenant_id AND effect_kind='FILL'
+              AND execution_effect_bundle_id=:created_effect_bundle_id
+              AND child_manifest_root_sha256<>:bad_root
+        """), {**obligation, "bad_root": _DIGEST("o15-fill-manifest-drift")})
+        assert result.rowcount == 1
+        before = _snapshot(conn, obligation)
+    _assert_history_rejected(engine, obligation, before, expected_body_line=223)
