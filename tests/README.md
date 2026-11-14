@@ -118,6 +118,7 @@
   - `test_b0_buy_fill_write.py` 从同一合成领取和实际 ADMISSION 进入私有 FILL 候选。检查原 G04/O14、Q21 创建知识链、Q15 CAS 后注入异常的整体回滚、真实提交后 ACK 丢失的独立连接重放，以及订单事件和 T+1 创建回执偏离拒绝。
   - `test_b0_buy_admission_fill_combined.py` 经原领取校验进入私有组合候选，覆盖 ADMISSION 与 FILL 在同一事务整体回滚、组合结果按原 v6 格式恢复，以及无效领取拒绝。
   - `test_b0_buy_combined_public_deployment.py` 经原 v6 应用入口执行已登记的合成 BUY 配置。验证旧配置重放、新配置两项效果和四笔账本事务、真实提交确认丢失后恢复及原 JobStore 终态，并在写入前拒绝分发函数、依赖、ACL、RLS 和配置身份偏离。
+  - `test_b0_shadow_execution_runtime.py` 以实际领取经 Python 执行能力调用原 v6，分别覆盖经济提交和原 JobStore 完成 ACK 丢失、新后端恢复、成功及取消回执和释放领取拒绝。
   - `test_b0_buy_fill_settlement_chain.py` 将实际 Q0 BUY FILL 父链接入应用入队、SYSTEM 确认和原 O15。覆盖原计划缺失提案父键时的整体回滚、候选计划的同领取成功、真实经济提交 ACK 丢失后新连接恢复、持久 Job 回执，以及旧 Q48 形状的原样结算。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用，与同一研究单元的非空合成模型成本一同封存。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂和前向结果使用显式夹具。
   - `test_b0_staged_o15_research_owner_coinstall.py` 验证原研究 ARC 和原 O15 在同一共享 owner 策略下工作，保留模拟 Job 行锁，并拒绝 owner Job 更新、跨租户、错误领取和缺少确认回执的结算。
