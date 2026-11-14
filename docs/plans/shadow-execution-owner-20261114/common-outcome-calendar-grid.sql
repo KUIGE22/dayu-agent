@@ -1,5 +1,5 @@
 -- Independent complete-window source gate for the staged close-only risk grid.
--- P10B historical economic ordinal selection and immutable inception remain separate gates.
+-- The independent schedule also approves the logical economic operation-time rule for interior points.
 DO $install$
 BEGIN
     IF CURRENT_USER<>SESSION_USER OR current_setting('role',true) IS DISTINCT FROM 'none'
@@ -163,7 +163,7 @@ BEGIN
     WHERE (a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256,a.producer_receipt_sha256)
         =(p_common.tenant_id,p_approval.schedule_artifact_id,p_approval.schedule_artifact_version,
           p_approval.schedule_artifact_content_sha256,p_approval.schedule_receipt_sha256)
-      AND a.schema_name='investment.staged-outcome-close-calendar' AND a.schema_version=1
+      AND a.schema_name='investment.staged-outcome-close-calendar' AND a.schema_version=2
       AND a.state='SEALED' AND a.media_type='application/json' AND a.content_mode='INLINE'
       AND a.sealed_at<=p_approval.approved_at;
     IF (octet_length(schedule_artifact.inline_bytes) BETWEEN 1 AND 131072
@@ -173,8 +173,9 @@ BEGIN
     END IF;
     close_calendar:=dayu_platform.parse_pg_retained_canonical_document_v1(schedule_artifact.inline_bytes)::jsonb;
     IF close_calendar-'days' IS DISTINCT FROM jsonb_build_object(
-          'schema_name','investment.staged-outcome-close-calendar','schema_version',1,
+          'schema_name','investment.staged-outcome-close-calendar','schema_version',2,
           'calendar',calendar_identity,'timezone_name',p_common.return_anchor_timezone,
+          'economic_cut_selection','LOGICAL_OPERATION_AT_INCLUSIVE_V1',
           'first_local_date',to_char(first_day,'YYYY-MM-DD'),'last_local_date',to_char(last_day,'YYYY-MM-DD'))
        OR jsonb_typeof(close_calendar->'days') IS DISTINCT FROM 'array'
        OR jsonb_array_length(close_calendar->'days') IS DISTINCT FROM last_day-first_day+1 THEN

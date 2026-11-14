@@ -25,7 +25,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-calendar-grid.sql"
-_PIN = "3c5c6f5c4d84e7826e8c26b77290323bff2208c47da059902c96dcd4f7f7a741"
+_PIN = "1c471a23740be8fa273fa62899e31bffddf5a7cccba82c01b18e0398e444394e"
 _ENTRY = "_verify_outcome_calendar_grid_v1"
 _READ = text(f"SELECT g.* FROM dayu_platform.{_ENTRY}({cuts._CUT_ARGS}) g ORDER BY g.grid_ordinal")
 _TABLE = "dayu_platform.staged_outcome_calendar_approvals_v1"
@@ -83,7 +83,7 @@ def bind_complete_outcome_calendar_fixture(
     """绑定 UTC 报价与原生日历。未报价日期设为休市，返回尚未插入的收盘审批参数。"""
     tenant = keys["tenant_id"]
     assert isinstance(tenant, UUID)
-    assert defect in {"none", "omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal"}
+    assert defect in {"none", "omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal", "wrong-selector"}
     assert start.utcoffset() == end.utcoffset() == timedelta(0) and start.date() < end.date()
     assert all(at.utcoffset() == timedelta(0) and start <= at <= end for _, at, _ in marks)
     ordered_sessions = sorted({at for _, at, _ in marks})
@@ -172,11 +172,16 @@ def bind_complete_outcome_calendar_fixture(
                 "open_at": sources._wire_timestamp(open_at), "close_at": sources._wire_timestamp(close),
             })
     schedule = codec._canonical({
-        "schema_name": "investment.staged-outcome-close-calendar", "schema_version": 1,
+        "schema_name": "investment.staged-outcome-close-calendar", "schema_version": 2,
         "calendar": calendar_identity, "timezone_name": "UTC",
+        "economic_cut_selection": "CREATED_AT_ONLY" if defect == "wrong-selector" else "LOGICAL_OPERATION_AT_INCLUSIVE_V1",
         "first_local_date": start.date().isoformat(), "last_local_date": end.date().isoformat(), "days": schedule_days,
     })
     source = sources._artifact(conn, tenant, "investment.staged-outcome-close-calendar", schedule)
+    assert conn.execute(text("""
+        UPDATE dayu_platform.quant_artifacts SET schema_version=2
+        WHERE tenant_id=:tenant_id AND artifact_id=CAST(:artifact_id AS uuid) AND artifact_version=:artifact_version
+    """), {**source, "tenant_id": tenant}).rowcount == 1
     artifact_id, version, content_sha, receipt_sha = (
         source["artifact_id"], source["artifact_version"], source["artifact_content_sha256"],
         source["producer_receipt_sha256"],
@@ -209,7 +214,7 @@ def test_complete_calendar_rejects_sparse_and_misdated_marks_and_replays_exact_g
     v6._assert_rejected(app, _READ, keys, "42501", f"permission denied for function {_ENTRY}")
     with admin.begin() as conn:
         v6._tenant(conn, keys)
-        for defect in ("omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal"):
+        for defect in ("omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal", "wrong-selector"):
             with pytest.raises(DBAPIError) as error, conn.begin_nested():
                 conn.execute(_REGISTER, bind_complete_outcome_calendar_fixture(
                     conn, keys, start, end, monkeypatch, marks=marks, defect=defect,

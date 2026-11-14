@@ -126,6 +126,16 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
 END;
 $body$;
 
+-- The caller authenticates the entire, already bounded authority array.
+CREATE FUNCTION dayu_platform._held_portfolio_interior_authority_v1(
+    p_authorities dayu_platform.shadow_projection_receipts[],p_mark_at timestamptz
+) RETURNS dayu_platform.shadow_projection_receipts
+LANGUAGE sql IMMUTABLE STRICT SECURITY INVOKER SET search_path=pg_catalog,pg_temp
+AS $body$
+    SELECT h.* FROM unnest(p_authorities) h
+    WHERE h.created_at<=p_mark_at ORDER BY h.authority_commit_ordinal DESC LIMIT 1;
+$body$;
+
 CREATE FUNCTION dayu_platform._generate_held_lot_portfolio_outcome_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character(64),
     p_snapshot uuid,p_snapshot_version bigint,p_snapshot_sha character(64),
@@ -141,6 +151,12 @@ DECLARE
     expected dayu_platform.portfolio_outcomes%ROWTYPE;
     stored dayu_platform.portfolio_outcomes%ROWTYPE;
     postings dayu_platform.shadow_ledger_postings[];
+    authorities dayu_platform.shadow_projection_receipts[];
+    ledger_transactions dayu_platform.shadow_ledger_transactions[];
+    point_authority dayu_platform.shadow_projection_receipts%ROWTYPE;
+    point_prefix dayu_platform.common_outcome_ledger_cuts%ROWTYPE;
+    schedule record;
+    schedule_sha character(64);
     marks jsonb;
     points jsonb:='[]'::jsonb;
     point_at timestamptz;
@@ -162,6 +178,7 @@ DECLARE
     index_count bigint:=0;
     last_tx_at timestamptz;
     invalid_times boolean;
+    invalid_authority_time boolean;
     bad_price boolean;
     ppm constant numeric:=1000000;
     max_minor constant numeric:=99999999999999999999999999999999999999;
@@ -234,6 +251,33 @@ BEGIN
     IF common.return_observation_start_at>opening_at THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='HELD_PORTFOLIO_OUTCOME_INCEPTION_UNAVAILABLE';
     END IF;
+    -- O34 replays O33's immutable Q85. Check every bounded economic authority,
+    -- including zero-transaction operations, before interpreting its logical clock.
+    SELECT array_agg(h.authority ORDER BY h.ordinal),
+           bool_or(NOT isfinite(h.stamp) OR h.stamp>common.as_of_at OR h.stamp<h.prior_stamp)
+    INTO authorities,invalid_authority_time
+    FROM (
+        SELECT r AS authority,r.authority_commit_ordinal AS ordinal,r.created_at AS stamp,
+               lag(r.created_at) OVER (ORDER BY r.authority_commit_ordinal) AS prior_stamp
+        FROM dayu_platform.shadow_projection_receipts r
+        WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+               r.arm_id,r.arm_code,r.portfolio_id,r.portfolio_version,r.portfolio_sha256)
+              =(cut.tenant_id,cut.experiment_id,cut.experiment_version,cut.experiment_config_sha256,
+                cut.arm_id,cut.arm_code,cut.portfolio_id,cut.portfolio_version,cut.portfolio_sha256)
+          AND r.subject_kind='ECONOMIC_COMMIT' AND r.authority_commit_ordinal<=cut.economic_commit_ordinal
+    ) h;
+    IF invalid_authority_time IS DISTINCT FROM false OR
+       cardinality(authorities)::bigint IS DISTINCT FROM cut.economic_commit_ordinal+1 OR
+       ((authorities[2]).economic_operation_kind,(authorities[2]).created_at) IS DISTINCT FROM ('OPENING',opening_at) OR
+       (SELECT count(*) FROM unnest(authorities) h WHERE h.economic_operation_kind='OPENING')<>1 THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT array_agg(t) INTO ledger_transactions FROM dayu_platform.shadow_ledger_transactions t
+    WHERE (t.tenant_id,t.experiment_id,t.experiment_version,t.experiment_config_sha256,t.arm_id,t.arm_code,
+           t.portfolio_id,t.portfolio_version,t.portfolio_sha256)
+        =(cut.tenant_id,cut.experiment_id,cut.experiment_version,cut.experiment_config_sha256,cut.arm_id,cut.arm_code,
+          cut.portfolio_id,cut.portfolio_version,cut.portfolio_sha256)
+      AND t.economic_commit_ordinal<=cut.economic_commit_ordinal;
     SELECT * INTO STRICT fills FROM dayu_platform._held_portfolio_fill_population_v1(cut,opening_at);
 
     -- 同一批准网格涵盖期初基准和期末。同一交易提交的双腿共用原时钟。
@@ -246,14 +290,45 @@ BEGIN
         SELECT 1 FROM jsonb_to_recordset(marks) m(mark_at timestamptz) WHERE m.mark_at=opening_at) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    FOR point_at IN
-        SELECT DISTINCT m.mark_at FROM jsonb_to_recordset(marks) m(mark_at timestamptz)
-        WHERE m.mark_at>=opening_at ORDER BY m.mark_at
+    FOR schedule IN
+        SELECT g.* FROM dayu_platform._verify_outcome_calendar_grid_v1(
+            p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_snapshot,p_snapshot_version,p_snapshot_sha
+        ) g WHERE g.mark_at>=opening_at ORDER BY g.grid_ordinal
     LOOP
+        point_at:=schedule.mark_at;
+        schedule_sha:=schedule.calendar_schedule_sha256;
+        IF schedule.mark_grid_sha256 IS DISTINCT FROM (marks->0->>'mark_grid_sha256')::character(64) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        IF index_count=0 THEN
+            IF point_at IS DISTINCT FROM opening_at THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            point_authority:=authorities[2];
+        ELSIF point_at=common.as_of_at THEN
+            point_authority:=authorities[cardinality(authorities)];
+        ELSE
+            -- The approved clock rule applies only inside the original Q85 prefix.
+            -- Equal logical operation timestamps include the complete last authority.
+            point_authority:=dayu_platform._held_portfolio_interior_authority_v1(authorities,point_at);
+            IF point_authority.projection_receipt_id IS NULL THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        END IF;
+        point_prefix:=cut;
+        point_prefix.economic_commit_ordinal:=point_authority.authority_commit_ordinal;
+        point_prefix.economic_manifest_root_sha256:=point_authority.authority_manifest_root_sha256;
+        point_prefix.economic_commit_sha256:=point_authority.authority_commit_sha256;
+        point_prefix:=dayu_platform._outcome_cut_ledger_v1(point_prefix);
+        IF point_at=common.as_of_at AND point_prefix IS DISTINCT FROM cut THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
         SELECT coalesce(sum(p.debit-p.credit),0),
                coalesce(sum(p.debit-p.credit) FILTER (WHERE p.account_kind='CASH_RESERVED'),0)
         INTO point_cash,point_reserve FROM unnest(postings) p
-        WHERE p.account_kind IN ('CASH_AVAILABLE','CASH_RESERVED') AND p.created_at<=point_at;
+        JOIN unnest(ledger_transactions) t USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+        WHERE p.account_kind IN ('CASH_AVAILABLE','CASH_RESERVED')
+          AND t.economic_commit_ordinal<=point_prefix.economic_commit_ordinal;
         SELECT coalesce(sum(q.quantity*m.price_minor),0),
                coalesce(bool_or(q.security_id IS NULL OR q.quantity<0 OR m.price_minor IS NULL OR m.currency IS DISTINCT FROM base_currency
                    OR m.price_minor<0 OR m.price_minor<>trunc(m.price_minor)),false)
@@ -263,7 +338,9 @@ BEGIN
                         THEN p.obligation_security_id ELSE p.position_security_id END AS security_id,
                    sum(p.debit-p.credit) AS quantity
             FROM unnest(postings) p
-            WHERE p.account_kind IN ('POSITION_AVAILABLE','SETTLEMENT_OBLIGATION') AND p.created_at<=point_at
+            JOIN unnest(ledger_transactions) t USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+            WHERE p.account_kind IN ('POSITION_AVAILABLE','SETTLEMENT_OBLIGATION')
+              AND t.economic_commit_ordinal<=point_prefix.economic_commit_ordinal
             GROUP BY 1
         ) q LEFT JOIN jsonb_to_recordset(marks) m(security_id uuid,mark_at timestamptz,
              price_minor numeric,currency character(3)) ON m.mark_at=point_at AND m.security_id=q.security_id;
@@ -281,8 +358,10 @@ BEGIN
             max_drop_den:=peak;
         END IF;
         points:=points||jsonb_build_array(jsonb_build_array(
-            dayu_platform.knowledge_timestamp_json_v1(point_at)::jsonb,trunc(point_cash)::text,
-            trunc(point_market)::text,trunc(point_reserve)::text,'0'));
+            schedule.grid_ordinal,dayu_platform.knowledge_timestamp_json_v1(point_at)::jsonb,
+            point_authority.projection_receipt_id,point_authority.projection_receipt_sha256,
+            point_prefix.economic_commit_ordinal,point_prefix.economic_manifest_root_sha256,point_prefix.economic_commit_sha256,
+            point_prefix.ledger_root_sha256,trunc(point_cash)::text,trunc(point_market)::text,trunc(point_reserve)::text,'0'));
         index_count:=index_count+1;
     END LOOP;
     IF index_count<2 OR point_at IS DISTINCT FROM common.as_of_at OR equity_0<=0
@@ -303,15 +382,15 @@ BEGIN
     expected:=jsonb_populate_record(NULL::dayu_platform.portfolio_outcomes,to_jsonb(valuation)||jsonb_build_object(
         'cost_set_state','SEALED','source_cost_set_expected_invocation_count',cost.invocation_count,
         'source_cost_set_invocation_population_manifest_root_sha256',cost.invocation_root,
-        'return_ppm',economic.raw_return,'drawdown_ppm',economic.drawdown,'turnover_ppm',economic.turnover,
+        'algorithm_version',2,'return_ppm',economic.raw_return,'drawdown_ppm',economic.drawdown,'turnover_ppm',economic.turnover,
         'exposure_ppm',economic.exposure,'fee_minor',0,'model_cost_minor',cost.amount_minor,
         'arm_cost_allocation_state',cost.allocation_state,'arm_cost_entry_count',cost.entry_count,
         'arm_cost_entry_manifest_root_sha256',cost.entry_root,'effective_cost_basis',cost.cost_basis,
         'billing_status',cost.bill_state,'created_at',NULL));
-    expected.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_HELD_PORTFOLIO_INPUT_V1',
+    expected.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_HELD_PORTFOLIO_INPUT_V2',
         jsonb_build_array(valuation.portfolio_snapshot_sha256,valuation.input_manifest_sha256,p_ledger_cut_sha,
             common.return_anchor_identity_sha256,common.evaluation_policy_sha256,common.cost_set_sha256,
-            cost.entry_root,expected.algorithm_version,marks->0->>'mark_grid_sha256',points,
+            cost.entry_root,expected.algorithm_version,schedule_sha,marks->0->>'mark_grid_sha256',points,
             fills.fill_count,fills.fill_manifest_sha256,trunc(fills.gross_minor)::text));
     SELECT o.* INTO stored FROM dayu_platform.portfolio_outcomes o
     WHERE (o.tenant_id,o.experiment_id,o.experiment_version,o.experiment_config_sha256,
@@ -331,7 +410,7 @@ BEGIN
        OR (common.sealed_at IS NOT NULL AND expected.created_at>common.sealed_at) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    expected.outcome_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_HELD_PORTFOLIO_ROW_V1',
+    expected.outcome_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_HELD_PORTFOLIO_ROW_V2',
         dayu_platform._outcome_projection_json_v1(to_jsonb(expected)-'outcome_sha256'));
     IF stored.tenant_id IS NULL THEN
         INSERT INTO dayu_platform.portfolio_outcomes AS o SELECT (expected).* RETURNING o.* INTO STRICT stored;
@@ -355,3 +434,8 @@ REVOKE ALL ON FUNCTION dayu_platform._held_portfolio_fill_population_v1(dayu_pla
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT SELECT ON dayu_platform.shadow_fills TO dayu_platform_function_owner;
 GRANT SELECT (created_at,expected_fill_count,effect_kind) ON dayu_platform.execution_effect_bundles TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._held_portfolio_interior_authority_v1(dayu_platform.shadow_projection_receipts[],timestamptz)
+    OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION
+    dayu_platform._held_portfolio_interior_authority_v1(dayu_platform.shadow_projection_receipts[],timestamptz)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;

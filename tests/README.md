@@ -122,6 +122,8 @@
   - `test_b0_shadow_execution_runtime.py` 以实际领取经 Python 执行能力调用原 v6，分别覆盖经济提交和原 JobStore 完成 ACK 丢失、新后端恢复、成功及取消回执和释放领取拒绝。
   - `test_b0_shadow_execution_platform_worker.py` 使用原 PlatformWorker 和专用网关领取合成 v6 Job，覆盖实际经济与完成提交后断线、取消回执、普通队列隔离及伪造请求拒绝。
   - `test_b0_ineligible_treatment_lines.py` 用真实 Q12 物理资格守卫与三臂封存基线运行 O49 第一阶段，检查恰好三条 Q65、无 provider 入口，以及提交 ACK 丢失后的新后端重放。
+  - `test_b0_ineligible_proposal_finalization.py` 经 O49 的 Q65 生成并封存三臂原生 Q40/Q41，再封存 Q13 双根。覆盖独立 C0 摘要、末端 CAS 失败整批回滚和 ACK 重放。
+  - `test_b0_ineligible_checkpoints.py` 在同库执行 O49、O26 和 O49 第二阶段，验证三臂 Q48 的 Q13 双根、Q41 外键、第三笔写入后回滚及提交 ACK 重放。
   - `test_b0_same_unit_peer_veto.py` 基于公开 Q0 BUY 的同一 Q12 和唯一 PRIMARY 保留 REJECT，重算 A1/A2 处理、提案和风险零增量。对照臂父行由合成夹具在原表约束下写入。
   - `test_b0_f0_alembic_reup_0006.py` 从可核对的旧版 0006 退休回执经原 0007、0008 和候选 0010 再升级，验证提交 ACK 恢复和中途失败整体回滚。
   - `test_b0_buy_fill_settlement_chain.py` 将实际 Q0 BUY FILL 父链接入应用入队、SYSTEM 确认和原 O15。覆盖原计划缺失提案父键时的整体回滚、候选计划的同领取成功、真实经济提交 ACK 丢失后新连接恢复、持久 Job 回执，以及旧 Q48 形状的原样结算。
@@ -129,10 +131,10 @@
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
   - `test_b0_common_outcome_cash_valuation.py` 验证 O34 在原 O33 截点事务内从开仓账本及现金投影写入 Q54，以及丢失提交确认后按历史账本恢复并拒绝跨事务首次补写。
   - `test_b0_common_outcome_mark_grid.py` 校验同一 Q53 的独立审批、原 Q04/Q02 收盘价和同币种无公司行动范围，覆盖错摘要、缺失或重复报价及迟发拒绝。
-  - `test_b0_common_outcome_calendar_grid.py` 将独立审核的逐日收盘或休市日历与原开盘工件、附带日历序号的报价和同一 Q53 网格比对，验证漏日、漏报价及错时拒绝。
+  - `test_b0_common_outcome_calendar_grid.py` 将独立审核的逐日收盘或休市日历与原开盘工件、附带日历序号的报价和同一 Q53 网格比对，验证漏日、漏报价、错时和未经审批的账本序号选择规则均被拒绝。
   - `test_b0_common_outcome_held_valuation.py` 从公开 BUY 及原 O15 账本写入持仓 Q54，确认待结算数量仅计一次，并在结算后按原截点重放。
   - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失恢复。
-  - `test_b0_portfolio_outcome_held.py` 从获批的同截面报价序列、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55，拒绝截去开仓的窗口，独立对照六项整数结果、区间内峰值回撤及提交重放。
+  - `test_b0_portfolio_outcome_held.py` 从获批的同截面日历、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55。逐点按 Q74 选择完整账本前缀，期末覆盖无交易的 Q85 头，独立对照六项整数结果、峰值回撤和提交重放。
   - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。最终截面仍为 `CUT_SEALED`。
   - `test_b0_common_outcome_coverage.py` 检查同一 Q39 分母产生的原生覆盖率、弃权率，涵盖独立摘要复算、提交 ACK 丢失恢复及缺少分母拒绝。
   - `test_b0_common_outcome_pairs.py` 验证三个固定方向的 Q58、显式缺失状态、有符号差值、第三笔写入触发整体回滚和提交 ACK 丢失恢复。
