@@ -369,7 +369,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   从已领取 BUY 和实际 Q23/Q65 来源初始化 Q48，以原摘要和 CAS 推进到提案纳入。
   隔离 FILL 配置发行候选由独立审批锁定配置字节、Q02 身份和发布登录。专用数据库角色
   推进 Q02 生命周期。原 v6 签发在同一事务固定当前配置，历史请求继续使用其原配置。
-  模拟来源语义认证、A1/A2 前态、实际 Q66/Q18/ADMISSION 和 FILL 写入仍待接入。
+  首笔 BUY 来源选择按请求绑定核对获批的 Q02 字节、回执和原市场清单，从可交易性载体
+  核对原始切片与字段，并从同一日历推导 T+1 日期及截止时间。供应商验签与原始行情
+  字段的独立语义解码、A1/A2 前态、实际 Q66/Q18/ADMISSION 和 FILL 写入仍待接入。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
