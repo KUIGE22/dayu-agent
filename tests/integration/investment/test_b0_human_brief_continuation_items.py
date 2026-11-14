@@ -19,7 +19,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
-_PIN = "2d768b275fe7946d01dce0a36a30f4061fecbe819677ff452b2b8d07ec2721fa"
+_PIN = "c35f5feb3b30aa297d4040867983789229e32b086a4f6c3ae8548d5fdf913356"
 _READ = text("""
     SELECT i.* FROM dayu_platform.common_outcome_snapshots s
     JOIN dayu_platform.settlement_knowledge_commits k
@@ -57,8 +57,17 @@ def test_o42_authenticates_empty_continuations_after_native_o33_publication(
     keys = {**common, "tenant": common["tenant_id"], "observation_drift_us": 0}
     v6._assert_rejected(app, _PRIVATE, keys, "42501", "permission denied for function _read_brief_continuation_items_v1")
     rr = admin.execution_options(isolation_level="REPEATABLE READ")
-    for _ in range(2):
+    # 竞争事务模拟原 O15 已取得 Q48、尚未等待 Q79 的时刻。
+    with admin.begin() as competing:
+        v6._tenant(competing, keys)
+        checkpoint_locks = competing.execute(text("""
+            SELECT checkpoint_id FROM dayu_platform.unit_arm_continuation_checkpoints
+            WHERE (tenant_id,experiment_id) = (:tenant_id,:experiment_id)
+            ORDER BY checkpoint_id FOR UPDATE
+        """), keys).all()
+        assert len(checkpoint_locks) == 3
         with rr.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL lock_timeout='600ms'")
             v6._tenant(conn, keys)
             cut = knowledge._capture(conn, keys)
             assert cut["knowledge_commit_ordinal"] == 4
@@ -72,3 +81,16 @@ def test_o42_authenticates_empty_continuations_after_native_o33_publication(
                 with pytest.raises(DBAPIError) as rejected, conn.begin_nested():
                     conn.execute(_READ, {**keys, **changes}).all()
                 coverage._assert_error(rejected.value, expected)
+
+    # Q10 的后续生命周期合法保留原 frozen tuple，旧 Q53/Q78 证据仍可读回。
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        assert conn.execute(text("""
+            UPDATE dayu_platform.quant_experiments SET state='EVALUATED',row_version=row_version+1
+            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256) AND state='FROZEN'
+        """), keys).rowcount == 1
+    with rr.begin() as conn:
+        v6._tenant(conn, keys)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert conn.execute(_READ, {**keys, "ordinal": 4}).all() == []
