@@ -151,6 +151,7 @@
   - `test_b0_calibration_confidence_policy.py` 在实际冻结 Q09 验证器下核对独立审批、连续完整分区、审批时间和语义摘要。
   - `test_b0_calibration_interval_policy.py` 验证截面前审批的有符号 PPM 正确性区间和各决策经验成功区间，复用冻结 Q09 验证器。
   - `test_b0_brief_settlement_knowledge_cut.py` 从真实 BUY/T+1 读取 Q78/Q75 历史，校验结算前开放、结算后关闭及原截点的精确重放。
+  - `test_b0_brief_settlement_recovery_prefix.py` 从真实 O15 与原生编解码器回滚向量保留首终态和两种原始时间，校验旧截点、首次失败、反转与时间或时限漂移拒绝。
   - `test_b0_human_brief_billing_items.py` 按封存 Q70/Q71 重建费用来源，核对原 Q52/Q51 的 `UNAVAILABLE` 类型回显和只读重放。
   - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
   - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。

@@ -1,5 +1,6 @@
 """用独立审核验收原生阈值暂停发布和同一简报的应用确认。"""
 
+from functools import partial
 from hashlib import sha256
 from json import loads
 from uuid import UUID, uuid4
@@ -108,13 +109,22 @@ def _approve(
     return release_review
 
 
-@pytest.mark.parametrize("case", ["threshold", "unreviewed", "earlier_incident"])
+@pytest.mark.parametrize("case", ["threshold", "portfolio_stop", "no_stop_violation", "unreviewed", "earlier_incident"])
 def test_native_threshold_pause_publication_and_exact_ack(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     """独立授权可提交阈值暂停，缺少授权或已有事故时只保留原始证据。"""
     admin, app = shadow_v6_candidate_pg
-    unit = publication._install_and_seed(admin, prepare_brief_policy=threshold._prepare)
+    rules = policy._RULES
+    if case in ("portfolio_stop", "no_stop_violation"):
+        cost, portfolio = rules
+        assert isinstance(cost, dict) and isinstance(portfolio, dict)
+        cost = {**cost, "threshold": {"kind": "I38_MINOR", "value": 0}}
+        if case == "portfolio_stop":
+            portfolio = {**portfolio, "purpose": "STOP", "missing_behavior": "PAUSE",
+                         "threshold": {"kind": "I32_PPM", "value": 1}}
+        rules = (cost, portfolio)
+    unit = publication._install_and_seed(admin, prepare_brief_policy=partial(threshold._prepare, rules=rules))
     with admin.begin() as conn:
         v6._tenant(conn, unit)
         seal.install_human_brief_input_seal_fixture(conn)
@@ -153,8 +163,10 @@ def test_native_threshold_pause_publication_and_exact_ack(
             v6._tenant(conn, keys)
             params = {**keys, **dict(conn.execute(seal._SEAL, keys).mappings().one())}
         v6._assert_rejected(app, _SAVE, params, "42501", f"permission denied for function {_ENTRY}")
-        if case != "threshold":
-            v6._assert_rejected(rr, _SAVE, params, "55000", "THRESHOLD_BRIEF_PAUSE_PROFILE_UNAVAILABLE")
+        if case in ("unreviewed", "earlier_incident", "no_stop_violation"):
+            error = ("BRIEF_THRESHOLD_PAUSE_WITNESS_UNPROVEN" if case == "no_stop_violation"
+                     else "THRESHOLD_BRIEF_PAUSE_PROFILE_UNAVAILABLE")
+            v6._assert_rejected(rr, _SAVE, params, "55000", error)
             with admin.begin() as conn:
                 v6._tenant(conn, params)
                 assert conn.execute(trace._NO_WRITES).one() == (0, 0)
@@ -210,6 +222,17 @@ def test_native_threshold_pause_publication_and_exact_ack(
     assert document["threshold_observations_sha256"] == expected["observations_sha256"]
     assert document["ledger_gate_evidence_sha256"] == expected["ledger_gate_evidence_sha256"]
     assert codec._canonical(document["threshold_observations"]) == observations
+    selection = document["matched_observation"]
+    assert isinstance(selection, dict)
+    assert selection["rule_ordinal"] == (1 if case == "portfolio_stop" else 0)
+    assert document["matched_threshold"] == {
+        "brief_policy_sha256": params["brief_policy_sha256"],
+        "comparison": "AT_LEAST",
+        "kind": "I32_PPM" if case == "portfolio_stop" else "I38_MINOR",
+        "rule_ordinal": selection["rule_ordinal"],
+        "threshold_code": "A1_RETURN_MIN" if case == "portfolio_stop" else "ABOVE_MIN_COST",
+        "value": "1",
+    }
 
     tenant = keys["tenant_id"]
     assert isinstance(tenant, UUID)

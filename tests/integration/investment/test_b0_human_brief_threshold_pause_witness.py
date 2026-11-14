@@ -49,9 +49,9 @@ def _read(conn: Connection, brief: _Row) -> _Row:
     return row
 
 
-def _prepare(conn: Connection, scope: _Row) -> _Row:
-    """给合成 Q09 设置两个已有类型阈值与独立审核所用账本门槛声明。"""
-    row = policy.prepare_brief_policy_fixture(conn, scope, threshold_rules=policy._RULES)
+def _prepare(conn: Connection, scope: _Row, *, rules: tuple[JsonValue, ...] = policy._RULES) -> _Row:
+    """给合成 Q09 设置明确的阈值规则与独立审核所用账本门槛声明。"""
+    row = policy.prepare_brief_policy_fixture(conn, scope, threshold_rules=rules)
     wire = row["policy_bytes"]
     assert isinstance(wire, bytes)
     document: JsonValue = loads(wire)
