@@ -354,10 +354,11 @@ BEGIN
               AND ROW(l.label,l.missing_reason) IS DISTINCT FROM ROW('MISSING',f.missing_reason)
         ) OR EXISTS (
             SELECT 1 FROM labels l
-            WHERE (to_jsonb(l)-ARRAY['created_at','label_sha256']) IS DISTINCT FROM (
-                SELECT to_jsonb(x)-ARRAY['created_at','label_sha256']
+            WHERE (
+                SELECT (to_jsonb(l)-ARRAY['created_at','label_sha256']) IS DISTINCT FROM
+                    (to_jsonb(x)-ARRAY['created_at','label_sha256']) OR l.created_at<x.created_at
                 FROM dayu_platform._outcome_label_expected_v1(s,l.unit_id,l.unit_version,l.unit_sha256) AS x
-            ) OR l.created_at<s.cut_sealed_at OR l.label_sha256 IS DISTINCT FROM dayu_platform._outcome_label_hash_v1(l)
+            ) OR l.label_sha256 IS DISTINCT FROM dayu_platform._outcome_label_hash_v1(l)
         )
     INTO actual,roots,unit_count,eligible_count,binding_count,applicable_count,bad_bindings,
          bad_units,bad_portfolios,bad_pairs,bad_forward,bad_labels;
@@ -429,45 +430,46 @@ BEGIN
     )
     SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
         OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
-    IF bad_metrics OR actual[7] IS DISTINCT FROM expected[7]
-       OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
+    IF bad_metrics THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_DENOMINATOR_INVALID';
     END IF;
     SELECT min(m.created_at) INTO confidence_stamp FROM dayu_platform.assessment_calibration_metrics m
     WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
         =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
       AND m.metric_code IN ('CONFIDENCE_BUCKET_HIT_PPM','CALIBRATION_ERROR_PPM');
-    IF confidence_stamp IS NOT NULL THEN
-        WITH proposed AS MATERIALIZED (
-            SELECT m.* FROM dayu_platform._outcome_confidence_expected_v1(s,confidence_stamp) m
-        ), retained AS MATERIALIZED (
-            SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
-            WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
-                =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
-              AND m.metric_code IN ('CONFIDENCE_BUCKET_HIT_PPM','CALIBRATION_ERROR_PPM')
-        )
-        SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
-            OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
-        IF bad_metrics THEN
-            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID';
-        END IF;
+    IF confidence_stamp IS NULL OR confidence_stamp<s.cut_sealed_at THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID';
+    END IF;
+    WITH proposed AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform._outcome_confidence_expected_v1(s,confidence_stamp) m
+    ), retained AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
+        WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+          AND m.metric_code IN ('CONFIDENCE_BUCKET_HIT_PPM','CALIBRATION_ERROR_PPM')
+    )
+    SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
+        OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
+    IF bad_metrics THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID';
     END IF;
     SELECT min(m.created_at) INTO empirical_stamp FROM dayu_platform.assessment_calibration_metrics m
     WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
         =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='EMPIRICAL_OUTCOME_PPM';
-    IF empirical_stamp IS NOT NULL THEN
-        WITH proposed AS MATERIALIZED (
-            SELECT m.* FROM dayu_platform._outcome_empirical_expected_v1(s,empirical_stamp) m
-        ), retained AS MATERIALIZED (
-            SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
-            WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
-                =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='EMPIRICAL_OUTCOME_PPM'
-        )
-        SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
-            OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
-        IF bad_metrics THEN
-            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_EMPIRICAL_METRIC_UNIVERSE_INVALID';
-        END IF;
+    IF empirical_stamp IS NULL OR empirical_stamp<s.cut_sealed_at THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_EMPIRICAL_METRIC_UNIVERSE_INVALID';
+    END IF;
+    WITH proposed AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform._outcome_empirical_expected_v1(s,empirical_stamp) m
+    ), retained AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
+        WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version) AND m.metric_code='EMPIRICAL_OUTCOME_PPM'
+    )
+    SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
+        OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
+    IF bad_metrics THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_EMPIRICAL_METRIC_UNIVERSE_INVALID';
     END IF;
     BEGIN
         SELECT m.* INTO STRICT veto FROM dayu_platform.assessment_calibration_metrics m
@@ -478,9 +480,13 @@ BEGIN
     WHEN too_many_rows THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_REJECT_METRIC_UNIVERSE_INVALID';
     END;
-    IF veto.metric_code IS NOT NULL AND veto IS DISTINCT FROM
+    IF veto.metric_code IS NULL OR veto.created_at<s.cut_sealed_at OR veto IS DISTINCT FROM
         dayu_platform._outcome_reject_avoided_loss_expected_v1(s,veto.created_at) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_REJECT_METRIC_UNIVERSE_INVALID';
+    END IF;
+    IF actual[7] IS DISTINCT FROM expected[7]
+       OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_DERIVED_COUNTS_OR_ROOTS_INVALID';
     END IF;
     -- Publication still requires owner-proven full portfolio and forward outcomes.
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE';

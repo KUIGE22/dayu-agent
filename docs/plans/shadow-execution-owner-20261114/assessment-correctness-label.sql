@@ -1,15 +1,17 @@
--- O37 阶段候选。Q67 缺失及 ABSTAIN 的标签无需推断收益或阈值区间。
+-- O37 从原生 Q67 缺失或核验的正向收益证据生成标签。
 -- 依赖 O33 截面和阶段守卫、原 Q34/Q37 物理父链和 O41 原生 Q67。
 CREATE FUNCTION dayu_platform._outcome_label_expected_v1(
     p_common dayu_platform.common_outcome_snapshots,p_unit uuid,p_version bigint,p_hash character(64)
 ) RETURNS dayu_platform.assessment_correctness_labels
-LANGUAGE plpgsql STABLE SECURITY INVOKER
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
     source record;
     f dayu_platform.common_forward_return_snapshots%ROWTYPE;
     expected dayu_platform.assessment_correctness_labels%ROWTYPE;
+    verified record;
+    interval_policy record;
     invalid constant text:='ASSESSMENT_LABEL_SOURCE_INVALID';
 BEGIN
     IF p_common.snapshot_state NOT IN ('CUT_SEALED','SEALED') OR p_common.cut_sealed_at IS NULL THEN
@@ -69,8 +71,8 @@ BEGIN
         AND f.forward_snapshot_sha256=dayu_platform._common_forward_snapshot_hash_v1(f)) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    IF (source.assessment).decision<>'ABSTAIN' AND f.missing_reason IS DISTINCT FROM 'FORWARD_SOURCE_ABSENT' THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_LABEL_INTERVAL_POLICY_UNAVAILABLE';
+    IF f.missing_reason IS NOT NULL AND f.missing_reason<>'FORWARD_SOURCE_ABSENT' THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
     expected:=jsonb_populate_record(NULL::dayu_platform.assessment_correctness_labels,
@@ -85,7 +87,7 @@ BEGIN
             'assessment_decision',(source.assessment).decision,
             'label',CASE WHEN (source.assessment).decision='ABSTAIN' THEN 'NOT_APPLICABLE' ELSE 'MISSING' END,
             'missing_reason',CASE WHEN (source.assessment).decision<>'ABSTAIN' THEN f.missing_reason END,
-            'created_at',NULL));
+            'created_at',f.sealed_at));
     expected.label_identity_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_LABEL_IDENTITY_V1',
         jsonb_build_array(expected.tenant_id,expected.experiment_id,expected.experiment_version,expected.experiment_config_sha256,
             expected.outcome_snapshot_id,expected.outcome_snapshot_version,expected.outcome_snapshot_sha256,
@@ -96,6 +98,30 @@ BEGIN
         jsonb_build_array(expected.label_identity_sha256,expected.evaluation_policy_sha256,expected.threshold_policy_sha256,
             f.forward_snapshot_id,f.forward_snapshot_version,f.forward_snapshot_sha256,(source.evidence).evidence_state,
             (source.evidence).consumption_disposition,(source.assessment).state,expected.algorithm_version));
+    IF f.missing_reason IS NULL THEN
+        SELECT * INTO STRICT verified FROM dayu_platform._verify_common_forward_present_v1(p_common,f);
+    END IF;
+    IF f.missing_reason IS NULL AND expected.assessment_decision<>'ABSTAIN' THEN
+        SELECT i.* INTO STRICT interval_policy FROM dayu_platform._read_cut_calibration_intervals_v1(
+            p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256,
+            p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256
+        ) i WHERE (i.interval_kind,i.decision)=('CORRECTNESS',expected.assessment_decision);
+        IF verified.source_manifest_root_sha256 IS DISTINCT FROM f.source_manifest_root_sha256
+           OR verified.security_return_ppm IS NULL OR verified.benchmark_return_ppm IS NULL
+           OR verified.excess_return_ppm::bigint IS DISTINCT FROM
+              verified.security_return_ppm::bigint-verified.benchmark_return_ppm::bigint THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        expected.security_return_ppm:=verified.security_return_ppm;
+        expected.benchmark_return_ppm:=verified.benchmark_return_ppm;
+        expected.excess_return_ppm:=verified.excess_return_ppm;
+        expected.label:=CASE WHEN expected.excess_return_ppm BETWEEN interval_policy.lower_ppm AND interval_policy.upper_ppm
+            THEN 'CORRECT' ELSE 'INCORRECT' END;
+        expected.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1(
+            'DAYU_OUTCOME_LABEL_PRESENT_INPUT_V1',jsonb_build_array(expected.input_manifest_sha256,
+                f.source_manifest_root_sha256,interval_policy.interval_policy_sha256,interval_policy.lower_ppm,interval_policy.upper_ppm,
+                expected.security_return_ppm,expected.benchmark_return_ppm,expected.excess_return_ppm));
+    END IF;
     RETURN expected;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -121,6 +147,7 @@ DECLARE
     common dayu_platform.common_outcome_snapshots%ROWTYPE;
     expected dayu_platform.assessment_correctness_labels%ROWTYPE;
     stored dayu_platform.assessment_correctness_labels%ROWTYPE;
+    source_sealed_at timestamptz;
     invalid constant text:='ASSESSMENT_LABEL_SOURCE_INVALID';
 BEGIN
     PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
@@ -143,6 +170,7 @@ BEGIN
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash,p_snapshot,p_snapshot_version,p_snapshot_hash)
     FOR UPDATE;
     expected:=dayu_platform._outcome_label_expected_v1(common,p_unit,p_version,p_hash);
+    source_sealed_at:=expected.created_at;
     BEGIN
         SELECT l.* INTO STRICT stored FROM dayu_platform.assessment_correctness_labels l
     WHERE (l.tenant_id,l.experiment_id,l.experiment_version,l.experiment_config_sha256,
@@ -154,7 +182,7 @@ BEGIN
     IF stored.label_id IS NOT NULL THEN
         expected.created_at:=stored.created_at;
         expected.label_sha256:=dayu_platform._outcome_label_hash_v1(expected);
-        IF expected IS DISTINCT FROM stored OR stored.created_at<common.cut_sealed_at THEN
+        IF expected IS DISTINCT FROM stored OR stored.created_at<source_sealed_at THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         RETURN stored;
@@ -163,7 +191,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     expected.created_at:=clock_timestamp();
-    IF expected.created_at<common.cut_sealed_at THEN
+    IF expected.created_at<source_sealed_at THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     expected.label_sha256:=dayu_platform._outcome_label_hash_v1(expected);

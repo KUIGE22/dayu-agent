@@ -128,10 +128,11 @@
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
   - `test_b0_common_outcome_cash_valuation.py` 验证 O34 在原 O33 截点事务内从开仓账本及现金投影写入 Q54，以及丢失提交确认后按历史账本恢复并拒绝跨事务首次补写。
   - `test_b0_common_outcome_mark_grid.py` 校验同一 Q53 的独立审批、原 Q04/Q02 收盘价和同币种无公司行动范围，覆盖错摘要、缺失或重复报价及迟发拒绝。
+  - `test_b0_common_outcome_calendar_grid.py` 将独立审核的逐日收盘或休市日历与原开盘工件、附带日历序号的报价和同一 Q53 网格比对，验证漏日、漏报价及错时拒绝。
   - `test_b0_common_outcome_held_valuation.py` 从公开 BUY 及原 O15 账本写入持仓 Q54，确认待结算数量仅计一次，并在结算后按原截点重放。
-  - `test_b0_portfolio_outcome_cash.py` 验证现金 Q55、同一原生 Q70/Q71 的逐臂费用及首次写入 ACK 丢失恢复。
-  - `test_b0_portfolio_outcome_held.py` 从获批的同截面报价序列、原 BUY/O15 账本与 Q70/Q71 推导持仓 Q55，独立对照六项整数结果、区间内峰值回撤及提交重放。
-  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母与置信度指标的输入摘要拒绝。最终截面仍为 `CUT_SEALED`。
+  - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失恢复。
+  - `test_b0_portfolio_outcome_held.py` 从获批的同截面报价序列、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55，拒绝截去开仓的窗口，独立对照六项整数结果、区间内峰值回撤及提交重放。
+  - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。最终截面仍为 `CUT_SEALED`。
   - `test_b0_common_outcome_coverage.py` 检查同一 Q39 分母产生的原生覆盖率、弃权率，涵盖独立摘要复算、提交 ACK 丢失恢复及缺少分母拒绝。
   - `test_b0_common_outcome_pairs.py` 验证三个固定方向的 Q58、显式缺失状态、有符号差值、第三笔写入触发整体回滚和提交 ACK 丢失恢复。
   - `test_b0_common_outcome_confidence.py` 从原生 Q57 验证截面前审批的两桶分区、逐决策空桶、加权误差、整数边界和独立连接重放。
@@ -139,6 +140,8 @@
   - `test_b0_common_outcome_reject_avoided_loss.py` 核验 Q58 的 REJECT 避损只使用本单元的原生 VETO 父链，覆盖空分母、并列胜出、来源漂移和 ACK 恢复。
   - `test_b0_calibration_confidence_policy.py` 在实际冻结 Q09 验证器下核对独立审批、连续完整分区、审批时间和语义摘要。
   - `test_b0_calibration_interval_policy.py` 验证截面前审批的有符号 PPM 正确性区间和各决策经验成功区间，复用冻结 Q09 验证器。
+  - `test_b0_common_forward_present.py` 从同一 Q53 的四个获批收盘报价生成原生 Q67，核对标的、基准及超额收益和提交 ACK 丢失后的精确读回。
+  - `test_b0_assessment_positive_outcome.py` 经 SYSTEM 的 O41 入口将原生 Q67 接入同截面 Q57 与 O39。用实际合成 BUY/O15 和 PRIMARY REJECT 核对预备案区间、单个非空置信度桶、加权误差及整笔提交 ACK 丢失后在新连接重放。
   - `test_b0_common_forward_endpoint_proof.py` 在保留的市场工件和共同截面上核对标的及基准的四个原始报价端点，包括原始字节、时间、重复和权限拒绝。
   - `test_b0_staged_o15_research_owner_coinstall.py` 验证原研究 ARC 和原 O15 在同一共享 owner 策略下工作，保留模拟 Job 行锁，并拒绝 owner Job 更新、跨租户、错误领取和缺少确认回执的结算。
   - `test_b0_f0_retained_0006.py` 对照同库原生 0006 的物理目录。验证原 0007 逆迁移在有研究记录时整体回滚，在空证据表条件下精确恢复 0006 目录并保留已有公司数据。核对由可信 0007 边界派生的 0006 回执逐字节可重建，并覆盖版本、列、例程、RLS 和索引偏离。

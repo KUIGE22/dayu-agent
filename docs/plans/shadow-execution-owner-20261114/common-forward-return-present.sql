@@ -1,5 +1,5 @@
 -- Private O41 positive source candidate. Reuse the exact independently approved
--- arm-neutral price grid and leave the public MISSING owner route intact.
+-- arm-neutral price grid. The existing SYSTEM entry retains the MISSING branch.
 DO $install$
 BEGIN
     IF CURRENT_USER<>SESSION_USER OR current_setting('role',true) IS DISTINCT FROM 'none'
@@ -342,3 +342,42 @@ REVOKE ALL ON FUNCTION dayu_platform._staged_forward_return_ppm_v1(numeric,numer
     dayu_platform._verify_common_forward_present_v1(dayu_platform.common_outcome_snapshots,dayu_platform.common_forward_return_snapshots),
     dayu_platform._seal_common_forward_present_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+-- Both forward states share the existing SYSTEM entry and serialize on the exact
+-- Q53 row. A registered positive method must verify its inputs before any write.
+CREATE OR REPLACE FUNCTION dayu_platform.seal_common_forward_return_snapshot_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_hash char(64),
+    p_snapshot uuid,p_snapshot_version bigint,p_snapshot_hash char(64),
+    p_unit uuid,p_unit_version bigint,p_unit_hash char(64)
+) RETURNS dayu_platform.common_forward_return_snapshots
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+BEGIN
+    PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
+    IF pg_my_temp_schema()<>0 THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    PERFORM 1 FROM dayu_platform.common_outcome_snapshots s
+    WHERE (s.tenant_id,s.experiment_id,s.experiment_version,s.experiment_config_sha256,
+           s.outcome_snapshot_id,s.outcome_snapshot_version,s.outcome_snapshot_sha256)
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash,p_snapshot,p_snapshot_version,p_snapshot_hash)
+      AND s.snapshot_state IN ('CUT_SEALED','SEALED') FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_FORWARD_BOUNDARY_INVALID';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM dayu_platform.staged_common_forward_return_approvals_v1 a
+        WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,
+               a.outcome_snapshot_id,a.outcome_snapshot_version,a.outcome_snapshot_sha256)
+            =(p_tenant,p_experiment,p_experiment_version,p_experiment_hash,p_snapshot,p_snapshot_version,p_snapshot_hash)
+    ) THEN
+        RETURN dayu_platform._seal_common_forward_present_v1(
+            p_tenant,p_experiment,p_experiment_version,p_experiment_hash,
+            p_snapshot,p_snapshot_version,p_snapshot_hash,p_unit,p_unit_version,p_unit_hash);
+    END IF;
+    RETURN dayu_platform._seal_common_forward_return_snapshot_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_hash,
+        p_snapshot,p_snapshot_version,p_snapshot_hash,p_unit,p_unit_version,p_unit_hash);
+END;
+$body$;

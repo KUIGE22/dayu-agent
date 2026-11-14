@@ -43,7 +43,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "d4b8df85eed783dd4bff42cb9d4c7e74507b3b46b85f028de2644dbfb4555ab1"
+_PIN = "1bad8e92e121c0ffa40613cdeb21de3a19216aaeff2b80f82da4d5f6abd8c2ac"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
 _UNIT_OUTCOME_PIN = "8b9eadd4fc592e5e1cccee2bcb7e6b1d9eca0e1ba29223ebaed1d34ddcfa06d7"
 _UNIT_OUTCOME = text(f"""
@@ -53,7 +53,7 @@ _PAIR_SOURCE = _SQL.with_name("common-outcome-pairs.sql")
 _PAIR_PIN = "d92603150b92ae8cb8d6a1c891253fa39837ec67b24e211d06e6c73c4a0e6570"
 _PAIR = text(f"SELECT p.* FROM dayu_platform.generate_pair_delta_v1({forward_owner._CALL_ARGS}) p")
 _LABEL_SOURCE = _SQL.with_name("assessment-correctness-label.sql")
-_LABEL_PIN = "653ee1c8ac25172915342af01dbbb053c246fd2e76979244ee624ecd61dbe1f8"
+_LABEL_PIN = "aa96fd9a5b5d5bd05005b329a311e1f83b7a3ae1f1cd67f10a5270e5079d0cea"
 _COVERAGE_SOURCE = _SQL.with_name("common-outcome-coverage.sql")
 _COVERAGE_PIN = "864ff75f081330eb74c16f0f79649a3878519735fe0965a99b746b017d3f592f"
 _LABEL = text(f"SELECT l.* FROM dayu_platform.generate_assessment_correctness_label_v1({forward_owner._CALL_ARGS}) l")
@@ -439,6 +439,22 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
                     conn.exec_driver_sql(f'SET LOCAL SESSION AUTHORIZATION "{login}"')
                     conn.execute(_FINAL, keys).all()
                 o44._assert_rejection(drift.value, "23514", "ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID")
+            finally:
+                trial.rollback()
+            trial = conn.begin_nested()
+            try:
+                conn.exec_driver_sql("""
+                    ALTER TABLE dayu_platform.assessment_calibration_metrics DISABLE TRIGGER outcome_final_no_change_v1
+                """)
+                assert conn.execute(text("""
+                    DELETE FROM dayu_platform.assessment_calibration_metrics
+                    WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
+                      AND metric_code='EMPIRICAL_OUTCOME_PPM'
+                """), keys).rowcount == 4
+                with pytest.raises(DBAPIError) as omitted, conn.begin_nested():
+                    conn.exec_driver_sql(f'SET LOCAL SESSION AUTHORIZATION "{login}"')
+                    conn.execute(_FINAL, keys).all()
+                o44._assert_rejection(omitted.value, "23514", "ASSESSMENT_EMPIRICAL_METRIC_UNIVERSE_INVALID")
             finally:
                 trial.rollback()
         with admin.begin() as conn:

@@ -61,6 +61,9 @@ def prepare_confidence_policy_fixture(conn: Connection, scope: _Row) -> _Row:
     reference: JsonValue = loads(b64decode(vectors["policy_bytes_base64"], validate=True))
     assert isinstance(reference, dict) and isinstance(reference["header"], dict)
     reference["header"]["tenant_id"] = str(scope["tenant_id"])
+    currency = keys["currency"]
+    assert isinstance(currency, str) and isinstance(reference["currency_unit"], dict)
+    reference["currency_unit"]["currency"] = currency
     threshold = reference["threshold_policy_sha256"]
     assert isinstance(threshold, str) and reference["threshold_policy_version"] == keys["threshold_policy_version"]
     projection = {name: keys[name] for name in forward._POLICY_NAMES}
