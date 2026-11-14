@@ -1,8 +1,10 @@
 """用合成独立审核凭据验收原 Q69/Q60 的原子暂停写入。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from json import loads
 from pathlib import Path
+from queue import Queue
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_publication as publication
+from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
 from tests.integration.investment import test_b0_human_brief_incident_genesis as incident
 from tests.integration.investment import test_b0_human_brief_incident_items as safety
@@ -53,6 +56,45 @@ _HUMAN_ACK = text("""
     ) a
 """)
 _HUMAN_ACK_LOSS = "synthetic published brief human ACK lost"
+
+
+def _assert_revoked_while_waiting(admin: Engine, app: Engine, intent: final._Row) -> None:
+    """等待同一动作锁时撤销授权，确认应用重查后拒绝且没有留下事件。"""
+    pending = {**intent, "operation": uuid4()}
+    waiting: Queue[int] = Queue()
+
+    def attempt() -> None:
+        """发出应用确认并报告实际后端，授权撤销应作为数据库错误返回。"""
+        with app.begin() as conn:
+            v6._tenant(conn, pending)
+            pid = conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(pid, int)
+            waiting.put(pid)
+            conn.execute(_HUMAN_ACK, pending).one()
+
+    with ThreadPoolExecutor(max_workers=1) as threads, admin.connect() as blocker, admin.connect() as observer:
+        with blocker.begin():
+            v6._tenant(blocker, pending)
+            blocker_pid = blocker.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(blocker_pid, int)
+            blocker.execute(text("""
+                SELECT pg_advisory_xact_lock(hashtextextended(
+                    'dayu.shadow-review-action.v1/'||CAST(:tenant AS text)||'/'||
+                    CAST(:actor AS text)||'/'||CAST(:operation AS text),0))
+            """), pending)
+            contender = threads.submit(attempt)
+            locks._await_f0_lock_wait(observer, waiting.get(timeout=5), blocker_pid)
+            assert blocker.execute(text("""
+                UPDATE dayu_platform.api_tokens SET status='revoked' WHERE tenant_id=:tenant AND id=:token
+            """), pending).rowcount == 1
+        with pytest.raises(DBAPIError) as denied:
+            contender.result(timeout=5)
+        o44._assert_rejection(denied.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
+    with admin.begin() as conn:
+        v6._tenant(conn, pending)
+        assert conn.execute(text(f"""
+            SELECT count(*) FROM {action._ACTION} WHERE tenant_id=:tenant AND operation_id=:operation
+        """), pending).scalar_one() == 0
 
 
 @pytest.mark.parametrize("registry_reviewed", [True, False], ids=["independent-registry", "only-gate-approved"])
@@ -241,3 +283,4 @@ def test_bounded_pause_atomic_brief_requires_separate_registry_and_recovers_exac
             assert conn.exec_driver_sql("""
                 SELECT count(*) FROM dayu_shadow_execution.published_brief_acknowledgements_v1
             """).scalar_one() == 1
+        _assert_revoked_while_waiting(admin, app, intent)

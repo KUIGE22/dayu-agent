@@ -134,10 +134,12 @@ def test_native_t1_ledger_incident_remains_exact_after_ack_loss_and_reaches_seal
             runtime._assert_rejection(conflict.value, "40001", "STAGED_LEDGER_INCIDENT_RETRY")
         assert receipt["incident_commit_ordinal"] == 1
         assert receipt["observed_at"] == verified["observed_at"]
+        version = receipt["experiment_version"]
+        assert isinstance(version, int)
         assert receipt["incident_id"] == uuid5(_NAMESPACE, codec._canonical([
             "DAYU_STAGED_INCIDENT_V1", str(receipt["tenant_id"]), str(receipt["experiment_id"]),
-            receipt["experiment_version"], receipt["experiment_config_sha256"],
-            receipt["incident_kind"], receipt["incident_subject_sha256"],
+            version, str(receipt["experiment_config_sha256"]),
+            str(receipt["incident_kind"]), str(receipt["incident_subject_sha256"]),
         ]).decode())
         with rr.begin() as independent:
             assert independent.connection.driver_connection is not backend
