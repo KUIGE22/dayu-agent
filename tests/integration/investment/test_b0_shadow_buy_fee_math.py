@@ -4,7 +4,7 @@ from decimal import Decimal
 from hashlib import sha256
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.execution_math import (
@@ -25,6 +25,8 @@ from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as physical
 from tests.integration.investment.test_b0_o15_replay_runtime import normal_settlement_pg as normal_settlement_pg
+
+from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
 pytestmark = pytest.mark.integration
 
@@ -56,6 +58,47 @@ _POLICY = text("""
 """)
 
 
+def seed_nonzero_fee_projection(conn: Connection, scope: dict[str, SqlScalar]) -> None:
+    """为固定合成单元写入非零费用投影。返回无，摘要或数据库校验失败时抛异常。"""
+    fixture._seed_zero_fee_policy(conn, scope)
+    document = conn.execute(text("""
+        SELECT convert_from(p.policy_bytes, 'UTF8')::jsonb
+        FROM dayu_platform.quant_experiment_units u
+        JOIN dayu_platform.quant_policy_snapshots p
+          USING (tenant_id, policy_snapshot_id, policy_snapshot_version, policy_snapshot_sha256)
+        WHERE u.tenant_id=:tenant_id AND u.unit_id=:unit_id
+    """), scope).scalar_one()
+    document["buy_fees"] = [
+        {
+            "component_key": component.component_key,
+            "notional_rate": {
+                "numerator": component.notional_rate.numerator, "denominator": component.notional_rate.denominator,
+            },
+            "quantity_rate": {
+                "numerator": component.quantity_rate.numerator, "denominator": component.quantity_rate.denominator,
+            },
+            "fixed_minor": component.fixed_minor, "minimum_minor": component.minimum_minor,
+            "maximum_minor": (
+                {"kind": "NONE"} if component.maximum_minor is None
+                else {"kind": "VALUE", "value": component.maximum_minor}
+            ),
+        }
+        for component in _COMPONENTS
+    ]
+    document["slippage_ppm"] = _SLIPPAGE_PPM
+    fee_projection = {
+        key: document[key] for key in (
+            "buy_fees", "sell_fees", "slippage_ppm", "currency_unit", "fee_method", "unit_policy_manifest",
+        )
+    }
+    projection = codec._canonical(fee_projection)
+    digest = sha256(_DOMAIN.encode() + b"\x00" + projection).hexdigest()
+    document["fee_tax_slippage_sha256"] = digest
+    assert conn.execute(_POLICY, {
+        **scope, "policy_bytes": codec._canonical(document), "policy_digest": digest,
+    }).scalar_one().encode() == projection
+
+
 def test_native_buy_fee_projection_matches_cash_ceiling_and_cost(normal_settlement_pg: Engine) -> None:
     """在原 P1 策略及 Q12 父键上比较非零累计费、增量、上限和成本拆分，失配抛断言。"""
     engine = normal_settlement_pg
@@ -64,43 +107,7 @@ def test_native_buy_fee_projection_matches_cash_ceiling_and_cost(normal_settleme
         phase.snapshots._set_tenant(conn, portfolio["tenant_id"])
         opened, _ = runtime._advance(conn, portfolio, runtime._OPENING)
         scope = physical.seed_risk_chain(conn, opened, runtime._lot(conn, opened), side="BUY")
-        fixture._seed_zero_fee_policy(conn, scope)
-        document = conn.execute(text("""
-            SELECT convert_from(p.policy_bytes, 'UTF8')::jsonb
-            FROM dayu_platform.quant_experiment_units u
-            JOIN dayu_platform.quant_policy_snapshots p
-              USING (tenant_id, policy_snapshot_id, policy_snapshot_version, policy_snapshot_sha256)
-            WHERE u.tenant_id=:tenant_id AND u.unit_id=:unit_id
-        """), scope).scalar_one()
-        document["buy_fees"] = [
-            {
-                "component_key": component.component_key,
-                "notional_rate": {
-                    "numerator": component.notional_rate.numerator, "denominator": component.notional_rate.denominator,
-                },
-                "quantity_rate": {
-                    "numerator": component.quantity_rate.numerator, "denominator": component.quantity_rate.denominator,
-                },
-                "fixed_minor": component.fixed_minor, "minimum_minor": component.minimum_minor,
-                "maximum_minor": (
-                    {"kind": "NONE"} if component.maximum_minor is None
-                    else {"kind": "VALUE", "value": component.maximum_minor}
-                ),
-            }
-            for component in _COMPONENTS
-        ]
-        document["slippage_ppm"] = _SLIPPAGE_PPM
-        fee_projection = {
-            key: document[key] for key in (
-                "buy_fees", "sell_fees", "slippage_ppm", "currency_unit", "fee_method", "unit_policy_manifest",
-            )
-        }
-        projection = codec._canonical(fee_projection)
-        digest = sha256(_DOMAIN.encode() + b"\x00" + projection).hexdigest()
-        document["fee_tax_slippage_sha256"] = digest
-        assert conn.execute(_POLICY, {
-            **scope, "policy_bytes": codec._canonical(document), "policy_digest": digest,
-        }).scalar_one().encode() == projection
+        seed_nonzero_fee_projection(conn, scope)
 
     with engine.begin() as conn:
         phase.snapshots._set_tenant(conn, scope["tenant_id"])
