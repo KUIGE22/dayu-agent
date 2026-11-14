@@ -1,5 +1,6 @@
 """在首次 F0 候选升级的原 0008 根事务内持久化尝试。"""
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -54,7 +55,7 @@ def prepare_f0_first_upgrade_attempt(
     assert_migration_lock(connection, lock)
     write_f0_migration_attempt(anchor_path, attempt)
     assert_migration_lock(connection, lock)
-    return attempt
+    return replace(attempt, _lock=lock)
 
 
 def require_f0_first_upgrade_retry_preimage(

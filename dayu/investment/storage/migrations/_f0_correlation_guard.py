@@ -93,8 +93,6 @@ SELECT pg_catalog.current_setting('server_version_num') = '160014'
    AND pg_catalog.current_setting('session_replication_role') = 'origin'
    AND current_user = session_user
    AND (SELECT r.rolsuper FROM pg_catalog.pg_roles AS r WHERE r.rolname = current_user)
-   AND (SELECT count(*) = 1 AND bool_and(version_num = '0008_candidate_intake')
-        FROM ONLY public.alembic_version)
    AND (SELECT count(DISTINCT l.relation) = 4 FROM pg_catalog.pg_locks AS l
         WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'relation'
           AND l.granted AND l.mode = 'ShareRowExclusiveLock'
@@ -109,6 +107,8 @@ SELECT pg_catalog.current_setting('server_version_num') = '160014'
                             'ck_arc_issued_all_or_none', 'ck_arc_start_permanent_zero',
                             'ck_arc_slot_pair', 'ck_arc_legacy_inactive'))
 """
+_PREDECESSOR = "0008_candidate_intake"
+_READ_HEAD = "SELECT version_num FROM ONLY public.alembic_version LIMIT 2"
 
 
 def install_f0_correlation_guard(connection: Connection, lock: MigrationLockWitness) -> None:
@@ -126,7 +126,10 @@ def install_f0_correlation_guard(connection: Connection, lock: MigrationLockWitn
         DBAPIError: PostgreSQL 失败，调用方须传播异常并回滚。
     """
     assert_migration_lock(connection, lock)
-    if connection.exec_driver_sql(_ADMISSION).scalar_one() is not True:
+    if (
+        connection.exec_driver_sql(_ADMISSION).scalar_one() is not True
+        or tuple(connection.exec_driver_sql(_READ_HEAD).scalars()) != (_PREDECESSOR,)
+    ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     original = _read_correlation_guard_identity(connection, _LEGACY_GUARD_BODY)
     connection.exec_driver_sql(_REPLACE)

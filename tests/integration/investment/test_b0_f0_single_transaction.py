@@ -3,10 +3,13 @@
 from dataclasses import replace
 from hashlib import sha256
 from json import loads
+from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from psycopg.errors import RaiseException
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine, event
+from sqlalchemy.pool import PoolProxiedConnection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
@@ -19,6 +22,12 @@ from dayu.investment.storage.migrations._f0_correlation_v2 import (
     install_f0_correlation_v2_private,
 )
 from dayu.investment.storage.migrations._f0_installed_receipt import capture_f0_installed_receipt_evidence
+from dayu.investment.storage.migrations._f0_install_authority import (
+    F0InstallAuthorityWitness,
+    bind_f0_install_authority,
+    write_f0_install_authority,
+)
+from dayu.investment.storage.migrations._f0_inverse_preflight import assert_f0_inverse_data_empty
 from dayu.investment.storage.migrations._f0_lease_release_guard import install_f0_lease_release_guard
 from dayu.investment.storage.migrations._f0_outcome_catalog import (
     read_f0_outcome_catalog,
@@ -26,6 +35,11 @@ from dayu.investment.storage.migrations._f0_outcome_catalog import (
 )
 from dayu.investment.storage.migrations._f0_outcome_schema import install_f0_outcome_schema
 from dayu.investment.storage.migrations._f0_parent_security import install_f0_parent_security
+from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
+from dayu.investment.storage.migrations._f0_prepare_migration_attempt import prepare_f0_first_upgrade_attempt
+from dayu.investment.storage.migrations._f0_reconcile_install import reconcile_f0_first_upgrade
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
+from dayu.investment.storage.migrations._migration_authority_provision import provision_migration_authority
 from dayu.investment.storage.migrations._migration_authority_roles import (
     RoleCatalog,
     assert_migration_authority_roles_absent,
@@ -37,6 +51,7 @@ from dayu.investment.storage.migrations._migration_lock import (
     assert_migration_lock,
 )
 from tests.integration.investment import test_b0_f0_correlation_v2 as b1
+from tests.integration.investment import test_b0_f0_migration_attempt as attempt_tests
 from tests.integration.investment import test_b0_f0_outcome_owner as o01
 from tests.integration.investment.conftest import PlatformCluster, create_temporary_login, drop_temporary_login
 from tests.integration.investment.test_b0_f0_authority_roles import _create_roles
@@ -46,6 +61,7 @@ pytestmark = pytest.mark.integration
 
 _PREDECESSOR = "0008_candidate_intake"
 _LATE_FAILURE = "fixture F0 terminal native check"
+_ACK_LOSS = "synthetic candidate install COMMIT acknowledgement loss"
 _B1_READ_SIGNATURE = "dayu_platform.read_agent_run_correlation_v2(uuid,uuid,uuid,uuid)"
 _ENDPOINT_COUNTS = """
 SELECT
@@ -113,6 +129,7 @@ def _assert_b1_runtime_acl(connection: Connection, *, finalized: bool) -> None:
 
 def _install_components(
     connection: Connection, lock: MigrationLockWitness, baseline: F0BaselineReceipt, *, drift: str | None = None,
+    authority: F0InstallAuthorityWitness | None = None,
 ) -> b1._Parents:
     """按 U5、U6 安装私有对象，在 U7 切换运行授权。数据库异常整体传播。"""
     captured_baseline = capture_f0_baseline_receipt(connection, lock)
@@ -218,6 +235,17 @@ def _install_components(
     assert loads(evidence.executor_catalog_bytes) == final_executor == catalog["system_executor"]
     assert tuple(connection.exec_driver_sql(_ENDPOINT_COUNTS).one()) == (4, 2, True, 26)
     assert_migration_lock(connection, lock)
+    if authority is not None:
+        # 专用隔离库模拟 Alembic 在 upgrade 回调完成后执行的原生版本行 CAS。
+        assert connection.exec_driver_sql(
+            "UPDATE ONLY public.alembic_version SET version_num=%s WHERE version_num=%s",
+            (_F0_REVISION, _PREDECESSOR),
+        ).rowcount == 1
+        written = write_f0_install_authority(connection, lock, authority, b1_witness, outcome_private)
+        assert tuple(row.node for row in written) == ("B", "F", "E", "I")
+        assert {row.top_xid8 for row in written} == {lock.top_xid8}
+        with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_AUTHORITY_INSTALL_CONFLICT$"):
+            write_f0_install_authority(connection, lock, authority, b1_witness, outcome_private)
     return b1._seed_pristine_parents(connection)
 
 
@@ -327,5 +355,93 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
             after = capture_f0_baseline_receipt(conn, acquire_migration_lock(conn))
             assert after == before
             _assert_original_empty(conn)
+    finally:
+        bootstrap.dispose()
+
+
+@pytest.mark.parametrize("committed", (True, False), ids=("after-commit", "before-commit"))
+def test_f0_candidate_install_ack_loss_reads_same_operation(
+    v2_cluster: PlatformCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool,
+) -> None:
+    """在独占库真实提交候选目录和回执，注入 ACK 丢失，再跨连接重新核验。"""
+    directory = tmp_path.resolve() / "authority"
+    directory.mkdir(mode=0o700)
+    anchor = directory / "anchor.json"
+    sources = F0MigrationAttemptSources(*(
+        sha256(source.encode()).hexdigest()
+        for source in ("fixture env", "fixture callback", "fixture candidate oracle", "fixture candidate body")
+    ))
+    operation, stale_id = uuid4(), uuid4()
+    bootstrap = create_engine(v2_cluster.bootstrap_dsn, hide_parameters=True, poolclass=NullPool)
+    try:
+        with bootstrap.connect() as installer, bootstrap.connect() as observer:
+            carrier = provision_migration_authority(installer, anchor)
+            with installer.begin():
+                lock = acquire_migration_lock(installer)
+                prepare_f0_first_upgrade_attempt(installer, lock, anchor, stale_id, sources)
+            with installer.begin():
+                lock = acquire_migration_lock(installer)
+                baseline = capture_f0_baseline_receipt(installer, lock)
+                stale = read_f0_migration_attempt(
+                    anchor, stale_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=sources,
+                )
+                with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_AUTHORITY_INSTALL_CONFLICT$"):
+                    bind_f0_install_authority(installer, lock, anchor, stale, baseline)
+                attempt = prepare_f0_first_upgrade_attempt(installer, lock, anchor, operation, sources)
+                authority = bind_f0_install_authority(installer, lock, anchor, attempt, baseline)
+                parents = _install_components(installer, lock, baseline, authority=authority)
+                # 仅在本轮写者的 COMMIT 边界注入故障。
+                driver = installer.connection.driver_connection
+                original_commit = bootstrap.dialect.do_commit
+
+                def lose_ack(connection: PoolProxiedConnection) -> None:
+                    """仅在指定写者的提交边界注入异常，可在 COMMIT 前或后。"""
+                    if connection.driver_connection is not driver:
+                        original_commit(connection)
+                        return
+                    if committed:
+                        original_commit(connection)
+                    raise OSError(_ACK_LOSS)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(bootstrap.dialect, "do_commit", lose_ack)
+                    with pytest.raises(OSError, match=f"^{_ACK_LOSS}$"):
+                        installer.commit()
+                installer.invalidate()
+
+            with observer.begin():
+                recovered = acquire_migration_lock(observer)
+                assert recovered.backend_pid != lock.backend_pid and recovered.top_xid8 != lock.top_xid8
+                event.listen(observer, "before_cursor_execute", attempt_tests._reject_ddl)
+                try:
+                    assert reconcile_f0_first_upgrade(observer, recovered, anchor, operation, sources) == (
+                        "COMMITTED" if committed else "NOT_COMMITTED_RETRY_ALLOWED"
+                    )
+                finally:
+                    event.remove(observer, "before_cursor_execute", attempt_tests._reject_ddl)
+                assert observer.exec_driver_sql(
+                    "SELECT count(*) FROM public.dayu_migration_authority_receipts_v1"
+                ).scalar_one() == (5 if committed else 1)
+                if not committed:
+                    _assert_original_empty(observer)
+                    return
+                assert_f0_inverse_data_empty(observer, recovered)
+                with pytest.raises(
+                    PlatformMigrationAdmissionError, match="^MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT$",
+                ):
+                    reconcile_f0_first_upgrade(observer, recovered, anchor, stale_id, sources)
+
+            _exercise_native_outcome(v2_cluster, parents)
+            with observer.begin():
+                recovered = acquire_migration_lock(observer)
+                assert reconcile_f0_first_upgrade(observer, recovered, anchor, operation, sources) == "COMMITTED"
+                with pytest.raises(PlatformMigrationAdmissionError, match="^MIGRATION_INVERSE_DATA_PRESENT$"):
+                    assert_f0_inverse_data_empty(observer, recovered)
+            with observer.begin():
+                observer.exec_driver_sql("GRANT UPDATE (ticker) ON dayu_platform.securities TO dayu_platform_audit")
+            with pytest.raises(
+                PlatformMigrationAdmissionError, match="^MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT$",
+            ), observer.begin():
+                reconcile_f0_first_upgrade(observer, acquire_migration_lock(observer), anchor, operation, sources)
     finally:
         bootstrap.dispose()

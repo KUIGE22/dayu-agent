@@ -104,6 +104,9 @@
   - `test_b0_three_arm_outcome_persistence.py` 在原 P1 上为 Q0/A1/A2 共用同一合成观察窗口和零调用成本集。原生账本尾项绑定三份 Q85，夹具将 Q53 从 `DRAFT` 切到 `CUT_SEALED`，再写入 Q54/Q55。独立连接复核跨臂父键拒绝及原 O15 后续结算后的历史读回。
   - `test_b0_three_arm_terminal_outcome.py` 在原 O15 结算后创建新的三臂 Q85。以原 Q66 核对 Q0 的 Q48 终态和同截面经济身份，拒绝更早序号，再持久化 Q76、Q56 和显式零来源 Q67，验证原生外键及独立读回。
   - `test_b0_o28_no_effect_runtime.py` 在原 P1 用 Q0 合成零增量 ADMISSION 写入 Q43、Q48、Q66。复用 O44 和原账本计划校验器，验证空计划、提交前后 11 组经济表行一致，并覆盖重算外层摘要后的 checkpoint 清单错接拒绝。行写入由夹具完成。
+  - `test_b0_o28_research_parent.py` 在原 P1 上通过实际 JobStore 入队与领取，调用 B1 绑定 ARC，再验证合成 PRIMARY Q29 的 Q12、ARC、价格和预算保留父键。实际 O01 按同一 ARC sink 提交并独立读回。
+    合成 Q31 使用已持久化的 Q29 和实际 O01 父键。独立连接核对结果字节；分别换用另一实际 Job 的 sink、信封摘要和错误结果摘要时，原生外键拒绝。Q31 由测试夹具写入，Q29 仍处于 `BOUND_HOLD_COMMITTED`。
+  - `test_b0_native_cost_population.py` 从独立 PostgreSQL 事务读取原 Q29 费用总体。已绑定 Job、ARC 和 O01 的 PRIMARY 即使尚未发送也计入总体；缺少 PRIMARY、原生 Q86 创世序号无 Q52、缺少 Q88 均拒绝，Q70 保持空集。非空总体的规范原像与冻结归档逐字节一致。
   - `test_b0_outcome_ledger_cut_readback.py` 在独立只读重复读事务核对原收益截面的经济账本尾项和五条物理外键。原 O15 实际提交后，历史截面排除后续结算及其他组合。测试覆盖尾项读取和边界键。
   - `test_b0_shadow_prepare_authorization.py` 在原 v6 上运行冻结的私有 prepare 认证候选。真实应用登录验证准备权限与执行权限分别准入、九个原生认证字段、跨租户和撤权后的拒绝，以及相关持久行保持一致。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
@@ -119,6 +122,7 @@
   - `test_b0_f0_migration_attempt.py` 在独占 PG16.14 验证首次 0008→候选 0010 的尝试文件。绑定已提交 P、B 基线和四表有序权限前像，在首条 DDL 前同步文件。覆盖 DDL 回滚后的独立读回、同 UUID 冲突、原像漂移及拒绝非法行形状。
     `tests/investment/test_f0_migration_attempt.py` 覆盖规范字节、独占文件、短写及三处 fsync 故障，复核路径、权限和请求身份。
   - `test_b0_f0_single_transaction.py` 在原 0008 的独占 PG16.14 中捕获 B、安装 Q01/O01 和 B1 私有对象、应用 U7 授权，并生成绑定 B 摘要的安装后目录证据。核对 34 张原表、原例程与版本表、ARC 新增列槽和 21 条约束、Q01 物理身份及最终角色。测试覆盖真实应用登录提交及重放、目录隔离、约束和索引漂移、同定义对象换 OID、授权漂移及末步异常的完整回滚。安装后证据在原 0008 根事务内核验。
+    专用候选用例在同一根事务切换版本行并原子追加 B/F/E/I，分别在提交前后注入异常。独立连接按原操作 UUID 重新核对持久回执和实库目录，覆盖已提交、允许新尝试、旧 UUID 和目录漂移。同一持锁 B5 前置检查在空表时通过，在实际 B1/O01 写入后拒绝。版本行切换由隔离夹具执行。
   - `test_b0_f0_arc_slots.py` 在隔离 PG16.14 用受保护的 B/I/R 回执校验 ARC 列槽。两轮实际增删列核对原列物理身份、已撤销授权后的墓碑和重升后的稠密活列，按实际物理列号核对约束及索引键。覆盖无可信来源的墓碑、错误回退目标和原迁移头漂移。
   - `test_b0_f0_authority_carrier.py` 在独占 PG16.14 验证技术回执表的物理目录、默认授权拒绝、真实提交后的独立回读及身份漂移拒绝。
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。

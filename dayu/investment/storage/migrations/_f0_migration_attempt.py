@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import os
@@ -37,6 +37,7 @@ from dayu.investment.storage.migrations._migration_authority_carrier import (
     CarrierIdentity,
 )
 from dayu.investment.storage.migrations._migration_authority_provision import _decode_anchor, _encode_anchor
+from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness
 
 _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _DIRECTORY = "attempts"
@@ -100,6 +101,7 @@ class F0MigrationAttempt:
     start_catalog_bytes: bytes
     authority_preimage: F0MigrationPreimage
     operator_euid: int
+    _lock: MigrationLockWitness | None = field(default=None, repr=False, compare=False)
 
 
 def _historical_source_fields() -> list[JsonValue]:

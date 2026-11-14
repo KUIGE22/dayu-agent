@@ -8,7 +8,7 @@ from sqlalchemy.engine import Connection
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import RUNTIME_ROLES_SQL, read_f0_baseline_runtime_roles
-from dayu.investment.storage.migrations._f0_correlation_guard import _BODY, _ADMISSION
+from dayu.investment.storage.migrations._f0_correlation_guard import _ADMISSION, _BODY, _PREDECESSOR, _READ_HEAD
 from dayu.investment.storage.migrations._f0_correlation_schema import _read_correlation_guard_identity
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
 from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
@@ -17,6 +17,7 @@ from dayu.investment.storage.migrations._f0_parent_security import (
     _assert_security_catalog,
     finalize_f0_parent_owner_grants,
 )
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
 from dayu.investment.storage.migrations._migration_authority_history import _role_bytes
 from dayu.investment.storage.migrations._migration_authority_roles import RoleCatalog, read_migration_authority_roles
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
@@ -292,12 +293,14 @@ def _read_parent_identities(connection: Connection) -> tuple[tuple[str, int, int
 def _stage_catalog(
     connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
     outcome_installed: bool, routines_installed: bool, runtime_grants_applied: bool, parent_grants_deferred: bool,
-    outcome_runtime_grants_applied: bool = False,
+    outcome_runtime_grants_applied: bool = False, expected_head: str = _PREDECESSOR,
 ) -> F0CorrelationV2PrivateWitness:
     """核对当前阶段的角色、父表和例程目录，返回绑定证据；漂移时拒绝。"""
     assert_migration_lock(connection, lock)
     if (
         connection.exec_driver_sql(_ADMISSION).scalar_one() is not True
+        or expected_head not in (_PREDECESSOR, _F0_REVISION)
+        or tuple(connection.exec_driver_sql(_READ_HEAD).scalars()) != (expected_head,)
         or connection.exec_driver_sql(_PREREQUISITES).scalar_one() is not True
         or tuple(connection.exec_driver_sql(_ARC_COLUMNS_SQL).scalars()) != _ARC_COLUMNS
         or connection.execute(_SCHEMA_OWNER_ACL, {"owner_oid": function_owner_oid}).scalar_one_or_none() is not True
@@ -414,6 +417,7 @@ def finalize_f0_correlation_v2_acl(
 
 def read_f0_correlation_v2_installed(
     connection: Connection, lock: MigrationLockWitness, witness: F0CorrelationV2PrivateWitness,
+    *, expected_head: str = _PREDECESSOR,
 ) -> F0CorrelationV2InstalledWitness:
     """核对 U7 完成后的 B1 与 Q01/O01 目录，保留实际 F/E 角色证据。
 
@@ -421,6 +425,7 @@ def read_f0_correlation_v2_installed(
         connection: U6 安装和 U7 授权所用的根事务连接。
         lock: 绑定同一物理连接、数据库和顶层事务的原见证。
         witness: U6 返回的私有 B1 和 Q01/O01 对象见证。
+        expected_head: 已执行到的原 0008 或候选 0010 头。
 
     Returns:
         锁内已核的最终对象身份和规范角色字节，供端点回执构造使用。
@@ -438,12 +443,36 @@ def read_f0_correlation_v2_installed(
         connection, lock, function_owner_oid=witness.function_owner_oid, executor_oid=witness.executor_oid,
         outcome_installed=True, routines_installed=True, runtime_grants_applied=True,
         parent_grants_deferred=witness.parent_grants_deferred, outcome_runtime_grants_applied=True,
+        expected_head=expected_head,
     )
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     prior_dependencies = frozenset(dep for dep in actual.outcome_dependencies if dep[2] == 0)
     if replace(actual, outcome_dependencies=prior_dependencies) != witness:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)
+    return _installed_witness(actual, lock)
+
+
+def reread_f0_correlation_v2_installed(
+    connection: Connection, lock: MigrationLockWitness, function_owner_oid: int, executor_oid: int,
+) -> F0CorrelationV2InstalledWitness:
+    """在新的根事务验证候选 0010 的 B1 和 Q01 目录；身份漂移时拒绝。"""
+    path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
+    actual = _stage_catalog(
+        connection, lock, function_owner_oid=function_owner_oid, executor_oid=executor_oid,
+        outcome_installed=True, routines_installed=True, runtime_grants_applied=True,
+        parent_grants_deferred=True, outcome_runtime_grants_applied=True, expected_head=_F0_REVISION,
+    )
+    connection.execute(_SET_SEARCH_PATH, {"path": path})
+    assert_migration_lock(connection, lock)
+    return _installed_witness(actual, lock)
+
+
+def _installed_witness(
+    actual: F0CorrelationV2PrivateWitness, lock: MigrationLockWitness,
+) -> F0CorrelationV2InstalledWitness:
+    """从已核原生目录保留最终身份与有序依赖。"""
     return F0CorrelationV2InstalledWitness(
         lock.database_oid, actual.function_owner_oid, actual.executor_oid, actual.runtime_roles,
         actual.guard, actual.parent_identities, actual.routines, tuple(sorted(actual.outcome_dependencies)),

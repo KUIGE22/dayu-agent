@@ -1,0 +1,73 @@
+"""只读核对首次 F0 候选升级的持久尝试及已提交结果。"""
+
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy.engine import Connection
+
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_install_authority import f0_install_catalog_bytes
+from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_installed_receipt_evidence
+from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
+from dayu.investment.storage.migrations._f0_prepare_migration_attempt import require_f0_first_upgrade_retry_preimage
+from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
+from dayu.investment.storage.migrations._migration_authority_history import read_locked_migration_authority_history
+from dayu.investment.storage.migrations._migration_authority_provision import _read_anchor_identity
+from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
+
+_CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
+
+
+def reconcile_f0_first_upgrade(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path, operation_id: UUID,
+    source_hashes: F0MigrationAttemptSources,
+) -> Literal["COMMITTED", "NOT_COMMITTED_RETRY_ALLOWED"]:
+    """使用原操作 UUID 重新核对候选 0010 或完整原 0008。
+
+    Args:
+        connection: 与原写者独立的 PostgreSQL 根事务连接。
+        lock: 此事务的实际迁移锁。
+        anchor_path: 预先发布的同 UID 信任锚。
+        operation_id: 原请求的操作标识。
+        source_hashes: 当前可核对的原请求候选源码和规则摘要。
+
+    Returns:
+        已提交或允许发起新操作。恢复不执行 DDL 或更改回执。
+
+    Raises:
+        PlatformMigrationAdmissionError: 锚、操作、前沿或实库不匹配。
+        DBAPIError: PostgreSQL 核对失败。
+    """
+    carrier = _read_anchor_identity(anchor_path)
+    attempt = read_f0_migration_attempt(
+        anchor_path, operation_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=source_hashes,
+    )
+    try:
+        history = read_locked_migration_authority_history(connection, lock, carrier)
+        if len(history) == 1 and history[0].node == "P":
+            return require_f0_first_upgrade_retry_preimage(connection, lock, anchor_path, operation_id, source_hashes)
+        if len(history) != 5 or tuple(row.node for row in history) != ("P", "B", "F", "E", "I"):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        provision, baseline, owner, executor, installed = history
+        if (
+            provision.receipt_id != attempt.trusted_prior_receipt_id
+            or any(row.operation_id != operation_id for row in history[1:])
+            or baseline.after_catalog != attempt.start_catalog_bytes
+        ):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+        evidence = reread_f0_installed_receipt_evidence(
+            connection, lock, baseline.after_catalog, owner.object_oid, executor.object_oid,
+        )
+        if (
+            evidence.function_owner_catalog_bytes != owner.after_catalog
+            or evidence.executor_catalog_bytes != executor.after_catalog
+            or f0_install_catalog_bytes(attempt, evidence) != installed.after_catalog
+        ):
+            raise PlatformMigrationAdmissionError(_CONFLICT)
+    except PlatformMigrationAdmissionError as exc:
+        if str(exc) == _CONFLICT:
+            raise
+        raise PlatformMigrationAdmissionError(_CONFLICT) from exc
+    assert_migration_lock(connection, lock)
+    return "COMMITTED"
