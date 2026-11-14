@@ -1,6 +1,6 @@
 -- O33 final admission candidate for the original typed common-outcome relations.
--- The retained O08 policy has no authenticated calibration bucket partition.
--- Until that authority is available, every call leaves the snapshot CUT_SEALED.
+-- The staged partition can authenticate confidence metrics. Pending other
+-- native derivations, validation leaves the common snapshot CUT_SEALED.
 CREATE FUNCTION dayu_platform._outcome_final_stage_guard_v1()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on
@@ -69,6 +69,7 @@ DECLARE
     eligible_count bigint;
     binding_count bigint;
     coverage_stamp timestamptz;
+    confidence_stamp timestamptz;
     applicable_count bigint;
     bad_bindings boolean;
     bad_units boolean;
@@ -375,6 +376,40 @@ BEGIN
     IF bad_bindings OR binding_count IS DISTINCT FROM eligible_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_BINDING_LINEAGE_INVALID';
     END IF;
+    -- Native missing outcomes are checked against their own deterministic Q76/Q85
+    -- and authenticated Q67, then O38 is checked against the same Q56 set.
+    IF EXISTS (
+        SELECT 1 FROM dayu_platform.unit_outcomes o
+        WHERE (o.tenant_id,o.outcome_snapshot_id,o.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+          AND CASE WHEN o.itt_state='OUTCOME_MISSING' THEN (
+            SELECT (to_jsonb(o)-ARRAY['created_at','outcome_sha256']) IS DISTINCT FROM
+                (to_jsonb(x)-ARRAY['created_at','outcome_sha256'])
+                OR NOT isfinite(o.created_at) OR o.created_at<x.created_at
+                OR o.outcome_sha256 IS DISTINCT FROM dayu_platform._unit_missing_outcome_hash_v1(o)
+            FROM dayu_platform._unit_missing_outcome_expected_v1(s,o.unit_id,o.unit_version,o.unit_sha256,o.arm_code) x
+          ) ELSE false END
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM dayu_platform.pair_deltas p
+        JOIN dayu_platform.unit_outcomes l ON
+            (l.tenant_id,l.outcome_snapshot_id,l.outcome_snapshot_version,l.unit_id,l.unit_version,l.unit_sha256,l.arm_id,l.arm_code)
+          =(p.tenant_id,p.outcome_snapshot_id,p.outcome_snapshot_version,p.unit_id,p.unit_version,p.unit_sha256,p.left_arm_id,p.left_arm_code)
+        JOIN dayu_platform.unit_outcomes r ON
+            (r.tenant_id,r.outcome_snapshot_id,r.outcome_snapshot_version,r.unit_id,r.unit_version,r.unit_sha256,r.arm_id,r.arm_code)
+          =(p.tenant_id,p.outcome_snapshot_id,p.outcome_snapshot_version,p.unit_id,p.unit_version,p.unit_sha256,p.right_arm_id,p.right_arm_code)
+        WHERE (p.tenant_id,p.outcome_snapshot_id,p.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+          AND ((to_jsonb(p)-ARRAY['created_at','comparison_sha256']) IS DISTINCT FROM (
+                SELECT to_jsonb(x)-ARRAY['created_at','comparison_sha256']
+                FROM dayu_platform._outcome_pair_expected_v1(s,l,r) x
+              ) OR p.created_at<greatest(s.cut_sealed_at,l.created_at,r.created_at)
+                OR p.comparison_sha256 IS DISTINCT FROM dayu_platform._outcome_pair_hash_v1(p))
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='PAIR_COMPARISON_RECEIPT_INCOMPLETE';
+    END IF;
     SELECT min(m.created_at) INTO coverage_stamp FROM dayu_platform.assessment_calibration_metrics m
     WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
         =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
@@ -396,9 +431,26 @@ BEGIN
        OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_DENOMINATOR_INVALID';
     END IF;
-    -- Candidate boundary. The original Q09 projection can neither authenticate
-    -- a bucket partition nor prove complete non-coverage O39 metric membership.
-    -- Finding an exact staged count or a passed denominator is insufficient.
+    SELECT min(m.created_at) INTO confidence_stamp FROM dayu_platform.assessment_calibration_metrics m
+    WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+        =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+      AND m.metric_code IN ('CONFIDENCE_BUCKET_HIT_PPM','CALIBRATION_ERROR_PPM');
+    IF confidence_stamp IS NOT NULL THEN
+        WITH proposed AS MATERIALIZED (
+            SELECT m.* FROM dayu_platform._outcome_confidence_expected_v1(s,confidence_stamp) m
+        ), retained AS MATERIALIZED (
+            SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
+            WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+                =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+              AND m.metric_code IN ('CONFIDENCE_BUCKET_HIT_PPM','CALIBRATION_ERROR_PPM')
+        )
+        SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
+            OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
+        IF bad_metrics THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID';
+        END IF;
+    END IF;
+    -- Full noncoverage metric membership must be proved before final CAS.
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE';
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;

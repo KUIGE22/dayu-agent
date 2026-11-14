@@ -43,7 +43,15 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "7962173ec09eb85e039cd48c3f600b621e1a1ac1aea7a114f8f703603b8939cc"
+_PIN = "f36e23d5c03f2a4cafa8bb851bc80be1e414a3fe191e42b33dc132d488672e62"
+_UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
+_UNIT_OUTCOME_PIN = "8b9eadd4fc592e5e1cccee2bcb7e6b1d9eca0e1ba29223ebaed1d34ddcfa06d7"
+_UNIT_OUTCOME = text(f"""
+    SELECT o.* FROM dayu_platform.generate_unit_outcome_v1({forward_owner._CALL_ARGS},CAST(:arm_code AS text)) o
+""")
+_PAIR_SOURCE = _SQL.with_name("common-outcome-pairs.sql")
+_PAIR_PIN = "d92603150b92ae8cb8d6a1c891253fa39837ec67b24e211d06e6c73c4a0e6570"
+_PAIR = text(f"SELECT p.* FROM dayu_platform.generate_pair_delta_v1({forward_owner._CALL_ARGS}) p")
 _LABEL_SOURCE = _SQL.with_name("assessment-correctness-label.sql")
 _LABEL_PIN = "653ee1c8ac25172915342af01dbbb053c246fd2e76979244ee624ecd61dbe1f8"
 _COVERAGE_SOURCE = _SQL.with_name("common-outcome-coverage.sql")
@@ -80,6 +88,7 @@ def _stage_without_pairs(
     point_times: tuple[datetime, ...] | None = None,
     valuation_end: datetime | None = None,
     peer_checkpoints: Mapping[str, dict[str, JsonValue]] | None = None,
+    persist_fixture_unit_outcomes: bool = True,
 ) -> list[_Row]:
     """保留全部三臂、原结算检查点及显式前瞻缺失，随后单独提交配对。"""
     points = three._valuations(conn, unit, cuts) if valuations is None else valuations
@@ -111,7 +120,10 @@ def _stage_without_pairs(
                 else peer_observation._observe(conn, cut, peer_checkpoints[arm])
             )
             state = "NO_EFFECT_CLOSED"
-        rows.append(terminal._write_unit_outcome(conn, boundary, observation, eligibility, expected_state=state))
+        if persist_fixture_unit_outcomes:
+            rows.append(terminal._write_unit_outcome(conn, boundary, observation, eligibility, expected_state=state))
+        else:
+            assert observation["observed_checkpoint_state"] == state
     return rows
 
 
@@ -255,7 +267,10 @@ def _value_native_peers(
 def test_o33_requires_exact_shared_label_and_calibration_sources(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """公开 BUY/O15 与实际 Q34/Q37/Q39 同库，校验适用标签、分母和冻结政策缺项。"""
+    """公开 BUY/O15 与实际 Q34/Q37/Q39 同库，校验结果、标签、共享分母和置信度。"""
+    # 置信度回归复用本模块的 O33 安装器，推迟导入避免测试收集循环。
+    from tests.integration.investment import test_b0_common_outcome_confidence as confidence
+
     admin, app = shadow_v6_candidate_pg
     unit, claim, assessment, peer_sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
     public_cut._settle_buy(admin, app, unit, claim)
@@ -263,6 +278,12 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
         _install_final(conn)
         _install_label(conn)
         _install_coverage(conn)
+        confidence.install_outcome_confidence_fixture(conn)
+        policy = confidence.prepare_confidence_policy_fixture(conn, unit)
+        _, confidence_approved_at = confidence.approve_confidence_fixture(conn, policy)
+        conn.exec_driver_sql(codec._pinned(_UNIT_OUTCOME_SOURCE, _UNIT_OUTCOME_PIN).decode(),
+                             execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql(codec._pinned(_PAIR_SOURCE, _PAIR_PIN).decode(), execution_options=archive._NO_PARAMETERS)
         peer_owner.install_peer_no_effect_fixture(conn)
         observation_sql = codec._pinned(peer_observation._SOURCE, peer_observation._SHA).decode()
         conn.exec_driver_sql(observation_sql, execution_options=archive._NO_PARAMETERS)
@@ -284,12 +305,15 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             conn, unit, cost_at_cut=cost_at_cut, forward_count=1,
         )
         assert conn.execute(text("""
-            UPDATE dayu_platform.common_outcome_snapshots SET expected_label_count=1,expected_calibration_metric_count=2
+            UPDATE dayu_platform.common_outcome_snapshots SET expected_label_count=1,expected_calibration_metric_count=11
             WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id AND snapshot_state='DRAFT'
         """), boundary).rowcount == 1
         forward_owner.bind_forward_fixture(conn, {**boundary, **terminal._fields(unit, terminal._UNIT)})
+    assert confidence_approved_at < end
     keys = {**boundary, **terminal._fields(unit, terminal._UNIT), "tenant": unit["tenant_id"]}
     v6._assert_rejected(app, _LABEL, keys, "42501", "permission denied for function generate_assessment_correctness_label_v1")
+    v6._assert_rejected(app, _UNIT_OUTCOME, {**keys, "arm_code": "Q0"}, "42501",
+                        "permission denied for function generate_unit_outcome_v1")
 
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         v6._tenant(conn, keys)
@@ -304,15 +328,30 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
         assert forward["missing_reason"] == "FORWARD_SOURCE_ABSENT"
         points = _value_native_peers(conn, boundary, unit, cuts, public_cut._durable_mark(conn, claim))
         times = public_cut._actual_grid(conn, cuts[0], end)
-        units = _stage_without_pairs(
+        assert _stage_without_pairs(
             conn, boundary, unit, cuts, stamp, valuations=points, point_times=times, valuation_end=end,
-            peer_checkpoints=peer_checkpoints,
-        )
-        review._pair_rows(conn, boundary, units, stamp)
+            peer_checkpoints=peer_checkpoints, persist_fixture_unit_outcomes=False,
+        ) == []
         frozen = conn.execute(_ROW, keys).scalar_one()
 
     with system.staged_system_engine(admin) as executor:
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        with rr.begin() as conn:
+            v6._tenant(conn, keys)
+            with pytest.raises(DBAPIError) as invalid_arm, conn.begin_nested():
+                conn.execute(_UNIT_OUTCOME, {**keys, "arm_code": "A3"}).one()
+            o44._assert_rejection(invalid_arm.value, "23514", "UNIT_MISSING_OUTCOME_SOURCE_INVALID")
+            units = [dict(conn.execute(_UNIT_OUTCOME, {**keys, "arm_code": arm}).mappings().one())
+                     for arm in ("Q0", "A1", "A2")]
+        assert [r["eligible_observed_checkpoint_state"] for r in units] == ["SETTLED", "NO_EFFECT_CLOSED", "NO_EFFECT_CLOSED"]
+        assert all((r["itt_state"], r["missing_reason"], r["realized_metric_ppm"])
+                   == ("OUTCOME_MISSING", "FORWARD_SOURCE_ABSENT", None) for r in units)
+        with rr.begin() as conn:
+            v6._tenant(conn, keys)
+            pairs = [dict(row) for row in conn.execute(_PAIR, keys).mappings()]
+        assert [(p["left_arm_code"], p["right_arm_code"], p["comparison_state"]) for p in pairs] == [
+            ("Q0", "A1", "BOTH_MISSING"), ("Q0", "A2", "BOTH_MISSING"), ("A1", "A2", "BOTH_MISSING"),
+        ]
         _reject(rr, keys, "23514", "COMMON_OUTCOME_LABEL_UNIVERSE_INVALID")
         label: _Row = {}
         real_commit = rr.dialect.do_commit
@@ -362,11 +401,36 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             v6._tenant(conn, keys)
             assert conn.connection.driver_connection is not physical
             assert dict(conn.execute(_LABEL, keys).mappings().one()) == label
+            assert [dict(conn.execute(_UNIT_OUTCOME, {**keys, "arm_code": arm}).mappings().one())
+                    for arm in ("Q0", "A1", "A2")] == units
+            assert [dict(row) for row in conn.execute(_PAIR, keys).mappings()] == pairs
             calibration = [dict(row) for row in conn.execute(_CALIBRATION, keys).mappings()]
             assert {m["metric_code"]: (m["denominator_count"], m["metric_value_ppm"]) for m in calibration} == {
                 "COVERAGE_PPM": (1, 1000000), "ABSTENTION_PPM": (1, 0),
             }
             assert len({m["input_manifest_sha256"] for m in calibration}) == 1
+            confidence_rows = conn.execute(confidence._CALL, keys).scalars().all()
+            assert len(confidence_rows) == 9 and all(row["denominator_count"] == 0 for row in confidence_rows)
         _reject(rr, keys, "23514", "COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE")
+        with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+            v6._tenant(conn, keys)
+            trial = conn.begin_nested()
+            try:
+                conn.exec_driver_sql("""
+                    ALTER TABLE dayu_platform.assessment_calibration_metrics DISABLE TRIGGER outcome_final_no_change_v1
+                """)
+                assert conn.execute(text("""
+                    UPDATE dayu_platform.assessment_calibration_metrics SET input_manifest_sha256=repeat('0',64)
+                    WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
+                      AND metric_code='CALIBRATION_ERROR_PPM'
+                """), keys).rowcount == 1
+                login = rr.url.username
+                assert login is not None and login.isidentifier()
+                with pytest.raises(DBAPIError) as drift, conn.begin_nested():
+                    conn.exec_driver_sql(f'SET LOCAL SESSION AUTHORIZATION "{login}"')
+                    conn.execute(_FINAL, keys).all()
+                o44._assert_rejection(drift.value, "23514", "ASSESSMENT_CONFIDENCE_METRIC_UNIVERSE_INVALID")
+            finally:
+                trial.rollback()
         with admin.begin() as conn:
             assert conn.execute(_ROW, keys).scalar_one() == frozen
