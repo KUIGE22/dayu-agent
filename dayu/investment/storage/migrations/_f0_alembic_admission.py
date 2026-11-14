@@ -13,12 +13,14 @@ from dayu.investment.storage.migrations._f0_alembic_operation import F0AlembicOp
 from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
 from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _DOWN_TARGETS,
     F0MigrationAttemptSources,
     known_f0_alembic_sources,
     read_f0_migration_attempt,
 )
 from dayu.investment.storage.migrations._f0_reconcile_install import _verify_f0_first_install, reconcile_f0_first_upgrade
 from dayu.investment.storage.migrations._f0_retire_authority import reconcile_f0_retirement
+from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
 from dayu.investment.storage.migrations._migration_authority_history import (
     AuthorityReceipt,
@@ -32,7 +34,7 @@ _CONFLICT = "MIGRATION_AUTHORITY_IDENTITY_CONFLICT"
 _OPERATION = "dayu_migration_operation"
 _RECONCILE = "dayu_reconcile_operation"
 _RESULT = "dayu_migration_result"
-_TARGETS = frozenset((_PREDECESSOR, _F0_REVISION))
+_TARGETS = _DOWN_TARGETS | {_F0_REVISION}
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,12 +81,15 @@ def _assert_current(
             connection, lock, anchor, carrier, terminal.operation_id, _installed_sources(terminal, sources), history,
         )
     elif terminal.node == "R":
+        retirement = loads(terminal.after_catalog)
+        if not isinstance(retirement, dict) or retirement.get("resolved_target") != head:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
         if reconcile_f0_retirement(
             connection, lock, anchor, terminal.operation_id, _installed_sources(history[-2], sources),
-            _receipt_sources(terminal, "sources_at_retirement", sources),
+            _receipt_sources(terminal, "sources_at_retirement", sources), resolved_target=head,
         ) != "COMMITTED":
             raise PlatformMigrationAdmissionError(_CONFLICT)
-    elif terminal.node == "P":
+    elif head == _PREDECESSOR and terminal.node == "P":
         capture_f0_baseline_receipt(connection, lock)
     else:
         raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -112,7 +117,7 @@ def prepare_f0_alembic_operation(
     history: tuple[AuthorityReceipt, ...], heads: tuple[str, ...], target: str | None,
     request: F0AlembicRequest, sources: F0MigrationAttemptSources,
 ) -> F0AlembicOperation | None:
-    """只准入已验证的原 0008 与候选 0010 的相邻路径及实际端点查询。"""
+    """准入候选 0010 安装、回退到 0008 或 0007，以及核对实际端点。"""
     if len(heads) != 1 or heads[0] not in _TARGETS or (target is not None and target not in _TARGETS):
         raise PlatformMigrationAdmissionError(_DAG)
     head = heads[0]
@@ -122,6 +127,8 @@ def prepare_f0_alembic_operation(
         _assert_current(connection, lock, anchor, carrier, history, head, sources)
         return None
     if request.operation is None:
+        raise PlatformMigrationAdmissionError(_DAG)
+    if head == _RETAINED or (target == _RETAINED and head != _F0_REVISION):
         raise PlatformMigrationAdmissionError(_DAG)
     if (head, history[-1].node) not in {(_PREDECESSOR, "P"), (_PREDECESSOR, "R"), (_F0_REVISION, "I")}:
         raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -138,16 +145,17 @@ def reconcile_f0_alembic_operation(
     """通过实际 resolved target 选择已持久化 UP/DOWN，不执行 Alembic 迁移步骤。"""
     if target == _F0_REVISION:
         return reconcile_f0_first_upgrade(connection, lock, anchor, operation, sources, allow_previous_alembic=True)
-    if target == _PREDECESSOR:
+    if target is not None and target in _DOWN_TARGETS:
         carrier = _read_anchor_identity(anchor)
         history = read_locked_migration_authority_history(connection, lock, carrier)
         terminal = history[-1]
         installed = history[-2] if terminal.node == "R" else terminal
         attempt = read_f0_migration_attempt(
-            anchor, operation, resolved_target=_PREDECESSOR, carrier=carrier, source_hashes=sources,
+            anchor, operation, resolved_target=target, carrier=carrier, source_hashes=sources,
             allow_previous_alembic=True,
         )
         return reconcile_f0_retirement(
             connection, lock, anchor, operation, _installed_sources(installed, sources), attempt.source_hashes,
+            resolved_target=target,
         )
     raise PlatformMigrationAdmissionError(_DAG)

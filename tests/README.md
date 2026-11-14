@@ -115,9 +115,12 @@
   - `test_b0_shadow_post_lock_buy_preflight.py` 在真实 v6 请求与领取上复用原 claim 锁和授权检查，随后读取留存提案并重算 C0。验证错误令牌、等待期间撤权、应用角色直调私有入口拒绝，以及经济表保持一致。
   - `test_b0_shadow_settlement_readback.py` 从独立只读事务按完整原生键核对原 O15 的检查点、经济回执、知识提交和账本分录。Q0 覆盖未结算、错租户和分录摘要漂移，A2 覆盖真实释放前后的尾项及 Q76 读回。Q76 由夹具写入。
   - `test_b0_staged_o14_t1_parent.py` 验证私有 O14 候选首次写入 BUY FILL 的 T1_CREATE 父行。原 Q21 即时外键保留，未完成的 O14 分录会触发回滚；完整调用由原 O14 写分录，原 O15 完成结算。
+  - `test_b0_staged_o15_t1_obligation.py` 从已写的 T1_CREATE 父项创建 PENDING_T1，按原生摘要写入 CREATED 和知识提交并推进知识头。隔离测试覆盖不完整或坏来源回滚、原样重放和未确认入队时的结算拒绝。
   - `test_b0_provider_operation_c1_compat.py` 在 Q32/Q51 空库验证 C1 摘要兼容候选，保留旧编解码器和 Q51 守卫身份，核对同一已发送回执与 UNAVAILABLE 分支。
-  - `test_b0_retained_a2_review_same_cut.py` 以真实 A2 结算和同一持久 O01 的 C1 回执固定三臂共同截面，验证 100 个最小货币单位的合成 MAX 费用只分给正权重 Q0。应用角色实际确认后丢失 ACK，独立连接读回同一动作、Q55、Q76 和 Q70/Q71。封存、预算和单位缺失由夹具提供。
+  - `test_b0_provider_lifecycle_receipt_import.py` 以私有 owner 事务从原 O01 成功结果导入完整 C1 生命周期，要求同一 Q29/Q31 和已消费 ARC 发送授权。隔离授权由夹具建立，覆盖真实提交后的 ACK 丢失、独立重放和历史漂移。
+  - `test_b0_retained_a2_review_same_cut.py` 以真实 A2 结算和同一持久 O01 的 C1 回执固定三臂共同截面。私有 Q76 候选从锁定的同截面 Q48 和 Q66/Q74 写入可重放观察。合成 MAX 费用只分给正权重 Q0，Q72 留存该费用的确切计费来源。应用角色实际确认后丢失 ACK，独立连接读回同一动作、指标、观察和费用。共同封存、预算和单位缺失由夹具提供。
   - `test_b0_f0_retained_0007.py` 通过原 Alembic 验证 0008→0007→0008→0007 的目录和保留物理 OID，拒绝错版本及目录漂移。
+  - `test_b0_f0_alembic_retire_0007.py` 运行候选 0010→0007 的实际 Alembic 回退，在同一根事务核对 0008 边界和最终 0007 目录。覆盖进入历史逆迁移前失败后的整笔回滚、提交确认丢失和目标身份拒绝。
   - `test_b0_native_cost_population.py` 从独立 PostgreSQL 事务读取原 Q29 费用总体。已绑定 Job、ARC 和 O01 的 PRIMARY 即使尚未发送也计入总体；缺少 PRIMARY、原生 Q86 创世序号无 Q52、缺少 Q88 均拒绝，Q70 保持空集。非空总体的规范原像与冻结归档逐字节一致。
   - `test_b0_model_cost_knowledge.py` 通过原生创世编解码器写入 Q86/Q87，覆盖实际 ACK 丢失、并发提交或回滚后复用、孤立创世提交拒绝，以及应用权限和自动提交拒绝。
   - `test_b0_outcome_ledger_cut_readback.py` 在独立只读重复读事务核对原收益截面的经济账本尾项和五条物理外键。原 O15 实际提交后，历史截面排除后续结算及其他组合。测试覆盖尾项读取和边界键。

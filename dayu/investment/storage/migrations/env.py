@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Mapping
+from json import loads
 from logging.config import fileConfig
 from pathlib import Path
 
@@ -48,13 +49,18 @@ from dayu.investment.storage.migrations._f0_alembic_admission import (
     read_f0_alembic_request,
     reconcile_f0_alembic_operation,
 )
-from dayu.investment.storage.migrations._f0_alembic_operation import F0AlembicOperation
+from dayu.investment.storage.migrations._f0_alembic_operation import (
+    current_f0_alembic_operation,
+    f0_alembic_operation,
+)
 from dayu.investment.storage.migrations._f0_alembic_source import (
     _PROFILE,
     assert_f0_alembic_environment,
     assert_f0_alembic_sources,
 )
 from dayu.investment.storage.migrations._f0_baseline import assert_historical_migration_scripts
+from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
+from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
 from dayu.investment.storage.migrations._migration_authority_history import _HISTORICAL_TARGETS
 from dayu.investment.storage.migrations._migration_authority_provision import (
     _read_anchor_identity,
@@ -155,12 +161,14 @@ def run_migrations_offline() -> None:
 
 
 def _after_version_apply(
-    ctx: MigrationContext, step: MigrationInfo, heads: Collection[str], run_args: Mapping[str, F0AlembicOperation],
+    ctx: MigrationContext, step: MigrationInfo, heads: Collection[str], run_args: Mapping[str, str],
 ) -> None:
     """只有显式候选操作使用版本 CAS 后的同根回执回调。"""
-    operation = run_args.get("f0")
+    operation = current_f0_alembic_operation(ctx.connection)
     if operation is not None:
-        operation.after_version_apply(ctx=ctx, step=step, heads=heads, run_args=run_args)
+        if run_args:
+            raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_IDENTITY_CONFLICT")
+        operation.after_version_apply(ctx=ctx, step=step, heads=heads)
 
 
 def _run_candidate(connection: Connection, lock: MigrationLockWitness, migration: MigrationContext) -> str | None:
@@ -194,8 +202,9 @@ def _run_candidate(connection: Connection, lock: MigrationLockWitness, migration
     if operation is None:
         context.run_migrations()
         return None
-    context.run_migrations(f0=operation)
-    operation.require_finished()
+    with f0_alembic_operation(operation):
+        context.run_migrations()
+        operation.require_finished()
     return None
 
 
@@ -228,8 +237,17 @@ def _run_historical(connection: Connection, lock: MigrationLockWitness, migratio
         if not anchor_path:
             raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_ANCHOR_REQUIRED")
         history = read_migration_authority_anchor_history(connection, lock, Path(anchor_path))
-        if history[-1].node not in {"P", "R"}:
+        terminal = history[-1]
+        if terminal.node not in {"P", "R"}:
             raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_IDENTITY_CONFLICT")
+        if terminal.node == "R":
+            catalog = loads(terminal.after_catalog)
+            retired_target = catalog.get("resolved_target") if isinstance(catalog, dict) else None
+            if retired_target != _PREDECESSOR and (
+                retired_target != _RETAINED or heads != (_RETAINED,)
+                or "destination_rev" in migration.opts or migration.opts.get("dont_mutate") is not True
+            ):
+                raise PlatformMigrationAdmissionError("MIGRATION_AUTHORITY_IDENTITY_CONFLICT")
     context.run_migrations()
 
 

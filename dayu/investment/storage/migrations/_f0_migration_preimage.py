@@ -165,10 +165,10 @@ def _field(value: str | int | UUID | datetime | None) -> JsonValue:
 def read_f0_migration_preimage(
     connection: Connection, lock: MigrationLockWitness, *, expected_head: str = _HEAD,
 ) -> F0MigrationPreimage:
-    """在原 0008 或已准入候选 0010 上捕获原四表权威列；头或形状不符时拒绝。"""
+    """在 0007、0008 或候选 0010 上捕获原四表权威列；头或形状不符时拒绝。"""
     assert_migration_lock(connection, lock)
     if (
-        expected_head not in {_HEAD, _F0_REVISION}
+        expected_head not in {"0007_strict_evidence", _HEAD, _F0_REVISION}
         or tuple(connection.exec_driver_sql("SELECT version_num FROM ONLY public.alembic_version LIMIT 2").scalars())
         != (expected_head,)
     ):

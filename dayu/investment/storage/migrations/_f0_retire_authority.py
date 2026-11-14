@@ -17,6 +17,7 @@ from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESS
 from dayu.investment.storage.migrations._f0_install_authority import _native_graph
 from dayu.investment.storage.migrations._f0_inverse_preflight import assert_f0_inverse_data_empty
 from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _DOWN_TARGETS,
     F0MigrationAttempt,
     F0MigrationAttemptSources,
     _canonical,
@@ -26,7 +27,11 @@ from dayu.investment.storage.migrations._f0_migration_attempt import (
 )
 from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
 from dayu.investment.storage.migrations._f0_reconcile_install import _verify_f0_first_install
-from dayu.investment.storage.migrations._f0_retired_endpoint import read_f0_retired_endpoint
+from dayu.investment.storage.migrations._f0_retired_endpoint import (
+    assert_f0_retired_boundary,
+    read_f0_retired_endpoint,
+)
+from dayu.investment.storage.migrations._f0_retained_0007 import read_f0_retained_0007
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     _BRANCHES,
     _F0_REVISION,
@@ -65,6 +70,14 @@ class F0RetirementWitness:
     _lock: MigrationLockWitness = field(repr=False, compare=False)
 
 
+@dataclass(frozen=True, slots=True)
+class F0RetirementBoundary:
+    """同一根事务在原 0008 版本 CAS 后已核验的目录边界。"""
+
+    catalog_bytes: bytes
+    _witness: F0RetirementWitness = field(repr=False, compare=False)
+
+
 def _verify_current_install(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path, carrier: CarrierIdentity,
     history: tuple[AuthorityReceipt, ...], install_sources: F0MigrationAttemptSources,
@@ -77,6 +90,7 @@ def _verify_current_install(
 def prepare_f0_retirement(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path, operation_id: UUID,
     install_sources: F0MigrationAttemptSources, retire_sources: F0MigrationAttemptSources,
+    *, resolved_target: str = _PREDECESSOR,
 ) -> F0RetirementWitness:
     """核对当前 I 和空表后，在任何回退 DDL 前持久化 DOWN 请求。
 
@@ -84,6 +98,8 @@ def prepare_f0_retirement(
     是新 UUID，两组摘要分别绑定原升级和本次回退。返回仅本根事务可使用的见证。
     目录、前沿、文件或数据库不符时抛异常，调用方须回滚根事务。
     """
+    if resolved_target not in _DOWN_TARGETS:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
     carrier = _read_anchor_identity(anchor_path)
     history = read_locked_migration_authority_history(connection, lock, carrier)
     installed = history[-1]
@@ -96,23 +112,49 @@ def prepare_f0_retirement(
     preimage = read_f0_migration_preimage(connection, lock, expected_head=_F0_REVISION)
     attempt = F0MigrationAttempt(
         operation_id, carrier, installed.receipt_id, retire_sources, installed.after_catalog,
-        preimage, os.geteuid(), _PREDECESSOR,
+        preimage, os.geteuid(), resolved_target,
     )
     write_f0_migration_attempt(anchor_path, attempt)
     assert_migration_lock(connection, lock)
     return F0RetirementWitness(attempt, history, anchor_path, lock)
 
 
-def _retired_catalog(
-    connection: Connection, lock: MigrationLockWitness, attempt: F0MigrationAttempt, installed: AuthorityReceipt,
-) -> bytes:
-    """用 I 的 B 原像和实际退休目录重建 R 后像，绑定 DOWN 文件摘要。"""
+def _verified_baseline(attempt: F0MigrationAttempt, installed: AuthorityReceipt) -> bytes:
+    """检查 DOWN 操作绑定的 I 并返回其原 B 目录。"""
     if installed.before_catalog is None or (
         installed.node, installed.receipt_id, installed.after_catalog,
     ) != ("I", attempt.trusted_prior_receipt_id, attempt.start_catalog_bytes):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    endpoint = read_f0_retired_endpoint(connection, lock, installed.before_catalog, installed.after_catalog)
-    fields: dict[str, JsonValue] = loads(endpoint)
+    return installed.before_catalog
+
+
+def capture_f0_retirement_boundary(
+    connection: Connection, lock: MigrationLockWitness, witness: F0RetirementWitness,
+) -> F0RetirementBoundary:
+    """在 0008 CAS 后、继续原逆迁移前核验并绑定 B5 边界。"""
+    if witness._lock is not lock or read_f0_migration_preimage(connection, lock) != witness.attempt.authority_preimage:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    installed = witness.history[-1]
+    baseline = _verified_baseline(witness.attempt, installed)
+    catalog = read_f0_retired_endpoint(connection, lock, baseline, installed.after_catalog)
+    return F0RetirementBoundary(catalog, witness)
+
+
+def _retired_catalog(
+    connection: Connection, lock: MigrationLockWitness, attempt: F0MigrationAttempt, installed: AuthorityReceipt,
+    boundary_0008: bytes | None,
+) -> bytes:
+    """从实际退休端点及经核验的 0008 边界重建 R 后像。"""
+    baseline = _verified_baseline(attempt, installed)
+    fields: dict[str, JsonValue]
+    if attempt.resolved_target == _PREDECESSOR and boundary_0008 is None:
+        fields = loads(read_f0_retired_endpoint(connection, lock, baseline, installed.after_catalog))
+    elif attempt.resolved_target != _PREDECESSOR and boundary_0008 is not None:
+        assert_f0_retired_boundary(boundary_0008, baseline, installed.after_catalog, lock.database_oid)
+        fields = loads(read_f0_retained_0007(connection, lock, boundary_0008))
+        fields["boundary_0008"] = loads(boundary_0008)
+    else:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
     return canonical_json_bytes({
         **fields,
         "attempt_sha256": sha256(_canonical(_wire(attempt))).hexdigest(),
@@ -122,6 +164,7 @@ def _retired_catalog(
 
 def write_f0_retirement(
     connection: Connection, lock: MigrationLockWitness, witness: F0RetirementWitness,
+    *, boundary: F0RetirementBoundary | None = None,
 ) -> AuthorityReceipt:
     """在实际回退及版本 CAS 后追加 R，仍由同一根事务统一提交。
 
@@ -134,8 +177,9 @@ def write_f0_retirement(
     installed = witness.history[-1]
     if (
         witness._lock is not lock or carrier != attempt.carrier
+        or (boundary is not None and boundary._witness is not witness)
         or read_f0_migration_attempt(
-            witness._anchor_path, attempt.operation_id, resolved_target=_PREDECESSOR,
+            witness._anchor_path, attempt.operation_id, resolved_target=attempt.resolved_target,
             carrier=carrier, source_hashes=attempt.source_hashes,
         ) != attempt
         or connection.exec_driver_sql("""
@@ -144,10 +188,10 @@ def write_f0_retirement(
         """).scalar_one() is not True
         or _read_locked_authority_catalog(connection, lock, carrier) != witness.history[0].after_catalog
         or _native_graph(connection, carrier) != witness.history
-        or read_f0_migration_preimage(connection, lock) != attempt.authority_preimage
+        or read_f0_migration_preimage(connection, lock, expected_head=attempt.resolved_target) != attempt.authority_preimage
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    after = _retired_catalog(connection, lock, attempt, installed)
+    after = _retired_catalog(connection, lock, attempt, installed, None if boundary is None else boundary.catalog_bytes)
     receipt = AuthorityReceipt(
         "R", uuid4(), attempt.operation_id, installed.receipt_id, _KIND, _OBJECT,
         carrier.database_oid, lock.backend_pid, lock.top_xid8, installed.after_catalog, after,
@@ -169,15 +213,18 @@ def write_f0_retirement(
 def reconcile_f0_retirement(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path, operation_id: UUID,
     install_sources: F0MigrationAttemptSources, retire_sources: F0MigrationAttemptSources,
+    *, resolved_target: str = _PREDECESSOR,
 ) -> Literal["COMMITTED", "NOT_COMMITTED_RETRY_ALLOWED"]:
     """独立连接按原 DOWN UUID 判定同一回退，无 DDL 或回执写入。
 
-    已提交时验证 R、原 I 及实际 0008 目录；未提交时要求原 I、空表和原像逐字节一致。
+    已提交时验证 R、原 I 及实际目标目录；未提交时要求原 I、空表和原像逐字节一致。
     connection 和 lock 属于独立根事务。任何其他前沿、文件或数据漂移均抛异常。
     """
+    if resolved_target not in _DOWN_TARGETS:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
     carrier = _read_anchor_identity(anchor_path)
     attempt = read_f0_migration_attempt(
-        anchor_path, operation_id, resolved_target=_PREDECESSOR, carrier=carrier, source_hashes=retire_sources,
+        anchor_path, operation_id, resolved_target=resolved_target, carrier=carrier, source_hashes=retire_sources,
     )
     try:
         history = read_locked_migration_authority_history(connection, lock, carrier)
@@ -189,11 +236,16 @@ def reconcile_f0_retirement(
                 carrier=carrier, source_hashes=install_sources,
             )
             catalog: JsonValue = loads(installed.after_catalog)
+            retirement: JsonValue = loads(terminal.after_catalog)
+            if not isinstance(retirement, dict) or retirement.get("resolved_target") != resolved_target:
+                raise PlatformMigrationAdmissionError(_CONFLICT)
+            boundary_value = retirement.get("boundary_0008")
+            boundary = canonical_json_bytes(boundary_value) if isinstance(boundary_value, dict) else None
             if (
                 not isinstance(catalog, dict)
                 or catalog.get("attempt_sha256") != sha256(_canonical(_wire(original))).hexdigest()
                 or catalog.get("sources") != install_sources.receipt_fields()
-                or _retired_catalog(connection, lock, attempt, installed) != terminal.after_catalog
+                or _retired_catalog(connection, lock, attempt, installed, boundary) != terminal.after_catalog
             ):
                 raise PlatformMigrationAdmissionError(_CONFLICT)
             return "COMMITTED"

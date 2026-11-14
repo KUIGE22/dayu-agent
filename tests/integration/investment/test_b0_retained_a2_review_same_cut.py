@@ -5,7 +5,9 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from psycopg.errors import CheckViolation
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.portfolio_performance import PortfolioMetricInputsV1
 from dayu.investment.storage._shadow_settlement_readback import read_shadow_settlement
@@ -19,6 +21,11 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment import test_b0_three_arm_terminal_outcome as terminal
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.settled_observation_fixture import (
+    _SQL as _OBSERVE,
+    install_settled_observation_fixture,
+    observe_settled_checkpoint,
+)
 from tests.integration.investment.test_b0_native_treatment_lineage import seed_retained_a2_execution
 from tests.integration.investment.test_b0_provider_operation_c1_compat import (
     install_sent_cost_fixture,
@@ -66,6 +73,7 @@ def test_review_replays_with_retained_a2_execution_and_sent_cost(
         phase._set_batch_phase(conn, scope, "FROZEN")
         resolution = prepare_sent_cost_fixture(conn, scope)
         human._install_review(conn)
+        install_settled_observation_fixture(conn)
 
     def cost_at_cut(conn: Connection, keys: Row, stamp: datetime, xid: int) -> Row:
         """固定同一次 Q52 知识追加，Q53 和 Q85 使用同一时间和事务号。"""
@@ -79,12 +87,28 @@ def test_review_replays_with_retained_a2_execution_and_sent_cost(
             conn, experiment, scope, ordinals=(1, 1, 4), tail_kinds=("OPENING", "OPENING", "T1_RELEASE"),
             post_settlement=True, forward_count=1, cost_at_cut=cost_at_cut,
         )
+        checkpoint = terminal._lock_settled_checkpoint(conn, run.obligation, cuts[2])
+        for invalid in (cuts[0], {**cuts[2], "ledger_cut_sha256": "0" * 64}):
+            with pytest.raises(DBAPIError, match="SHADOW_SETTLED_OBSERVATION_INVALID") as rejected, conn.begin_nested():
+                observe_settled_checkpoint(conn, invalid, checkpoint)
+            assert isinstance(rejected.value.orig, CheckViolation)
+        with conn.begin_nested() as stage:
+            observed = observe_settled_checkpoint(conn, cuts[2], checkpoint)
+            assert observe_settled_checkpoint(conn, cuts[2], checkpoint) == observed
+            stage.rollback()
         human._seal_common(
             conn, boundary, scope, cuts, end, terminal_scopes={"A2": run.obligation},
-            valuations=_valuations(conn, boundary, scope, cuts),
+            valuations=_valuations(conn, boundary, scope, cuts), observe_settled=observe_settled_checkpoint,
         )
         target, draft = human._seal_brief_inputs(conn, boundary, end)
         actor, authority = human._review_actor(conn, tenant)
+
+    observation_keys = {**cuts[2], **terminal._fields(checkpoint, ("checkpoint_id", "checkpoint_version"))}
+    v6._assert_rejected(app, _OBSERVE, {**actor, **observation_keys}, "42501",
+                        "permission denied for function _observe_settled_checkpoint_at_cut_v1")
+    with admin.begin() as conn:
+        phase.snapshots._set_tenant(conn, tenant)
+        assert observe_settled_checkpoint(conn, cuts[2], checkpoint) == observed
 
     params = {**actor, **target}
     v6._assert_rejected(app, human.review._RECORD, {**params, **draft}, "23514", "SHADOW_REVIEW_TARGET_INVALID")
@@ -97,7 +121,7 @@ def test_review_replays_with_retained_a2_execution_and_sent_cost(
         linked = human._read_linked_metrics(conn, params, boundary)
         assert [row[11] for row in linked] == ["Q0", "A1", "A2"]
         assert [row[15:17] for row in linked] == [(1, 1), (1, 1), (4, 4)]
-        assert all(row[:6] == authority and row[6] == "ACKNOWLEDGE" and row[10] == 4 for row in linked)
+        assert all(row[:6] == authority and row[6] == "ACKNOWLEDGE" and row[9:11] == (12, 4) for row in linked)
         assert all(row[17:] == ("SEALED", boundary["cost_set_sha256"]) for row in linked)
         assert conn.execute(text(f"""
             SELECT pg_catalog.to_jsonb(a)::text FROM {human.review._ACTION} a WHERE operation_id=:operation
@@ -123,8 +147,25 @@ def test_review_replays_with_retained_a2_execution_and_sent_cost(
         """), boundary).mappings().one())
         _, charges = population._read_cost_population_at_cut(conn, durable_cut)
         assert charges == ((resolution["invocation_id"], Decimal(100)),)
+        assert conn.execute(text(f"""
+            SELECT i.bs_invocation_id, i.bs_cost_resolution_sha256, i.bs_match_sha256,
+                   i.bs_effective_cost_basis, i.bs_billing_status
+            FROM dayu_platform.human_decision_brief_input_items i
+            JOIN {human.review._ACTION} a USING (
+                tenant_id, brief_input_id, brief_input_version, brief_input_sha256
+            )
+            WHERE a.tenant_id=:tenant AND a.operation_id=:operation AND i.source_kind='BILLING_STATUS'
+        """), params).one() == (
+            resolution["invocation_id"], resolution["cost_resolution_sha256"],
+            resolution["billing_source_sha256"], "MAX", "UNAVAILABLE",
+        )
         unit_outcomes = terminal._read_terminal_outcomes(conn, boundary)
         assert [row[:2] for row in unit_outcomes] == [
             ("Q0", "NO_EFFECT_CLOSED"), ("A1", "NO_EFFECT_CLOSED"), ("A2", "SETTLED"),
         ]
         assert all(row[3] == "OUTCOME_MISSING" for row in unit_outcomes)
+        assert conn.execute(text("""
+            SELECT eligible_observation_receipt_id, eligible_observation_receipt_sha256
+            FROM dayu_platform.unit_outcomes WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
+              AND arm_code='A2'
+        """), boundary).one() == (observed["observation_receipt_id"], observed["observation_receipt_sha256"])

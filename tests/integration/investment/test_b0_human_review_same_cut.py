@@ -1,6 +1,6 @@
 """在隔离 P1 实库把原 O15 的结算截面接到可重放的人工确认。"""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from hashlib import sha256
 from secrets import token_urlsafe
@@ -112,6 +112,7 @@ def _seal_common(
     conn: Connection, boundary: _Row, unit: _Row, cuts: list[_Row], stamp: datetime, *,
     terminal_scopes: Mapping[str, _Row] | None = None,
     valuations: tuple[PortfolioMetricInputsV1, ...] | None = None,
+    observe_settled: Callable[[Connection, _Row, _Row], _Row] | None = None,
 ) -> None:
     """封存共同截面，已结算臂使用原 O15 终态，其他臂使用显式缺失夹具。"""
     scopes = {"Q0": unit} if terminal_scopes is None else terminal_scopes
@@ -131,7 +132,10 @@ def _seal_common(
         assert isinstance(arm, str)
         if arm in scopes:
             checkpoint = terminal._lock_settled_checkpoint(conn, scopes[arm], cut)
-            observation = terminal._write_observation(conn, checkpoint, stamp)
+            observation = (
+                terminal._write_observation(conn, checkpoint, stamp)
+                if observe_settled is None else observe_settled(conn, cut, checkpoint)
+            )
             state = "SETTLED"
         else:
             # Each arm retains its own decision-slot window under the shared unit.
@@ -178,7 +182,42 @@ def _brief_items(conn: Connection, common: _Row) -> list[_Row]:
     items.append({"source_kind": "COST_SET", "source_sha256": common["cost_set_sha256"]})
     items.append({"source_kind": "POLICY_SNAPSHOT", "source_sha256": common["policy_snapshot_sha256"],
                   **terminal._fields(common, _POLICY_KEYS, "ps_")})
+    items.extend(_billing_items(conn, common))
     return items
+
+
+def _billing_items(conn: Connection, common: _Row) -> list[_Row]:
+    """只披露共同成本集实际选中的已发送费用及精确账单代。"""
+    return [dict(row) for row in conn.execute(text(f"""
+        SELECT DISTINCT 'BILLING_STATUS' AS source_kind, b.match_sha256 AS source_sha256,
+               b.invocation_id AS bs_invocation_id, b.invocation_version AS bs_invocation_version,
+               b.intent_sha256 AS bs_invocation_intent_sha256,
+               r.cost_resolution_id AS bs_cost_resolution_id, r.cost_resolution_version AS bs_cost_resolution_version,
+               r.cost_resolution_sha256 AS bs_cost_resolution_sha256, r.effective_cost_basis AS bs_effective_cost_basis,
+               b.billing_status AS bs_billing_status, b.bill_match_generation AS bs_bill_match_generation,
+               b.match_id AS bs_match_id, b.match_version AS bs_match_version, b.match_sha256 AS bs_match_sha256
+        FROM dayu_platform.common_outcome_snapshots q
+        JOIN dayu_platform.model_cost_set_entries e USING ({', '.join((
+            *three._EXPERIMENT, *single._COST_KEY, 'cost_set_sha256', 'cost_set_state',
+        ))})
+        JOIN dayu_platform.model_invocation_cost_resolutions r USING (
+            tenant_id, experiment_id, experiment_version, experiment_config_sha256,
+            invocation_id, invocation_version, intent_sha256,
+            cost_resolution_id, cost_resolution_version, cost_resolution_sha256,
+            cost_knowledge_commit_ordinal, cost_knowledge_manifest_root_sha256, cost_knowledge_commit_sha256
+        )
+        JOIN dayu_platform.provider_bill_matches b
+          ON (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+              b.invocation_id,b.invocation_version,b.intent_sha256,
+              b.bill_match_generation,b.match_id,b.match_version,b.match_sha256,b.billing_status)
+           = (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+              r.invocation_id,r.invocation_version,r.intent_sha256,
+              r.billing_source_generation,r.billing_source_id,r.billing_source_version,
+              r.billing_source_sha256,r.billing_status)
+        WHERE q.tenant_id=:tenant_id AND q.outcome_snapshot_id=:outcome_snapshot_id
+          AND q.outcome_snapshot_version=:outcome_snapshot_version AND q.outcome_snapshot_sha256=:outcome_snapshot_sha256
+        ORDER BY bs_invocation_id, bs_invocation_version, bs_bill_match_generation
+    """), common).mappings()]
 
 
 def _seal_brief_inputs(conn: Connection, boundary: _Row, stamp: datetime) -> tuple[_Row, _Row]:
@@ -203,7 +242,11 @@ def _seal_brief_inputs(conn: Connection, boundary: _Row, stamp: datetime) -> tup
     })
     items = _brief_items(conn, common)
     counts: dict[str, int] = dict.fromkeys(_ITEM_COUNTERS, 0)
-    counts.update(portfolio_outcome=3, unit_outcome=3, pair_delta=3, cost_set=1, policy_snapshot=1)
+    for item in items:
+        kind = item["source_kind"]
+        assert isinstance(kind, str)
+        counter = "pair_delta" if kind == "PAIR_COMPARISON" else kind.lower()
+        counts[counter] += 1
     item_hashes: list[JsonValue] = [three._row_digest("REVIEW_FIXTURE_ITEM", item) for item in items]
     base: _Row = {
         **common, **incident, **terminal._fields(event_head, ("knowledge_commit_ordinal", "knowledge_manifest_root_sha256",

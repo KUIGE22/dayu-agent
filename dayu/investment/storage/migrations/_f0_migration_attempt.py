@@ -43,6 +43,7 @@ _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _DIRECTORY = "attempts"
 _ARC = "agent_run_correlations"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
+_DOWN_TARGETS = frozenset((_PREDECESSOR, "0007_strict_evidence"))
 _RECORD_FIELDS = {
     "format_version", "operation_id", "direction", "resolved_target", "admitted_start_state",
     "trusted_prior_receipt_id", "anchor", "sources", "start_catalog", "authority_preimage",
@@ -103,11 +104,18 @@ _PREVIOUS_ALEMBIC_SOURCES = F0MigrationAttemptSources(
     "7722baddf41b4678dc7d9a724a57b71507aecc48f1e81415c9e837755ebf654f",
     "8f4f99d949ecfce58e642bd10786a404839148980e12303da3d3e190d8ad9a10",
 )
+# 1208be3–051d4f3 的首次安装、回退和再升级源包。
+_REUP_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "9f36dfe07c4b0429c49aa4081931001e8c8377e3ccbfd04782c70c711d4bfbc9",
+    "e558befb45ba728e3363183af0a94a85ac68d6c19f7d7256af7424e49396a157",
+    "640735380d0154914e8af8baa26271249e700ba09b77c4ef07ad2513fee3caeb",
+    "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
+)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
-    """只承认当前核验源包及唯一冻结的前代源包。"""
-    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES):
+    """只承认当前核验源包及固定的前代源包。"""
+    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES, _REUP_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -243,7 +251,7 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, retired: bool 
 
 def _wire(attempt: F0MigrationAttempt) -> dict[str, JsonValue]:
     """编码 attempt 的闭合字段，不包括任何终态或 ACK。"""
-    down = attempt.resolved_target == _PREDECESSOR
+    down = attempt.resolved_target in _DOWN_TARGETS
     return {
         "format_version": 1,
         "operation_id": str(attempt.operation_id),
@@ -283,12 +291,12 @@ def _decode(
         data = _object(json.loads(raw.decode("utf-8")), _RECORD_FIELDS)
         source_fields = source_hashes.receipt_fields()
         prior = _uuid(data["trusted_prior_receipt_id"])
-        down = resolved_target == _PREDECESSOR
+        down = resolved_target in _DOWN_TARGETS
         prior_is_provision = prior == carrier.receipt_id
         if (
             type(data["format_version"]) is not int or data["format_version"] != 1
             or _uuid(data["operation_id"]) != operation_id or operation_id == carrier.operation_id
-            or resolved_target not in {_PREDECESSOR, _F0_REVISION}
+            or (not down and resolved_target != _F0_REVISION)
             or (down and prior_is_provision)
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target

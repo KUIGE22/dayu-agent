@@ -61,8 +61,8 @@ _PORTFOLIO_FILTER = " AND ".join(f"{key}=:{key}" for key in _PORTFOLIO)
 
 
 @dataclass(frozen=True, slots=True)
-class RetainedA2Execution:
-    """保留真实 O15 结算及合成研究和 FILL 输入的独立回读键。"""
+class RetainedA2Fill:
+    """保留已提交的 A2 FILL 及其研究、提案和接纳父键。"""
 
     chain: research.AssessmentChain
     portfolios: tuple[Row, ...]
@@ -71,6 +71,12 @@ class RetainedA2Execution:
     fill: Row
     obligation: Row
     before_settlement: Row
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedA2Execution(RetainedA2Fill):
+    """保留真实 O15 结算结果及提交前的 FILL 键。"""
+
     settled_result: str
 
 
@@ -533,11 +539,12 @@ def _assert_retained_ledger(admin: Engine, app: Engine, history: admission.Admis
         """), ledger).scalar_one() == before_replay
 
 
-def seed_retained_a2_execution(
+def seed_retained_a2_fill(
     admin: Engine, app: Engine, *,
     stage_t1_parent: Callable[[Connection, Row, Row, tuple[Row, ...]], None] | None = None,
-) -> RetainedA2Execution:
-    """运行留存 A2 研究、提案、原账本和 O15，返回已提交的原生键。"""
+    pending_owner: o15.PendingT1OwnerFixture | None = None,
+) -> RetainedA2Fill:
+    """运行留存 A2 研究、提案与原 FILL 账本，返回已提交的原生键。"""
     with admin.begin() as conn:
         _install_execution_fixtures(conn)
     chain = research.seed_assessment_chain(admin, app, AssessmentDecisionV1.CAUTION, open_portfolio=_open_with_o44)
@@ -612,8 +619,19 @@ def seed_retained_a2_execution(
         obligation, fill, before_settlement = o15.seed_fill_obligation(
             conn, admitted, history.effect, opening_lot, history.admission, history, price_minor=price, ledger_as_owner=True,
             stage_t1_parent=stage_parent if stage_t1_parent is not None else None,
+            pending_owner=pending_owner,
         )
         assert (fill["quantity"], fill["price_minor"], fill["notional_minor"]) == (2, 20, 40)
+    return RetainedA2Fill(chain, portfolios, proposal, history, fill, obligation, before_settlement)
+
+
+def seed_retained_a2_execution(
+    admin: Engine, app: Engine, *,
+    stage_t1_parent: Callable[[Connection, Row, Row, tuple[Row, ...]], None] | None = None,
+) -> RetainedA2Execution:
+    """完成已入队 A2 的原 O15 结算并验证终态重放。"""
+    staged = seed_retained_a2_fill(admin, app, stage_t1_parent=stage_t1_parent)
+    obligation = staged.obligation
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
         settled = o15._settle(conn, obligation)
@@ -637,14 +655,17 @@ def seed_retained_a2_execution(
             JOIN dayu_platform.shadow_cash_accounts c USING (tenant_id, portfolio_id, portfolio_version)
             JOIN dayu_platform.shadow_reservations r ON r.tenant_id=c.tenant_id AND r.cash_account_id=c.cash_account_id
             WHERE l.tenant_id=:tenant_id AND l.lot_id=:lot_id AND r.reservation_id=:reservation_id
-        """), {**obligation, "reservation_id": history.reservation["reservation_id"]}).one() == (
+        """), {**obligation, "reservation_id": staged.admission.reservation["reservation_id"]}).one() == (
             2, 2, 20, 960, 0, "CONSUMED", 40, 0,
         )
         committed = o15._snapshot(conn, obligation)
         assert o15._settle(conn, obligation) == settled
         assert o15._snapshot(conn, obligation) == committed
         conn.exec_driver_sql("DROP TRIGGER fixture_o15_receipts_before_head ON dayu_platform.shadow_portfolios")
-    return RetainedA2Execution(chain, portfolios, proposal, history, fill, obligation, before_settlement, settled)
+    return RetainedA2Execution(
+        staged.chain, staged.portfolios, staged.proposal, staged.admission, staged.fill, obligation,
+        staged.before_settlement, settled,
+    )
 
 
 def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(

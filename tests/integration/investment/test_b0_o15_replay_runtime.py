@@ -6,10 +6,11 @@
 
 import re
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from json import dumps, loads
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from psycopg.errors import CheckViolation, ForeignKeyViolation
@@ -17,6 +18,12 @@ from sqlalchemy import Connection, Engine, PoolProxiedConnection, create_engine,
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.domain.jobs import (
+    JobEnqueueRequest,
+    JobHandlerDescriptor,
+    build_canonical_document,
+    job_enqueue_request_fingerprint,
+)
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as planner
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -339,10 +346,38 @@ def _seed_job(
     }
 
 
-def _seed_knowledge(conn: Connection, obligation: _Row, enqueued_at: datetime) -> None:
-    """参数为连接、初始 Q21 和入队时间。以原预像生成知识前缀，数据库拒绝时传播异常。"""
+def _seed_pending_job_definition(
+    conn: Connection, tenant: SqlScalar, obligation_id: UUID, due: datetime, deadline: datetime,
+) -> _Row:
+    """建立合成结算定义和原 Job 请求摘要，保留尚未创建运行或 Q77 的阶段。"""
+    definition_id = uuid4()
+    descriptor = JobHandlerDescriptor(
+        "SHADOW_T1_SETTLEMENT", "investment.shadow-settlement-continuation", 1, 1, 30, 30, 900,
+    )
+    _insert(conn, "job_definitions", {
+        "id": definition_id, "tenant_id": tenant, **_JOB, "status": "active",
+        "created_at": phase._STAMP, "updated_at": phase._STAMP,
+    })
+    payload = build_canonical_document(
+        {"obligation_id": str(obligation_id)}, schema_name=descriptor.payload_schema_name,
+        schema_version=descriptor.payload_schema_version,
+    )
+    request = JobEnqueueRequest(descriptor, f"fixture-t1:{obligation_id}", payload, due, deadline)
+    return {
+        **{f"continuation_{name}": value for name, value in _JOB.items()},
+        "continuation_job_definition_id": definition_id,
+        "continuation_job_idempotency_key": request.idempotency_key,
+        "continuation_payload_bytes": payload.canonical_bytes,
+        "continuation_payload_sha256": payload.sha256,
+        "continuation_request_fingerprint": job_enqueue_request_fingerprint(request),
+        "continuation_request_identity_sha256": _DIGEST(f"fixture-pending-t1-identity:{obligation_id}"),
+    }
+
+
+def seed_settlement_knowledge_genesis(conn: Connection, obligation: _Row) -> tuple[_Row, _Row]:
+    """使用原预像构造该实验的 Q78 创世；返回初始 Q79 及创世行。"""
     scope = _fields(obligation, _EXPERIMENT)
-    head_params: _Row = {**scope, "updated_at": phase._STAMP, "row_version": 0, "head_knowledge_commit_ordinal": 0}
+    head: _Row = {**scope, "updated_at": phase._STAMP, "row_version": 0, "head_knowledge_commit_ordinal": 0}
     prior: _Row = {**scope, "knowledge_commit_ordinal": 0, "created_at": phase._STAMP}
     prior.update(conn.execute(text("""
         SELECT encode(sha256(dayu_platform.knowledge_settlement_genesis_root_preimage_v1(h)), 'hex')
@@ -350,8 +385,15 @@ def _seed_knowledge(conn: Connection, obligation: _Row, enqueued_at: datetime) -
                encode(sha256(dayu_platform.knowledge_settlement_genesis_commit_preimage_v1(h)), 'hex')
                    AS knowledge_commit_sha256
         FROM json_populate_record(NULL::dayu_platform.settlement_knowledge_heads, CAST(:head AS json)) h
-    """), {"head": _row_json(head_params)}).mappings().one())
+    """), {"head": _row_json(head)}).mappings().one())
     _insert(conn, "settlement_knowledge_commits", prior)
+    return {**head, **_fields(prior, _KNOWLEDGE, "head_")}, prior
+
+
+def _seed_knowledge(conn: Connection, obligation: _Row, enqueued_at: datetime) -> None:
+    """参数为连接、初始 Q21 和入队时间。以原预像生成知识前缀，数据库拒绝时传播异常。"""
+    scope = _fields(obligation, _EXPERIMENT)
+    head_params, prior = seed_settlement_knowledge_genesis(conn, obligation)
     base_event = {
         **_fields(obligation, (*_SCOPE, *_ORDER_KEY, *_FILL_KEY, *_OBLIGATION_LOT, "obligation_id",
                                "calendar_snapshot_sha256", "continuation_generation",
@@ -446,13 +488,25 @@ def _seed_obligation(engine: Engine, *, full_history: bool = False) -> _Row:
     return obligation
 
 
+@dataclass(frozen=True, slots=True)
+class PendingT1OwnerFixture:
+    """候选 O15 的两步调用，测试中在经济投影前取得知识头锁。"""
+
+    prepare: Callable[[Connection, _Row], None]
+    create: Callable[[Connection, _Row, tuple[_Row, ...]], _Row]
+
+
 def seed_fill_obligation(
     conn: Connection, admitted: _Row, risk: _Row, opening_lot: _Row,
     admission_receipt: _Row, admission_history: AdmissionHistory | None, *, price_minor: int = _PRICE,
     ledger_as_owner: bool = False,
     stage_t1_parent: Callable[[Connection, _Row, tuple[_Row, ...]], None] | None = None,
+    pending_owner: PendingT1OwnerFixture | None = None,
 ) -> tuple[_Row, _Row, _Row]:
     """参数为已接纳组合、裁决和历史。构造合成 FILL/Q21，返回义务、成交及完整 FILL 头。"""
+    if pending_owner is not None:
+        assert stage_t1_parent is not None
+        pending_owner.prepare(conn, admitted)
     fill_auth = runtime._append(conn, admitted, _FILL)
     fill_effect = reservation.seed_effect(conn, risk, fill_auth, effect_kind="FILL", effect_ordinal=1)
     accepted_order = admission_history.order if admission_history is not None else None
@@ -489,21 +543,26 @@ def seed_fill_obligation(
         "created_at": fill_time,
     }
     _insert(conn, "unit_arm_continuation_checkpoints", checkpoint)
+    obligation_id = uuid4()
     obligation: _Row = {
         **scope, **_fields(fill, (*_ORDER_KEY, *_FILL_KEY)), **_fields(lot, ("lot_id", "lot_creation_sha256")),
         **_fields(receipt, ("projection_receipt_id", "projection_receipt_version", "observed_row_version",
                             "observed_projection_sha256", "projection_receipt_sha256"), "lot_"),
         **_effect_fields(fill_effect, "created_"), **_effect_fields(fill_effect, "last_"),
-        **_seed_job(conn, admitted["tenant_id"], due, deadline, enqueued_at),
-        "obligation_id": uuid4(), "quantity": quantity, "due_market_date": due.date().isoformat(),
+        "obligation_id": obligation_id, "quantity": quantity, "due_market_date": due.date().isoformat(),
         "calendar_snapshot_sha256": _seed_calendar(conn, admitted["tenant_id"], due),
         "original_available_at": due, "deadline_at": deadline, "continuation_generation": 0,
         "continuation_template_bytes": b"fixture-o15-template",
         "continuation_template_sha256": sha256(b"fixture-o15-template").hexdigest(),
         "generation_chain_root_sha256": _DIGEST("o15-job-generation"),
-        "enqueue_state": "CONFIRMED", "economic_state": "PENDING_T1",
-        "continuation_sha256": _DIGEST("o15-confirmed-obligation"), "row_version": 1, "created_at": fill_time,
+        "economic_state": "PENDING_T1", "created_at": fill_time,
     }
+    if pending_owner is None:
+        obligation.update(_seed_job(conn, admitted["tenant_id"], due, deadline, enqueued_at))
+        obligation.update(enqueue_state="CONFIRMED", continuation_sha256=_DIGEST("o15-confirmed-obligation"), row_version=1)
+    else:
+        obligation.update(_seed_pending_job_definition(conn, admitted["tenant_id"], obligation_id, due, deadline))
+        obligation.update(enqueue_state="PENDING", row_version=0)
     if admission_history is not None:
         fill_plan = prepare_fill_history(conn, fill_effect, fill, lot, obligation, admission_history)
         transaction = fill_plan.t1_transaction
@@ -517,7 +576,7 @@ def seed_fill_obligation(
             "security_id": risk["security_id"], "currency": "USD", "created_at": fill_time,
         }
     obligation.update(_fields(transaction, ("ledger_transaction_id", "transaction_version", "transaction_fingerprint")))
-    if ledger_as_owner:
+    if ledger_as_owner and pending_owner is None:
         with pytest.raises(IntegrityError) as missing_parent, conn.begin_nested():
             _insert(conn, "shadow_settlement_obligations", obligation)
         assert isinstance(missing_parent.value.orig, ForeignKeyViolation)
@@ -528,8 +587,12 @@ def seed_fill_obligation(
     else:
         assert ledger_as_owner and fill_plan is not None
         stage_t1_parent(conn, transaction, fill_plan.postings[-2:])
-    _insert(conn, "shadow_settlement_obligations", obligation)
-    _seed_knowledge(conn, obligation, enqueued_at)
+    if pending_owner is None:
+        _insert(conn, "shadow_settlement_obligations", obligation)
+        _seed_knowledge(conn, obligation, enqueued_at)
+    else:
+        assert fill_plan is not None
+        obligation = pending_owner.create(conn, obligation, fill_plan.postings[-2:])
     if admission_history is not None:
         assert fill_plan is not None
         finish_fill_history(

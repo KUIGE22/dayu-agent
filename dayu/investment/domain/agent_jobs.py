@@ -25,12 +25,18 @@ from dayu.contracts.agent_canonical_json import (
     require_record_keys,
 )
 from dayu.contracts.agent_execution import (
+    HostInvocationOutcomeV1,
+    ProviderLifecycleStateV1,
     ProviderSendAuthorityV1,
     SinkKeyInputV1,
+    UsageKindV1,
     encode_provider_send_authority_v1,
+    encode_run_provider_receipt_v1,
     hash_sink_key_input_v1,
     parse_provider_send_authority_v1,
+    parse_receipt_set_v1,
     parse_run_outcome_envelope_v1,
+    parse_usage_observation_v1,
 )
 from dayu.investment.domain.jobs import (
     AuthorizedAgentRunV1,
@@ -2446,7 +2452,74 @@ def validate_agent_run_outcome_wire_v1(
         raise JobInputError("AGENT_OUTCOME_WIRE_INVALID") from None
 
 
+@dataclass(frozen=True, slots=True)
+class SuccessfulProviderLifecycleEntryV1:
+    """保留 C1 原回执字节及 Q32 所需的具名字段。"""
+
+    request_ordinal: int
+    lifecycle_ordinal: int
+    lifecycle_state: str
+    usage_classification: str
+    operation_state: str
+    operation_id: str | None
+    operation_sha256: str
+    raw_receipt_bytes: bytes
+    receipt_sha256: str
+    occurred_at_utc_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class SuccessfulProviderLifecycleV1:
+    """已提交成功结果的完整 C1 生命周期投影。"""
+
+    sink_key_sha256: str
+    envelope_sha256: str
+    manifest_sha256: str
+    terminal_usage_sha256: str
+    entries: tuple[SuccessfulProviderLifecycleEntryV1, ...]
+
+
+def _classify_provider_receipt_usage(state: ProviderLifecycleStateV1, usage: UsageKindV1) -> str:
+    """根据原 C1 用量和成功生命周期选择 Q32 分类。"""
+    if state is ProviderLifecycleStateV1.DONE:
+        return "TERMINAL_USAGE" if usage is UsageKindV1.COMPLETE else "TERMINAL_NO_USAGE"
+    if usage in (UsageKindV1.COMPLETE, UsageKindV1.PARTIAL):
+        return "USAGE_CANDIDATE"
+    if usage is UsageKindV1.UNAVAILABLE:
+        return "UNKNOWN_USAGE"
+    return "NO_USAGE_YET"
+
+
+def project_success_provider_lifecycle_v1(original: AgentRunOutcomeCommitRecordV1) -> SuccessfulProviderLifecycleV1:
+    """从已经校验的原 O01 记录提取完整成功生命周期。"""
+    envelope = parse_run_outcome_envelope_v1(original.envelope_bytes)
+    history = parse_receipt_set_v1(envelope.lifecycle_receipt_set_canonical_bytes)
+    if (
+        envelope.host_invocation_outcome is not HostInvocationOutcomeV1.RESULT_COMMITTED
+        or not history.entries or history.entries[-1].receipt.lifecycle_state is not ProviderLifecycleStateV1.DONE
+    ):
+        raise ValueError("Expected successful C1 provider lifecycle")
+    projected = []
+    for entry in history.entries:
+        receipt = entry.receipt
+        usage = parse_usage_observation_v1(receipt.usage_observation_bytes)
+        projected.append(SuccessfulProviderLifecycleEntryV1(
+            receipt.request_ordinal, entry.lifecycle_ordinal, receipt.lifecycle_state.value,
+            _classify_provider_receipt_usage(receipt.lifecycle_state, usage.kind),
+            entry.provider_operation_identity_state.value, receipt.provider_request_id,
+            entry.provider_operation_identity_sha256, encode_run_provider_receipt_v1(receipt),
+            entry.receipt_sha256, receipt.occurred_at_utc_us,
+        ))
+    return SuccessfulProviderLifecycleV1(
+        envelope.sink_key_sha256, envelope.envelope_sha256, envelope.lifecycle_receipt_set_sha256,
+        history.entries[-1].receipt.usage_observation_sha256, tuple(projected),
+    )
+
+
 __all__ = [
+    "SuccessfulProviderLifecycleEntryV1",
+    "SuccessfulProviderLifecycleV1",
+    "project_success_provider_lifecycle_v1",
     "validate_agent_run_outcome_wire_v1",
     "ExperimentKeyV1",
     "encode_experiment_key_v1",

@@ -31,26 +31,27 @@ _DIRECTORY = Path(__file__).resolve().parent
 _EXTENSION = _DIRECTORY / "f0_versions"
 _REVISION_FILE = _EXTENSION / f"{_F0_REVISION}.py"
 _CONTEXT_MANAGERS = {
+    "_f0_alembic_operation.py": ("f0_alembic_operation",),
     "_f0_migration_attempt.py": ("_attempt_directory",),
     "_migration_authority_anchor.py": ("open_authority_anchor",),
 }
 
 # 每项为相对路径、冻结字节数和 SHA-256，按逻辑使用顺序绑定至尝试文件。
 _ENVIRONMENT: tuple[tuple[str, int, str], ...] = (
-    ("env.py", 13610, "f2da0a3a9fc9a79b2f56ab643d0108872575f478d81c09619f42d4596d17680d"),
-    ("_f0_alembic_admission.py", 7243, "7c227ecf23068173359bc652415fc0db33d70b459af014ef4abe05bec01ef6f6"),
+    ("env.py", 14536, "2bb5c6af5ba00f29375962f7ec10192c20fb83daead54c7adc3e916446b961f8"),
+    ("_f0_alembic_admission.py", 7766, "e94448e31be2499daffd7280727894bde22acfbb1170d6b831e32b8c70785778"),
     ("_migration_lock.py", 6603, "67b91943cfbd21445447d291593275f9150a49a2c51af12cfc0e8ea2e52bd461"),
 )
 _CALLBACK: tuple[tuple[str, int, str], ...] = (
-    ("f0_versions/0010_agent_run_outcomes.py", 589, "05daf332658bca184bfa0bc274ce61485c9a658791995c7a9bd1c431433ba001"),
+    ("f0_versions/0010_agent_run_outcomes.py", 1010, "157bb9756033af43e8debac0b73e24e700e36dbd739c989dc45df03f64f8b9ae"),
     ("f0_versions/__init__.py", 68, "ebd069f5c0ac5e01d647b51836452c2ade0705acc5d6c949a640d740523df13d"),
-    ("_f0_alembic_operation.py", 4842, "b46c654e4a603234e95cd559b880284b4f19b50e4c667d5a7ff41badaf8c5f85"),
+    ("_f0_alembic_operation.py", 6896, "aac78fa42720e8122595afe09e12a51a196954ba6cff3fec6baeb0d9ab77709c"),
     ("_f0_install_authority.py", 11178, "5451cfe9ff16c30742640490f28a8a697a553a89427160bfcb54eade01a29e23"),
     ("_f0_prepare_migration_attempt.py", 6260, "5c223a5b35b4b897f3a6ab78b9d38abe2525691612c5cb8de6e6a2ede2e92595"),
-    ("_f0_migration_attempt.py", 21252, "2f0964b05295e288ae3c4402ca4593d3910cdef0fefaa5133ec3aa9413d3d63c"),
-    ("_f0_migration_preimage.py", 8009, "76b6d75528f31d77bc96ce341c4aa934947d66ca6efe9fe8bae3b0ef47da6829"),
+    ("_f0_migration_attempt.py", 21739, "c476201ba553ba3803d9632e1a2ae7e7efb86c2fa5f6f450c0c3cf15dcf43d9e"),
+    ("_f0_migration_preimage.py", 8028, "2095e17e5f7305fc2436e1e28ee854183db631197aaf9c307f49a0813f5d1e0e"),
     ("_f0_reconcile_install.py", 4833, "a8df73acabb303e19243738de8b23b91b6fbb636474f645c17c185d3c85b47ba"),
-    ("_f0_retire_authority.py", 10730, "0d0acb6964dd540020508959eeed33c5bbaaa49eab2a742e7bf13c2836c8bd88"),
+    ("_f0_retire_authority.py", 13403, "1088417581c9b068b9c62e46c68cf38937c54ead8224135be1c812463cbb4abe"),
     ("_migration_authority_history.py", 15934, "2a15998564f270aeba99a73d5ad6742a033b9a35a855cfab1aee6ebe7f935511"),
     ("_migration_authority_carrier.py", 18863, "2890881b997b16e84ff41a2ece1c0f4d32da59b3993bbc4c2dffd083979aec39"),
     ("_migration_authority_provision.py", 8728, "03a727e8a3946e61f7d0e7816fff1f644edb442d62d1fa9f9ad3f4e7872b916f"),
@@ -59,6 +60,7 @@ _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("_migration_authority_roles.py", 12928, "a9db919e9befb259c5be0bc505d442b3c938d1344b983b1af1b263e8fef27984"),
 )
 _ORACLE: tuple[tuple[str, int, str], ...] = (
+    ("_f0_retained_0007.py", 9035, "e8848b2e655dc165959ee9531a21c404ad33ddc0e473dbe0562c5934f1a3ee29"),
     ("_f0_baseline.py", 26495, "cc63032ef9b3be1062894bb54faa9862483c7f8e46130e2b9671e3a42df41f8b"),
     ("_f0_baseline_acl.py", 11644, "363b9f03fd5b76c99741b449d7fc7b4d5ade29d41c77676a814925f4ec5d153e"),
     ("_f0_baseline_acl_expected.py", 2548, "56a4919149539a7996053ab11c5a4f46ca6cba864e1d235be50b607fec5f3aed"),
@@ -77,7 +79,7 @@ _ORACLE: tuple[tuple[str, int, str], ...] = (
     ("_f0_installed_arc.py", 19484, "d4a480264aa900e5d265cd89b5bdd216ad668875d1c00703d941f5829ffabc65"),
     ("_f0_installed_receipt.py", 18820, "17e4041fbb60c7568995c63c820f3b39df66f9bcec4dd9c267225ef3dab5f3b0"),
     ("_f0_outcome_catalog.py", 31034, "a97bd762cd3db12f21ef6e2681376a8e79c2978340f4855c37bd66b65b1c5f20"),
-    ("_f0_retired_endpoint.py", 6970, "8918c499d4dce65d9f5ce2716df6d500a257dfcb9ea6619bd25ca4ee766edb3d"),
+    ("_f0_retired_endpoint.py", 6925, "196a98a6aadebd6c144b51ca864eb6a5ef57c791c1297b97037fc8375a78da2b"),
 )
 _BODY: tuple[tuple[str, int, str], ...] = (
     ("_f0_upgrade_ddl.py", 5458, "3af9d6dc4924f478292272dc4402ba00af4ff4cf6c8a7f55dc4c67f26fdb9634"),
@@ -170,7 +172,7 @@ def assert_f0_alembic_sources(script: ScriptDirectory | None) -> F0MigrationAtte
         if (
             revision is None or revision.revision != _F0_REVISION or revision.down_revision != _PREDECESSOR
             or revision.branch_labels or revision.dependencies is not None
-            or vars(revision.module).get("F0AlembicOperation") is not _f0_alembic_operation.F0AlembicOperation
+            or vars(revision.module).get("current_f0_alembic_operation") is not _f0_alembic_operation.current_f0_alembic_operation
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
         relative, size, digest = _CALLBACK[0]

@@ -91,37 +91,42 @@ def capture_f0_reup_baseline(
     return baseline
 
 
-def read_f0_retired_endpoint(
-    connection: Connection, lock: MigrationLockWitness, baseline_bytes: bytes, installed_bytes: bytes,
-) -> bytes:
-    """读取回退到原 0008 的完整目录，核对原 B 及 I 的物理谱系。
-
-    Args:
-        connection: 已准入且持有全局迁移锁的 PostgreSQL 根事务。
-        lock: 同一连接和顶层事务的锁见证。
-        baseline_bytes: 调用方已通过外部锚及完整回执图验证的 B 原像。
-        installed_bytes: 同一历史中要退休的 I 后像。
-
-    Returns:
-        供 R 及独立读回比对的规范字节，保留实际策略 OID 和原始 ACL。
-
-    Raises:
-        PlatformMigrationAdmissionError: 原定义、实库身份或墓碑不符。
-        DBAPIError: 数据库核对失败，调用方须回滚根事务。
-    """
-    assert_migration_lock(connection, lock)
+def assert_f0_retired_boundary(
+    boundary: bytes, baseline_bytes: bytes, installed_bytes: bytes, database_oid: int,
+) -> None:
+    """以原 B/I 核对退休 0008 的目录与可预期墓碑，拒绝外来变化。"""
+    catalog = _record(loads(boundary))
     original = _record(loads(baseline_bytes))
     installed = _record(loads(installed_bytes))
     if (
-        original["database_oid"] != lock.database_oid
-        or installed.get("database_oid") != lock.database_oid
+        original["database_oid"] != database_oid or installed.get("database_oid") != database_oid
+        or catalog.get("database_oid") != database_oid
+        or catalog.get("resolved_target") != _PREDECESSOR
         or installed.get("baseline_sha256") != sha256(baseline_bytes).hexdigest()
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     prior_arc = _receipt_slots(baseline_bytes)
     installed_arc = _receipt_slots(installed_bytes)
+    arc = _receipt_slots(boundary, retired=True)
     _original(prior_arc)
     _installed(prior_arc, installed_arc)
+    if (
+        (arc.relation_oid, arc.rowtype_oid) != (prior_arc.relation_oid, prior_arc.rowtype_oid)
+        or tuple(column.without_acl() for column in arc.attributes) != (
+            *(column.without_acl() for column in prior_arc.attributes),
+            *(_dropped(column) for column in installed_arc.attributes[len(prior_arc.attributes):]),
+        )
+        or _inverse_projection({key: value for key, value in catalog.items() if key != "resolved_target"})
+        != _inverse_projection(original)
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+
+
+def read_f0_retired_endpoint(
+    connection: Connection, lock: MigrationLockWitness, baseline_bytes: bytes, installed_bytes: bytes,
+) -> bytes:
+    """读取原 0008 退休目录并以原 B/I 验证全部保留对象和墓碑。"""
+    assert_migration_lock(connection, lock)
     assert_migration_authority_roles_absent(connection)
     assert_f0_predecessor_lineage(connection)
     connection.exec_driver_sql("LOCK TABLE ONLY public.alembic_version IN SHARE MODE")
@@ -133,17 +138,9 @@ def read_f0_retired_endpoint(
         _assert_arc(connection, next(table for table in baseline.relations if table.name == _ARC), arc)
     finally:
         connection.execute(_SET_SEARCH_PATH, {"path": search_path})
-    if (
-        (arc.relation_oid, arc.rowtype_oid) != (prior_arc.relation_oid, prior_arc.rowtype_oid)
-        or tuple(column.without_acl() for column in arc.attributes) != (
-            *(column.without_acl() for column in prior_arc.attributes),
-            *(_dropped(column) for column in installed_arc.attributes[len(prior_arc.attributes):]),
-        )
-    ):
-        raise PlatformMigrationAdmissionError(_CONFLICT)
     actual = _baseline_fields(baseline, lock.database_oid)
-    if _inverse_projection(actual) != _inverse_projection(original):
-        raise PlatformMigrationAdmissionError(_CONFLICT)
+    boundary = canonical_json_bytes({**actual, **arc.receipt_fields(), "resolved_target": _PREDECESSOR})
+    assert_f0_retired_boundary(boundary, baseline_bytes, installed_bytes, lock.database_oid)
     assert_migration_authority_roles_absent(connection)
     assert_migration_lock(connection, lock)
-    return canonical_json_bytes({**actual, **arc.receipt_fields(), "resolved_target": _PREDECESSOR})
+    return boundary
