@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from json import loads
 
 import pytest
 from psycopg.errors import RaiseException
@@ -17,8 +18,12 @@ from dayu.investment.storage.migrations._f0_correlation_v2 import (
     finalize_f0_correlation_v2_acl,
     install_f0_correlation_v2_private,
 )
+from dayu.investment.storage.migrations._f0_installed_receipt import capture_f0_installed_receipt_evidence
 from dayu.investment.storage.migrations._f0_lease_release_guard import install_f0_lease_release_guard
-from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
+from dayu.investment.storage.migrations._f0_outcome_catalog import (
+    read_f0_outcome_catalog,
+    read_f0_outcome_role_dependencies,
+)
 from dayu.investment.storage.migrations._f0_outcome_schema import install_f0_outcome_schema
 from dayu.investment.storage.migrations._f0_parent_security import install_f0_parent_security
 from dayu.investment.storage.migrations._migration_authority_roles import (
@@ -110,7 +115,8 @@ def _install_components(
     connection: Connection, lock: MigrationLockWitness, baseline: F0BaselineReceipt, *, drift: str | None = None,
 ) -> b1._Parents:
     """按 U5、U6 安装私有对象，在 U7 切换运行授权。数据库异常整体传播。"""
-    assert capture_f0_baseline_receipt(connection, lock) == baseline
+    captured_baseline = capture_f0_baseline_receipt(connection, lock)
+    assert captured_baseline == baseline
     install_f0_lease_release_guard(connection, lock)
     _create_roles(connection)
     connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA dayu_platform TO {b1._OWNER}")
@@ -120,7 +126,8 @@ def _install_components(
     outcome_acl = _install_outcome(connection)
     assert tuple(connection.exec_driver_sql(_ENDPOINT_COUNTS).one()) == (0, 2, True, 26)
     owner_oid = owner["role_oid"]
-    private_dependencies = read_f0_outcome_role_dependencies(connection, owner_oid, runtime_grants_applied=False)
+    outcome_private = read_f0_outcome_catalog(connection, owner_oid, runtime_grants_applied=False)
+    private_dependencies = outcome_private.role_dependencies
     assert len(private_dependencies) == 4
     if drift == "private-routine-grant":
         connection.exec_driver_sql(outcome_acl[0])
@@ -171,6 +178,44 @@ def _install_components(
     final_owner, final_executor = read_migration_authority_roles(connection)
     assert final_executor == private_executor == executor
     assert _dependency_keys(final_owner) == _dependency_keys(private_owner) | final_dependencies
+    if drift == "post-unexpected-table":
+        connection.exec_driver_sql("CREATE TABLE dayu_platform.synthetic_unexpected_endpoint (id integer)")
+    if drift == "post-preserved-acl":
+        connection.exec_driver_sql("GRANT UPDATE (ticker) ON dayu_platform.securities TO dayu_platform_audit")
+    if drift == "post-replaced-outcome-check":
+        connection.exec_driver_sql("""
+            ALTER TABLE dayu_platform.agent_run_outcome_commits DROP CONSTRAINT ck_q1_inline_01 RESTRICT;
+            ALTER TABLE dayu_platform.agent_run_outcome_commits
+                ADD CONSTRAINT ck_q1_inline_01 CHECK (result_schema_version > 0)
+        """)
+    if drift == "post-arc-check":
+        connection.exec_driver_sql("""
+            ALTER TABLE dayu_platform.agent_run_correlations DROP CONSTRAINT ck_arc_start_permanent_zero RESTRICT;
+            ALTER TABLE dayu_platform.agent_run_correlations
+                ADD CONSTRAINT ck_arc_start_permanent_zero CHECK (start_dispatch_version >= 0)
+        """)
+    if drift == "post-arc-index":
+        connection.exec_driver_sql("""
+            DROP INDEX dayu_platform.uq_arc_one_active_invocation_authority_per_job RESTRICT;
+            CREATE UNIQUE INDEX uq_arc_one_active_invocation_authority_per_job
+                ON dayu_platform.agent_run_correlations (tenant_id,job_run_id)
+                WHERE NOT invocation_authority_slot_active
+        """)
+    evidence = capture_f0_installed_receipt_evidence(
+        connection, lock, captured_baseline, b1_witness, outcome_private,
+    )
+    assert evidence == capture_f0_installed_receipt_evidence(
+        connection, lock, captured_baseline, b1_witness, outcome_private,
+    )
+    assert evidence.baseline_sha256 == baseline.catalog_sha256
+    assert sha256(evidence.catalog_bytes).hexdigest() == evidence.catalog_sha256
+    catalog = loads(evidence.catalog_bytes)
+    assert catalog["observed_alembic_head"] == _PREDECESSOR
+    assert len(catalog["preserved_relations"]) == 34
+    assert catalog["arc_slots"]["max_attnum"] == 26
+    assert len(catalog["outcome_catalog"]["constraints"]) == 16
+    assert loads(evidence.function_owner_catalog_bytes) == final_owner == catalog["function_owner"]
+    assert loads(evidence.executor_catalog_bytes) == final_executor == catalog["system_executor"]
     assert tuple(connection.exec_driver_sql(_ENDPOINT_COUNTS).one()) == (4, 2, True, 26)
     assert_migration_lock(connection, lock)
     return b1._seed_pristine_parents(connection)
@@ -222,7 +267,8 @@ def _exercise_native_outcome(v2_cluster: PlatformCluster, parents: b1._Parents) 
     "commit", "late-failure", "private-routine-grant", "private-outcome-check",
     "private-outcome-index", "private-b1-grant",
     "private-parent-grant", "private-policy-recreate", "private-lock-substitution",
-    "repeat-b1-finalize", "final-column-grant",
+    "repeat-b1-finalize", "final-column-grant", "post-unexpected-table", "post-preserved-acl",
+    "post-replaced-outcome-check", "post-arc-check", "post-arc-index",
 ))
 def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: str) -> None:
     """在真实根事务验证冻结对象顺序、授权漂移拒绝及末步异常回滚。"""
@@ -265,6 +311,11 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
                 "private-lock-substitution": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "repeat-b1-finalize": "F0 parent security catalog drift",
                 "final-column-grant": "F0_OUTCOME_CATALOG_CONFLICT",
+                "post-unexpected-table": "F0_INSTALLED_CATALOG_CONFLICT",
+                "post-preserved-acl": "MIGRATION_DAG_ORACLE_MISMATCH",
+                "post-replaced-outcome-check": "F0_INSTALLED_CATALOG_CONFLICT",
+                "post-arc-check": "MIGRATION_DAG_ORACLE_MISMATCH",
+                "post-arc-index": "MIGRATION_DAG_ORACLE_MISMATCH",
             }[branch]
             with pytest.raises(
                 PlatformMigrationAdmissionError, match=f"^{message}$",

@@ -1,6 +1,6 @@
 """捕获经锁定和原字面目录核验的 B5 初次安装基线。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 
@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_arc_slots import F0ArcSlots, read_f0_arc_slots
-from dayu.investment.storage.migrations._f0_baseline import read_f0_baseline
+from dayu.investment.storage.migrations._f0_baseline import F0BaselineRelations, read_f0_baseline
 from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineGrant, F0BaselineTableACL
 from dayu.investment.storage.migrations._f0_baseline_keys import F0BaselineConstraint, F0BaselineIndex
 from dayu.investment.storage.migrations._f0_baseline_relations import F0BaselineColumn, F0BaselineRelation
@@ -35,6 +35,9 @@ class F0BaselineReceipt:
     database_oid: int
     catalog_bytes: bytes
     catalog_sha256: str
+    _baseline: F0BaselineRelations = field(repr=False, compare=False)
+    _arc: F0ArcSlots = field(repr=False, compare=False)
+    _lock: MigrationLockWitness = field(repr=False, compare=False)
 
 
 def _grants(grants: tuple[F0BaselineGrant, ...]) -> list[JsonValue]:
@@ -191,4 +194,4 @@ def capture_f0_baseline_receipt(connection: Connection, lock: MigrationLockWitne
         **arc.receipt_fields(),
     }
     raw = canonical_json_bytes(catalog)
-    return F0BaselineReceipt(lock.database_oid, raw, sha256(raw).hexdigest())
+    return F0BaselineReceipt(lock.database_oid, raw, sha256(raw).hexdigest(), baseline, arc, lock)

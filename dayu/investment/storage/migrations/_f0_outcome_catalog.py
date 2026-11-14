@@ -1,13 +1,130 @@
 """按原生目录核对 U5 的 Q01/O01 及其限定角色依赖。"""
 
 import json
+from dataclasses import dataclass
+from typing import TypeAlias
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 
 _CONFLICT = "F0_OUTCOME_CATALOG_CONFLICT"
+F0OutcomeRoleDependency: TypeAlias = tuple[int, int, int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class F0OutcomeForeignKeyParent:
+    """Q01 外键已核实的父关系、父键和四个 RI 触发器身份。"""
+
+    relation_oid: int
+    rowtype_oid: int
+    constraint_oid: int
+    index_oid: int
+    attribute_numbers: tuple[int, ...]
+    ri_trigger_oids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class F0OutcomeConstraint:
+    """Q01 约束和物理列身份；非键约束没有支撑索引。"""
+
+    name: str
+    kind: str
+    oid: int
+    attribute_numbers: tuple[int, ...]
+    index_oid: int | None
+    parent: F0OutcomeForeignKeyParent | None
+
+
+@dataclass(frozen=True, slots=True)
+class F0OutcomeIndex:
+    """Q01 本地索引身份和物理列顺序。"""
+
+    name: str
+    oid: int
+    attribute_numbers: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class F0OutcomeRoutine:
+    """已与冻结正文和 ABI 比对的 Q01 guard 或 O01 例程。"""
+
+    name: str
+    oid: int
+    body_sha256: str
+    argument_type_oids: tuple[int, ...]
+    return_type_oid: int
+
+
+@dataclass(frozen=True, slots=True)
+class F0OutcomeCatalog:
+    """一个目录截面内的 Q01/O01 对象身份与原生角色依赖。"""
+
+    namespace_oid: int
+    relation_oid: int
+    rowtype_oid: int
+    bootstrap_oid: int
+    function_owner_oid: int
+    policy_oid: int
+    guard_trigger_oid: int
+    constraints: tuple[F0OutcomeConstraint, ...]
+    indexes: tuple[F0OutcomeIndex, ...]
+    routines: tuple[F0OutcomeRoutine, ...]
+    role_dependencies: frozenset[F0OutcomeRoleDependency]
+    runtime_grants_applied: bool
+
+    def receipt_fields(self) -> dict[str, JsonValue]:
+        """编码经核验的 Q01/O01 身份与授权阶段，供安装后像使用。"""
+        constraints: list[JsonValue] = []
+        for constraint in self.constraints:
+            parent = constraint.parent
+            constraints.append({
+                "name": constraint.name,
+                "kind": constraint.kind,
+                "oid": constraint.oid,
+                "attribute_numbers": list(constraint.attribute_numbers),
+                "index_oid": constraint.index_oid,
+                "parent": None if parent is None else {
+                    "relation_oid": parent.relation_oid,
+                    "rowtype_oid": parent.rowtype_oid,
+                    "constraint_oid": parent.constraint_oid,
+                    "index_oid": parent.index_oid,
+                    "attribute_numbers": list(parent.attribute_numbers),
+                    "ri_trigger_oids": list(parent.ri_trigger_oids),
+                },
+            })
+        return {"outcome_catalog": {
+            "namespace_oid": self.namespace_oid,
+            "relation_oid": self.relation_oid,
+            "rowtype_oid": self.rowtype_oid,
+            "bootstrap_oid": self.bootstrap_oid,
+            "function_owner_oid": self.function_owner_oid,
+            "policy_oid": self.policy_oid,
+            "guard_trigger_oid": self.guard_trigger_oid,
+            "constraints": constraints,
+            "indexes": [
+                {"name": i.name, "oid": i.oid, "attribute_numbers": list(i.attribute_numbers)} for i in self.indexes
+            ],
+            "routines": [
+                {
+                    "name": r.name,
+                    "oid": r.oid,
+                    "body_sha256": r.body_sha256,
+                    "argument_type_oids": list(r.argument_type_oids),
+                    "return_type_oid": r.return_type_oid,
+                }
+                for r in self.routines
+            ],
+            "role_dependencies": [
+                {"class_oid": cls, "object_oid": obj, "object_subid": subid, "kind": kind}
+                for cls, obj, subid, kind in sorted(self.role_dependencies)
+            ],
+            "runtime_grants_applied": self.runtime_grants_applied,
+        }}
+
+
 # 原 P1 Q01 的列顺序与 PostgreSQL 16 内建类型/typmod。此清单独立于建表 DDL。
 _COLUMNS = (
     ("tenant_id", 2950, -1),
@@ -207,7 +324,9 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
     LEFT JOIN pg_catalog.pg_am AS am ON am.oid = cls.relam
     LEFT JOIN expected_indexes AS e ON e.name = cls.relname::pg_catalog.text
 ), foreign_keys AS (
-    SELECT con.oid, con.conkey = e.keys
+    SELECT con.oid, parent.oid AS parent_oid, parent.reltype AS parent_rowtype_oid,
+       parent_key.oid AS parent_constraint_oid, con.confkey AS parent_keys, ri.trigger_oids,
+       con.conkey = e.keys
        AND parent.relname::pg_catalog.text = e.parent AND parent.relnamespace = s.namespace_oid
        AND parent.relowner = s.bootstrap_oid AND parent.relkind = 'r'
        AND backing.relname::pg_catalog.text = e.parent_index AND backing.relnamespace = s.namespace_oid
@@ -226,21 +345,8 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
        ) = e.parent_columns
        AND con.confmatchtype = 'f' AND con.confupdtype = 'a' AND con.confdeltype = 'r'
        AND con.confdelsetcols IS NULL
-       AND ARRAY(
-           SELECT CASE WHEN t.tgisinternal AND t.tgenabled = 'O' AND t.tgparentid = 0
-                       AND t.tgconstrindid = con.conindid AND NOT (t.tgdeferrable OR t.tginitdeferred)
-                       AND t.tgnargs = 0 AND t.tgargs = pg_catalog.decode('', 'hex') AND t.tgattr::pg_catalog.text = ''
-                       AND t.tgqual IS NULL AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
-                       AND proc.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
-                       AND CASE WHEN proc.proname IN ('RI_FKey_check_ins', 'RI_FKey_check_upd')
-                                THEN t.tgrelid = s.table_oid AND t.tgconstrrelid = parent.oid
-                                ELSE t.tgrelid = parent.oid AND t.tgconstrrelid = s.table_oid END
-                       THEN proc.proname::pg_catalog.text || ':' || t.tgtype::pg_catalog.text END
-           FROM pg_catalog.pg_trigger AS t
-           JOIN pg_catalog.pg_proc AS proc ON proc.oid = t.tgfoid
-           WHERE t.tgconstraint = con.oid
-           ORDER BY proc.proname COLLATE pg_catalog."C"
-       ) = ARRAY['RI_FKey_check_ins:5', 'RI_FKey_check_upd:17', 'RI_FKey_noaction_upd:17', 'RI_FKey_restrict_del:9']
+       AND ri.trigger_definitions =
+           ARRAY['RI_FKey_check_ins:5', 'RI_FKey_check_upd:17', 'RI_FKey_noaction_upd:17', 'RI_FKey_restrict_del:9']
        AS exact
     FROM subject AS s
     JOIN pg_catalog.pg_constraint AS con ON con.conrelid = s.table_oid AND con.contype = 'f'
@@ -251,8 +357,33 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
     JOIN pg_catalog.pg_constraint AS parent_key ON parent_key.conrelid = parent.oid
         AND parent_key.connamespace = s.namespace_oid AND parent_key.conname = backing.relname
         AND parent_key.contype::pg_catalog.text = e.parent_kind
+    CROSS JOIN LATERAL (
+        SELECT pg_catalog.array_agg(t.oid ORDER BY proc.proname COLLATE pg_catalog."C") AS trigger_oids,
+               pg_catalog.array_agg(
+                   CASE WHEN t.tgisinternal AND t.tgenabled = 'O' AND t.tgparentid = 0
+                        AND t.tgconstrindid = con.conindid AND NOT (t.tgdeferrable OR t.tginitdeferred)
+                        AND t.tgnargs = 0 AND t.tgargs = pg_catalog.decode('', 'hex') AND t.tgattr::pg_catalog.text = ''
+                        AND t.tgqual IS NULL AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+                        AND proc.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+                        AND CASE WHEN proc.proname IN ('RI_FKey_check_ins', 'RI_FKey_check_upd')
+                                 THEN t.tgrelid = s.table_oid AND t.tgconstrrelid = parent.oid
+                                 ELSE t.tgrelid = parent.oid AND t.tgconstrrelid = s.table_oid END
+                        THEN proc.proname::pg_catalog.text || ':' || t.tgtype::pg_catalog.text END
+                   ORDER BY proc.proname COLLATE pg_catalog."C"
+               ) AS trigger_definitions
+        FROM pg_catalog.pg_trigger AS t
+        JOIN pg_catalog.pg_proc AS proc ON proc.oid = t.tgfoid
+        WHERE t.tgconstraint = con.oid
+    ) AS ri
 ), constraints AS (
-    SELECT con.connamespace = s.namespace_oid AND con.convalidated
+    SELECT con.conname::pg_catalog.text AS name, con.contype::pg_catalog.text AS kind,
+       con.oid, con.conkey AS keys, NULLIF(con.conindid, 0::pg_catalog.oid) AS index_oid,
+       CASE WHEN f.oid IS NOT NULL THEN pg_catalog.jsonb_build_array(
+           f.parent_oid::pg_catalog.int8, f.parent_rowtype_oid::pg_catalog.int8,
+           f.parent_constraint_oid::pg_catalog.int8, con.conindid::pg_catalog.int8,
+           f.parent_keys, f.trigger_oids::pg_catalog.int8[]
+       ) END AS parent,
+       con.connamespace = s.namespace_oid AND con.convalidated
        AND NOT (con.condeferrable OR con.condeferred)
        AND con.connoinherit = (con.contype <> 'c') AND con.conislocal
        AND con.coninhcount = 0 AND con.conparentid = 0 AND con.contypid = 0 AND con.conexclop IS NULL
@@ -269,7 +400,8 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
     LEFT JOIN local_indexes AS i ON i.oid = con.conindid AND i.name = con.conname::pg_catalog.text
     LEFT JOIN foreign_keys AS f ON f.oid = con.oid
 ), routines AS (
-    SELECT p.oid, e.name, p.proowner = s.owner_oid AND p.prokind = 'f' AND lang.lanname = 'plpgsql'
+    SELECT p.oid, e.name, e.body_sha256, e.argument_types, p.prorettype,
+       p.proowner = s.owner_oid AND p.prokind = 'f' AND lang.lanname = 'plpgsql'
        AND p.provolatile = 'v' AND p.proparallel = 'u' AND p.prosecdef
        AND NOT (p.proisstrict OR p.proleakproof)
        AND p.procost = 100 AND p.pronargdefaults = 0 AND p.proargdefaults IS NULL
@@ -295,7 +427,7 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
     JOIN expected_routines AS e ON p.proname::pg_catalog.text = e.name
     JOIN pg_catalog.pg_language AS lang ON lang.oid = p.prolang
 ), triggers AS (
-    SELECT t.tgname = 'tr_q001_storage_v1' AND p.name = 'guard_q001_storage_v1'
+    SELECT t.oid, t.tgname = 'tr_q001_storage_v1' AND p.name = 'guard_q001_storage_v1'
        AND t.tgtype = 27 AND t.tgenabled = 'O' AND t.tgqual IS NULL AND t.tgnargs = 0
        AND t.tgargs = pg_catalog.decode('', 'hex') AND t.tgattr::pg_catalog.text = ''
        AND NOT (t.tgdeferrable OR t.tginitdeferred)
@@ -321,8 +453,23 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
        OR (d.classid = 'pg_catalog.pg_policy'::pg_catalog.regclass AND d.objid IN (SELECT oid FROM policies))
        OR (d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid IN (SELECT oid FROM routines))
 )
-SELECT d.class_oid, d.object_oid, d.object_subid, d.kind
-FROM subject AS s CROSS JOIN expected_dependencies AS d
+SELECT s.namespace_oid, s.table_oid, s.rowtype_oid, s.bootstrap_oid, s.owner_oid,
+       (SELECT p.oid FROM policies AS p WHERE p.exact IS TRUE),
+       (SELECT t.oid FROM triggers AS t WHERE t.exact IS TRUE),
+       (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+           c.name, c.kind, c.oid::pg_catalog.int8, c.keys, c.index_oid::pg_catalog.int8, c.parent
+       ) ORDER BY c.name COLLATE pg_catalog."C") FROM constraints AS c),
+       (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+           i.name, i.oid::pg_catalog.int8, i.keys
+       ) ORDER BY i.name COLLATE pg_catalog."C") FROM local_indexes AS i),
+       (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+           p.name, p.oid::pg_catalog.int8, p.body_sha256, p.argument_types::pg_catalog.int8[],
+           p.prorettype::pg_catalog.int8
+       ) ORDER BY p.name COLLATE pg_catalog."C") FROM routines AS p),
+       (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+           d.class_oid::pg_catalog.int8, d.object_oid::pg_catalog.int8, d.object_subid, d.kind
+       )) FROM expected_dependencies AS d)
+FROM subject AS s
 WHERE ARRAY(
     SELECT CASE WHEN g.grantor = s.bootstrap_oid AND NOT g.is_grantable THEN
            CASE WHEN g.grantee = s.bootstrap_oid THEN 'owner:' || g.privilege_type
@@ -341,10 +488,10 @@ WHERE ARRAY(
 """)
 
 
-def read_f0_outcome_role_dependencies(
+def read_f0_outcome_catalog(
     connection: Connection, owner_oid: int, *, runtime_grants_applied: bool,
-) -> set[tuple[int, int, int, str]]:
-    """在同一目录截面核对 U5 已安装对象及其原生角色依赖。
+) -> F0OutcomeCatalog:
+    """在同一目录截面核对并读取 Q01/O01 对象身份及角色依赖。
 
     Args:
         connection: 持有 B5 根迁移锁、已完成 U5 的引导连接。
@@ -352,7 +499,7 @@ def read_f0_outcome_role_dependencies(
         runtime_grants_applied: 是否核对 U7 的最终运行权限。
 
     Returns:
-        U5 的 4 条或 U7 后的 23 条目录依赖。U6 另验全局角色依赖闭集。
+        已核实的不可变对象身份及 U5 的 4 条或 U7 后的 23 条目录依赖。
 
     Raises:
         PlatformMigrationAdmissionError: 目录、定义、ACL 或依赖集漂移。
@@ -363,17 +510,55 @@ def read_f0_outcome_role_dependencies(
     # 约束表达式反解析固定于 PostgreSQL 内建命名空间，随后恢复调用方事务的路径。
     search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
-    dependencies = {
-        (class_oid, object_oid, subid, kind)
-        for class_oid, object_oid, subid, kind in connection.execute(
-            _CATALOG, {
-                "owner_oid": owner_oid, "policy_expression": _POLICY_EXPRESSION,
-                "runtime_grants_applied": runtime_grants_applied, "checks": _CHECK_DEFINITIONS,
-            },
-        )
-    }
+    row = connection.execute(
+        _CATALOG, {
+            "owner_oid": owner_oid, "policy_expression": _POLICY_EXPRESSION,
+            "runtime_grants_applied": runtime_grants_applied, "checks": _CHECK_DEFINITIONS,
+        },
+    ).one_or_none()
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
+    if row is None:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    (
+        namespace_oid, relation_oid, rowtype_oid, bootstrap_oid, function_owner_oid, policy_oid, guard_trigger_oid,
+        constraints, indexes, routines, raw_dependencies,
+    ) = row
+    dependencies = frozenset(
+        (class_oid, object_oid, subid, kind) for class_oid, object_oid, subid, kind in raw_dependencies
+    )
     expected_count = len(_ROUTINES) + 1 + (len(_COLUMNS) if runtime_grants_applied else 0)
     if len(dependencies) != expected_count:
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    return dependencies
+    return F0OutcomeCatalog(
+        namespace_oid, relation_oid, rowtype_oid, bootstrap_oid, function_owner_oid, policy_oid, guard_trigger_oid,
+        tuple(
+            F0OutcomeConstraint(name, kind, oid, tuple(keys), index_oid, _foreign_key_parent(parent))
+            for name, kind, oid, keys, index_oid, parent in constraints
+        ),
+        tuple(F0OutcomeIndex(name, oid, tuple(keys)) for name, oid, keys in indexes),
+        tuple(
+            F0OutcomeRoutine(name, oid, body_sha256, tuple(argument_types), return_type_oid)
+            for name, oid, body_sha256, argument_types, return_type_oid in routines
+        ),
+        dependencies,
+        runtime_grants_applied,
+    )
+
+
+def _foreign_key_parent(
+    value: tuple[int, int, int, int, list[int], list[int]] | None,
+) -> F0OutcomeForeignKeyParent | None:
+    """把原生查询的父键投影转成不可变身份；非外键传入并返回空。"""
+    if value is None:
+        return None
+    relation_oid, rowtype_oid, constraint_oid, index_oid, keys, trigger_oids = value
+    return F0OutcomeForeignKeyParent(relation_oid, rowtype_oid, constraint_oid, index_oid, tuple(keys), tuple(trigger_oids))
+
+
+def read_f0_outcome_role_dependencies(
+    connection: Connection, owner_oid: int, *, runtime_grants_applied: bool,
+) -> set[F0OutcomeRoleDependency]:
+    """沿用已核实目录的可变角色依赖集合；漂移时拒绝。"""
+    return set(read_f0_outcome_catalog(
+        connection, owner_oid, runtime_grants_applied=runtime_grants_applied,
+    ).role_dependencies)

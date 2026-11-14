@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import RUNTIME_ROLES_SQL, read_f0_baseline_runtime_roles
 from dayu.investment.storage.migrations._f0_correlation_guard import _BODY, _ADMISSION
@@ -16,6 +17,7 @@ from dayu.investment.storage.migrations._f0_parent_security import (
     _assert_security_catalog,
     finalize_f0_parent_owner_grants,
 )
+from dayu.investment.storage.migrations._migration_authority_history import _role_bytes
 from dayu.investment.storage.migrations._migration_authority_roles import RoleCatalog, read_migration_authority_roles
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
@@ -147,6 +149,7 @@ _SET_SEARCH_PATH = text("SELECT pg_catalog.set_config('search_path', :path, true
 _FUNCTION_OWNERS = _FUNCTION_ACL[::3]
 _FUNCTION_REVOKES = _FUNCTION_ACL[1::3]
 _FUNCTION_GRANTS = _FUNCTION_ACL[2::3]
+_DependencyKey = tuple[int, int, int, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,16 +161,55 @@ class F0CorrelationV2PrivateWitness:
     runtime_roles: tuple[int, int]
     guard: tuple[int, int, int]
     parent_identities: tuple[tuple[str, int, int], ...]
-    routines: frozenset[int]
-    outcome_dependencies: frozenset[tuple[int, int, int, str]]
+    routines: tuple[tuple[str, int], ...]
+    outcome_dependencies: frozenset[_DependencyKey]
     outcome_installed: bool
     parent_grants_deferred: bool
+    _function_owner_catalog_bytes: bytes = field(repr=False, compare=False)
+    _executor_catalog_bytes: bytes = field(repr=False, compare=False)
     _lock: MigrationLockWitness = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class F0CorrelationV2InstalledWitness:
+    """最终 B1 和 Q01/O01 目录中经过校验的对象身份与 F/E 角色字节。"""
+
+    database_oid: int
+    function_owner_oid: int
+    executor_oid: int
+    runtime_roles: tuple[int, int]
+    guard: tuple[int, int, int]
+    parent_identities: tuple[tuple[str, int, int], ...]
+    routines: tuple[tuple[str, int], ...]
+    outcome_dependencies: tuple[_DependencyKey, ...]
+    function_owner_catalog_bytes: bytes
+    executor_catalog_bytes: bytes
+    _lock: MigrationLockWitness = field(repr=False, compare=False)
+
+    def receipt_fields(self) -> dict[str, JsonValue]:
+        """返回已核 B1 对象身份的 JSON 投影，供 I 目录合成使用，无额外异常。"""
+        app_oid, audit_oid = self.runtime_roles
+        arc_oid, routine_oid, trigger_oid = self.guard
+        return {"b1": {
+            "function_owner_oid": self.function_owner_oid,
+            "executor_oid": self.executor_oid,
+            "runtime_roles": {"app_oid": app_oid, "audit_oid": audit_oid},
+            "guard": {"relation_oid": arc_oid, "routine_oid": routine_oid, "trigger_oid": trigger_oid},
+            "parents": [
+                {"name": name, "relation_oid": relation, "policy_oid": policy}
+                for name, relation, policy in self.parent_identities
+            ],
+            "routines": [{"name": name, "oid": oid} for name, oid in self.routines],
+            "outcome_dependencies": [
+                {"class_oid": cls, "object_oid": obj, "object_subid": subid, "dependency_type": kind}
+                for cls, obj, subid, kind in self.outcome_dependencies
+            ],
+        }}
 
 
 def _check_role_dependencies(
     owner: RoleCatalog, executor: RoleCatalog, database_oid: int, routines: frozenset[int],
-    outcome_dependencies: frozenset[tuple[int, int, int, str]],
+    outcome_dependencies: frozenset[_DependencyKey],
 ) -> None:
     """核对两个新角色的已知目录依赖。未知依赖或外库引用时拒绝。"""
     if executor["shared_dependencies"]:
@@ -201,7 +243,7 @@ def _check_role_dependencies(
 
 def _read_routines(
     connection: Connection, owner_oid: int, *, installed: bool, runtime_grants_applied: bool = False,
-) -> frozenset[int]:
+) -> tuple[tuple[str, int], ...]:
     """读取四个保留名称。按阶段要求缺席、owner 私有或最终 app 授权；漂移时拒绝。"""
     rows = connection.execute(_FUNCTION_CATALOG, {
         "names": list(_FUNCTIONS), "owner_oid": owner_oid, "runtime_grants_applied": runtime_grants_applied,
@@ -209,22 +251,20 @@ def _read_routines(
     if not installed:
         if rows:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        return frozenset()
+        return ()
     if len(rows) != len(_FUNCTIONS):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    routines: set[int] = set()
-    names: set[str] = set()
+    routines: dict[str, int] = {}
     for oid, name, arguments, result, digest, argument_names, modes, attrs, acl in rows:
         if (
-            type(oid) is not int or oid <= 0 or type(name) is not str or name in names
+            type(oid) is not int or oid <= 0 or type(name) is not str or name in routines
             or attrs is not True or acl is not True
             or not isinstance(argument_names, list) or not isinstance(modes, list)
             or _FUNCTIONS.get(name) != (arguments, result, digest, tuple(argument_names), tuple(modes))
         ):
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        names.add(name)
-        routines.add(oid)
-    return frozenset(routines)
+        routines[name] = oid
+    return tuple(sorted(routines.items()))
 
 
 def _check_table_owner_privileges(connection: Connection) -> None:
@@ -252,6 +292,7 @@ def _read_parent_identities(connection: Connection) -> tuple[tuple[str, int, int
 def _stage_catalog(
     connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
     outcome_installed: bool, routines_installed: bool, runtime_grants_applied: bool, parent_grants_deferred: bool,
+    outcome_runtime_grants_applied: bool = False,
 ) -> F0CorrelationV2PrivateWitness:
     """核对当前阶段的角色、父表和例程目录，返回绑定证据；漂移时拒绝。"""
     assert_migration_lock(connection, lock)
@@ -275,17 +316,17 @@ def _stage_catalog(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     if not outcome_installed and connection.exec_driver_sql(_OUTCOME_ABSENT).scalar_one() is not True:
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    # Q01/O01 的最终授权由调用方在 B1 U7 之后执行。
+    # B1 U7 授权期间 Q01/O01 仍保持私有；最终目录读取核对两组已生效授权。
     outcome_dependencies = frozenset(read_f0_outcome_role_dependencies(
-        connection, function_owner_oid, runtime_grants_applied=False,
+        connection, function_owner_oid, runtime_grants_applied=outcome_runtime_grants_applied,
     )) if outcome_installed else frozenset()
     routines = _read_routines(
         connection, function_owner_oid, installed=routines_installed, runtime_grants_applied=runtime_grants_applied,
     )
-    _check_role_dependencies(owner, executor, lock.database_oid, routines, outcome_dependencies)
+    _check_role_dependencies(owner, executor, lock.database_oid, frozenset(oid for _, oid in routines), outcome_dependencies)
     return F0CorrelationV2PrivateWitness(
         function_owner_oid, executor_oid, runtime_roles, guard, parent_identities, routines, outcome_dependencies,
-        outcome_installed, parent_grants_deferred, lock,
+        outcome_installed, parent_grants_deferred, _role_bytes(owner), _role_bytes(executor), lock,
     )
 
 
@@ -369,6 +410,45 @@ def finalize_f0_correlation_v2_acl(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     assert_migration_lock(connection, lock)
+
+
+def read_f0_correlation_v2_installed(
+    connection: Connection, lock: MigrationLockWitness, witness: F0CorrelationV2PrivateWitness,
+) -> F0CorrelationV2InstalledWitness:
+    """核对 U7 完成后的 B1 与 Q01/O01 目录，保留实际 F/E 角色证据。
+
+    Args:
+        connection: U6 安装和 U7 授权所用的根事务连接。
+        lock: 绑定同一物理连接、数据库和顶层事务的原见证。
+        witness: U6 返回的私有 B1 和 Q01/O01 对象见证。
+
+    Returns:
+        锁内已核的最终对象身份和规范角色字节，供端点回执构造使用。
+
+    Raises:
+        PlatformMigrationAdmissionError: 锁、对象身份、定义、策略、授权或角色依赖漂移。
+        DBAPIError: PostgreSQL 目录读取失败，调用方须回滚根事务。
+    """
+    if witness._lock is not lock or not witness.outcome_installed:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_lock(connection, lock)
+    search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
+    actual = _stage_catalog(
+        connection, lock, function_owner_oid=witness.function_owner_oid, executor_oid=witness.executor_oid,
+        outcome_installed=True, routines_installed=True, runtime_grants_applied=True,
+        parent_grants_deferred=witness.parent_grants_deferred, outcome_runtime_grants_applied=True,
+    )
+    connection.execute(_SET_SEARCH_PATH, {"path": search_path})
+    prior_dependencies = frozenset(dep for dep in actual.outcome_dependencies if dep[2] == 0)
+    if replace(actual, outcome_dependencies=prior_dependencies) != witness:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_lock(connection, lock)
+    return F0CorrelationV2InstalledWitness(
+        lock.database_oid, actual.function_owner_oid, actual.executor_oid, actual.runtime_roles,
+        actual.guard, actual.parent_identities, actual.routines, tuple(sorted(actual.outcome_dependencies)),
+        actual._function_owner_catalog_bytes, actual._executor_catalog_bytes, lock,
+    )
 
 
 def install_f0_correlation_v2(
