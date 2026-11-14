@@ -76,14 +76,30 @@ def _four_day_boundary(admin: Engine) -> tuple[Row, datetime, datetime]:
     return {**unit, **draft, "tenant": unit["tenant_id"]}, start, end
 
 
-def _date_fixture(
-    conn: Connection, keys: Row, start: datetime, end: datetime, monkeypatch: pytest.MonkeyPatch, *, defect: str,
+def bind_complete_outcome_calendar_fixture(
+    conn: Connection, keys: Row, start: datetime, end: datetime, monkeypatch: pytest.MonkeyPatch,
+    *, marks: grid.Marks, defect: str = "none",
 ) -> Row:
-    """让原市场夹具使用本次真实 Q02 开盘表与报价日历序号，返回独立收盘审批。"""
-    tenant, security = keys["tenant_id"], keys["security_id"]
-    assert isinstance(tenant, UUID) and isinstance(security, UUID)
-    intermediate = start + timedelta(days=2)
-    ordered_sessions = (start, intermediate, end)
+    """绑定 UTC 报价与原生日历。未报价日期设为休市，返回尚未插入的收盘审批参数。"""
+    tenant = keys["tenant_id"]
+    assert isinstance(tenant, UUID)
+    assert defect in {"none", "omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal"}
+    assert start.utcoffset() == end.utcoffset() == timedelta(0) and start.date() < end.date()
+    assert all(at.utcoffset() == timedelta(0) and start <= at <= end for _, at, _ in marks)
+    ordered_sessions = sorted({at for _, at, _ in marks})
+    assert ordered_sessions and ordered_sessions[0] == start and ordered_sessions[-1] == end
+    schedule_open_dates = {point.date(): point for point in ordered_sessions}
+    assert len(schedule_open_dates) == len(ordered_sessions)
+    interior_session = next(iter(ordered_sessions[1:-1]), None)
+    gap_date = next(
+        (start.date() + timedelta(days=offset) for offset in range(1, (end.date() - start.date()).days)
+         if start.date() + timedelta(days=offset) not in schedule_open_dates),
+        None,
+    )
+    if defect == "omitted-date":
+        assert gap_date is not None or interior_session is not None
+    if defect in {"omitted-mark", "wrong-close", "wrong-open"}:
+        assert interior_session is not None
     calendar_days: list[JsonValue] = []
     for marker in ordered_sessions:
         opened = _opening_at(marker)
@@ -92,7 +108,6 @@ def _date_fixture(
     calendar_raw = codec._canonical({
         "schema": "investment.shadow-market-calendar.v1", "timezone": "UTC", "days": calendar_days,
     })
-    schedule_open_dates = {point.date(): point for point in ordered_sessions}
     normal_artifact, normal_quotes = sources._artifact, grid._source_quotes
     calendar_identity: dict[str, JsonValue] = {}
 
@@ -121,8 +136,7 @@ def _date_fixture(
             leaf["record_ordinal"] = (0 if defect == "wrong-ordinal" else dates.index(date_name))
         return quotes, records
 
-    samples = (start, end) if defect == "omitted-mark" else ordered_sessions
-    marks: grid.Marks = tuple((security, point, 100+index) for index, point in enumerate(samples))
+    grid_marks = tuple(mark for mark in marks if defect != "omitted-mark" or mark[1] != interior_session)
     with monkeypatch.context() as patch:
         patch.setattr(grid.sources, "_artifact", original_calendar)
         patch.setattr(grid, "_source_quotes", original_quote_ordinal)
@@ -135,22 +149,23 @@ def _date_fixture(
             return calendar_raw if value == {"fixture": "immutable reviewed mark grid calendar"} else normal_canonical(value)
 
         patch.setattr(grid.codec, "_canonical", calendar_wire)
-        bound = grid.bind_daily_mark_grid_fixture(conn, keys, marks=marks)
+        bound = grid.bind_daily_mark_grid_fixture(conn, keys, marks=grid_marks)
     assert calendar_identity and bound["calendar_sha"] == calendar_identity["artifact_content_sha256"]
 
     schedule_days: list[JsonValue] = []
-    for index in range(4):
+    omitted_date = gap_date if gap_date is not None else (interior_session.date() if interior_session else None)
+    for index in range((end.date() - start.date()).days + 1):
         one_day: date = start.date() + timedelta(days=index)
-        if defect == "omitted-date" and index == 1:
+        if defect == "omitted-date" and one_day == omitted_date:
             continue
         close = schedule_open_dates.get(one_day)
         if close is None:
             schedule_days.append({"market_date": one_day.isoformat(), "state": "CLOSED"})
         else:
             open_at = _opening_at(close)
-            if defect == "wrong-close" and index == 2:
+            if defect == "wrong-close" and close == interior_session:
                 close += timedelta(minutes=5)
-            if defect == "wrong-open" and index == 2:
+            if defect == "wrong-open" and close == interior_session:
                 open_at += timedelta(minutes=5)
             schedule_days.append({
                 "market_date": one_day.isoformat(), "state": "OPEN",
@@ -188,14 +203,19 @@ def test_complete_calendar_rejects_sparse_and_misdated_marks_and_replays_exact_g
     """完整三次收盘与一次休市可重查，漏日期、漏标记、错时刻和错序号全部拒绝。"""
     admin, app = shadow_v6_candidate_pg
     keys, start, end = _four_day_boundary(admin)
+    security = keys["security_id"]
+    assert isinstance(security, UUID)
+    marks: grid.Marks = ((security, start, 100), (security, start + timedelta(days=2), 101), (security, end, 102))
     v6._assert_rejected(app, _READ, keys, "42501", f"permission denied for function {_ENTRY}")
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         for defect in ("omitted-date", "omitted-mark", "wrong-close", "wrong-open", "wrong-ordinal"):
             with pytest.raises(DBAPIError) as error, conn.begin_nested():
-                conn.execute(_REGISTER, _date_fixture(conn, keys, start, end, monkeypatch, defect=defect)).one()
+                conn.execute(_REGISTER, bind_complete_outcome_calendar_fixture(
+                    conn, keys, start, end, monkeypatch, marks=marks, defect=defect,
+                )).one()
             o44._assert_rejection(error.value, "23514", _BAD_GRID)
-        bound = _date_fixture(conn, keys, start, end, monkeypatch, defect="none")
+        bound = bind_complete_outcome_calendar_fixture(conn, keys, start, end, monkeypatch, marks=marks)
         with pytest.raises(DBAPIError) as wrong_review, conn.begin_nested():
             conn.execute(_REGISTER, {**bound, "schedule_receipt_sha256": "0" * 64}).one()
         o44._assert_rejection(wrong_review.value, "23514", _BAD_GRID)
