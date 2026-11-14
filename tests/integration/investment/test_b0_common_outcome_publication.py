@@ -1,9 +1,10 @@
 """经实际原生三臂父链、七个派生根和客户端断线证明 O33 发布。"""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import Engine, PoolProxiedConnection, text
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
@@ -57,7 +58,9 @@ _ROOTS = (
 )
 
 
-def _install_and_seed(admin: Engine) -> final._Row:
+def _install_and_seed(
+    admin: Engine, *, prepare_brief_policy: Callable[[Connection, final._Row], final._Row] | None = None,
+) -> final._Row:
     """先安装源守卫和原生 O33、O49、O26、O10 与派生 owner，再保留合成输入。"""
     ingress.deployment._install(admin)
     system.install_staged_o15_confirmation_fixture(admin)
@@ -95,6 +98,8 @@ def _install_and_seed(admin: Engine) -> final._Row:
         assert isinstance(now, datetime)
         fund_ineligible_genesis_portfolios(conn, unit, now - timedelta(seconds=5))
         policy = confidence.prepare_confidence_policy_fixture(conn, unit)
+        if prepare_brief_policy is not None:
+            policy = prepare_brief_policy(conn, unit)
         confidence.approve_confidence_fixture(conn, policy)
         empirical.approve_empirical_intervals_fixture(conn, policy)
     return unit
@@ -115,6 +120,37 @@ def _verify_roots(engine: Engine, keys: final._Row, receipt: final._Row) -> None
             ), column
 
 
+def stage_all_ineligible_outcomes(admin: Engine, rr: Engine, unit: final._Row) -> final._Row:
+    """从原生三臂开仓和冻结人口阶段化全部显式不合格的结果。"""
+    with rr.begin() as conn:
+        v6._tenant(conn, unit)
+        assert len(conn.execute(treatment._CALL, unit).all()) == 3
+        decided = dict(conn.execute(transitions._CALL, transitions._advance_params(unit)).mappings().one())
+        assert len(conn.execute(proposal._CALL, unit).all()) == 3
+        assert len(conn.execute(checkpoints._CALL, unit).all()) == 3
+        pending = dict(conn.execute(transitions._CALL, transitions._advance_params(decided)).mappings().one())
+    keys = unit_outcome._common_draft(admin, {**pending, "tenant": unit["tenant"]}, metric_count=_METRIC_COUNT)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        v6._tenant(conn, keys)
+        cuts = ingress.owner_cut_rows(conn, keys)
+        assert [cut["economic_commit_ordinal"] for cut in cuts] == [1, 1, 1]
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        for cut in cuts:
+            assert conn.execute(cash._CAPTURE, cut).mappings().one()["cash_minor"] == 1000
+            assert conn.execute(cash_outcome._OUTCOME, cut).mappings().one()["return_ppm"] == 0
+    with rr.begin() as conn:
+        v6._tenant(conn, keys)
+        for arm in _ARMS:
+            result = conn.execute(unit_outcome._CALL, {**keys, "arm_code": arm}).mappings().one()
+            assert result["itt_state"] == "INELIGIBLE_WITH_REASON" and result["realized_metric_ppm"] is None
+        assert len(conn.execute(pairs._ENTRY, keys).all()) == 3
+        assert len(conn.execute(final._CALIBRATION, keys).all()) == 2
+        assert len(conn.execute(confidence._CALL, keys).all()) == 9
+        assert len(conn.execute(empirical._CALL, keys).all()) == 4
+        assert conn.execute(avoided._CALL, keys).scalar_one()["denominator_count"] == 0
+    return keys
+
+
 def test_o33_publishes_native_all_ineligible_outcomes_and_replays_seven_roots_after_ack_loss(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -123,32 +159,7 @@ def test_o33_publishes_native_all_ineligible_outcomes_and_replays_seven_roots_af
     unit = _install_and_seed(admin)
     with system.staged_system_engine(admin) as executor:
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
-        with rr.begin() as conn:
-            v6._tenant(conn, unit)
-            assert len(conn.execute(treatment._CALL, unit).all()) == 3
-            decided = dict(conn.execute(transitions._CALL, transitions._advance_params(unit)).mappings().one())
-            assert len(conn.execute(proposal._CALL, unit).all()) == 3
-            assert len(conn.execute(checkpoints._CALL, unit).all()) == 3
-            pending = dict(conn.execute(transitions._CALL, transitions._advance_params(decided)).mappings().one())
-        keys = unit_outcome._common_draft(admin, {**pending, "tenant": unit["tenant"]}, metric_count=_METRIC_COUNT)
-        with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
-            v6._tenant(conn, keys)
-            cuts = ingress.owner_cut_rows(conn, keys)
-            assert [cut["economic_commit_ordinal"] for cut in cuts] == [1, 1, 1]
-            conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-            for cut in cuts:
-                assert conn.execute(cash._CAPTURE, cut).mappings().one()["cash_minor"] == 1000
-                assert conn.execute(cash_outcome._OUTCOME, cut).mappings().one()["return_ppm"] == 0
-        with rr.begin() as conn:
-            v6._tenant(conn, keys)
-            for arm in _ARMS:
-                result = conn.execute(unit_outcome._CALL, {**keys, "arm_code": arm}).mappings().one()
-                assert result["itt_state"] == "INELIGIBLE_WITH_REASON" and result["realized_metric_ppm"] is None
-            assert len(conn.execute(pairs._ENTRY, keys).all()) == 3
-            assert len(conn.execute(final._CALIBRATION, keys).all()) == 2
-            assert len(conn.execute(confidence._CALL, keys).all()) == 9
-            assert len(conn.execute(empirical._CALL, keys).all()) == 4
-            assert conn.execute(avoided._CALL, keys).scalar_one()["denominator_count"] == 0
+        keys = stage_all_ineligible_outcomes(admin, rr, unit)
         with app.begin() as conn:
             v6._tenant(conn, keys)
             assert views._read_child_counts(conn, sealed_views=True) == (0, 0, 0, 0, 0, 0)

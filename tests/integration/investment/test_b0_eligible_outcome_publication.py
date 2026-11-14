@@ -1,5 +1,6 @@
 """以实际 BUY、结算和跨臂 VETO 验证有资格结果的共同封存。"""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from hashlib import sha256
 from json import loads
@@ -127,6 +128,7 @@ def _prepare_policy(conn: Connection, unit: _Row) -> _Row:
 
 def _draft(
     conn: Connection, unit: _Row, resolution: _Row, root: str, monkeypatch: pytest.MonkeyPatch,
+    prepare_brief_policy: Callable[[Connection, _Row], _Row] | None,
 ) -> _Row:
     """绑定真实 QPOP、成本、开仓时点及完整收盘日历，来源校验失败时传播异常。"""
     start = execution._OPENING_AT
@@ -138,6 +140,8 @@ def _draft(
         UPDATE dayu_platform.quant_policy_snapshots SET return_window_seconds=:window WHERE tenant_id=:tenant_id
     """), {**unit, "window": window}).rowcount == 1
     approved = _prepare_policy(conn, unit)
+    if prepare_brief_policy is not None:
+        approved = prepare_brief_policy(conn, unit)
     _, confidence_at = confidence.approve_confidence_fixture(conn, approved)
     _, empirical_at = empirical.approve_empirical_intervals_fixture(conn, approved)
     assert max(confidence_at, empirical_at) < end
@@ -188,11 +192,11 @@ def _draft(
     return keys
 
 
-def test_o33_publishes_eligible_realized_and_forward_outcomes_from_original_buy(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """通过真实 O15、O42 和正向结果封存七根，再由受限连接逐项读取。"""
-    admin, app = shadow_v6_candidate_pg
+def publish_eligible_outcomes(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
+    prepare_brief_policy: Callable[[Connection, _Row], _Row] | None = None,
+) -> tuple[_Row, _Row]:
+    """从实际 BUY、原 O15、两臂 VETO 和前瞻回报发布封存结果。"""
     monkeypatch.setattr(execution.settlement, "_DUE_LEAD", timedelta(seconds=15))
     unit, claim, assessment, sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
     execution._settle_buy(admin, app, unit, claim)
@@ -204,7 +208,7 @@ def test_o33_publishes_eligible_realized_and_forward_outcomes_from_original_buy(
             before = effect._snapshot(conn, source.scope)
             assert effect.commit_peer_no_effect(conn, source.proposal) == receipt
             assert effect._snapshot(conn, source.scope) == before
-        keys = _draft(conn, unit, assessment.resolution, root, monkeypatch)
+        keys = _draft(conn, unit, assessment.resolution, root, monkeypatch, prepare_brief_policy)
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         v6._tenant(conn, keys)
         cuts = ingress.owner_cut_rows(conn, keys)
@@ -246,6 +250,15 @@ def test_o33_publishes_eligible_realized_and_forward_outcomes_from_original_buy(
         with rr.begin() as conn:
             v6._tenant(conn, keys)
             assert dict(conn.execute(final._FINAL, keys).mappings().one()) == receipt
+    return keys, receipt
+
+
+def test_o33_publishes_eligible_realized_and_forward_outcomes_from_original_buy(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """通过真实 O15 和正向结果封存七根，再由受限连接逐项读取。"""
+    admin, app = shadow_v6_candidate_pg
+    keys, receipt = publish_eligible_outcomes(admin, app, monkeypatch)
     publication._verify_roots(admin, keys, receipt)
     with app.begin() as conn:
         v6._tenant(conn, keys)

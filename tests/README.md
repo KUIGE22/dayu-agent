@@ -154,6 +154,13 @@
   - `test_b0_human_brief_billing_items.py` 按封存 Q70/Q71 重建费用来源，核对原 Q52/Q51 的 `UNAVAILABLE` 类型回显和只读重放。
   - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
   - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。
+  - `test_b0_human_brief_input_seal.py` 从原生封存 Q53 写入 Q68/Q72，复算父行、条目、清单和结算事件根。全不合格覆盖提交 ACK 丢失、陈旧事务重试、未完备封存拒绝及租户隔离。真实合成 BUY/O15 路径包含研究主张、不可用账单及可追溯的人工确认。
+  - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
+  - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
+  - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。
+  - `test_b0_human_brief_policy.py` 绑定全量 Q09 规范策略和简报正文，验证两类已支持的阈值来源及拒绝越界选择器。
+  - `test_b0_human_brief_continuation_items.py` 从原 BUY/O15 终态与 Q76 回执核对经证明的续办空集，保留 Q79 与原 Q48 的锁顺序。
+  - `test_b0_brief_pending_checkpoint_observation.py` 验证隔离待结算回执及内部开放续办投影，原 O15 结算后从旧 Q78 精确回读。
   - `test_b0_common_forward_present.py` 从同一 Q53 的四个获批收盘报价生成原生 Q67，核对标的、基准及超额收益和提交 ACK 丢失后的精确读回。
   - `test_b0_assessment_positive_outcome.py` 经 SYSTEM 的 O41 入口将原生 Q67 接入同截面 Q57 与 O39。用实际合成 BUY/O15 和 PRIMARY REJECT 核对预备案区间、单个非空置信度桶、加权误差及整笔提交 ACK 丢失后在新连接重放。
   - `test_b0_common_forward_endpoint_proof.py` 在保留的市场工件和共同截面上核对标的及基准的四个原始报价端点，包括原始字节、时间、重复和权限拒绝。
