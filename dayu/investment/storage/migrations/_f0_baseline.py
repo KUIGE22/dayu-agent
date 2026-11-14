@@ -20,7 +20,11 @@ from sqlalchemy.engine import Connection
 from dayu.investment.storage import db as storage_db
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineSchemaACL
-from dayu.investment.storage.migrations._f0_baseline_relations import F0BaselineRelation, read_f0_baseline_relations
+from dayu.investment.storage.migrations._f0_baseline_relations import (
+    F0BaselineRelation,
+    F0BaselineVersion,
+    read_f0_baseline_relations,
+)
 from dayu.investment.storage.migrations._f0_baseline_routines import F0BaselineRoutine
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
@@ -167,12 +171,13 @@ _REVISION_SUFFIXES = {".py", ".pyc", ".pyo"}
 
 @dataclass(frozen=True, slots=True)
 class F0BaselineRelations:
-    """同次读取的原迁移源身份和 0008 关系身份。"""
+    """原迁移源身份，以及同一快照中的 0008 平台关系和版本表。"""
 
     sources: tuple[HistoricalRevisionSource, ...]
     relations: tuple[F0BaselineRelation, ...]
     routines: tuple[F0BaselineRoutine, ...]
     schema_acl: F0BaselineSchemaACL
+    version: F0BaselineVersion
 
 
 def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
@@ -488,7 +493,7 @@ def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F
         witness: 绑定同一物理连接和顶层事务的锁见证。
 
     Returns:
-        原八份源码身份及 34 张平台表的实际关系、行类型、owner 和列身份。
+        原八份源码、34 张平台表及 Alembic 版本表的实际目录身份。
 
     Raises:
         PlatformMigrationAdmissionError: 连接、源码、head 或平台关系目录不符。
@@ -498,4 +503,4 @@ def read_f0_baseline(connection: Connection, witness: MigrationLockWitness) -> F
     _check_historical_sources(_VERSIONS)
     catalog = read_f0_baseline_relations(connection, witness)
     _check_historical_sources(_VERSIONS)
-    return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines, catalog.schema_acl)
+    return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines, catalog.schema_acl, catalog.version)

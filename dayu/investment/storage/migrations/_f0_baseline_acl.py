@@ -22,7 +22,7 @@ pg_catalog.jsonb_build_array(
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
             g.grantor::bigint, g.grantee::bigint, g.privilege_type, g.is_grantable
         ))
-        FROM pg_catalog.aclexplode(c.relacl) AS g
+        FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) AS g
     ), '[]'::jsonb),
     COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
@@ -262,4 +262,24 @@ def read_f0_baseline_table_acl(
         raise PlatformMigrationAdmissionError(_DRIFT)
     return F0BaselineTableACL(
         _grants(grants, schema.owner_oid, expected), tuple(columns), _raw_acl(raw_acl), tuple(attributes),
+    )
+
+
+def read_f0_baseline_version_acl(raw: JsonValue, owner_oid: int, column: str) -> F0BaselineTableACL:
+    """核对版本表 raw 的默认 owner ACL 和唯一列 column 的原 NULL ACL。
+
+    Returns:
+        保留原 SQL NULL 和实际有效 owner 权限的 ACL 证据。
+
+    Raises:
+        PlatformMigrationAdmissionError: 目录 ACL 形状、物理列或授权不符。
+    """
+    if not isinstance(raw, list) or len(raw) != 3:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    raw_acl, grants, attributes = raw
+    if raw_acl is not None or attributes != [[1, column, None, []]]:
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    expected = tuple((owner_oid, privilege) for privilege in _OWNER_TABLE_PRIVILEGES)
+    return F0BaselineTableACL(
+        _grants(grants, owner_oid, expected), (), None, (F0BaselineAttributeACL(1, column, None),),
     )

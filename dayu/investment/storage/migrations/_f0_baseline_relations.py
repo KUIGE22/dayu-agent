@@ -14,6 +14,7 @@ from dayu.investment.storage.migrations._f0_baseline_acl import (
     F0BaselineTableACL,
     read_f0_baseline_schema_acl,
     read_f0_baseline_table_acl,
+    read_f0_baseline_version_acl,
 )
 from dayu.investment.storage.migrations._f0_baseline_columns import _EXPECTED_COLUMNS
 from dayu.investment.storage.migrations._f0_baseline_keys import (
@@ -40,6 +41,7 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
+_VERSION_TABLE = "alembic_version"
 _UINT32_MAX = 2**32 - 1
 _SEARCH_PATH = "SELECT pg_catalog.current_setting('search_path')"
 _SET_SEARCH_PATH = text("SELECT pg_catalog.set_config('search_path', :path, true)")
@@ -72,34 +74,37 @@ SELECT r.rolsuper AND current_user = session_user
    AND EXISTS (
        SELECT 1 FROM pg_catalog.pg_class AS c
        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0
        WHERE n.nspname = 'public' AND c.relname = 'alembic_version'
          AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = r.oid
          AND NOT c.relispartition
+         AND a.attname = 'version_num' AND NOT a.attisdropped
+         AND a.atttypid = 'pg_catalog.varchar'::pg_catalog.regtype
    )
 FROM pg_catalog.pg_roles AS r WHERE r.rolname = current_user
 """
 
 _RELATIONS = text(f"""
-SELECT c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
+SELECT n.nspname::text, n.oid, n.nspowner, n.nspacl::text,
+       c.relname::text, c.relkind::text, c.oid, c.reltype, c.relowner,
        c.relrowsecurity, c.relforcerowsecurity,
-       (SELECT count(*) = 1 AND bool_and(version_num COLLATE pg_catalog."C" = :head)
-        FROM ONLY public.alembic_version)
-       AND EXISTS (
-           SELECT 1 FROM pg_catalog.pg_class AS version
-           JOIN pg_catalog.pg_namespace AS version_schema ON version_schema.oid = version.relnamespace
-           WHERE version_schema.nspname = 'public' AND version.relname = 'alembic_version'
-             AND version.relkind = 'r' AND version.relpersistence = 'p' AND version.relowner = bootstrap.oid
-             AND NOT version.relispartition
-             AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits AS i
-                             WHERE i.inhrelid = version.oid OR i.inhparent = version.oid)
-       ) AS exact_head,
+       CASE WHEN n.nspname = 'public' THEN ARRAY(
+           SELECT version_num::text FROM ONLY public.alembic_version LIMIT 2
+       ) END AS version_heads,
        CASE c.relkind
-         WHEN 'r' THEN c.relpersistence = 'p' AND c.relowner = n.nspowner AND c.relowner = bootstrap.oid
+         WHEN 'r' THEN c.relpersistence = 'p' AND c.relowner = bootstrap.oid
             AND NOT c.relispartition
             AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits AS i
                             WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)
             AND t.typtype = 'c' AND t.typisdefined AND t.typrelid = c.oid
             AND t.typnamespace = n.oid AND t.typname = c.relname AND t.typowner = c.relowner
+            AND CASE WHEN n.nspname = 'public' THEN
+                access_method.amname = 'heap'
+                AND c.reltablespace = 0::oid AND c.reloptions IS NULL AND c.relreplident = 'd'
+                AND NOT (c.relrowsecurity OR c.relforcerowsecurity)
+                AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite AS rw WHERE rw.ev_class = c.oid)
+                AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger AS tr WHERE tr.tgrelid = c.oid)
+            ELSE c.relowner = n.nspowner END
          WHEN 'i' THEN c.relpersistence = 'p' AND c.relowner = bootstrap.oid
             AND index_parent.relnamespace = n.oid AND index_parent.relkind = 'r'
          ELSE false
@@ -142,8 +147,9 @@ JOIN pg_catalog.pg_roles AS bootstrap ON bootstrap.rolname = current_user
 LEFT JOIN pg_catalog.pg_type AS t ON t.oid = c.reltype
 LEFT JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.oid
 LEFT JOIN pg_catalog.pg_class AS index_parent ON index_parent.oid = i.indrelid
-WHERE n.nspname = 'dayu_platform'
-ORDER BY (c.relname <> 'organizations'), c.relname COLLATE pg_catalog."C"
+LEFT JOIN pg_catalog.pg_am AS access_method ON access_method.oid = c.relam
+WHERE n.nspname = 'dayu_platform' OR (n.nspname = 'public' AND c.relname = 'alembic_version')
+ORDER BY (c.relname <> 'organizations'), n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"
 """)
 
 
@@ -180,12 +186,30 @@ class F0BaselineRelation:
 
 
 @dataclass(frozen=True, slots=True)
+class F0BaselineVersion:
+    """原 0008 唯一 Alembic 版本行及其独立技术表的物理身份。"""
+
+    head: str
+    schema_oid: int
+    schema_owner_oid: int
+    schema_raw_acl: str | None
+    relation_oid: int
+    rowtype_oid: int
+    owner_oid: int
+    column: F0BaselineColumn
+    primary_key: F0BaselineConstraint
+    primary_index: F0BaselineIndex
+    acl: F0BaselineTableACL
+
+
+@dataclass(frozen=True, slots=True)
 class F0BaselineCatalog:
-    """同一目录快照中的关系和平台函数。"""
+    """同一目录快照中的平台对象及 Alembic 版本。"""
 
     relations: tuple[F0BaselineRelation, ...]
     routines: tuple[F0BaselineRoutine, ...]
     schema_acl: F0BaselineSchemaACL
+    version: F0BaselineVersion
 
 
 def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
@@ -242,21 +266,23 @@ def read_f0_baseline_relations(
     # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
     search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
-    rows = connection.execute(_RELATIONS, {"head": _PREDECESSOR}).all()
+    rows = connection.execute(_RELATIONS).all()
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
     routines: tuple[F0BaselineRoutine, ...] | None = None
     schema_acl: F0BaselineSchemaACL | None = None
+    version: F0BaselineVersion | None = None
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
     for row in rows:
         (
+            namespace, namespace_oid, namespace_owner, namespace_acl,
             name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced,
-            exact_head, admissible, raw, keys, indexes, policies, triggers, raw_routines,
+            version_heads, admissible, raw, keys, indexes, policies, triggers, raw_routines,
             table_acl, raw_schema_acl, internal_triggers_bound,
         ) = row
-        if exact_head is not True or admissible is not True or internal_triggers_bound is not True:
+        if admissible is not True or internal_triggers_bound is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
-        if kind == "i":
+        if namespace == "dayu_platform" and kind == "i":
             continue
         if (
             type(name) is not str or kind != "r" or type(enabled) is not bool or type(forced) is not bool
@@ -265,6 +291,26 @@ def read_f0_baseline_relations(
             raise PlatformMigrationAdmissionError(_DRIFT)
         columns = _read_columns(name, raw)
         constraints, physical_indexes = read_f0_baseline_keys(name, keys, indexes)
+        if namespace == "public":
+            if (
+                name != _VERSION_TABLE or version is not None or version_heads != [_PREDECESSOR]
+                or type(namespace_oid) is not int or not 0 < namespace_oid <= _UINT32_MAX
+                or type(namespace_owner) is not int or not 0 < namespace_owner <= _UINT32_MAX
+                or (namespace_acl is not None and type(namespace_acl) is not str)
+                or policies != [] or triggers != []
+            ):
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            (column,) = columns
+            (primary_key,) = constraints
+            (primary_index,) = physical_indexes
+            if primary_key.index_oid != primary_index.oid:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            version = F0BaselineVersion(
+                _PREDECESSOR, namespace_oid, namespace_owner, namespace_acl,
+                relation_oid, rowtype_oid, owner_oid, column,
+                primary_key, primary_index, read_f0_baseline_version_acl(table_acl, owner_oid, column.name),
+            )
+            continue
         exact_policies = read_f0_baseline_policies(name, enabled, policies)
         exact_triggers = read_f0_baseline_triggers(name, triggers)
         if name == "organizations":
@@ -282,14 +328,14 @@ def read_f0_baseline_relations(
         (name, private, private) for name, private in _EXPECTED
     ):
         raise PlatformMigrationAdmissionError(_DRIFT)
-    if routines is None or schema_acl is None:
+    if routines is None or schema_acl is None or version is None:
         raise PlatformMigrationAdmissionError(_DRIFT)
     routine_oids = {routine.name: routine.oid for routine in routines if not routine.arguments}
     if any(routine_oids.get(trigger.routine_name) != trigger.routine_oid
            for table in tables for trigger in table.triggers):
         raise PlatformMigrationAdmissionError(_DRIFT)
     assert_migration_lock(connection, witness)
-    return F0BaselineCatalog(tuple(tables), routines, schema_acl)
+    return F0BaselineCatalog(tuple(tables), routines, schema_acl, version)
 
 
 def _table_name(table: F0BaselineRelation) -> str:

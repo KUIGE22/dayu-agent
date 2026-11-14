@@ -182,6 +182,79 @@ def test_baseline_retains_native_acl_order_separately_from_grant_meaning(origina
         transaction.rollback()
 
 
+def test_baseline_version_header_binds_native_catalog_and_head(original_pg: Engine) -> None:
+    """核对 original_pg 的技术版本表、原 ACL 及 head 的完整实际身份。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 物理目录、唯一版本行或原 owner 权限与返回证据不符。
+    """
+    with original_pg.begin() as connection:
+        witness = acquire_migration_lock(connection)
+        baseline = read_f0_baseline(connection, witness)
+        version = baseline.version
+        assert query_all(connection, """
+            SELECT n.oid, n.nspowner, n.nspacl::text, c.oid, c.reltype, c.relowner, v.version_num, a.attnum,
+                   a.atttypid, a.atttypmod, a.attcollation, a.attnotnull, k.oid, k.conindid,
+                   c.relacl::text, a.attacl::text
+            FROM ONLY public.alembic_version AS v
+            JOIN pg_catalog.pg_class AS c ON c.oid = v.tableoid
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum = 1
+            JOIN pg_catalog.pg_constraint AS k ON k.conrelid = c.oid AND k.contype = 'p'
+        """) == [(
+            version.schema_oid, version.schema_owner_oid, version.schema_raw_acl,
+            version.relation_oid, version.rowtype_oid, version.owner_oid, version.head,
+            version.column.number, version.column.type_oid, version.column.type_modifier,
+            version.column.collation_oid, version.column.not_null, version.primary_key.oid,
+            version.primary_index.oid, version.acl.raw_acl, version.acl.attribute_acls[0].raw_acl,
+        )]
+        assert version.head == "0008_candidate_intake"
+        assert version.column.formatted_type == "character varying(32)"
+        assert version.column.default_sql is None
+        assert version.primary_key.name == version.primary_index.name == "alembic_version_pkc"
+        assert version.primary_key.index_oid == version.primary_index.oid
+        assert version.acl.raw_acl is None and version.acl.attribute_acls[0].raw_acl is None
+        assert version.acl.columns == ()
+        assert query_all(connection, """
+            SELECT g.grantor, g.grantee, g.privilege_type, g.is_grantable
+            FROM pg_catalog.pg_class AS c CROSS JOIN LATERAL
+                pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) AS g
+            WHERE c.oid = 'public.alembic_version'::pg_catalog.regclass
+            ORDER BY g.grantee, g.privilege_type COLLATE pg_catalog."C"
+        """) == [
+            (grant.grantor_oid, grant.grantee_oid, grant.privilege, grant.grantable)
+            for grant in version.acl.grants
+        ]
+        assert len(baseline.relations) == 34
+
+
+def test_baseline_version_header_retains_existing_public_schema_acl(original_pg: Engine) -> None:
+    """确认 original_pg 的现有 public schema 授权原值独立保留。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 版本表的身份或命名空间原始 ACL 与目录不符。
+    """
+    with original_pg.connect() as connection, connection.begin() as transaction:
+        witness = acquire_migration_lock(connection)
+        before = read_f0_baseline_relations(connection, witness).version
+        connection.exec_driver_sql("GRANT CREATE ON SCHEMA public TO dayu_platform_audit")
+        after = read_f0_baseline_relations(connection, witness).version
+        assert after.schema_raw_acl != before.schema_raw_acl
+        assert after.schema_raw_acl == connection.exec_driver_sql("""
+            SELECT nspacl::text FROM pg_catalog.pg_namespace WHERE oid = 'public'::pg_catalog.regnamespace
+        """).scalar_one()
+        assert (after.schema_oid, after.schema_owner_oid, after.relation_oid, after.acl) == (
+            before.schema_oid, before.schema_owner_oid, before.relation_oid, before.acl,
+        )
+        transaction.rollback()
+
+
 @pytest.mark.parametrize("statements", (
     pytest.param(("CREATE TABLE dayu_platform.unexpected (id int)",), id="extra-table"),
     pytest.param(("DROP TABLE dayu_platform.candidate_intake_receipts",), id="missing-table"),
@@ -201,6 +274,46 @@ def test_baseline_retains_native_acl_order_separately_from_grant_meaning(origina
     pytest.param(("ALTER TABLE dayu_platform.candidate_intake_receipts OWNER TO dayu_platform_audit",), id="owner"),
     pytest.param(("UPDATE public.alembic_version SET version_num = '0007_strict_evidence'",), id="head"),
     pytest.param(("INSERT INTO public.alembic_version VALUES ('0007_strict_evidence')",), id="two-heads"),
+    pytest.param(("DELETE FROM public.alembic_version",), id="version-empty"),
+    pytest.param((
+        "ALTER TABLE public.alembic_version ALTER COLUMN version_num TYPE varchar(64)",
+    ), id="version-typmod"),
+    pytest.param((
+        "ALTER TABLE public.alembic_version ALTER COLUMN version_num TYPE integer USING 1",
+    ), id="version-type"),
+    pytest.param(("ALTER TABLE public.alembic_version RENAME COLUMN version_num TO other",), id="version-column"),
+    pytest.param((
+        "ALTER TABLE public.alembic_version ADD COLUMN other text",
+        "ALTER TABLE public.alembic_version DROP COLUMN other",
+    ), id="version-dropped-slot"),
+    pytest.param(("ALTER TABLE public.alembic_version DROP CONSTRAINT alembic_version_pkc",), id="version-no-pk"),
+    pytest.param((
+        "ALTER TABLE public.alembic_version RENAME CONSTRAINT alembic_version_pkc TO other",
+    ), id="version-pk-name"),
+    pytest.param((
+        "CREATE INDEX extra_version ON public.alembic_version (version_num)",
+    ), id="version-extra-index"),
+    pytest.param((
+        "ALTER INDEX public.alembic_version_pkc SET (fillfactor = 80)",
+    ), id="version-index-options"),
+    pytest.param((
+        "GRANT SELECT ON public.alembic_version TO PUBLIC",
+    ), id="version-table-acl"),
+    pytest.param((
+        "GRANT SELECT (version_num) ON public.alembic_version TO PUBLIC",
+    ), id="version-column-acl"),
+    pytest.param((
+        "ALTER TABLE public.alembic_version ENABLE ROW LEVEL SECURITY",
+    ), id="version-rls"),
+    pytest.param((
+        "CREATE POLICY extra_version ON public.alembic_version USING (true)",
+    ), id="version-policy"),
+    pytest.param((
+        "CREATE FUNCTION public.version_trigger() RETURNS trigger LANGUAGE plpgsql "
+        "AS 'BEGIN RETURN NEW; END;'",
+        "CREATE TRIGGER version_trigger BEFORE INSERT ON public.alembic_version "
+        "FOR EACH ROW EXECUTE FUNCTION public.version_trigger()",
+    ), id="version-trigger"),
     pytest.param(("ALTER TABLE dayu_platform.organizations ADD COLUMN unexpected text",), id="extra-column"),
     pytest.param((
         "ALTER TABLE dayu_platform.organizations ADD COLUMN unexpected text",

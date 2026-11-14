@@ -41,13 +41,20 @@ class F0BaselineIndex:
     oid: int
 
 
-_CONSTRAINTS: dict[str, dict[str, tuple[str, str]]] = {}
+# Alembic 1.18 的默认版本表主键独立于 34 张平台表。
+_CONSTRAINTS: dict[str, dict[str, tuple[str, str]]] = {
+    "alembic_version": {"alembic_version_pkc": ("p", "PRIMARY KEY (version_num)")},
+}
 for _table, _name, _kind, _definition in (*_EARLY_KEYS, *_LATER_KEY_CONSTRAINTS):
     _CONSTRAINTS.setdefault(_table, {})[_name] = (_kind, _definition)
 for _table, _name, _check in (*_EARLY_CHECKS, *_LATER_CHECKS):
     _CONSTRAINTS.setdefault(_table, {})[_name] = ("c", _check)
 
-_INDEXES: dict[str, dict[str, str]] = {}
+_INDEXES: dict[str, dict[str, str]] = {
+    "alembic_version": {
+        "alembic_version_pkc": "CREATE UNIQUE INDEX alembic_version_pkc ON public.alembic_version USING btree (version_num)",
+    },
+}
 for _table, _name, _definition in (*_EARLY_INDEXES, *_LATER_INDEXES):
     _INDEXES.setdefault(_table, {})[_name] = _definition
 

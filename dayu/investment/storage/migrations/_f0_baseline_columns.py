@@ -4,6 +4,8 @@ from dayu.investment.storage.migrations._f0_baseline_later_columns import _LATER
 
 # 0001–0006 的独立期望取自冻结 TestSchemaExact，保持列序。
 _EXPECTED_COLUMNS: dict[str, tuple[tuple[str, str, bool, str | None], ...]] = {
+    # 原 env 指定 public，Alembic 1.18 PostgreSQL 的 version_table_impl 生成此技术列。
+    "alembic_version": (("version_num", "character varying(32)", True, None),),
     "organizations": (
         ("id", "uuid", True, None),
         ("slug", "text", True, None),
