@@ -95,6 +95,7 @@
   - `test_b0_f0_parent_security.py` 在独占 PG16.14 验证 F0 五表租户策略和四表列级授权、实际租户过滤、目录偏离拒绝及回滚。
   - `test_b0_f0_migration_lock.py` 在独占 PG16.14 核对全局迁移锁的真实争用、同物理连接和事务身份、失败后的释放及 Alembic 调用方连接的所有权。
     同一入口核对原八份迁移的磁盘字节、线性图头和 `public.alembic_version`，拒绝其他版本目录、未准入端点、stamp、临时同名表及多版本状态。
+  - `test_b0_f0_inverse_preflight.py` 在原 0008 和隔离 F0 物理表上验证 B5 回退前的空表检查。持同一 P10A 事务锁并锁定五表后，拒绝任何关联或结果行，包括非活动旧关联。真实等待用例分别观察并发 writer 提交和回滚，核对新语句快照、锁释放及原数据保留。此检查目前为独立迁移组件。
   - `test_b0_f0_authority_carrier.py` 在独占 PG16.14 验证技术回执表的物理目录、默认授权拒绝、真实提交后的独立回读及身份漂移拒绝。
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。
   - `test_b0_f0_authority_roles.py` 与 `test_b0_f0_authority_history.py` 在独占 PG16 验证角色属性和共享依赖、已提交历史读回、现行角色漂移拒绝以及退休后新角色 OID。端点目录使用测试数据。
