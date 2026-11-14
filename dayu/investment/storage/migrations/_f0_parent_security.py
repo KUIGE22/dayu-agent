@@ -175,13 +175,16 @@ _ARC_COLUMNS = (
 )
 
 
-def _assert_security_catalog(connection: Connection, *, installed: bool, arc_cutover: bool = False) -> None:
+def _assert_security_catalog(
+    connection: Connection, *, installed: bool, arc_cutover: bool = False, owner_grants_applied: bool = True,
+) -> None:
     """比对五张表的 owner、租户策略和精确非 owner 授权。
 
     Args:
         connection: 持有原四表锁及全局迁移锁的迁移根事务。
         installed: 是否核验迁移写入后的目录。
         arc_cutover: 四个 v2 入口已切换 ARC 表和列授权。
+        owner_grants_applied: 四张父表已应用 owner 列级授权。
 
     Returns:
         无。
@@ -200,7 +203,7 @@ def _assert_security_catalog(connection: Connection, *, installed: bool, arc_cut
         )
     policies = connection.exec_driver_sql(_POLICY_CATALOG).all()
     grants = connection.exec_driver_sql(_ACL_CATALOG).all()
-    expected_grants = _ORIGINAL_ACL | _OWNER_ACL if installed else _ORIGINAL_ACL
+    expected_grants = _ORIGINAL_ACL | _OWNER_ACL if installed and owner_grants_applied else _ORIGINAL_ACL
     if arc_cutover:
         arc = "agent_run_correlations"
         expected_grants = {grant for grant in expected_grants if grant[0] != arc} | {
@@ -219,11 +222,12 @@ def _assert_security_catalog(connection: Connection, *, installed: bool, arc_cut
         raise PlatformMigrationAdmissionError(_CATALOG_DRIFT)
 
 
-def install_f0_parent_security(connection: Connection) -> None:
-    """安装 B1 五表租户策略和四张父表的受限 owner 授权。
+def install_f0_parent_security(connection: Connection, *, defer_owner_grants: bool = False) -> None:
+    """安装 B1 五表租户策略，并按当前迁移阶段安排受限 owner 授权。
 
     Args:
         connection: 已验证角色来源并持有全局迁移锁和 F0 四表前驱锁的迁移根事务。
+        defer_owner_grants: 分阶段安装时保留四张父表的原 ACL，最终授权由 U7 应用。
 
     Returns:
         无。原应用 ARC ACL 切换由四个 v2 入口的安装步骤承担。
@@ -239,10 +243,34 @@ def install_f0_parent_security(connection: Connection) -> None:
         raise PlatformMigrationAdmissionError(_ADMISSION_ERROR)
 
     _assert_security_catalog(connection, installed=False)
-    for statement in _OWNER_GRANTS:
-        connection.exec_driver_sql(statement)
+    if not defer_owner_grants:
+        for statement in _OWNER_GRANTS:
+            connection.exec_driver_sql(statement)
     # 由原策略 DDL 获取强锁，保留已裁决的锁来源和顺序。
     for statement in _POLICY_DDL.split(";"):
         if statement.strip():
             connection.exec_driver_sql(statement)
+    _assert_security_catalog(connection, installed=True, owner_grants_applied=not defer_owner_grants)
+
+
+def finalize_f0_parent_owner_grants(connection: Connection) -> None:
+    """核对策略和旧 ACL，应用四张父表的精确 owner 授权。
+
+    Args:
+        connection: 同一迁移根事务，五表策略已安装，ARC ACL 尚未切换。
+
+    Returns:
+        无。调用方继续切换 ARC 和入口权限。
+
+    Raises:
+        PlatformMigrationAdmissionError: 事务、角色、锁或目录不符。
+        DBAPIError: PostgreSQL 操作失败，调用方必须回滚根事务。
+    """
+    if not connection.in_transaction() or connection.in_nested_transaction():
+        raise PlatformMigrationAdmissionError(_ADMISSION_ERROR)
+    if connection.exec_driver_sql(_ADMISSION).scalar_one() is not True:
+        raise PlatformMigrationAdmissionError(_ADMISSION_ERROR)
+    _assert_security_catalog(connection, installed=True, owner_grants_applied=False)
+    for statement in _OWNER_GRANTS:
+        connection.exec_driver_sql(statement)
     _assert_security_catalog(connection, installed=True)

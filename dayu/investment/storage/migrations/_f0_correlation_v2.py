@@ -1,4 +1,6 @@
-"""同一迁移事务内安装封存 B1 函数并切换 ARC 写权限。"""
+"""在同一根事务分阶段安装 B1 私有函数及最终运行授权。"""
+
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -9,7 +11,11 @@ from dayu.investment.storage.migrations._f0_correlation_guard import _BODY, _ADM
 from dayu.investment.storage.migrations._f0_correlation_schema import _read_correlation_guard_identity
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
 from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
-from dayu.investment.storage.migrations._f0_parent_security import _ARC_COLUMNS, _assert_security_catalog
+from dayu.investment.storage.migrations._f0_parent_security import (
+    _ARC_COLUMNS,
+    _assert_security_catalog,
+    finalize_f0_parent_owner_grants,
+)
 from dayu.investment.storage.migrations._migration_authority_roles import RoleCatalog, read_migration_authority_roles
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
@@ -88,7 +94,7 @@ SELECT p.oid, p.proname::text, pg_catalog.oidvectortypes(p.proargtypes),
            FROM pg_catalog.aclexplode(p.proacl) AS grant_row
            LEFT JOIN pg_catalog.pg_roles AS r ON r.oid = grant_row.grantee
            ORDER BY grant_kind
-       ) = ARRAY['app','owner']
+       ) = CASE WHEN :runtime_grants_applied THEN ARRAY['app','owner'] ELSE ARRAY['owner'] END
 FROM pg_catalog.pg_proc AS p
 JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
 JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang
@@ -127,18 +133,47 @@ WHERE c.oid IN (
 ) AND a.grantee = c.relowner
 GROUP BY c.relname
 """)
+_PARENT_IDENTITIES = text("""
+SELECT c.relname::pg_catalog.text, c.oid, p.oid
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_policy AS p ON p.polrelid = c.oid AND p.polname = 'tenant_isolation'
+WHERE n.nspname = 'dayu_platform' AND c.relname::pg_catalog.text = ANY(:names)
+ORDER BY c.relname COLLATE pg_catalog."C"
+""")
 _TABLE_OWNER_GRANTS = ["DELETE", "INSERT", "REFERENCES", "SELECT", "TRIGGER", "TRUNCATE", "UPDATE"]
+_SET_SEARCH_PATH = text("SELECT pg_catalog.set_config('search_path', :path, true)")
+# 封存元组的每组顺序为 OWNER、REVOKE、GRANT。U6 留 owner 专用权限，U7 使用原 GRANT 字节。
+_FUNCTION_OWNERS = _FUNCTION_ACL[::3]
+_FUNCTION_REVOKES = _FUNCTION_ACL[1::3]
+_FUNCTION_GRANTS = _FUNCTION_ACL[2::3]
+
+
+@dataclass(frozen=True, slots=True)
+class F0CorrelationV2PrivateWitness:
+    """绑定 U6 安装结果和实际根事务，供 U7 在授权前重核。"""
+
+    function_owner_oid: int
+    executor_oid: int
+    runtime_roles: tuple[int, int]
+    guard: tuple[int, int, int]
+    parent_identities: tuple[tuple[str, int, int], ...]
+    routines: frozenset[int]
+    outcome_dependencies: frozenset[tuple[int, int, int, str]]
+    outcome_installed: bool
+    parent_grants_deferred: bool
+    _lock: MigrationLockWitness = field(repr=False, compare=False)
 
 
 def _check_role_dependencies(
-    owner: RoleCatalog, executor: RoleCatalog, database_oid: int, routines: set[int],
-    outcome_dependencies: set[tuple[int, int, int, str]],
+    owner: RoleCatalog, executor: RoleCatalog, database_oid: int, routines: frozenset[int],
+    outcome_dependencies: frozenset[tuple[int, int, int, str]],
 ) -> None:
     """核对两个新角色的已知目录依赖。未知依赖或外库引用时拒绝。"""
     if executor["shared_dependencies"]:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     actual_routines: set[int] = set()
-    unmatched_outcome = outcome_dependencies.copy()
+    unmatched_outcome = set(outcome_dependencies)
     for dep in owner["shared_dependencies"]:
         identity = dep["local_identity"]
         if dep["database_oid"] != database_oid or identity is None or identity["schema_name"] != "dayu_platform":
@@ -164,13 +199,17 @@ def _check_role_dependencies(
         raise PlatformMigrationAdmissionError(_CONFLICT)
 
 
-def _read_routines(connection: Connection, owner_oid: int, *, installed: bool) -> set[int]:
-    """读取四个保留名称的实际目录。安装前要求缺席，安装后比较完整合同。"""
-    rows = connection.execute(_FUNCTION_CATALOG, {"names": list(_FUNCTIONS), "owner_oid": owner_oid}).all()
+def _read_routines(
+    connection: Connection, owner_oid: int, *, installed: bool, runtime_grants_applied: bool = False,
+) -> frozenset[int]:
+    """读取四个保留名称。按阶段要求缺席、owner 私有或最终 app 授权；漂移时拒绝。"""
+    rows = connection.execute(_FUNCTION_CATALOG, {
+        "names": list(_FUNCTIONS), "owner_oid": owner_oid, "runtime_grants_applied": runtime_grants_applied,
+    }).all()
     if not installed:
         if rows:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        return set()
+        return frozenset()
     if len(rows) != len(_FUNCTIONS):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     routines: set[int] = set()
@@ -185,7 +224,7 @@ def _read_routines(connection: Connection, owner_oid: int, *, installed: bool) -
             raise PlatformMigrationAdmissionError(_CONFLICT)
         names.add(name)
         routines.add(oid)
-    return routines
+    return frozenset(routines)
 
 
 def _check_table_owner_privileges(connection: Connection) -> None:
@@ -195,73 +234,166 @@ def _check_table_owner_privileges(connection: Connection) -> None:
         raise PlatformMigrationAdmissionError(_CONFLICT)
 
 
-def install_f0_correlation_v2(
+def _read_parent_identities(connection: Connection) -> tuple[tuple[str, int, int], ...]:
+    """在父表锁内读取已验证关系及策略的 OID。身份集合不完整时拒绝。"""
+    identities: tuple[tuple[str, int, int], ...] = tuple(
+        (name, relation_oid, policy_oid)
+        for name, relation_oid, policy_oid in connection.execute(
+            _PARENT_IDENTITIES, {"names": list(_PARENT_TABLES)},
+        )
+    )
+    if tuple(name for name, _, _ in identities) != tuple(sorted(_PARENT_TABLES)) or any(
+        type(oid) is not int or oid <= 0 for _, relation, policy in identities for oid in (relation, policy)
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return identities
+
+
+def _stage_catalog(
     connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
-    outcome_installed: bool = False,
-) -> None:
-    """安装四个封存函数并核对旧写权限切换。
-
-    Args:
-        connection: 已通过 U4 和五父表权限检查的根事务连接。
-        lock: 当前根事务的实际全局锁见证。
-        function_owner_oid: 角色创建步骤已核对的实际 owner OID。
-        executor_oid: 角色创建步骤已核对的实际 executor OID。
-        outcome_installed: U5 已安装 Q01/O01、尚未应用最终运行授权时，核验其目录及共享依赖。
-
-    Returns:
-        无。调用方继续完整端点校验及提交。
-
-    Raises:
-        PlatformMigrationAdmissionError: 来源、目录或授权漂移，调用方须整体回滚。
-        DBAPIError: PostgreSQL 操作失败，调用方须整体回滚。
-    """
+    outcome_installed: bool, routines_installed: bool, runtime_grants_applied: bool, parent_grants_deferred: bool,
+) -> F0CorrelationV2PrivateWitness:
+    """核对当前阶段的角色、父表和例程目录，返回绑定证据；漂移时拒绝。"""
     assert_migration_lock(connection, lock)
     if (
         connection.exec_driver_sql(_ADMISSION).scalar_one() is not True
         or connection.exec_driver_sql(_PREREQUISITES).scalar_one() is not True
         or tuple(connection.exec_driver_sql(_ARC_COLUMNS_SQL).scalars()) != _ARC_COLUMNS
+        or connection.execute(_SCHEMA_OWNER_ACL, {"owner_oid": function_owner_oid}).scalar_one_or_none() is not True
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     guard = _read_correlation_guard_identity(connection, _BODY)
     runtime_roles = read_f0_baseline_runtime_roles(connection.exec_driver_sql(f"SELECT {RUNTIME_ROLES_SQL}").scalar_one())
-    _assert_security_catalog(connection, installed=True)
+    _assert_security_catalog(
+        connection, installed=True, arc_cutover=runtime_grants_applied,
+        owner_grants_applied=runtime_grants_applied or not parent_grants_deferred,
+    )
+    parent_identities = _read_parent_identities(connection)
     _check_table_owner_privileges(connection)
     owner, executor = read_migration_authority_roles(connection)
     if (owner["role_oid"], executor["role_oid"]) != (function_owner_oid, executor_oid):
-        raise PlatformMigrationAdmissionError(_CONFLICT)
-    if connection.execute(_SCHEMA_OWNER_ACL, {"owner_oid": function_owner_oid}).scalar_one_or_none() is not True:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     if not outcome_installed and connection.exec_driver_sql(_OUTCOME_ABSENT).scalar_one() is not True:
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    outcome_dependencies = (
-        read_f0_outcome_role_dependencies(connection, function_owner_oid, runtime_grants_applied=False)
-        if outcome_installed else set()
-    )
-    _check_role_dependencies(
-        owner, executor, lock.database_oid, _read_routines(connection, function_owner_oid, installed=False),
-        outcome_dependencies,
-    )
-
-    search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
-    set_search_path = text("SELECT pg_catalog.set_config('search_path', :path, true)")
-    connection.execute(set_search_path, {"path": "pg_catalog, pg_temp"})
-    for statement in (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL):
-        connection.exec_driver_sql(statement)
-    routines = _read_routines(connection, function_owner_oid, installed=True)
-    connection.execute(set_search_path, {"path": search_path})
-
-    _assert_security_catalog(connection, installed=True, arc_cutover=True)
-    if read_f0_baseline_runtime_roles(connection.exec_driver_sql(f"SELECT {RUNTIME_ROLES_SQL}").scalar_one()) != runtime_roles:
-        raise PlatformMigrationAdmissionError(_CONFLICT)
-    _check_table_owner_privileges(connection)
-    owner, executor = read_migration_authority_roles(connection)
-    if (owner["role_oid"], executor["role_oid"]) != (function_owner_oid, executor_oid):
-        raise PlatformMigrationAdmissionError(_CONFLICT)
-    if outcome_installed and read_f0_outcome_role_dependencies(
+    # Q01/O01 的最终授权由调用方在 B1 U7 之后执行。
+    outcome_dependencies = frozenset(read_f0_outcome_role_dependencies(
         connection, function_owner_oid, runtime_grants_applied=False,
-    ) != outcome_dependencies:
-        raise PlatformMigrationAdmissionError(_CONFLICT)
+    )) if outcome_installed else frozenset()
+    routines = _read_routines(
+        connection, function_owner_oid, installed=routines_installed, runtime_grants_applied=runtime_grants_applied,
+    )
     _check_role_dependencies(owner, executor, lock.database_oid, routines, outcome_dependencies)
-    if _read_correlation_guard_identity(connection, _BODY) != guard:
+    return F0CorrelationV2PrivateWitness(
+        function_owner_oid, executor_oid, runtime_roles, guard, parent_identities, routines, outcome_dependencies,
+        outcome_installed, parent_grants_deferred, lock,
+    )
+
+
+def install_f0_correlation_v2_private(
+    connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
+    outcome_installed: bool = False, parent_grants_deferred: bool = False,
+) -> F0CorrelationV2PrivateWitness:
+    """执行 U6 的四条私有 B1 例程安装。
+
+    Args:
+        connection: 已通过 U4 及五父表权限检查的根事务连接。
+        lock: 同一连接和根事务的锁见证。
+        function_owner_oid: 本次事务创建并核对的 function owner OID。
+        executor_oid: 本次事务创建并核对的 executor OID。
+        outcome_installed: U5 已安装 Q01/O01 私有目录。
+        parent_grants_deferred: U6 父表仅安装租户策略，列授权延至 U7。
+
+    Returns:
+        绑定实际例程、父表及策略 OID、守卫、角色和事务身份的 U6 见证。
+
+    Raises:
+        PlatformMigrationAdmissionError: 前驱、授权、锁或安装结果漂移。
+        DBAPIError: PostgreSQL 安装失败，调用方须回滚根事务。
+    """
+    assert_migration_lock(connection, lock)
+    search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
+    stage = {
+        "function_owner_oid": function_owner_oid, "executor_oid": executor_oid,
+        "outcome_installed": outcome_installed, "runtime_grants_applied": False,
+        "parent_grants_deferred": parent_grants_deferred,
+    }
+    before = _stage_catalog(connection, lock, routines_installed=False, **stage)
+    for statement in _CREATE:
+        connection.exec_driver_sql(statement)
+    for owner_sql, revoke_sql in zip(_FUNCTION_OWNERS, _FUNCTION_REVOKES, strict=True):
+        connection.exec_driver_sql(owner_sql)
+        connection.exec_driver_sql(revoke_sql)
+    after = _stage_catalog(connection, lock, routines_installed=True, **stage)
+    if replace(before, routines=after.routines) != after:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    connection.execute(_SET_SEARCH_PATH, {"path": search_path})
+    assert_migration_lock(connection, lock)
+    return after
+
+
+def finalize_f0_correlation_v2_acl(
+    connection: Connection, lock: MigrationLockWitness, witness: F0CorrelationV2PrivateWitness,
+) -> None:
+    """执行 U7 的 B1 运行授权和 ARC 权限切换。
+
+    Args:
+        connection: 与 U6 相同的根事务连接。
+        lock: U6 使用的同一锁见证。
+        witness: 私有安装函数返回的实际目录和事务见证。
+
+    Returns:
+        无。调用方完成其余 U7 授权和端点核验。
+
+    Raises:
+        PlatformMigrationAdmissionError: 私有目录、最终 ACL 或事务身份漂移。
+        DBAPIError: PostgreSQL 授权失败，调用方须回滚根事务。
+    """
+    if witness._lock is not lock:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)
+    search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
+    stage = {
+        "function_owner_oid": witness.function_owner_oid, "executor_oid": witness.executor_oid,
+        "outcome_installed": witness.outcome_installed, "routines_installed": True,
+        "parent_grants_deferred": witness.parent_grants_deferred,
+    }
+    if _stage_catalog(connection, lock, runtime_grants_applied=False, **stage) != witness:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    if witness.parent_grants_deferred:
+        finalize_f0_parent_owner_grants(connection)
+    for statement in (*_FUNCTION_GRANTS, *_CORRELATION_ACL):
+        connection.exec_driver_sql(statement)
+    if _stage_catalog(connection, lock, runtime_grants_applied=True, **stage) != witness:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    connection.execute(_SET_SEARCH_PATH, {"path": search_path})
+    assert_migration_lock(connection, lock)
+
+
+def install_f0_correlation_v2(
+    connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
+    outcome_installed: bool = False, parent_grants_deferred: bool = False,
+) -> None:
+    """在同一事务完成 B1 私有安装和运行授权，供独立 B1 调用路径使用。
+
+    Args:
+        connection: 已完成 U4 和父表权限检查的根事务连接。
+        lock: 当前根事务锁见证。
+        function_owner_oid: 实际创建的 function owner OID。
+        executor_oid: 实际创建的 executor OID。
+        outcome_installed: 是否已安装 U5 的私有 Q01/O01 目录。
+        parent_grants_deferred: 是否由本次 U7 补齐四张父表列授权。
+
+    Returns:
+        无。
+
+    Raises:
+        PlatformMigrationAdmissionError: 目录或事务身份漂移。
+        DBAPIError: PostgreSQL 执行失败，调用方须回滚根事务。
+    """
+    witness = install_f0_correlation_v2_private(
+        connection, lock, function_owner_oid=function_owner_oid, executor_oid=executor_oid,
+        outcome_installed=outcome_installed, parent_grants_deferred=parent_grants_deferred,
+    )
+    finalize_f0_correlation_v2_acl(connection, lock, witness)

@@ -9,15 +9,17 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._f0_baseline import read_f0_baseline
+from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt, capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_correlation_guard import install_f0_correlation_guard
 from dayu.investment.storage.migrations._f0_correlation_schema import install_f0_correlation_schema
-from dayu.investment.storage.migrations._f0_correlation_v2 import install_f0_correlation_v2
+from dayu.investment.storage.migrations._f0_correlation_v2 import (
+    finalize_f0_correlation_v2_acl,
+    install_f0_correlation_v2_private,
+)
 from dayu.investment.storage.migrations._f0_lease_release_guard import install_f0_lease_release_guard
 from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
 from dayu.investment.storage.migrations._f0_outcome_schema import install_f0_outcome_schema
 from dayu.investment.storage.migrations._f0_parent_security import install_f0_parent_security
-from dayu.investment.storage.migrations._f0_predecessor import assert_f0_predecessor_lineage
 from dayu.investment.storage.migrations._migration_authority_roles import (
     RoleCatalog,
     assert_migration_authority_roles_absent,
@@ -38,6 +40,7 @@ pytestmark = pytest.mark.integration
 
 _PREDECESSOR = "0008_candidate_intake"
 _LATE_FAILURE = "fixture F0 terminal native check"
+_B1_READ_SIGNATURE = "dayu_platform.read_agent_run_correlation_v2(uuid,uuid,uuid,uuid)"
 _ENDPOINT_COUNTS = """
 SELECT
     (SELECT count(*) FROM pg_catalog.pg_proc AS p
@@ -77,12 +80,36 @@ def _dependency_keys(role: RoleCatalog) -> set[tuple[int, int, int, str]]:
     }
 
 
+def _assert_b1_runtime_acl(connection: Connection, *, finalized: bool) -> None:
+    """查询实际有效权限，核对 U6 和 U7 的执行、原写入及 owner 权限差异。"""
+    grants = connection.exec_driver_sql("""
+        SELECT
+            (SELECT count(*) FROM pg_catalog.pg_proc p
+             WHERE p.pronamespace='dayu_platform'::regnamespace
+               AND p.proname IN ('reserve_agent_run_correlation_v2', 'read_agent_run_correlation_v2',
+                                 'append_agent_run_observation_v2', 'reconcile_agent_run_correlation_v2')
+               AND pg_catalog.has_function_privilege('dayu_platform_app', p.oid, 'EXECUTE')),
+            pg_catalog.has_table_privilege(
+                'dayu_platform_app', 'dayu_platform.agent_run_correlations', 'INSERT'),
+            pg_catalog.has_column_privilege(
+                'dayu_platform_function_owner', 'dayu_platform.agent_run_correlations', 'id', 'INSERT'),
+            pg_catalog.has_column_privilege(
+                'dayu_platform_function_owner', 'dayu_platform.organizations', 'id', 'UPDATE'),
+            pg_catalog.has_column_privilege(
+                'dayu_platform_function_owner', 'dayu_platform.job_runs', 'version', 'UPDATE'),
+            pg_catalog.has_column_privilege(
+                'dayu_platform_function_owner', 'dayu_platform.job_attempts', 'version', 'UPDATE'),
+            pg_catalog.has_column_privilege(
+                'dayu_platform_function_owner', 'dayu_platform.job_leases', 'version', 'UPDATE')
+    """).one()
+    assert tuple(grants) == (4 if finalized else 0, not finalized, finalized, finalized, finalized, finalized, finalized)
+
+
 def _install_components(
-    connection: Connection, lock: MigrationLockWitness, *, drift: str | None = None,
+    connection: Connection, lock: MigrationLockWitness, baseline: F0BaselineReceipt, *, drift: str | None = None,
 ) -> b1._Parents:
-    """按 U5、U6 安装对象，再应用 Q01/O01 运行授权。数据库异常整体传播。"""
-    assert_migration_authority_roles_absent(connection)
-    assert_f0_predecessor_lineage(connection)
+    """按 U5、U6 安装私有对象，在 U7 切换运行授权。数据库异常整体传播。"""
+    assert capture_f0_baseline_receipt(connection, lock) == baseline
     install_f0_lease_release_guard(connection, lock)
     _create_roles(connection)
     connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA dayu_platform TO {b1._OWNER}")
@@ -96,10 +123,28 @@ def _install_components(
     assert len(private_dependencies) == 4
     if drift == "private-routine-grant":
         connection.exec_driver_sql(outcome_acl[0])
-    install_f0_parent_security(connection)
-    install_f0_correlation_v2(
-        connection, lock, function_owner_oid=owner_oid, executor_oid=executor["role_oid"], outcome_installed=True,
+    install_f0_parent_security(connection, defer_owner_grants=True)
+    b1_witness = install_f0_correlation_v2_private(
+        connection, lock, function_owner_oid=owner_oid, executor_oid=executor["role_oid"],
+        outcome_installed=True, parent_grants_deferred=True,
     )
+    _assert_b1_runtime_acl(connection, finalized=False)
+    if drift == "private-b1-grant":
+        connection.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {_B1_READ_SIGNATURE} TO {b1._APP}")
+    if drift == "private-parent-grant":
+        connection.exec_driver_sql(f"GRANT UPDATE (version) ON dayu_platform.job_runs TO {b1._OWNER}")
+    if drift == "private-policy-recreate":
+        connection.exec_driver_sql("""
+            DROP POLICY tenant_isolation ON dayu_platform.organizations;
+            CREATE POLICY tenant_isolation ON dayu_platform.organizations
+            FOR ALL TO dayu_platform_app,dayu_platform_function_owner
+            USING ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
+            WITH CHECK ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
+        """)
+    finalize_f0_correlation_v2_acl(connection, lock, b1_witness)
+    _assert_b1_runtime_acl(connection, finalized=True)
+    if drift == "repeat-b1-finalize":
+        finalize_f0_correlation_v2_acl(connection, lock, b1_witness)
     private_owner, private_executor = read_migration_authority_roles(connection)
     connection.exec_driver_sql("\n".join(outcome_acl), execution_options={"no_parameters": True})
     if drift == "final-column-grant":
@@ -159,20 +204,22 @@ def _exercise_native_outcome(v2_cluster: PlatformCluster, parents: b1._Parents) 
         drop_temporary_login(v2_cluster, login)
 
 
-@pytest.mark.parametrize("branch", ("commit", "late-failure", "private-routine-grant", "final-column-grant"))
+@pytest.mark.parametrize("branch", (
+    "commit", "late-failure", "private-routine-grant", "private-b1-grant",
+    "private-parent-grant", "private-policy-recreate", "repeat-b1-finalize", "final-column-grant",
+))
 def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: str) -> None:
     """在真实根事务验证冻结对象顺序、授权漂移拒绝及末步异常回滚。"""
     bootstrap: Engine = create_engine(v2_cluster.bootstrap_dsn, hide_parameters=True, poolclass=NullPool)
     try:
         with bootstrap.begin() as conn:
-            before = read_f0_baseline(conn, acquire_migration_lock(conn))
+            before = capture_f0_baseline_receipt(conn, acquire_migration_lock(conn))
             _assert_original_empty(conn)
 
         if branch == "commit":
             with bootstrap.begin() as conn:
                 lock = acquire_migration_lock(conn)
-                assert read_f0_baseline(conn, lock) == before
-                parents = _install_components(conn, lock)
+                parents = _install_components(conn, lock, before)
                 _assert_uncommitted_catalog_is_private(bootstrap, lock)
                 assert_migration_lock(conn, lock)
             with bootstrap.begin() as conn:
@@ -184,8 +231,7 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
         if branch == "late-failure":
             with pytest.raises(DBAPIError) as rejected, bootstrap.begin() as conn:
                 lock = acquire_migration_lock(conn)
-                assert read_f0_baseline(conn, lock) == before
-                _install_components(conn, lock)
+                _install_components(conn, lock, before)
                 _assert_uncommitted_catalog_is_private(bootstrap, lock)
                 assert_migration_lock(conn, lock)
                 assert conn.exec_driver_sql("SELECT count(*) FROM dayu_platform.job_runs").scalar_one() == 1
@@ -193,15 +239,22 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
             assert isinstance(rejected.value.orig, RaiseException)
             assert rejected.value.orig.diag.message_primary == _LATE_FAILURE
         else:
+            message = {
+                "private-routine-grant": "F0_OUTCOME_CATALOG_CONFLICT",
+                "private-b1-grant": "F0_CORRELATION_V2_CATALOG_CONFLICT",
+                "private-parent-grant": "F0 parent security catalog drift",
+                "private-policy-recreate": "F0_CORRELATION_V2_CATALOG_CONFLICT",
+                "repeat-b1-finalize": "F0 parent security catalog drift",
+                "final-column-grant": "F0_OUTCOME_CATALOG_CONFLICT",
+            }[branch]
             with pytest.raises(
-                PlatformMigrationAdmissionError, match="^F0_OUTCOME_CATALOG_CONFLICT$",
+                PlatformMigrationAdmissionError, match=f"^{message}$",
             ), bootstrap.begin() as conn:
                 lock = acquire_migration_lock(conn)
-                assert read_f0_baseline(conn, lock) == before
-                _install_components(conn, lock, drift=branch)
+                _install_components(conn, lock, before, drift=branch)
 
         with bootstrap.begin() as conn:
-            after = read_f0_baseline(conn, acquire_migration_lock(conn))
+            after = capture_f0_baseline_receipt(conn, acquire_migration_lock(conn))
             assert after == before
             _assert_original_empty(conn)
     finally:
