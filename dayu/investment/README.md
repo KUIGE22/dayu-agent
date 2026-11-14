@@ -392,7 +392,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   隔离 v6 应用入口按请求绑定的不可变配置选择单独 ADMISSION 或同事务 ADMISSION 加 FILL。
   新配置绑定实际例程、回执表、权限和延迟检查。旧请求在新配置启用后仍返回原结果字节。
   显式 Python 执行能力以实际领取调用原 v6，校验原结果字节并通过原 JobStore 持久化完成回执。
-  经济提交和 Job 完成各自支持确认丢失恢复。Host Worker 接入、Q45 最终载荷、Q48 额外历史封套、
+  经济提交和 Job 完成各自支持确认丢失恢复。隔离环境可显式用 `ShadowExecutionWorkerGateway`
+  装配 `PlatformWorker`，专用领取、到期扫描和恢复按原 v6 Job 定义筛选。
+  默认 CLI 注册、Q45 最终载荷、Q48 额外历史封套、
   A1/A2 前态、外部供应商验签和原始行情字段语义解码仍待验收。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
