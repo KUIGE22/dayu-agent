@@ -168,7 +168,7 @@
   - `test_b0_ledger_integrity_t1_publication.py` 经专用 owner 写入已证实的分录失衡 Q84，恢复原分录后仍可按原字节重放回执。
   - `test_b0_staged_ledger_safety_incident.py` 使用原生 Q84 写入 Q80/Q81 并更新 Q82，核验原延迟守卫、跨租户拒绝和 Q68/Q72 消费。
   - `test_b0_human_brief_bounded_pause.py` 用独立审核绑定 Q69/Q60 原子发布。应用经原授权链确认完整 Q60 身份，验证丢失提交确认后的恢复。
-  - `test_b0_human_brief_eligible_pause.py` 以独立门槛审核和发布审核验证原生结算失衡触发暂停，绑定 Q84/Q80/Q69/Q60 与同截点规范证据，验收发布和精确简报确认的提交 ACK 恢复。
+  - `test_b0_human_brief_eligible_pause.py` 以独立门槛审核和发布审核验证原生结算失衡触发暂停，绑定 Q84/Q80/Q69/Q60 与同截点规范证据，从封存 Q68 读取原始简报并验收精确确认。覆盖发布及确认的提交 ACK 恢复、只读重复读取、跨租户和等待期间撤权。
   - `test_b0_human_session_provenance.py` 核验已有应用令牌的确认边界与私有真人会话入口，验证可信签发源缺失时拒绝且无副作用。
   - `test_b0_human_brief_eligible_evidence.py` 以封存 Q68 复算三臂结果、同口径账单和有引用主张，消费原生事故证据并拒绝声明正文漂移。该入口只生成规范化证据字节。
   - `test_b0_human_brief_external_gate.py` 以独立审批绑定三臂账本截面回读的单个门槛候选，拒绝未授权或偏离的来源。

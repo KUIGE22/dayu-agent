@@ -1,7 +1,9 @@
 """在隔离 PostgreSQL 验收已结算证据触发暂停、简报及人工确认。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from json import loads
+from queue import Queue
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_eligible_outcome_publication as outcome
+from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
 from tests.integration.investment import test_b0_human_brief_bounded_pause as bounded
 from tests.integration.investment import test_b0_human_brief_eligible_evidence as evidence
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
@@ -33,6 +36,8 @@ pytestmark = pytest.mark.integration
 _Row = outcome._Row
 _SOURCE = bounded._SOURCE.with_name("human-brief-eligible-pause.sql")
 _PIN = "eba4e251f39f620c05e55c0232fa94b5eb8a439631d97e7d59eb515a97b843dd"
+_READ_SOURCE = _SOURCE.with_name("published-brief-read.sql")
+_READ_PIN = "ee04388aba05ff1cb1f544fd2a6dc3921cfc02b2d786a722f27bd6a751815c9f"
 _REVIEWER = "dayu_eligible_brief_registry_reviewer"
 _REVIEW = text("""
     INSERT INTO dayu_platform.staged_eligible_brief_pause_registry_reviews_v2 (
@@ -44,6 +49,10 @@ _REVIEW = text("""
 _SAVE = text("""
     SELECT b.* FROM dayu_platform.persist_eligible_brief_pause_v2(
         :tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64))) b
+""")
+_READ = text("""
+    SELECT b.* FROM dayu_shadow_execution.read_published_brief_v1(
+        :tenant,:brief_input_id,CAST(:brief_input_version AS bigint),:brief_input_sha256,:bearer) b
 """)
 _TRACE = text("""
     SELECT t.incident_id,t.incident_sha256,t.trace_sha256,t.precedence_ordinal,t.matched
@@ -65,6 +74,7 @@ def _approve(admin: Engine, unit: _Row, monkeypatch: pytest.MonkeyPatch) -> _Row
             (bounded._SOURCE, bounded._PIN),
             (_SOURCE, _PIN),
             (bounded._ACK_SOURCE, bounded._ACK_PIN),
+            (_READ_SOURCE, _READ_PIN),
         ):
             conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
         registry = conn.exec_driver_sql("SELECT dayu_platform._eligible_brief_pause_registry_manifest_v2()").scalar_one()
@@ -122,6 +132,38 @@ def _commit_replay(engine: Engine, call: TextClause, params: _Row, monkeypatch: 
         assert dict(conn.execute(call, params).mappings().one()) == written
     return written
 
+
+
+def _assert_read_revoked_while_blocked(admin: Engine, app: Engine, locator: _Row) -> None:
+    """用实际表锁暂停两种读取，撤权提交后两种定位统一拒绝。"""
+    pids: Queue[int] = Queue()
+
+    def read(params: _Row) -> None:
+        """从授权应用后端发起读取，并把真实后端 ID 交给锁观察连接。"""
+        with app.begin() as conn:
+            v6._tenant(conn, params)
+            pid = conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(pid, int)
+            pids.put(pid)
+            conn.execute(_READ, params).one()
+
+    missing = {**locator, "brief_input_sha256": "e" * 64}
+    with ThreadPoolExecutor(max_workers=2) as workers, admin.connect() as blocker, admin.connect() as observer:
+        with blocker.begin():
+            v6._tenant(blocker, locator)
+            blocker.exec_driver_sql("LOCK TABLE dayu_platform.human_decision_briefs IN ACCESS EXCLUSIVE MODE")
+            blocker_pid = blocker.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(blocker_pid, int)
+            attempts = (workers.submit(read, locator), workers.submit(read, missing))
+            for _ in attempts:
+                locks._await_f0_lock_wait(observer, pids.get(timeout=5), blocker_pid)
+            assert blocker.execute(text("""
+                UPDATE dayu_platform.api_tokens SET status='revoked' WHERE tenant_id=:tenant AND id=:token
+            """), locator).rowcount == 1
+        for attempt in attempts:
+            with pytest.raises(DBAPIError) as denied:
+                attempt.result(timeout=5)
+            o44._assert_rejection(denied.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
 
 def test_settled_eligible_pause_publishes_exact_evidence_and_recovers_human_ack(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
@@ -240,10 +282,41 @@ def test_settled_eligible_pause_publishes_exact_evidence_and_recovers_human_ack(
         )
         assert conn.execute(trace._NO_WRITES).one() == (1, 1)
         actor, _authority = human._review_actor(conn, tenant)
-    intent = {**written, **actor}
+    locator = {**params, **actor}
+    v6._assert_rejected(app, _READ, {**locator, "brief_input_sha256": "f" * 64},
+                        "23514", "PUBLISHED_BRIEF_READ_TARGET_INVALID")
+    v6._assert_rejected(app, _READ, {**locator, "brief_input_sha256": str(params["brief_input_sha256"]) + "a"},
+                        "23514", "PUBLISHED_BRIEF_READ_TARGET_INVALID")
+    v6._assert_rejected(app, _READ, {**locator, "bearer": b"synthetic-invalid-token"},
+                        "42501", "SHADOW_AUTHORIZATION_DENIED")
+    other_tenant = uuid4()
+    v6._assert_rejected(app, _READ, {**locator, "tenant": other_tenant}, "42501", "SHADOW_AUTHORIZATION_DENIED")
+    readback: _Row = {}
+    for _ in range(2):
+        with app.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            v6._tenant(conn, locator)
+            readback = dict(conn.execute(_READ, locator).mappings().one())
+            assert set(readback) == {
+                "brief_input_id", "brief_input_version", "brief_input_sha256", "brief_id",
+                "brief_version", "brief_sha256", "brief_bytes",
+            }
+            assert readback == {name: written[name] for name in readback}
+    with admin.begin() as conn:
+        v6._tenant(conn, locator)
+        assert not conn.exec_driver_sql("""
+            SELECT has_function_privilege('dayu_platform_system_executor',
+                'dayu_shadow_execution.read_published_brief_v1(uuid,uuid,bigint,text,bytea)','EXECUTE')
+        """).scalar_one()
+        assert conn.exec_driver_sql("""
+            SELECT count(*) FROM dayu_shadow_execution.published_brief_acknowledgements_v1
+        """).scalar_one() == 0
+        assert conn.execute(trace._NO_WRITES).one() == (1, 1)
+    intent = {**readback, **actor}
     v6._assert_rejected(app, bounded._HUMAN_ACK, {**intent, "brief_sha256": "0" * 64}, "23514",
                         "PUBLISHED_BRIEF_ACK_TARGET_INVALID")
     _commit_replay(app, bounded._HUMAN_ACK, intent, monkeypatch)
+    _assert_read_revoked_while_blocked(admin, app, locator)
     with admin.begin() as conn:
         v6._tenant(conn, intent)
         assert conn.execute(text("""
