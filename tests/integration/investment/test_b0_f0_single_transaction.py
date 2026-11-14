@@ -1,5 +1,6 @@
 """在原 0008 上验证 F0/B5 候选组件的单事务组合和整体回滚。"""
 
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
@@ -123,6 +124,18 @@ def _install_components(
     assert len(private_dependencies) == 4
     if drift == "private-routine-grant":
         connection.exec_driver_sql(outcome_acl[0])
+    if drift == "private-outcome-check":
+        connection.exec_driver_sql("""
+            ALTER TABLE dayu_platform.agent_run_outcome_commits DROP CONSTRAINT ck_q1_inline_01 RESTRICT;
+            ALTER TABLE dayu_platform.agent_run_outcome_commits
+                ADD CONSTRAINT ck_q1_inline_01 CHECK (result_schema_version >= 0)
+        """)
+    if drift == "private-outcome-index":
+        connection.exec_driver_sql("""
+            DROP INDEX dayu_platform.ix_q1_outcome_readback RESTRICT;
+            CREATE INDEX ix_q1_outcome_readback ON dayu_platform.agent_run_outcome_commits
+                (tenant_id, job_run_id, correlation_id, reserved_host_run_id DESC)
+        """)
     install_f0_parent_security(connection, defer_owner_grants=True)
     b1_witness = install_f0_correlation_v2_private(
         connection, lock, function_owner_oid=owner_oid, executor_oid=executor["role_oid"],
@@ -141,7 +154,8 @@ def _install_components(
             USING ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
             WITH CHECK ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
         """)
-    finalize_f0_correlation_v2_acl(connection, lock, b1_witness)
+    finalize_lock = replace(lock) if drift == "private-lock-substitution" else lock
+    finalize_f0_correlation_v2_acl(connection, finalize_lock, b1_witness)
     _assert_b1_runtime_acl(connection, finalized=True)
     if drift == "repeat-b1-finalize":
         finalize_f0_correlation_v2_acl(connection, lock, b1_witness)
@@ -205,8 +219,10 @@ def _exercise_native_outcome(v2_cluster: PlatformCluster, parents: b1._Parents) 
 
 
 @pytest.mark.parametrize("branch", (
-    "commit", "late-failure", "private-routine-grant", "private-b1-grant",
-    "private-parent-grant", "private-policy-recreate", "repeat-b1-finalize", "final-column-grant",
+    "commit", "late-failure", "private-routine-grant", "private-outcome-check",
+    "private-outcome-index", "private-b1-grant",
+    "private-parent-grant", "private-policy-recreate", "private-lock-substitution",
+    "repeat-b1-finalize", "final-column-grant",
 ))
 def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: str) -> None:
     """在真实根事务验证冻结对象顺序、授权漂移拒绝及末步异常回滚。"""
@@ -241,9 +257,12 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
         else:
             message = {
                 "private-routine-grant": "F0_OUTCOME_CATALOG_CONFLICT",
+                "private-outcome-check": "F0_OUTCOME_CATALOG_CONFLICT",
+                "private-outcome-index": "F0_OUTCOME_CATALOG_CONFLICT",
                 "private-b1-grant": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "private-parent-grant": "F0 parent security catalog drift",
                 "private-policy-recreate": "F0_CORRELATION_V2_CATALOG_CONFLICT",
+                "private-lock-substitution": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "repeat-b1-finalize": "F0 parent security catalog drift",
                 "final-column-grant": "F0_OUTCOME_CATALOG_CONFLICT",
             }[branch]

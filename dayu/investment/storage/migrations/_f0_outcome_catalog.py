@@ -1,5 +1,7 @@
 """按原生目录核对 U5 的 Q01/O01 及其限定角色依赖。"""
 
+import json
+
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
@@ -64,11 +66,64 @@ _ROUTINE_SQL = ",\n    ".join(
     for name, digest, argument_types, argument_names in _ROUTINES
 )
 _POLICY_EXPRESSION = "((NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid = tenant_id)"
+# 冻结 P1:91–101、2042–2046、2443 的 PostgreSQL 16 规范目录投影。
+_HASH_CHECK_COLUMNS = (
+    (2, "sink_key_sha256"),
+    (8, "original_invocation_attempt_token_sha256"),
+    (11, "completing_attempt_token_sha256"),
+    (14, "envelope_sha256"),
+    (18, "result_document_sha256"),
+)
+_CHECKS = (
+    *((f"ck_q1_{name}", key, f"CHECK (({name} ~ '^[0-9a-f]{{64}}$'::text))")
+      for key, name in _HASH_CHECK_COLUMNS),
+    ("ck_q1_inline_01", 16, "CHECK ((result_schema_version > 0))"),
+    (
+        "ck_q1_inline_02", 12,
+        "CHECK (((host_outcome)::text = ANY ((ARRAY['NO_SEND_PROVEN'::character varying, "
+        "'RESULT_COMMITTED'::character varying, 'HOST_FAILED'::character varying, "
+        "'HOST_CANCELLED'::character varying, 'HOST_UNSETTLED'::character varying, "
+        "'SINK_COMMIT_UNKNOWN'::character varying, 'INTEGRITY_QUARANTINED'::character varying])::text[])))",
+    ),
+    (
+        "ck_q1_inline_03", 5,
+        "CHECK ((((char_length(reserved_host_run_id) >= 1) AND (char_length(reserved_host_run_id) <= 256)) "
+        "AND ((octet_length(convert_to(reserved_host_run_id, 'UTF8'::name)) >= 1) "
+        "AND (octet_length(convert_to(reserved_host_run_id, 'UTF8'::name)) <= 256))))",
+    ),
+)
+_CHECK_DEFINITIONS = json.dumps([{"name": name, "key": key, "definition": sql} for name, key, sql in _CHECKS])
+_SEARCH_PATH = "SELECT pg_catalog.current_setting('search_path')"
+_SET_SEARCH_PATH = text("SELECT pg_catalog.set_config('search_path', :path, true)")
 _CATALOG = text(f"""
 WITH expected_columns(number, name, type_oid, typmod) AS (
     VALUES {_COLUMN_SQL}
 ), expected_routines(name, body_sha256, argument_types, argument_names) AS (
     VALUES {_ROUTINE_SQL}
+), expected_checks AS (
+    SELECT name, ARRAY[key] AS keys, definition
+    FROM pg_catalog.jsonb_to_recordset(CAST(:checks AS pg_catalog.jsonb))
+        AS d(name pg_catalog.text, key pg_catalog.int2, definition pg_catalog.text)
+), expected_indexes(name, kind, keys) AS (
+    VALUES ('pk_agent_run_outcome_commits', 'p', ARRAY[1,2]::pg_catalog.int2[]),
+           ('uq_aro_one_generic_outcome', 'u', ARRAY[1,3,4,5]::pg_catalog.int2[]),
+           ('uq_aro_sink_result', 'u', ARRAY[1,2,14,18]::pg_catalog.int2[]),
+           ('ix_q1_outcome_readback', 'i', ARRAY[1,3,4,5]::pg_catalog.int2[])
+), expected_foreign_keys(name, keys, parent, parent_index, parent_kind, parent_columns) AS (
+    VALUES ('fk_agent_run_outcome_commits_tenant_organizations', ARRAY[1]::pg_catalog.int2[],
+            'organizations', 'pk_organizations', 'p', ARRAY['id']),
+           ('fk_generic_outcome_job', ARRAY[1,3]::pg_catalog.int2[],
+            'job_runs', 'uq_job_runs_tenant_id_id', 'u', ARRAY['tenant_id', 'id']),
+           ('fk_generic_outcome_correlation', ARRAY[1,3,4,5,6,7,8]::pg_catalog.int2[],
+            'agent_run_correlations', 'uq_arc_full_authority', 'u',
+            ARRAY['tenant_id', 'job_run_id', 'id', 'reserved_host_run_id', 'original_invocation_attempt_id',
+                  'original_invocation_attempt_fence', 'original_invocation_attempt_token_sha256']),
+           ('fk_generic_outcome_original_attempt', ARRAY[1,3,6,7,8]::pg_catalog.int2[],
+            'job_attempts', 'uq_job_attempt_exact_authority', 'u',
+            ARRAY['tenant_id', 'job_run_id', 'id', 'fence', 'lease_token_sha256']),
+           ('fk_generic_outcome_completing_attempt', ARRAY[1,3,9,10,11]::pg_catalog.int2[],
+            'job_attempts', 'uq_job_attempt_exact_authority', 'u',
+            ARRAY['tenant_id', 'job_run_id', 'id', 'fence', 'lease_token_sha256'])
 ), subject AS (
     SELECT c.oid AS table_oid, c.reltype AS rowtype_oid, c.relnamespace AS namespace_oid,
            c.relowner AS bootstrap_oid, owner.oid AS owner_oid, app.oid AS app_oid, audit.oid AS audit_oid,
@@ -117,6 +172,102 @@ WITH expected_columns(number, name, type_oid, typmod) AS (
     JOIN pg_catalog.pg_attribute AS a ON a.attrelid = s.table_oid AND (a.attnum > 0 OR a.attacl IS NOT NULL)
     LEFT JOIN expected_columns AS e ON e.number = a.attnum
     LEFT JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
+), local_indexes AS (
+    SELECT i.indexrelid AS oid, e.name, e.kind, e.keys,
+       e.name IS NOT NULL AND cls.relnamespace = s.namespace_oid AND cls.relowner = s.bootstrap_oid
+       AND cls.relkind = 'i' AND cls.relpersistence = 'p' AND am.amname = 'btree'
+       AND cls.reloptions IS NULL AND cls.reltablespace = 0 AND NOT cls.relispartition
+       AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+       AND NOT (i.indisexclusion OR i.indisclustered OR i.indisreplident OR i.indnullsnotdistinct)
+       AND i.indisprimary = (e.kind = 'p') AND i.indisunique = (e.kind <> 'i')
+       AND i.indexprs IS NULL AND i.indpred IS NULL
+       AND i.indnatts = pg_catalog.cardinality(e.keys) AND i.indnkeyatts = i.indnatts
+       AND ARRAY(SELECT pg_catalog.unnest(i.indkey)) = e.keys
+       AND ARRAY(SELECT pg_catalog.unnest(i.indoption)) =
+           pg_catalog.array_fill(0::pg_catalog.int2, ARRAY[i.indnatts::pg_catalog.int4])
+       AND ARRAY(SELECT pg_catalog.unnest(i.indcollation)) = ARRAY(
+           SELECT a.attcollation
+           FROM pg_catalog.unnest(e.keys) WITH ORDINALITY AS k(number, ord)
+           JOIN pg_catalog.pg_attribute AS a ON a.attrelid = s.table_oid AND a.attnum = k.number
+           ORDER BY k.ord
+       )
+       AND ARRAY(SELECT pg_catalog.unnest(i.indclass)) = ARRAY(
+           SELECT oc.oid
+           FROM pg_catalog.unnest(e.keys) WITH ORDINALITY AS k(number, ord)
+           JOIN expected_columns AS a ON a.number = k.number
+           JOIN pg_catalog.pg_opclass AS oc ON oc.opcmethod = am.oid
+               AND oc.opcnamespace = 'pg_catalog'::pg_catalog.regnamespace
+               AND oc.opcname = CASE a.type_oid
+                   WHEN 2950 THEN 'uuid_ops' WHEN 1042 THEN 'bpchar_ops' WHEN 25 THEN 'text_ops' END
+           ORDER BY k.ord
+       ) AS exact
+    FROM subject AS s
+    JOIN pg_catalog.pg_index AS i ON i.indrelid = s.table_oid
+    JOIN pg_catalog.pg_class AS cls ON cls.oid = i.indexrelid
+    LEFT JOIN pg_catalog.pg_am AS am ON am.oid = cls.relam
+    LEFT JOIN expected_indexes AS e ON e.name = cls.relname::pg_catalog.text
+), foreign_keys AS (
+    SELECT con.oid, con.conkey = e.keys
+       AND parent.relname::pg_catalog.text = e.parent AND parent.relnamespace = s.namespace_oid
+       AND parent.relowner = s.bootstrap_oid AND parent.relkind = 'r'
+       AND backing.relname::pg_catalog.text = e.parent_index AND backing.relnamespace = s.namespace_oid
+       AND backing.relowner = s.bootstrap_oid AND backing.relkind = 'i'
+       AND parent_key.conindid = con.conindid AND parent_key.conkey = con.confkey
+       AND parent_key.convalidated AND NOT (parent_key.condeferrable OR parent_key.condeferred)
+       AND idx.indrelid = con.confrelid AND idx.indisunique AND idx.indimmediate
+       AND idx.indisvalid AND idx.indisready AND idx.indislive AND idx.indpred IS NULL AND idx.indexprs IS NULL
+       AND idx.indnkeyatts = pg_catalog.cardinality(con.confkey) AND idx.indnatts = idx.indnkeyatts
+       AND ARRAY(SELECT pg_catalog.unnest(idx.indkey)) = con.confkey
+       AND ARRAY(
+           SELECT a.attname::pg_catalog.text
+           FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS k(number, ord)
+           JOIN pg_catalog.pg_attribute AS a ON a.attrelid = con.confrelid AND a.attnum = k.number AND NOT a.attisdropped
+           ORDER BY k.ord
+       ) = e.parent_columns
+       AND con.confmatchtype = 'f' AND con.confupdtype = 'a' AND con.confdeltype = 'r'
+       AND con.confdelsetcols IS NULL
+       AND ARRAY(
+           SELECT CASE WHEN t.tgisinternal AND t.tgenabled = 'O' AND t.tgparentid = 0
+                       AND t.tgconstrindid = con.conindid AND NOT (t.tgdeferrable OR t.tginitdeferred)
+                       AND t.tgnargs = 0 AND t.tgargs = pg_catalog.decode('', 'hex') AND t.tgattr::pg_catalog.text = ''
+                       AND t.tgqual IS NULL AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+                       AND proc.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+                       AND CASE WHEN proc.proname IN ('RI_FKey_check_ins', 'RI_FKey_check_upd')
+                                THEN t.tgrelid = s.table_oid AND t.tgconstrrelid = parent.oid
+                                ELSE t.tgrelid = parent.oid AND t.tgconstrrelid = s.table_oid END
+                       THEN proc.proname::pg_catalog.text || ':' || t.tgtype::pg_catalog.text END
+           FROM pg_catalog.pg_trigger AS t
+           JOIN pg_catalog.pg_proc AS proc ON proc.oid = t.tgfoid
+           WHERE t.tgconstraint = con.oid
+           ORDER BY proc.proname COLLATE pg_catalog."C"
+       ) = ARRAY['RI_FKey_check_ins:5', 'RI_FKey_check_upd:17', 'RI_FKey_noaction_upd:17', 'RI_FKey_restrict_del:9']
+       AS exact
+    FROM subject AS s
+    JOIN pg_catalog.pg_constraint AS con ON con.conrelid = s.table_oid AND con.contype = 'f'
+    JOIN expected_foreign_keys AS e ON e.name = con.conname::pg_catalog.text
+    JOIN pg_catalog.pg_class AS parent ON parent.oid = con.confrelid
+    JOIN pg_catalog.pg_class AS backing ON backing.oid = con.conindid
+    JOIN pg_catalog.pg_index AS idx ON idx.indexrelid = backing.oid
+    JOIN pg_catalog.pg_constraint AS parent_key ON parent_key.conrelid = parent.oid
+        AND parent_key.connamespace = s.namespace_oid AND parent_key.conname = backing.relname
+        AND parent_key.contype::pg_catalog.text = e.parent_kind
+), constraints AS (
+    SELECT con.connamespace = s.namespace_oid AND con.convalidated
+       AND NOT (con.condeferrable OR con.condeferred)
+       AND con.connoinherit = (con.contype <> 'c') AND con.conislocal
+       AND con.coninhcount = 0 AND con.conparentid = 0 AND con.contypid = 0 AND con.conexclop IS NULL
+       AND CASE con.contype
+           WHEN 'c' THEN con.conkey = c.keys AND pg_catalog.pg_get_constraintdef(con.oid) = c.definition
+                         AND con.confrelid = 0 AND con.conindid = 0 AND con.confkey IS NULL
+           WHEN 'p' THEN i.kind = 'p' AND con.conkey = i.keys AND con.confrelid = 0 AND con.confkey IS NULL
+           WHEN 'u' THEN i.kind = 'u' AND con.conkey = i.keys AND con.confrelid = 0 AND con.confkey IS NULL
+           WHEN 'f' THEN f.exact
+           ELSE false END AS exact
+    FROM subject AS s
+    JOIN pg_catalog.pg_constraint AS con ON con.conrelid = s.table_oid
+    LEFT JOIN expected_checks AS c ON c.name = con.conname::pg_catalog.text
+    LEFT JOIN local_indexes AS i ON i.oid = con.conindid AND i.name = con.conname::pg_catalog.text
+    LEFT JOIN foreign_keys AS f ON f.oid = con.oid
 ), routines AS (
     SELECT p.oid, e.name, p.proowner = s.owner_oid AND p.prokind = 'f' AND lang.lanname = 'plpgsql'
        AND p.provolatile = 'v' AND p.proparallel = 'u' AND p.prosecdef
@@ -180,6 +331,8 @@ WHERE ARRAY(
 ) = ARRAY['audit:SELECT', 'owner:DELETE', 'owner:INSERT', 'owner:REFERENCES', 'owner:SELECT',
           'owner:TRIGGER', 'owner:TRUNCATE', 'owner:UPDATE']
   AND (SELECT count(*) = {len(_COLUMNS)} AND bool_and(exact IS TRUE) FROM columns)
+  AND (SELECT count(*) = 16 AND bool_and(exact IS TRUE) FROM constraints)
+  AND (SELECT count(*) = 4 AND bool_and(exact IS TRUE) FROM local_indexes)
   AND (SELECT count(*) = {len(_ROUTINES)} AND bool_and(exact IS TRUE) FROM routines)
   AND (SELECT count(*) = 1 AND bool_and(exact IS TRUE) FROM policies)
   AND (SELECT count(*) = 1 AND bool_and(exact IS TRUE) FROM triggers)
@@ -207,15 +360,19 @@ def read_f0_outcome_role_dependencies(
     """
     if not connection.in_transaction() or connection.in_nested_transaction():
         raise PlatformMigrationAdmissionError(_CONFLICT)
+    # 约束表达式反解析固定于 PostgreSQL 内建命名空间，随后恢复调用方事务的路径。
+    search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
     dependencies = {
         (class_oid, object_oid, subid, kind)
         for class_oid, object_oid, subid, kind in connection.execute(
             _CATALOG, {
                 "owner_oid": owner_oid, "policy_expression": _POLICY_EXPRESSION,
-                "runtime_grants_applied": runtime_grants_applied,
+                "runtime_grants_applied": runtime_grants_applied, "checks": _CHECK_DEFINITIONS,
             },
         )
     }
+    connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     expected_count = len(_ROUTINES) + 1 + (len(_COLUMNS) if runtime_grants_applied else 0)
     if len(dependencies) != expected_count:
         raise PlatformMigrationAdmissionError(_CONFLICT)
