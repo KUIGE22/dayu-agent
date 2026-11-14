@@ -8,6 +8,7 @@ from dayu.investment.storage.migrations._f0_baseline_acl import RUNTIME_ROLES_SQ
 from dayu.investment.storage.migrations._f0_correlation_guard import _BODY, _ADMISSION
 from dayu.investment.storage.migrations._f0_correlation_schema import _read_correlation_guard_identity
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
+from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
 from dayu.investment.storage.migrations._f0_parent_security import _ARC_COLUMNS, _assert_security_catalog
 from dayu.investment.storage.migrations._migration_authority_roles import RoleCatalog, read_migration_authority_roles
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
@@ -43,6 +44,16 @@ _FUNCTIONS = {
     ),
 }
 _PARENT_TABLES = ("organizations", "job_runs", "job_attempts", "job_leases", "agent_run_correlations")
+_OUTCOME_ABSENT = """
+SELECT pg_catalog.to_regclass('dayu_platform.agent_run_outcome_commits') IS NULL
+   AND NOT EXISTS (
+       SELECT 1 FROM pg_catalog.pg_proc AS p
+       JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'dayu_platform' AND p.proname IN (
+           'guard_q001_storage_v1', 'commit_agent_run_outcome_v1', 'read_agent_run_outcome_v1'
+       )
+   )
+"""
 _PREREQUISITES = """
 SELECT NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_default_acl AS d
@@ -121,15 +132,21 @@ _TABLE_OWNER_GRANTS = ["DELETE", "INSERT", "REFERENCES", "SELECT", "TRIGGER", "T
 
 def _check_role_dependencies(
     owner: RoleCatalog, executor: RoleCatalog, database_oid: int, routines: set[int],
+    outcome_dependencies: set[tuple[int, int, int, str]],
 ) -> None:
     """核对两个新角色的已知目录依赖。未知依赖或外库引用时拒绝。"""
     if executor["shared_dependencies"]:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     actual_routines: set[int] = set()
+    unmatched_outcome = outcome_dependencies.copy()
     for dep in owner["shared_dependencies"]:
         identity = dep["local_identity"]
         if dep["database_oid"] != database_oid or identity is None or identity["schema_name"] != "dayu_platform":
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        key = (dep["class_oid"], dep["object_oid"], dep["object_subid"], dep["dependency_type"])
+        if key in unmatched_outcome:
+            unmatched_outcome.remove(key)
+            continue
         kind = identity["kind"]
         if kind == "routine" and dep["dependency_type"] == "o" and dep["object_oid"] in routines:
             actual_routines.add(dep["object_oid"])
@@ -143,7 +160,7 @@ def _check_role_dependencies(
             continue
         else:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-    if actual_routines != routines:
+    if actual_routines != routines or unmatched_outcome:
         raise PlatformMigrationAdmissionError(_CONFLICT)
 
 
@@ -180,6 +197,7 @@ def _check_table_owner_privileges(connection: Connection) -> None:
 
 def install_f0_correlation_v2(
     connection: Connection, lock: MigrationLockWitness, *, function_owner_oid: int, executor_oid: int,
+    outcome_installed: bool = False,
 ) -> None:
     """安装四个封存函数并核对旧写权限切换。
 
@@ -188,6 +206,7 @@ def install_f0_correlation_v2(
         lock: 当前根事务的实际全局锁见证。
         function_owner_oid: 角色创建步骤已核对的实际 owner OID。
         executor_oid: 角色创建步骤已核对的实际 executor OID。
+        outcome_installed: U5 已安装 Q01/O01、尚未应用最终运行授权时，核验其目录及共享依赖。
 
     Returns:
         无。调用方继续完整端点校验及提交。
@@ -212,9 +231,16 @@ def install_f0_correlation_v2(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     if connection.execute(_SCHEMA_OWNER_ACL, {"owner_oid": function_owner_oid}).scalar_one_or_none() is not True:
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    _check_role_dependencies(owner, executor, lock.database_oid, _read_routines(
-        connection, function_owner_oid, installed=False,
-    ))
+    if not outcome_installed and connection.exec_driver_sql(_OUTCOME_ABSENT).scalar_one() is not True:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    outcome_dependencies = (
+        read_f0_outcome_role_dependencies(connection, function_owner_oid, runtime_grants_applied=False)
+        if outcome_installed else set()
+    )
+    _check_role_dependencies(
+        owner, executor, lock.database_oid, _read_routines(connection, function_owner_oid, installed=False),
+        outcome_dependencies,
+    )
 
     search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
     set_search_path = text("SELECT pg_catalog.set_config('search_path', :path, true)")
@@ -231,7 +257,11 @@ def install_f0_correlation_v2(
     owner, executor = read_migration_authority_roles(connection)
     if (owner["role_oid"], executor["role_oid"]) != (function_owner_oid, executor_oid):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    _check_role_dependencies(owner, executor, lock.database_oid, routines)
+    if outcome_installed and read_f0_outcome_role_dependencies(
+        connection, function_owner_oid, runtime_grants_applied=False,
+    ) != outcome_dependencies:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    _check_role_dependencies(owner, executor, lock.database_oid, routines, outcome_dependencies)
     if _read_correlation_guard_identity(connection, _BODY) != guard:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)
