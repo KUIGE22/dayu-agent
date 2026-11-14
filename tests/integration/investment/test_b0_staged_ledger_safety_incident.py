@@ -45,11 +45,23 @@ _ACK = "synthetic O45 COMMIT acknowledgement loss"
 
 def _install(conn: Connection) -> None:
     """安装独占候选并挂载两个原始的延迟配对守卫。"""
-    conn.exec_driver_sql("""
-        CREATE SCHEMA dayu_ineligible_identity;
-        REVOKE ALL ON SCHEMA dayu_ineligible_identity FROM PUBLIC;
-        CREATE EXTENSION "uuid-ossp" WITH SCHEMA dayu_ineligible_identity;
-    """, execution_options=archive._NO_PARAMETERS)
+    if not conn.exec_driver_sql("SELECT EXISTS (SELECT FROM pg_extension WHERE extname='uuid-ossp')").scalar_one():
+        conn.exec_driver_sql("""
+            CREATE SCHEMA dayu_ineligible_identity;
+            REVOKE ALL ON SCHEMA dayu_ineligible_identity FROM PUBLIC;
+            CREATE EXTENSION "uuid-ossp" WITH SCHEMA dayu_ineligible_identity;
+        """, execution_options=archive._NO_PARAMETERS)
+    assert conn.exec_driver_sql("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+            JOIN pg_depend d ON (d.refclassid,d.refobjid,d.classid,d.deptype)
+                =('pg_extension'::regclass,e.oid,'pg_proc'::regclass,'e')
+            JOIN pg_proc p ON p.oid=d.objid AND p.pronamespace=n.oid
+            WHERE e.extname='uuid-ossp' AND n.nspname='dayu_ineligible_identity'
+              AND p.oid=to_regprocedure('dayu_ineligible_identity.uuid_generate_v5(uuid,text)')
+              AND p.prorettype='uuid'::regtype AND p.prokind='f'
+        )
+    """).scalar_one()
     candidate = codec._pinned(_SQL, _PIN).decode()
     with pytest.raises(DBAPIError) as unguarded, conn.begin_nested():
         conn.exec_driver_sql(candidate, execution_options=archive._NO_PARAMETERS)

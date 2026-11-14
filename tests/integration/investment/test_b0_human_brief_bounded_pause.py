@@ -8,13 +8,14 @@ from queue import Queue
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, PoolProxiedConnection, text
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_publication as publication
 from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
+from tests.integration.investment import test_b0_human_brief_eligible_evidence as evidence
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
 from tests.integration.investment import test_b0_human_brief_incident_genesis as incident
 from tests.integration.investment import test_b0_human_brief_incident_items as safety
@@ -22,11 +23,13 @@ from tests.integration.investment import test_b0_human_brief_input_seal as seali
 from tests.integration.investment import test_b0_human_brief_pause_trace as trace
 from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_human_review_same_cut as human_review
+from tests.integration.investment import test_b0_ledger_integrity_t1_publication as q84
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_shadow_human_review_action as action
+from tests.integration.investment import test_b0_staged_ledger_safety_incident as q45
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
@@ -97,9 +100,36 @@ def _assert_revoked_while_waiting(admin: Engine, app: Engine, intent: final._Row
         """), pending).scalar_one() == 0
 
 
-@pytest.mark.parametrize("registry_reviewed", [True, False], ids=["independent-registry", "only-gate-approved"])
+def _install_eligible_successor(conn: Connection) -> None:
+    """保留冻结的 V1 事故夹具后，装载原生 Q84、O45 及经摘要校验的 V2。"""
+    for source, pin in ((trace._PATH / "human-brief-thresholds.sql", trace._THRESHOLD_PIN),
+                        (evidence._SQL, evidence._PIN)):
+        conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
+    q84.install_ledger_integrity_t1_publication_fixture(conn)
+    q45._install(conn)
+    successor = _SOURCE.with_name("human-brief-eligible-pause.sql")
+    digest = "eba4e251f39f620c05e55c0232fa94b5eb8a439631d97e7d59eb515a97b843dd"
+    conn.exec_driver_sql(codec._pinned(successor, digest).decode(), execution_options=archive._NO_PARAMETERS)
+    exposed = conn.execute(text("""
+        SELECT p.proname,r.role_name
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        CROSS JOIN unnest(ARRAY['dayu_platform_app','dayu_platform_system_executor','dayu_platform_audit',
+            'dayu_brief_gate_reviewer','dayu_bounded_brief_registry_reviewer','dayu_eligible_brief_registry_reviewer']) r(role_name)
+        WHERE n.nspname='dayu_platform' AND (p.proname LIKE '%eligible_brief_pause%v2'
+           OR p.proname='_eligible_brief_native_incidents_v2')
+          AND has_function_privilege(r.role_name,p.oid,'EXECUTE')
+    """)).all()
+    assert exposed == [("persist_eligible_brief_pause_v2", "dayu_platform_system_executor")]
+
+
+@pytest.mark.parametrize(("registry_reviewed", "coinstall_eligible"), [
+    pytest.param(True, False, id="independent-registry"),
+    pytest.param(False, False, id="only-gate-approved"),
+    pytest.param(True, True, id="with-eligible-successor"),
+])
 def test_bounded_pause_atomic_brief_requires_separate_registry_and_recovers_exact_ack(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, registry_reviewed: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    registry_reviewed: bool, coinstall_eligible: bool,
 ) -> None:
     """真实封存和门槛证据之上验证独立审核、双表回滚和精确重放。"""
     admin, app = shadow_v6_candidate_pg
@@ -153,6 +183,8 @@ def test_bounded_pause_atomic_brief_requires_separate_registry_and_recovers_exac
             v6._tenant(conn, keys)
             prior = incident.seed_brief_incident_genesis_fixture(conn, keys)
             safety._append_fixture(conn, keys, prior, kind="REVERSAL_GAP")
+            if coinstall_eligible:
+                _install_eligible_successor(conn)
         with rr.begin() as conn:
             v6._tenant(conn, keys)
             brief = dict(conn.execute(sealing._SEAL, keys).mappings().one())
