@@ -170,7 +170,7 @@
   - `test_b0_human_brief_policy.py` 绑定全量 Q09 规范策略和简报正文，验证两类已支持的阈值来源及拒绝越界选择器。
   - `test_b0_human_brief_continuation_items.py` 从原 BUY/O15 终态与 Q76 回执核对经证明的续办空集，保留 Q79 与原 Q48 的锁顺序。
   - `test_b0_brief_pending_checkpoint_observation.py` 验证隔离待结算回执及内部开放续办投影，原 O15 结算后从旧 Q78 精确回读。
-  - `test_b0_settlement_delegation.py` 复核待结算任务、原 Q77 确认、持久委托和 ACK 丢失恢复。保持冻结 P2a 物理守卫启用，验证委托时钟与原经济时钟，保留直接 A2 结算路径。
+  - `test_b0_settlement_delegation.py` 在隔离 PostgreSQL 复核原 Q77 确认、持久委托与直接 A2 结算。启用冻结 P2a 物理守卫和延迟证据校验，共装 P09 后验证 Q48 首次委托时间与 Q75/Q78 结算取样，以及真实经济提交丢失 ACK 后恢复同一回执。
   - `test_b0_human_brief_open_settlement.py` 将真实合成 BUY、委托 Q48/Q76、Q56 显式缺失、三臂比较及开放结算条目接入 Q68；覆盖 P2a 物理守卫启用时原 O15 在首次 Q68 前后结算、从封存 Q68 复算恢复证据、旧截点只读重放和拒绝条目摘要漂移。新版观察使用新时点计算账龄，复用同一 Q76，结算后的重放保留首次封存时点。
   - `test_b0_ledger_integrity_t1_source.py` 用原结算效果及分录合同复算 T1 账本来源，在回滚夹具中识别失衡和缺行。
   - `test_b0_ledger_integrity_t1_publication.py` 经专用 owner 写入已证实的分录失衡 Q84，恢复原分录后仍可按原字节重放回执。
