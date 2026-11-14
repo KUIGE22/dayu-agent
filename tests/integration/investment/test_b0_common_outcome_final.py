@@ -1,23 +1,34 @@
 """在原生 P1/PostgreSQL 验证 O33 最终封存的完整集合与关闭门。"""
 
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from psycopg import Error
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
-from dayu.investment.domain.portfolio_performance import PortfolioMetricInputsV1, compute_portfolio_metrics_v1
+from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.domain.portfolio_performance import (
+    PortfolioMetricInputsV1,
+    PortfolioMetricValuedPointV1,
+    compute_portfolio_metrics_v1,
+)
 from tests.integration.investment import test_b0_buy_fill_review_same_cut as public_cut
+from tests.integration.investment import test_b0_common_forward_missing as forward_owner
 from tests.integration.investment import test_b0_common_outcome_cut as ingress
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
 from tests.integration.investment import test_b0_human_review_same_cut as review
+from tests.integration.investment import test_b0_no_effect_observation as peer_observation
 from tests.integration.investment import test_b0_o15_replay_runtime as settlement
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
+from tests.integration.investment import test_b0_peer_no_effect as peer_owner
 from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
 from tests.integration.investment import test_b0_same_cut_portfolio_metrics as metrics
 from tests.integration.investment import test_b0_same_unit_peer_veto as peer
@@ -25,13 +36,21 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment import test_b0_three_arm_terminal_outcome as terminal
+from tests.integration.investment.settled_observation_fixture import observe_settled_checkpoint
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "9e0d94411ada6e979f354beeb98f3d148d5a8a16db30b4bd4710f9c488d7d6ea"
+_PIN = "7962173ec09eb85e039cd48c3f600b621e1a1ac1aea7a114f8f703603b8939cc"
+_LABEL_SOURCE = _SQL.with_name("assessment-correctness-label.sql")
+_LABEL_PIN = "653ee1c8ac25172915342af01dbbb053c246fd2e76979244ee624ecd61dbe1f8"
+_COVERAGE_SOURCE = _SQL.with_name("common-outcome-coverage.sql")
+_COVERAGE_PIN = "864ff75f081330eb74c16f0f79649a3878519735fe0965a99b746b017d3f592f"
+_LABEL = text(f"SELECT l.* FROM dayu_platform.generate_assessment_correctness_label_v1({forward_owner._CALL_ARGS}) l")
+_CALIBRATION = text(f"SELECT m.* FROM dayu_platform.generate_assessment_calibration_v1({ingress._CUT_ARGS}) m")
+_LABEL_ACK = "synthetic O37 commit acknowledgement loss"
 _FINAL = text(f"SELECT f.* FROM dayu_platform.finalize_common_outcome_snapshot_v1({ingress._CUT_ARGS}) f")
 _ROW = text("""
     SELECT pg_catalog.to_jsonb(s)::text FROM dayu_platform.common_outcome_snapshots s
@@ -60,6 +79,7 @@ def _stage_without_pairs(
     valuations: tuple[PortfolioMetricInputsV1, ...] | None = None,
     point_times: tuple[datetime, ...] | None = None,
     valuation_end: datetime | None = None,
+    peer_checkpoints: Mapping[str, dict[str, JsonValue]] | None = None,
 ) -> list[_Row]:
     """保留全部三臂、原结算检查点及显式前瞻缺失，随后单独提交配对。"""
     points = three._valuations(conn, unit, cuts) if valuations is None else valuations
@@ -72,15 +92,24 @@ def _stage_without_pairs(
         SELECT {', '.join(terminal._ELIGIBILITY)} FROM dayu_platform.quant_experiment_units
         WHERE {' AND '.join(f'{key}=:{key}' for key in terminal._UNIT)}
     """), unit).mappings().one())
-    terminal._write_forward_absence(conn, boundary, unit, stamp)
+    if peer_checkpoints is None:
+        terminal._write_forward_absence(conn, boundary, unit, stamp)
     rows = []
     for cut in cuts:
-        if cut["arm_code"] == "Q0":
+        arm = cut["arm_code"]
+        assert isinstance(arm, str)
+        if arm == "Q0":
             checkpoint = terminal._lock_settled_checkpoint(conn, unit, cut)
-            observation = terminal._write_observation(conn, checkpoint, stamp)
+            observation = (
+                terminal._write_observation(conn, checkpoint, stamp) if peer_checkpoints is None
+                else observe_settled_checkpoint(conn, cut, checkpoint)
+            )
             state = "SETTLED"
         else:
-            observation = review._peer_missing_outcome(conn, boundary, unit, cut, stamp)
+            observation = (
+                review._peer_missing_outcome(conn, boundary, unit, cut, stamp) if peer_checkpoints is None
+                else peer_observation._observe(conn, cut, peer_checkpoints[arm])
+            )
             state = "NO_EFFECT_CLOSED"
         rows.append(terminal._write_unit_outcome(conn, boundary, observation, eligibility, expected_state=state))
     return rows
@@ -108,6 +137,7 @@ def test_o33_exact_sets_and_stale_snapshot_reject_without_denominator_authority(
         settlement._settle(conn, unit)
         settlement._assert_committed_settlement(conn, unit)
         _install_final(conn)
+        _install_label(conn)
     boundary, stamp, _ = ingress.make_draft(admin, unit, forward_count=1)
     keys = {**boundary, "tenant": unit["tenant_id"]}
     _reject(app, keys, "42501", "permission denied for function finalize_common_outcome_snapshot_v1")
@@ -151,38 +181,15 @@ def test_o33_exact_sets_and_stale_snapshot_reject_without_denominator_authority(
             assert (error.sqlstate, error.diag.message_primary) == ("55000", "SHADOW_REQUEST_IMMUTABLE")
 
 
-def _stage_label(conn: Connection, keys: _Row, binding: _Row, stamp: datetime) -> None:
-    """在显式缺失的合成 Q67 上保留一个原生全键标签。"""
-    forward = dict(conn.execute(text("""
-        SELECT f.* FROM dayu_platform.common_forward_return_snapshots f
-        WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
-    """), keys).mappings().one())
-    model = dict(conn.execute(text("""
-        SELECT a.decision,a.confidence_ppm FROM dayu_platform.agent_assessments a
-        WHERE tenant_id=:tenant_id AND assessment_id=:assessment_id AND assessment_version=:assessment_version
-          AND assessment_sha256=:assessment_sha256 AND a.state='SEALED'
-    """), binding).mappings().one())
-    row: _Row = {
-        **terminal._fields(forward, (*ledger._BOUNDARY, *(
-            name for name in ledger._WINDOW if name not in {
-                "observation_start_at", "observation_end_at", "return_method_version",
-            }
-        ))),
-        **terminal._fields(binding, (*terminal._UNIT, "evidence_bundle_id", "evidence_bundle_version",
-            "evidence_bundle_sha256", "invocation_id", "invocation_version", "intent_sha256",
-            "assessment_execution_evidence_id", "evidence_version", "evidence_sha256", "assessment_id",
-            "assessment_version", "assessment_sha256")),
-        **terminal._fields(forward, ("forward_snapshot_id", "forward_snapshot_version", "forward_snapshot_sha256")),
-        **terminal._fields(forward, ("observation_start_at", "observation_end_at", "return_method_version"), "forward_"),
-        **terminal._fields(binding, ("evidence_state", "consumption_disposition", "assessment_state"), "source_"),
-        "label_id": uuid4(), "label_version": 1, "algorithm_version": 1,
-        "assessment_decision": model["decision"], "confidence_ppm": model["confidence_ppm"],
-        "label": "MISSING", "missing_reason": forward["missing_reason"], "created_at": stamp,
-        "input_manifest_sha256": three._row_digest("FINAL_FIXTURE_LABEL_INPUT", forward),
-    }
-    row["label_identity_sha256"] = three._row_digest("FINAL_FIXTURE_LABEL_ID", row)
-    row["label_sha256"] = three._row_digest("FINAL_FIXTURE_LABEL", row)
-    _insert_derived(conn, "assessment_correctness_labels", row)
+def _install_label(conn: Connection) -> None:
+    """安装原生 Q67 缺失分支和 Q57 候选，哈希或安装错误向上传递。"""
+    forward_owner.install_forward_missing_fixture(conn)
+    conn.exec_driver_sql(codec._pinned(_LABEL_SOURCE, _LABEL_PIN).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def _install_coverage(conn: Connection) -> None:
+    """安装固定摘要的 Q59 覆盖率与弃权率 owner。"""
+    conn.exec_driver_sql(codec._pinned(_COVERAGE_SOURCE, _COVERAGE_PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def _insert_derived(conn: Connection, relation: str, row: _Row) -> None:
@@ -193,14 +200,14 @@ def _insert_derived(conn: Connection, relation: str, row: _Row) -> None:
     conn.execute(text(f"INSERT INTO dayu_platform.{relation} ({names}) VALUES ({values})"), row)
 
 
-def _stage_metrics(conn: Connection, keys: _Row, stamp: datetime, *, wrong_denominator: bool) -> None:
-    """构造覆盖和弃权同分母样例，仅允许原生形状的错误数值过物理表。"""
+def _stage_metrics(conn: Connection, keys: _Row, stamp: datetime) -> None:
+    """构造数值正确但输入清单失配的 Q59，数据库失败向上传递。"""
     parent = dict(conn.execute(text("""
         SELECT s.* FROM dayu_platform.common_outcome_snapshots s
         WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
     """), keys).mappings().one())
     for code, numerator in (("COVERAGE_PPM", 1), ("ABSTENTION_PPM", 0)):
-        denominator = 2 if wrong_denominator else 1
+        denominator = 1
         row: _Row = {
             **terminal._fields(parent, (*ledger._BOUNDARY, *review._POLICY_WINDOW,
                 "return_observation_start_at", "return_observation_end_at")),
@@ -215,18 +222,56 @@ def _stage_metrics(conn: Connection, keys: _Row, stamp: datetime, *, wrong_denom
         _insert_derived(conn, "assessment_calibration_metrics", row)
 
 
+def _value_native_peers(
+    conn: Connection, boundary: _Row, unit: _Row, cuts: list[_Row], mark: int,
+) -> tuple[PortfolioMetricInputsV1, ...]:
+    """回读原账本和成本计算三臂估值；对照臂仅接受期初两笔交易和零增量。"""
+    q0 = cuts[0]
+    ordinal = q0["economic_commit_ordinal"]
+    assert isinstance(ordinal, int)
+    _, charges = three._read_arm_cost(conn, boundary, q0)
+    evidence = metrics._read_metric_evidence(conn, unit, ordinal, charges, marks=(mark,) * ordinal)
+    assert evidence.cut_authority == tuple(q0[key] for key in ledger._ECONOMIC)
+    primary = evidence.inputs
+    result = [primary]
+    for arm, cut in zip(primary.arms[1:], cuts[1:], strict=True):
+        assert (cut["arm_id"], cut["arm_code"]) == (arm.arm_id, arm.arm_code.value)
+        _, cost = three._read_arm_cost(conn, boundary, cut)
+        rows = conn.execute(metrics._LEDGER, {**cut, "cut": 2}).all()
+        assert len(rows) == 4 and all(row[0] == 1 and row[2] == "OPENING" and row[4] == "USD" for row in rows)
+        assert [row[5:10] for row in rows] == [
+            (0, "CASH_AVAILABLE", None, Decimal(1000), Decimal(0)),
+            (1, "SYSTEM_EQUITY", "OPENING_EQUITY", Decimal(0), Decimal(1000)),
+            (0, "POSITION_AVAILABLE", None, Decimal(10), Decimal(0)),
+            (1, "SYSTEM_EQUITY", "OPENING_EQUITY", Decimal(0), Decimal(10)),
+        ]
+        cash, quantity = metrics._minor(rows[0][8]), metrics._minor(rows[2][8])
+        points = tuple(PortfolioMetricValuedPointV1(point.ordinal, cash, quantity * mark, 0, 0)
+                       for point in primary.valuation_points)
+        result.append(replace(primary, selected_arm=arm, valuation_points=points, fills=(), fee_expenses=(), cost_contributions=cost))
+    return tuple(result)
+
+
 def test_o33_requires_exact_shared_label_and_calibration_sources(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """公开 BUY/O15 与实际 Q34/Q37/Q39 同库，校验适用标签、分母和冻结政策缺项。"""
     admin, app = shadow_v6_candidate_pg
-    public_cut._install_lanes(admin)
-    unit, claim = public_cut._fill_buy(admin, app, monkeypatch)
-    three._seed_peer_portfolios(admin, unit)
-    assessment = peer.seed_retained_peer_reject(admin, app, unit, unit)
+    unit, claim, assessment, peer_sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
     public_cut._settle_buy(admin, app, unit, claim)
     with admin.begin() as conn:
         _install_final(conn)
+        _install_label(conn)
+        _install_coverage(conn)
+        peer_owner.install_peer_no_effect_fixture(conn)
+        observation_sql = codec._pinned(peer_observation._SOURCE, peer_observation._SHA).decode()
+        conn.exec_driver_sql(observation_sql, execution_options=archive._NO_PARAMETERS)
+        peer_checkpoints: dict[str, dict[str, JsonValue]] = {}
+        for source in peer_sources:
+            checkpoint = peer_owner.commit_peer_no_effect(conn, source.proposal)["checkpoint"]
+            arm = source.scope["arm_code"]
+            assert isinstance(arm, str) and isinstance(checkpoint, dict)
+            peer_checkpoints[arm] = checkpoint
 
     def cost_at_cut(conn: Connection, experiment: _Row, stamp: datetime, xid: int) -> _Row:
         """沿已提交的 PRIMARY 账务来源保留同一时间边界。"""
@@ -242,36 +287,65 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
             UPDATE dayu_platform.common_outcome_snapshots SET expected_label_count=1,expected_calibration_metric_count=2
             WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id AND snapshot_state='DRAFT'
         """), boundary).rowcount == 1
-    keys = {**boundary, "tenant": unit["tenant_id"]}
+        forward_owner.bind_forward_fixture(conn, {**boundary, **terminal._fields(unit, terminal._UNIT)})
+    keys = {**boundary, **terminal._fields(unit, terminal._UNIT), "tenant": unit["tenant_id"]}
+    v6._assert_rejected(app, _LABEL, keys, "42501", "permission denied for function generate_assessment_correctness_label_v1")
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        v6._tenant(conn, keys)
+        cuts = ingress.owner_cut_rows(conn, keys)
+        stamp = cuts[0]["cut_observed_at"]
+        assert isinstance(stamp, datetime)
+        assert [cut["economic_commit_ordinal"] for cut in cuts] == [4, 2, 2]
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        native_forward = text(f"SELECT f.* FROM dayu_platform._seal_common_forward_return_snapshot_v1({forward_owner._CALL_ARGS}) f")
+        forward = dict(conn.execute(native_forward, keys).mappings().one())
+        conn.exec_driver_sql("RESET ROLE")
+        assert forward["missing_reason"] == "FORWARD_SOURCE_ABSENT"
+        points = _value_native_peers(conn, boundary, unit, cuts, public_cut._durable_mark(conn, claim))
+        times = public_cut._actual_grid(conn, cuts[0], end)
+        units = _stage_without_pairs(
+            conn, boundary, unit, cuts, stamp, valuations=points, point_times=times, valuation_end=end,
+            peer_checkpoints=peer_checkpoints,
+        )
+        review._pair_rows(conn, boundary, units, stamp)
+        frozen = conn.execute(_ROW, keys).scalar_one()
 
     with system.staged_system_engine(admin) as executor:
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
-        with rr.begin() as conn:
-            v6._tenant(conn, keys)
-            cuts = ingress.conn_rows(conn, keys)
-        stamp = cuts[0]["cut_observed_at"]
-        assert isinstance(stamp, datetime)
-        with admin.begin() as conn:
-            v6._tenant(conn, keys)
-            points = public_cut._value_same_cut(conn, boundary, unit, cuts, public_cut._durable_mark(conn, claim))
-            times = public_cut._actual_grid(conn, cuts[0], end)
-            units = _stage_without_pairs(
-                conn, boundary, unit, cuts, stamp, valuations=points, point_times=times, valuation_end=end,
-            )
-            review._pair_rows(conn, boundary, units, stamp)
-            frozen = conn.execute(_ROW, keys).scalar_one()
         _reject(rr, keys, "23514", "COMMON_OUTCOME_LABEL_UNIVERSE_INVALID")
-        with admin.begin() as conn:
-            v6._tenant(conn, keys)
-            _stage_label(conn, keys, assessment.binding, stamp)
+        label: _Row = {}
+        real_commit = rr.dialect.do_commit
+        with rr.connect() as writer:
+            physical = writer.connection.driver_connection
+
+            def commit_then_lose_ack(connection: PoolProxiedConnection) -> None:
+                """数据库实际提交后，仅向指定连接注入 ACK 丢失。"""
+                real_commit(connection)
+                if connection.driver_connection is physical:
+                    raise OSError(_LABEL_ACK)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(rr.dialect, "do_commit", commit_then_lose_ack)
+                with pytest.raises(OSError, match=_LABEL_ACK), writer.begin():
+                    v6._tenant(writer, keys)
+                    with pytest.raises(DBAPIError) as wrong, writer.begin_nested():
+                        writer.execute(_LABEL, {**keys, "unit_sha256": "0" * 64}).one()
+                    o44._assert_rejection(wrong.value, "23514", "ASSESSMENT_LABEL_SOURCE_INVALID")
+                    label.update(writer.execute(_LABEL, keys).mappings().one())
+            writer.invalidate()
+        assert (label["label"], label["assessment_sha256"], label["forward_snapshot_sha256"]) == (
+            "MISSING", assessment.binding["assessment_sha256"], forward["forward_snapshot_sha256"],
+        )
+        assert label["missing_reason"] == forward["missing_reason"]
+        assert all(label[key] is None for key in ("security_return_ppm", "benchmark_return_ppm", "excess_return_ppm"))
         _reject(rr, keys, "23514", "ASSESSMENT_COVERAGE_DENOMINATOR_INVALID")
-        # Use a throwaway stage transaction to prove the re-derivation against
-        # a physical but arm-expanded denominator without retaining bad rows.
+        # 数值正确的 Q59 也必须提供同源输入清单。
         with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, keys)
             candidate = conn.begin_nested()
             try:
-                _stage_metrics(conn, keys, stamp, wrong_denominator=True)
+                _stage_metrics(conn, keys, stamp)
                 login = rr.url.username
                 assert login is not None and login.isidentifier()
                 with pytest.raises(DBAPIError) as wrong, conn.begin_nested():
@@ -284,9 +358,15 @@ def test_o33_requires_exact_shared_label_and_calibration_sources(
                 )
             finally:
                 candidate.rollback()
-        with admin.begin() as conn:
+        with rr.begin() as conn:
             v6._tenant(conn, keys)
-            _stage_metrics(conn, keys, stamp, wrong_denominator=False)
+            assert conn.connection.driver_connection is not physical
+            assert dict(conn.execute(_LABEL, keys).mappings().one()) == label
+            calibration = [dict(row) for row in conn.execute(_CALIBRATION, keys).mappings()]
+            assert {m["metric_code"]: (m["denominator_count"], m["metric_value_ppm"]) for m in calibration} == {
+                "COVERAGE_PPM": (1, 1000000), "ABSTENTION_PPM": (1, 0),
+            }
+            assert len({m["input_manifest_sha256"] for m in calibration}) == 1
         _reject(rr, keys, "23514", "COMMON_OUTCOME_CALIBRATION_POLICY_UNAVAILABLE")
         with admin.begin() as conn:
             assert conn.execute(_ROW, keys).scalar_one() == frozen

@@ -68,7 +68,7 @@ DECLARE
     unit_count bigint;
     eligible_count bigint;
     binding_count bigint;
-    denominator_root character(64);
+    coverage_stamp timestamptz;
     applicable_count bigint;
     bad_bindings boolean;
     bad_units boolean;
@@ -166,6 +166,11 @@ BEGIN
     applicable AS MATERIALIZED (
         SELECT e.*,a.assessment_id,a.assessment_version,a.assessment_sha256,a.decision,a.confidence_ppm
         FROM dayu_platform.agent_assessment_execution_evidence e
+        JOIN dayu_platform.agent_research_invocations r USING (
+            tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+            decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
+            candidate_id,security_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256,
+            invocation_id,invocation_version,intent_sha256)
         JOIN dayu_platform.agent_assessments a USING (
             tenant_id,experiment_id,experiment_version,experiment_config_sha256,
             decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
@@ -175,7 +180,7 @@ BEGIN
             tenant_id,experiment_id,experiment_version,experiment_config_sha256,
             decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
             candidate_id,security_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256)
-        WHERE u.eligibility_result='ELIGIBLE' AND e.consumption_disposition='USABLE'
+        WHERE u.eligibility_result='ELIGIBLE' AND r.role='PRIMARY' AND e.consumption_disposition='USABLE'
           AND e.evidence_state IN ('VALIDATED','ABSTAINED') AND a.state='SEALED'
     ),
     bindings AS MATERIALIZED (
@@ -195,22 +200,6 @@ BEGIN
             decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
             candidate_id,security_id)
         WHERE array_position(arms,l.arm_code::text)<array_position(arms,r.arm_code::text)
-    ),
-    denominator AS (
-        SELECT count(*) AS member_count,
-            count(*) FILTER (WHERE assessment_present AND assessment_state='SEALED'
-                AND consumption_disposition='USABLE' AND evidence_state='VALIDATED') AS validated_count,
-            count(*) FILTER (WHERE assessment_present AND assessment_state='SEALED'
-                AND consumption_disposition='USABLE' AND evidence_state='ABSTAINED') AS abstained_count,
-            dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_COVERAGE_DENOMINATOR_V1',coalesce(
-                jsonb_agg(jsonb_build_array(
-                    tenant_id,experiment_id,experiment_version,experiment_config_sha256,
-                    decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
-                    candidate_id,security_id,binding_id,binding_sha256,invocation_id,invocation_version,intent_sha256,
-                    assessment_execution_evidence_id,evidence_version,evidence_sha256,evidence_state,
-                    consumption_disposition,assessment_present,assessment_state,assessment_ref_sha256,assessment_sha256)
-                    ORDER BY decision_batch_id,decision_batch_version,unit_id,unit_version),'[]'::jsonb)) AS member_root
-        FROM bindings WHERE eligibility_result='ELIGIBLE'
     ),
     paired_metrics AS (
         SELECT p.*,l.realized_metric_ppm AS left_metric,r.realized_metric_ppm AS right_metric
@@ -266,8 +255,7 @@ BEGIN
             'DAYU_OUTCOME_'||m.domain||'_V1',coalesce(m.population,'[]'::jsonb)) ORDER BY m.ordinal) FROM marks m),
         (SELECT count(*) FROM units),
         (SELECT count(*) FROM units WHERE eligibility_result='ELIGIBLE'),
-        (SELECT member_count FROM denominator),
-        (SELECT member_root FROM denominator),
+        (SELECT count(*) FROM bindings),
         (SELECT count(*) FROM applicable),
         EXISTS (
             SELECT 1 FROM bindings b WHERE b.eligibility_result IS DISTINCT FROM 'ELIGIBLE'
@@ -361,23 +349,15 @@ BEGIN
             SELECT 1 FROM labels l JOIN forwards f USING (forward_snapshot_id,forward_snapshot_version,forward_snapshot_sha256)
             WHERE f.missing_reason IS NOT NULL AND l.assessment_decision<>'ABSTAIN'
               AND ROW(l.label,l.missing_reason) IS DISTINCT FROM ROW('MISSING',f.missing_reason)
-        ),
-        (SELECT count(*) FROM metrics WHERE metric_code='COVERAGE_PPM')<>1
-        OR (SELECT count(*) FROM metrics WHERE metric_code='ABSTENTION_PPM')<>1
-        OR EXISTS (
-            SELECT 1 FROM metrics m CROSS JOIN denominator d
-            CROSS JOIN LATERAL (SELECT CASE m.metric_code
-                WHEN 'COVERAGE_PPM' THEN d.validated_count ELSE d.abstained_count END AS numerator) n
-            WHERE m.metric_code IN ('COVERAGE_PPM','ABSTENTION_PPM') AND
-                (ROW(m.decision_bucket,m.confidence_lower_ppm,m.confidence_upper_ppm)
-                    IS DISTINCT FROM ROW('ALL',0,1000000)
-                 OR m.denominator_count IS DISTINCT FROM d.member_count
-                 OR m.numerator_count IS DISTINCT FROM CASE WHEN d.member_count>0 THEN n.numerator END
-                 OR m.metric_value_ppm IS DISTINCT FROM
-                    div(n.numerator::numeric*1000000,nullif(d.member_count,0))::integer)
+        ) OR EXISTS (
+            SELECT 1 FROM labels l
+            WHERE (to_jsonb(l)-ARRAY['created_at','label_sha256']) IS DISTINCT FROM (
+                SELECT to_jsonb(x)-ARRAY['created_at','label_sha256']
+                FROM dayu_platform._outcome_label_expected_v1(s,l.unit_id,l.unit_version,l.unit_sha256) AS x
+            ) OR l.created_at<s.cut_sealed_at OR l.label_sha256 IS DISTINCT FROM dayu_platform._outcome_label_hash_v1(l)
         )
-    INTO actual,roots,unit_count,eligible_count,binding_count,denominator_root,applicable_count,bad_bindings,
-         bad_units,bad_portfolios,bad_pairs,bad_forward,bad_labels,bad_metrics;
+    INTO actual,roots,unit_count,eligible_count,binding_count,applicable_count,bad_bindings,
+         bad_units,bad_portfolios,bad_pairs,bad_forward,bad_labels;
 
     expected:=ARRAY[s.expected_portfolio_snapshot_count,s.expected_portfolio_outcome_count,
         s.expected_unit_outcome_count,s.expected_forward_snapshot_count,s.expected_label_count,
@@ -395,7 +375,24 @@ BEGIN
     IF bad_bindings OR binding_count IS DISTINCT FROM eligible_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_BINDING_LINEAGE_INVALID';
     END IF;
-    IF bad_metrics OR actual[7] IS DISTINCT FROM expected[7] OR denominator_root IS NULL
+    SELECT min(m.created_at) INTO coverage_stamp FROM dayu_platform.assessment_calibration_metrics m
+    WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+        =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+      AND m.metric_code IN ('COVERAGE_PPM','ABSTENTION_PPM');
+    IF coverage_stamp IS NULL OR coverage_stamp<s.cut_sealed_at THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_DENOMINATOR_INVALID';
+    END IF;
+    WITH proposed AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform._outcome_coverage_expected_v1(s,coverage_stamp) m
+    ), retained AS MATERIALIZED (
+        SELECT m.* FROM dayu_platform.assessment_calibration_metrics m
+        WHERE (m.tenant_id,m.outcome_snapshot_id,m.outcome_snapshot_version)
+            =(s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version)
+          AND m.metric_code IN ('COVERAGE_PPM','ABSTENTION_PPM')
+    )
+    SELECT EXISTS (SELECT * FROM proposed EXCEPT ALL SELECT * FROM retained)
+        OR EXISTS (SELECT * FROM retained EXCEPT ALL SELECT * FROM proposed) INTO bad_metrics;
+    IF bad_metrics OR actual[7] IS DISTINCT FROM expected[7]
        OR cardinality(roots) IS DISTINCT FROM 7 OR array_position(roots,NULL) IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='ASSESSMENT_COVERAGE_DENOMINATOR_INVALID';
     END IF;
@@ -424,6 +421,11 @@ GRANT EXECUTE ON FUNCTION
 GRANT SELECT (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256,state),
     UPDATE (row_version) ON dayu_platform.quant_policy_snapshots TO dayu_platform_function_owner;
 GRANT SELECT,UPDATE (row_version) ON dayu_platform.quant_experiment_units TO dayu_platform_function_owner;
+GRANT SELECT (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+    decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
+    candidate_id,security_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256,
+    invocation_id,invocation_version,intent_sha256,role) ON dayu_platform.agent_research_invocations
+    TO dayu_platform_function_owner;
 GRANT SELECT ON dayu_platform.agent_assessment_execution_evidence,dayu_platform.agent_assessments,
     dayu_platform.unit_primary_treatment_bindings,dayu_platform.shadow_portfolio_snapshots,
     dayu_platform.portfolio_outcomes,dayu_platform.unit_outcomes,dayu_platform.common_forward_return_snapshots,
