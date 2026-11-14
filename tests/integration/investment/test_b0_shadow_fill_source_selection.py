@@ -223,7 +223,7 @@ def _approve(conn: Connection, tenant: UUID, config_sha: str, source: dict[str, 
     """), {**source, "tenant": tenant, "config_hash": config_sha}).scalar_one() is not None
 
 
-def _seal_sources(conn: Connection, scope: Row, *, captures: dict[str, JsonValue | bytes], mode: str) -> str:
+def _seal_sources(conn: Connection, scope: Row, *, captures: dict[str, JsonValue | bytes], mode: str, next_open: datetime = _NEXT_OPEN) -> str:
     """为尚未签发的合成请求创建同窗市场、可交易性、日历和原始载体。"""
     tenant = scope["tenant_id"]
     assert isinstance(tenant, UUID)
@@ -231,7 +231,7 @@ def _seal_sources(conn: Connection, scope: Row, *, captures: dict[str, JsonValue
         "schema": "investment.shadow-market-calendar.v1", "timezone": "UTC",
         "days": [
             {"market_date": instant.date().isoformat(), "open_pg_us": codec._epoch_microseconds(instant)}
-            for instant in (_STAMP, _NEXT_OPEN)
+            for instant in (_STAMP, next_open)
         ],
     }))
     instrument = _artifact(conn, tenant, _INSTRUMENT_SCHEMA, b'{"fixture":"instrument"}')

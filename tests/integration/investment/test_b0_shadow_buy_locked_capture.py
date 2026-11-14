@@ -1,7 +1,8 @@
 """用真实领取组合首笔 BUY 的原生前像与封存模拟意图。"""
 
 from base64 import b64decode
-from functools import partial
+from collections.abc import Callable
+from datetime import datetime
 from hashlib import sha256
 from json import loads
 from uuid import UUID
@@ -92,9 +93,11 @@ def _install(admin: Engine) -> None:
         """, execution_options=archive._NO_PARAMETERS)
 
 
-def _seed(conn: Connection, proposal: Row, *, captures: dict[str, JsonValue | bytes]) -> str:
+def _seed(
+    conn: Connection, proposal: Row, *, captures: dict[str, JsonValue | bytes], next_open: datetime = sources._NEXT_OPEN,
+) -> str:
     """组合现有原生夹具，保留同一配置的实际 Q04、开仓账本与 R19 策略。"""
-    digest = sources._seal_sources(conn, proposal, captures=captures, mode="candidate")
+    digest = sources._seal_sources(conn, proposal, captures=captures, mode="candidate", next_open=next_open)
     o15_fill_history._seed_zero_fee_policy(conn, proposal)
     policy_bytes = conn.execute(text("""
         SELECT p.policy_bytes FROM dayu_platform.quant_policy_snapshots p WHERE p.tenant_id=:tenant_id
@@ -108,12 +111,17 @@ def _seed(conn: Connection, proposal: Row, *, captures: dict[str, JsonValue | by
     return digest
 
 
-def _issued_locked_capture(admin: Engine, app: Engine) -> tuple[Row, dict[str, JsonValue | bytes], str]:
+def _issued_locked_capture(
+    admin: Engine, app: Engine, *, next_open: datetime = sources._NEXT_OPEN,
+    source_callback: Callable[[Connection, Row, dict[str, JsonValue | bytes]], None] | None = None,
+) -> tuple[Row, dict[str, JsonValue | bytes], str]:
     """发布合成配置和来源，通过原入口领取对应 BUY。
 
     Args:
         admin: 隔离管理引擎。
         app: 受限应用引擎。
+        next_open: 合成日历的下一市场开盘时间。
+        source_callback: 领取前在隔离库补足合成已批准来源。
     Returns:
         实际领取绑定、合成来源和配置摘要。
     Raises:
@@ -121,7 +129,14 @@ def _issued_locked_capture(admin: Engine, app: Engine) -> tuple[Row, dict[str, J
         DBAPIError: PostgreSQL 拒绝发布或领取。
     """
     captures: dict[str, JsonValue | bytes] = {}
-    params, _ = v6._seed_request(admin, seal_fixture=partial(_seed, captures=captures))
+    def seed(conn: Connection, proposal: Row) -> str:
+        """固定原合成种子，再添加当前回归需要的真实来源行。"""
+        digest = _seed(conn, proposal, captures=captures, next_open=next_open)
+        if source_callback is not None:
+            source_callback(conn, proposal, captures)
+        return digest
+
+    params, _ = v6._seed_request(admin, seal_fixture=seed)
     tenant = params["tenant"]
     assert isinstance(tenant, UUID)
     document, identities = captures["document"], captures["identities"]

@@ -111,6 +111,10 @@
   - `test_b0_buy_admission_effect_carrier.py` 将实际 v5 候选字节接到 O44 经济锚点、原 O14 分录摘要和冻结 009，核对 Q66 草稿、Q16 现金后像及错锚拒绝。未落库子项由测试桥提供。
   - `test_b0_buy_admission_order.py` 在原生预约父链上核对候选 Q44 的 v6 规范摘要、Q45 两条事件和原 O14 的前置关系。覆盖缺订单时拒绝、订单落库后的实际过账及事件漂移拒绝。
   - `test_b0_buy_admission_write.py` 经原 v6 execute 用真实合成领取提交完整首笔 BUY ADMISSION，在独立连接按冻结矩阵核对预约父链及原 G04 的 14 类清单。覆盖末段错误回滚、实际 COMMIT 后 ACK 丢失、后继经济头、错误令牌和候选事件字节漂移。
+  - `test_b0_buy_admission_deployment_pin.py` 在原 execute 验证配置摘要和实际函数目录，覆盖未登记配置、生产者与依赖漂移、实际 ADMISSION 和同键重放。
+  - `test_b0_buy_fill_economic_source.py` 从真实 ADMISSION 和封存单元策略规划首笔全量 BUY，覆盖原 R19 零费及非零费、应释放余额、单位上限和过期日历拒绝。
+  - `test_b0_buy_fill_pre_e.py` 从已登记执行入口写入真实合成 ADMISSION，再核对后续 FILL 的原生身份、Q46/Q47、Q17 前像、现金和预约变化、O44 锚点及冻结状态根向量。
+  - `test_b0_buy_fill_t1_plan.py` 在真实合成 ADMISSION 后构造原生 Q46/Q17 和实际 LOT 回执，独立核对 T+1 Job 指纹。用同一保存点调用未改的 O14 首段和 O15 建立 Q21/Q75/Q78，核对原摘要后回滚。
   - `test_b0_shadow_policy_full34.py` 核对阈值 v3、语义摘要 v4 和矩阵归档的 SHA-256，在原 395 上安装所选例程并核对目录摘要。重跑冻结的一个正例及 26 个拒绝用例，再从独立事务读取非零费率的合成 Q09，同步核对策略、阈值摘要和原 R19。原 368 对缺少有序策略父来源的行仍返回预期拒绝。
   - `test_b0_genesis8_q09.py` 在独占 PG16.14 上按 SHA-256 固定的原 575 和发布器归档安装管理员入口。独立后端验证实际发布的八份 Q02 及零写入重放，沿完整父键按序读回，对持久化 Q09 执行语义匹配。另一个经原入口实际发布的 1 ppm 滑点偏移组被拒绝。原 368 仍返回未绑定的来源拒绝。Q09 使用合成夹具落库。
   - `test_b0_shadow_human_review_action.py` 以真实应用角色和合成 IAM 记录固定确认动作，绑定 Q68 全键。覆盖提交后确认丢失、独立读回、幂等冲突、直接写拒绝及锁等待期间撤权。用例覆盖应用主体认证。

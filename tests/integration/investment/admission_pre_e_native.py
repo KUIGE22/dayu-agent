@@ -31,6 +31,7 @@ _RELATIONS = frozenset(
 )
 _ENCODERS = {
     "uuid": "dayu_platform.knowledge_text_json_v1({field}::pg_catalog.text)",
+    "text": "dayu_platform.knowledge_text_json_v1({field})",
     "bigint": "dayu_platform.knowledge_int8_json_v1({field})",
     "integer": "dayu_platform.knowledge_int4_json_v1({field})",
     "char(3)": "dayu_platform.knowledge_bpchar_json_v1({field})",
@@ -42,13 +43,13 @@ _ENCODERS = {
     "boolean": "COALESCE(pg_catalog.to_json({field})::pg_catalog.text,'null')",
     **{
         f"varchar({width})": "dayu_platform.knowledge_text_json_v1({field}::pg_catalog.text)"
-        for width in (2, 8, 12, 16, 24, 32, 40, 48, 64, 96)
+        for width in (2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96)
     },
 }
 _TYPE_ALIASES = {
     "timestamp with time zone": "timestamptz",
     **{f"character({width})": f"char({width})" for width in (3, 64)},
-    **{f"character varying({width})": f"varchar({width})" for width in (2, 8, 12, 16, 24, 32, 40, 48, 64, 96)},
+    **{f"character varying({width})": f"varchar({width})" for width in (2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96)},
 }
 _CATALOG = text("""
     SELECT c.relname::text,a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT a.attnotnull
@@ -145,12 +146,20 @@ def _assert_catalog(conn: Connection, matrix: dict[str, tuple[_Field, ...]]) -> 
     }
 
 
-def _definition(relation: str, fields: tuple[_Field, ...]) -> str:
+def _definition(
+    relation: str,
+    fields: tuple[_Field, ...],
+    *,
+    relation_schema: str = "dayu_platform",
+    function: str = _FUNCTION,
+) -> str:
     """生成只读取复合实参的固定 SQL 字节。
 
     Args:
         relation: 已核验的冻结关系名。
         fields: 已核验的固定字段顺序、类型和标量编码。
+        relation_schema: 固定复合行所在 schema。
+        function: 固定的私有编码器名称。
     Returns:
         安装定义及最小执行权限。
     Raises:
@@ -162,10 +171,10 @@ def _definition(relation: str, fields: tuple[_Field, ...]) -> str:
         for field in fields
     )
     # 原生 primitive 已输出 JSON token，保留原始转义、固定键序且无空白。
-    name = f"{_SCHEMA}.{_FUNCTION}"
-    signature = f"{name}(dayu_platform.{relation})"
+    name = f"{_SCHEMA}.{function}"
+    signature = f"{name}({relation_schema}.{relation})"
     return f"""
-CREATE FUNCTION {name}(p_row dayu_platform.{relation}) RETURNS pg_catalog.json
+CREATE FUNCTION {name}(p_row {relation_schema}.{relation}) RETURNS pg_catalog.json
 LANGUAGE sql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT PARALLEL UNSAFE
 SET search_path=pg_catalog,dayu_platform,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $pre_e$

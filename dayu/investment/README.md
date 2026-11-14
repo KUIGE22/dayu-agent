@@ -379,8 +379,14 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   隔离的首笔正额 Q0 BUY 由原 execute 认证领取，同事务写入原 O44 经济和预约回执、
   Q66/Q18/Q43/Q73、订单和事件，再调用原 O14 写入预留分录。G04 全量核验通过后
   推进 Q15。持久回执使原入口在提交 ACK 丢失或经济头推进后返回同一结果字节。
-  Q45 载荷使用候选版本。生产者实现摘要注册、Q48 额外历史封套、FILL 写入、A1/A2
-  前态，以及外部供应商验签和原始行情字段的独立语义解码仍待验收。
+  隔离部署把请求绑定配置中的生产者摘要与实际 ADMISSION 函数及依赖的目录定义核对，
+  代码或配置漂移时原 execute 在写入前拒绝。首笔 BUY FILL 计划读取已提交的 ADMISSION、
+  封存报价、单元成交上限与日历，调用原 R19 计算费用。全量零费路径确定 FILL 身份、
+  原生 Q46/Q47、Q17 创建前像及 Q16/Q17 状态根，并规划后继 O44 经济锚点。
+  T+1 计划从实际 FILL/LOT 父项生成 Q21 和 T1_CREATE 分录，隔离保存点验证了原
+  O14 首段和 O15 的义务、事件及知识回执写入。
+  Q45 载荷仍使用候选版本。FILL 原子提交、Q48 额外历史封套、A1/A2 前态、外部供应商
+  验签和原始行情字段的独立语义解码仍待验收。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
