@@ -152,7 +152,7 @@ BEGIN
         =(p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256,
           p_unit,p_unit_version,p_unit_hash,p_common.horizon_id,p_common.policy_snapshot_id,
           p_common.policy_snapshot_version,p_common.policy_snapshot_sha256)
-      AND u.eligibility_result='ELIGIBLE' AND u.unit_state='ELIGIBLE';
+      AND u.eligibility_result='ELIGIBLE' AND u.unit_state IN ('ELIGIBLE','OUTCOME_PENDING');
     SELECT a.* INTO approved FROM dayu_platform.staged_common_forward_return_approvals_v1 a
     WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,
            a.outcome_snapshot_id,a.outcome_snapshot_version,a.outcome_snapshot_sha256)

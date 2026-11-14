@@ -26,7 +26,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 
 _PATH = admission._PLAN / "peer-no-effect.sql"
-_SHA = "33e7918e54159a2f18a1bb1cb88a44660bc8418ea0b30ed36666b17823d1844f"
+_SHA = "ef0958f4dde72d4ad314da5e3ae04adb3b6f37fb8a6abb50a236d9cb835ac39f"
 _CALL = text("""
     SELECT pg_catalog.to_jsonb(p) FROM dayu_shadow_execution._commit_peer_no_effect_v1(
         :tenant_id,:proposal_id,:proposal_version,CAST(:proposal_sha256 AS char(64))) AS p

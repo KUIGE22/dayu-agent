@@ -82,7 +82,8 @@ AS $body$
       AND (SELECT pg_catalog.count(*) FROM dayu_platform.baseline_allocation_lines extra
             WHERE (extra.tenant_id,extra.baseline_allocation_batch_id,extra.baseline_version)=
                   (a.tenant_id,a.baseline_allocation_batch_id,a.baseline_version))=1
-      AND (u.unit_state,u.eligibility_result,m.eligibility_disposition)=('ELIGIBLE','ELIGIBLE','ELIGIBLE')
+      AND u.unit_state IN ('ELIGIBLE','OUTCOME_PENDING')
+      AND (u.eligibility_result,m.eligibility_disposition)=('ELIGIBLE','ELIGIBLE')
       AND (u.eligibility_policy_version,u.eligibility_policy_sha256,u.eligibility_input_sha256,u.eligibility_receipt_id,
            u.eligibility_receipt_version,u.eligibility_receipt_sha256)=
           (m.eligibility_policy_version,m.eligibility_policy_sha256,m.eligibility_input_sha256,m.eligibility_receipt_id,
@@ -198,7 +199,15 @@ BEGIN
         effect.cash_projection_before_root_sha256:=stored_effect.cash_projection_before_root_sha256;
         effect.lot_projection_before_root_sha256:=stored_effect.lot_projection_before_root_sha256;
     ELSE
-        IF checkpoint.checkpoint_id IS NOT NULL OR portfolio.head_economic_commit_ordinal<>1 OR EXISTS (
+        IF NOT EXISTS (
+            SELECT 1 FROM dayu_platform.quant_experiment_units u
+            WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
+                   u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,u.unit_id,u.unit_version,u.unit_sha256)
+                =(risk.tenant_id,risk.experiment_id,risk.experiment_version,risk.experiment_config_sha256,
+                  risk.decision_batch_id,risk.decision_batch_version,risk.decision_batch_sha256,
+                  risk.unit_id,risk.unit_version,risk.unit_sha256)
+              AND (u.unit_state,u.eligibility_result)=('ELIGIBLE','ELIGIBLE')
+        ) OR checkpoint.checkpoint_id IS NOT NULL OR portfolio.head_economic_commit_ordinal<>1 OR EXISTS (
             SELECT 1 FROM dayu_platform.execution_effect_bundles e
             WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version)=(p_tenant,portfolio.portfolio_id,portfolio.portfolio_version)
         ) THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;

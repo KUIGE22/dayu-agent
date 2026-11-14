@@ -25,7 +25,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-forward-return-present.sql"
-_PIN = "231726422db337a0af3efd6959ea78335e0c1e3e0dc4bb0ce3be0c2488d98e91"
+_PIN = "15e09bf61667c1f3f79ca7f60ad5b59c7d9fa4a58db7f19059350a06b9b1ca6d"
 _TABLE = "dayu_platform.staged_common_forward_return_approvals_v1"
 _WRITE = text(f"SELECT f.* FROM dayu_platform._seal_common_forward_present_v1({missing._CALL_ARGS}) f")
 _REGISTER = text(f"""
