@@ -126,15 +126,16 @@ def _prepare_policy(conn: Connection, unit: _Row) -> _Row:
     return {**policy, "policy_bytes_sha256": sha256(wire).hexdigest()}
 
 
-def _draft(
-    conn: Connection, unit: _Row, resolution: _Row, root: str, monkeypatch: pytest.MonkeyPatch,
+def _prepare_evaluation_window(
+    conn: Connection, unit: _Row,
     prepare_brief_policy: Callable[[Connection, _Row], _Row] | None,
-) -> _Row:
-    """绑定真实 QPOP、成本、开仓时点及完整收盘日历，来源校验失败时传播异常。"""
+    *, lead_seconds: int = 3,
+) -> datetime:
+    """封存合成政策和评估窗口，返回政策审批之后的截点。"""
     start = execution._OPENING_AT
     now = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
     assert isinstance(now, datetime)
-    window = (now - start) // timedelta(seconds=1) + 3
+    window = (now - start) // timedelta(seconds=1) + lead_seconds
     end = start + timedelta(seconds=window)
     assert conn.execute(text("""
         UPDATE dayu_platform.quant_policy_snapshots SET return_window_seconds=:window WHERE tenant_id=:tenant_id
@@ -145,6 +146,16 @@ def _draft(
     _, confidence_at = confidence.approve_confidence_fixture(conn, approved)
     _, empirical_at = empirical.approve_empirical_intervals_fixture(conn, approved)
     assert max(confidence_at, empirical_at) < end
+    return end
+
+
+def _draft(
+    conn: Connection, unit: _Row, resolution: _Row, root: str, monkeypatch: pytest.MonkeyPatch,
+    prepare_brief_policy: Callable[[Connection, _Row], _Row] | None, *, prepared_end: datetime | None = None,
+) -> _Row:
+    """绑定真实 QPOP、成本、开仓时点及完整收盘日历，来源校验失败时传播异常。"""
+    start = execution._OPENING_AT
+    end = prepared_end if prepared_end is not None else _prepare_evaluation_window(conn, unit, prepare_brief_policy)
     stamp, xid = conn.execute(text("""
         SELECT clock_timestamp(),pg_current_xact_id()::text::bigint
         FROM pg_sleep(greatest(extract(epoch FROM CAST(:end AS timestamptz)-clock_timestamp()),0)::double precision)
@@ -195,11 +206,14 @@ def _draft(
 def publish_eligible_outcomes(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
     prepare_brief_policy: Callable[[Connection, _Row], _Row] | None = None,
+    approve_committed_policy: Callable[[Engine, _Row], None] | None = None,
 ) -> tuple[_Row, _Row]:
     """从实际 BUY、原 O15、两臂 VETO 和前瞻回报发布封存结果。"""
     monkeypatch.setattr(execution.settlement, "_DUE_LEAD", timedelta(seconds=15))
     unit, claim, assessment, sources = peer.prepare_peer_no_effect(admin, app, monkeypatch)
     execution._settle_buy(admin, app, unit, claim)
+    prepared_end: datetime | None = None
+    keys: _Row | None = None
     with admin.begin() as conn:
         v6._tenant(conn, {**unit, "tenant": unit["tenant_id"]})
         committed = _install(conn, sources)
@@ -208,7 +222,17 @@ def publish_eligible_outcomes(
             before = effect._snapshot(conn, source.scope)
             assert effect.commit_peer_no_effect(conn, source.proposal) == receipt
             assert effect._snapshot(conn, source.scope) == before
-        keys = _draft(conn, unit, assessment.resolution, root, monkeypatch, prepare_brief_policy)
+        if approve_committed_policy is None:
+            keys = _draft(conn, unit, assessment.resolution, root, monkeypatch, prepare_brief_policy)
+        else:
+            prepared_end = _prepare_evaluation_window(conn, unit, prepare_brief_policy, lead_seconds=10)
+    if approve_committed_policy is not None:
+        assert prepared_end is not None
+        approve_committed_policy(admin, {**unit, "tenant": unit["tenant_id"]})
+        with admin.begin() as conn:
+            v6._tenant(conn, {**unit, "tenant": unit["tenant_id"]})
+            keys = _draft(conn, unit, assessment.resolution, root, monkeypatch, None, prepared_end=prepared_end)
+    assert keys is not None
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         v6._tenant(conn, keys)
         cuts = ingress.owner_cut_rows(conn, keys)
