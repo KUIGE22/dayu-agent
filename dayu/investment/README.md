@@ -354,6 +354,10 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   `settlement_only=True`，只在锁定 Job 与定义、核对冻结到期时间、初代 Q21、Q77、
   SYSTEM 确认事件和知识前缀后写入 attempt 与 lease。已过 deadline 的待领取 Job
   可由该队列收敛为失败，无需创建 attempt。
+- 隔离调用方可将 `ShadowSettlementWorkerGateway` 注入原 `PlatformWorker`，使用
+  PostgreSQL 轮询和已安装结算候选的应用连接。网关把当前领取与原 O15 结果绑定，
+  由 Worker 续约并调用原 Job 完成入口。锁竞争在同一 claim 上有限重试，经济提交
+  和 Job 完成的 ACK 分别恢复。默认启动仍使用通用 JobService。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
