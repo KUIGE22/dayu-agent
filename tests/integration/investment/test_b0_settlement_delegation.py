@@ -6,6 +6,7 @@ from time import sleep
 from uuid import UUID
 
 import pytest
+from psycopg import Connection as PsycopgConnection, OperationalError
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
@@ -24,6 +25,7 @@ from tests.integration.investment import test_b0_cut_sealed_metrics_persistence 
 from tests.integration.investment import test_b0_o15_replay_runtime as original_o15
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09
 from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
 from tests.integration.investment import test_b0_settlement_job_recovery as recovery
 from tests.integration.investment import test_b0_shadow_buy_checkpoint_progression as guard
@@ -109,9 +111,14 @@ def install_settlement_first_close_fixture(conn: Connection) -> None:
     )
 
 
-@pytest.mark.parametrize("deferred", (False, True))
+@pytest.mark.parametrize(("deferred", "p09_clock"), (
+    pytest.param(False, False, id="first-close"),
+    pytest.param(True, False, id="deferred"),
+    pytest.param(True, True, id="deferred-p09"),
+))
 def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settlement(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, deferred: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    deferred: bool, p09_clock: bool,
 ) -> None:
     """校验原归属、唯一 Q48 更新、弃失 ACK 及独立原 O15 推进。
 
@@ -119,6 +126,7 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
         shadow_v6_candidate_pg: 隔离 PostgreSQL 的管理和受限应用引擎。
         monkeypatch: 注入合成截止窗口及实际提交后的客户端 ACK 丢失。
         deferred: 连同冻结物理守卫启用 Q0 两边的延迟证据补充。
+        p09_clock: 共装 P09 并验证真实经济提交丢失 ACK 后的终态回读。
     Returns:
         无。
     Raises:
@@ -128,6 +136,9 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
     admin, app = shadow_v6_candidate_pg
     execution._install_lanes(admin)
     recovery.install_staged_o15_recovery_fixture(admin)
+    if p09_clock:
+        with admin.begin() as conn:
+            p09.install_terminal_clock_fixture(conn)
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=36))
     unit, claim = execution._fill_buy(admin, app, monkeypatch)
     keys = {**unit, "tenant": unit["tenant_id"]}
@@ -287,7 +298,30 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
                 assert original_o15._snapshot(conn, unit) == sources_before_o15
                 assert dict(conn.execute(_CHECKPOINT, keys).mappings().one()) == delegated
                 install_settlement_first_close_fixture(conn)
-        receipt = execute_claimed_settlement(qualified, scope, settled_claim)
+        backends: list[int] = []
+        committed: dict[str, tuple[str, ...]] | None = None
+        commit_settlement = app.dialect.do_commit
+
+        def lose_settlement_ack(connection: PoolProxiedConnection) -> None:
+            """确认实际提交已在独立连接可见后，模拟应用连接丢失结算 ACK。"""
+            nonlocal committed
+            driver = connection.driver_connection
+            assert isinstance(driver, PsycopgConnection)
+            backends.append(driver.info.backend_pid)
+            commit_settlement(connection)
+            if len(backends) == 1:
+                with admin.begin() as reader:
+                    original_o15._assert_committed_settlement(reader, unit)
+                    committed = original_o15._snapshot(reader, unit)
+                driver.close()
+                raise OperationalError("synthetic delegated P09 O15 COMMIT acknowledgement loss")
+
+        with monkeypatch.context() as patch:
+            if p09_clock:
+                patch.setattr(app.dialect, "do_commit", lose_settlement_ack)
+            receipt = execute_claimed_settlement(qualified, scope, settled_claim)
+        if p09_clock:
+            assert len(backends) == 3 and backends[0] != backends[1] and committed is not None
         assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
         recovered = read_settled_job_outcome(
             qualified, scope, obligation_id=obligation, job_id=queued.job_id, attempt_id=settled_claim.attempt_id,
@@ -310,6 +344,17 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
             assert conn.execute(_GUARD_ENABLED).scalar_one() == "A"
             assert tuple(conn.execute(settlement._READ_ORIGINAL).scalars()) == original_routines
             assert conn.execute(_SOURCES, keys).one()[-1] == 1
+            if p09_clock:
+                assert original_o15._snapshot(conn, unit) == committed
+                assert conn.execute(text("""
+                    SELECT observed_at FROM dayu_p09_settlement.terminal_clock_attestations_v2
+                    WHERE (tenant_id,obligation_id)=(:tenant_id,:obligation_id)
+                """), unit).scalar_one() == settled_at
+        if p09_clock:
+            terminal = p09._terminal(admin, unit)
+            assert terminal["authenticated"] is True
+            assert terminal["business_effective_at"] == terminal["created_at"] == settled_at
+            assert isinstance(settled_at, datetime) and settled_at > due
 
     three._seed_peer_portfolios(admin, unit)
     resolution = execution._prepare_sent_cost(admin, app, unit)
@@ -326,7 +371,7 @@ def test_o28_delegates_only_exact_queued_q77_and_replays_after_original_settleme
         observation = observe_settled_checkpoint(conn, q0, current)
         assert observation["observed_checkpoint_sha256"] == current["checkpoint_sha256"]
         assert observation["observed_checkpoint_state"] == "SETTLED"
-        assert observation["observed_at"] >= settled_at
+        assert isinstance(observed_at := observation["observed_at"], datetime) and observed_at >= settled_at
         assert observe_settled_checkpoint(conn, q0, current) == observation
     with admin.begin() as witness:
         v6._tenant(witness, keys)
