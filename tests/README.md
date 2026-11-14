@@ -140,6 +140,7 @@
   - `test_b0_portfolio_outcome_cash.py` 验证从原生开仓到 Q53 实际估值时点的现金 Q55、同一 Q70/Q71 的逐臂费用、晚起点拒绝及首次写入 ACK 丢失后由 O33 的只重验入口恢复。
   - `test_b0_portfolio_outcome_held.py` 从获批的同截面日历、原 BUY/O15 开仓与逐笔成交父链及 Q70/Q71 推导持仓 Q55。逐点按 Q74 选择完整账本前缀，期末覆盖无交易的 Q85 头，独立对照六项整数结果与峰值回撤。O33 只重验入口对照留存 Q54/Q55，并验证缺行时不会补写。
   - `test_b0_outcome_source_fence.py` 在 Q12 物化前安装 O33 来源守卫，验证原 Q10 版本不变，并确认并发来源提交触发陈旧 RR 重试。
+  - `test_b0_eligible_outcome_publication.py` 将公开 BUY/O15、两臂原生否决、完整估值日历、正向 Q67 与原生 Q56–Q59 接入最终封存。资格推进沿原 C12 守卫使用合成 CAS 夹具，QPOP 原样复算。
   - `test_b0_common_outcome_publication.py` 用原三臂现金开仓、O26/O49/O10 和 O36/O39 实际封存七个根。覆盖独立根复算、ACK 丢失恢复、封存前后应用视图及禁止修改。
   - `test_b0_common_outcome_final.py` 在原 P1 上核验共同截面的完整集合。公开 Q0 BUY/O15 和 A1/A2 零增量写入同一原生三臂截点；原生 Q76 和 Q67 驱动三臂 Q56 以及 Q58 固定配对，Q67 和 Q34/Q37 驱动 Q57，最终检查逐条复算 Q67。验证标签 ACK 丢失恢复、陈旧 RR 重试、共享分母、置信度输入摘要偏离以及完整遗漏经验成功率指标族的拒绝。旧夹具缺少原生组合复验器，最终仍为 `CUT_SEALED`。
   - `test_b0_common_outcome_coverage.py` 检查同一 Q39 分母产生的原生覆盖率、弃权率，涵盖独立摘要复算、提交 ACK 丢失恢复及缺少分母拒绝。
@@ -149,6 +150,8 @@
   - `test_b0_common_outcome_reject_avoided_loss.py` 核验 Q58 的 REJECT 避损只使用本单元的原生 VETO 父链，覆盖空分母、并列胜出、来源漂移和 ACK 恢复。
   - `test_b0_calibration_confidence_policy.py` 在实际冻结 Q09 验证器下核对独立审批、连续完整分区、审批时间和语义摘要。
   - `test_b0_calibration_interval_policy.py` 验证截面前审批的有符号 PPM 正确性区间和各决策经验成功区间，复用冻结 Q09 验证器。
+  - `test_b0_brief_settlement_knowledge_cut.py` 从真实 BUY/T+1 读取 Q78/Q75 历史，校验结算前开放、结算后关闭及原截点的精确重放。
+  - `test_b0_human_brief_billing_items.py` 按封存 Q70/Q71 重建费用来源，核对原 Q52/Q51 的 `UNAVAILABLE` 类型回显和只读重放。
   - `test_b0_human_brief_incident_genesis.py` 通过冻结编解码器校验 Q82/Q81 创世父链和 Q80 空集，拒绝缺失和伪造的头。
   - `test_b0_human_brief_outcome_items.py` 从原生 Q53 类型与对应来源投影六类 Q72 项，验证封存前不可用、缺源拒绝和只读行为。
   - `test_b0_common_forward_present.py` 从同一 Q53 的四个获批收盘报价生成原生 Q67，核对标的、基准及超额收益和提交 ACK 丢失后的精确读回。
