@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from json import loads
 from pathlib import Path
 from uuid import UUID
 
@@ -11,11 +12,19 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_alembic_operation import F0AlembicOperation
 from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
-from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources
+from dayu.investment.storage.migrations._f0_migration_attempt import (
+    F0MigrationAttemptSources,
+    known_f0_alembic_sources,
+    read_f0_migration_attempt,
+)
 from dayu.investment.storage.migrations._f0_reconcile_install import _verify_f0_first_install, reconcile_f0_first_upgrade
 from dayu.investment.storage.migrations._f0_retire_authority import reconcile_f0_retirement
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
-from dayu.investment.storage.migrations._migration_authority_history import AuthorityReceipt
+from dayu.investment.storage.migrations._migration_authority_history import (
+    AuthorityReceipt,
+    read_locked_migration_authority_history,
+)
+from dayu.investment.storage.migrations._migration_authority_provision import _read_anchor_identity
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness
 
 _DAG = "MIGRATION_DAG_ORACLE_MISMATCH"
@@ -66,14 +75,36 @@ def _assert_current(
     """按实际版本和前沿核对可见目录，漂移时拒绝 NOOP 或查询。"""
     terminal = history[-1]
     if head == _F0_REVISION:
-        _verify_f0_first_install(connection, lock, anchor, carrier, terminal.operation_id, sources, history)
+        _verify_f0_first_install(
+            connection, lock, anchor, carrier, terminal.operation_id, _installed_sources(terminal, sources), history,
+        )
     elif terminal.node == "R":
-        if reconcile_f0_retirement(connection, lock, anchor, terminal.operation_id, sources, sources) != "COMMITTED":
+        if reconcile_f0_retirement(
+            connection, lock, anchor, terminal.operation_id, _installed_sources(history[-2], sources),
+            _receipt_sources(terminal, "sources_at_retirement", sources),
+        ) != "COMMITTED":
             raise PlatformMigrationAdmissionError(_CONFLICT)
     elif terminal.node == "P":
         capture_f0_baseline_receipt(connection, lock)
     else:
         raise PlatformMigrationAdmissionError(_CONFLICT)
+
+
+def _receipt_sources(
+    receipt: AuthorityReceipt, field: str, sources: F0MigrationAttemptSources,
+) -> F0MigrationAttemptSources:
+    """从已绑定回执选择当前或冻结前代来源，禁止任意四摘要。"""
+    catalog = loads(receipt.after_catalog)
+    if not isinstance(catalog, dict):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return known_f0_alembic_sources(catalog.get(field), sources)
+
+
+def _installed_sources(receipt: AuthorityReceipt, sources: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
+    """选择当前端点的已知安装来源。"""
+    if receipt.node != "I":
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return _receipt_sources(receipt, "sources", sources)
 
 
 def prepare_f0_alembic_operation(
@@ -92,9 +123,12 @@ def prepare_f0_alembic_operation(
         return None
     if request.operation is None:
         raise PlatformMigrationAdmissionError(_DAG)
-    if (head, history[-1].node) not in {(_PREDECESSOR, "P"), (_F0_REVISION, "I")}:
+    if (head, history[-1].node) not in {(_PREDECESSOR, "P"), (_PREDECESSOR, "R"), (_F0_REVISION, "I")}:
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    return F0AlembicOperation(connection, lock, anchor, request.operation, target, sources)
+    if history[-1].node == "R":
+        _assert_current(connection, lock, anchor, carrier, history, head, sources)
+    installed_sources = _installed_sources(history[-1], sources) if head == _F0_REVISION else None
+    return F0AlembicOperation(connection, lock, anchor, request.operation, target, sources, installed_sources)
 
 
 def reconcile_f0_alembic_operation(
@@ -103,7 +137,17 @@ def reconcile_f0_alembic_operation(
 ) -> str:
     """通过实际 resolved target 选择已持久化 UP/DOWN，不执行 Alembic 迁移步骤。"""
     if target == _F0_REVISION:
-        return reconcile_f0_first_upgrade(connection, lock, anchor, operation, sources)
+        return reconcile_f0_first_upgrade(connection, lock, anchor, operation, sources, allow_previous_alembic=True)
     if target == _PREDECESSOR:
-        return reconcile_f0_retirement(connection, lock, anchor, operation, sources, sources)
+        carrier = _read_anchor_identity(anchor)
+        history = read_locked_migration_authority_history(connection, lock, carrier)
+        terminal = history[-1]
+        installed = history[-2] if terminal.node == "R" else terminal
+        attempt = read_f0_migration_attempt(
+            anchor, operation, resolved_target=_PREDECESSOR, carrier=carrier, source_hashes=sources,
+            allow_previous_alembic=True,
+        )
+        return reconcile_f0_retirement(
+            connection, lock, anchor, operation, _installed_sources(installed, sources), attempt.source_hashes,
+        )
     raise PlatformMigrationAdmissionError(_DAG)

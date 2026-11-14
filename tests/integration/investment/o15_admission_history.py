@@ -66,6 +66,8 @@ class AdmissionHistory:
     cash: Row
     order: Row
     projection: AdmissionProjection
+    ledger_transaction: Row
+    ledger_postings: tuple[Row, ...]
 
 
 def fields(row: Row, names: tuple[str, ...], prefix: str = "") -> Row:
@@ -184,7 +186,7 @@ def _new_effect(risk: Row, authority: Row) -> Row:
     }
 
 
-def _new_reservation(effect: Row, cash: Row) -> Row:
+def _new_reservation(effect: Row, cash: Row, cash_required: int) -> Row:
     """参数为合成 Q66 计划和现金账户，返回 Q18 前像。字段不存在时抛 KeyError。"""
     return {
         **fields(effect, _SCOPE),
@@ -196,8 +198,8 @@ def _new_reservation(effect: Row, cash: Row) -> Row:
         "resource_identity_sha256": phase._named_digest("o15-admission-reservation-resource"),
         "reservation_creation_sha256": phase._named_digest("o15-admission-reservation-creation"),
         "projection_sha256": phase._named_digest("o15-admission-reservation-projection"),
-        "initial_amount": _CASH_REQUIRED, "filled_amount": 0, "released_amount": 0,
-        "remaining_amount": _CASH_REQUIRED, "state": "HELD", "row_version": 0, "created_at": effect["created_at"],
+        "initial_amount": cash_required, "filled_amount": 0, "released_amount": 0,
+        "remaining_amount": cash_required, "state": "HELD", "row_version": 0, "created_at": effect["created_at"],
         "closed_at": None,
     }
 
@@ -219,7 +221,7 @@ def _plan_member(conn: Connection, effect: Row, reservation: Row, admission_id: 
         **fields(effect, _SCOPE),
         "admission_id": admission_id, "admission_effect_key_sha256": effect["effect_key_sha256"],
         "membership_ordinal": 0, "reservation_purpose": _PURPOSE, "resource_kind": "CASH",
-        "required_amount": _CASH_REQUIRED,
+        "required_amount": reservation["initial_amount"],
         "reservation_id": reservation["reservation_id"],
         "reservation_effect_key_sha256": reservation["effect_key_sha256"],
         "reservation_resource_kind": reservation["resource_kind"],
@@ -238,11 +240,12 @@ def _plan_member(conn: Connection, effect: Row, reservation: Row, admission_id: 
 
 def _reserve_ledger(conn: Connection, effect: Row, reservation: Row) -> tuple[Row, tuple[Row, ...]]:
     """参数为连接、Q66 和 Q18，返回已用原哈希函数编码的 RESERVE 两腿，数据库拒绝时传播异常。"""
+    amount = reservation["initial_amount"]
     tx: Row = {
         **fields(effect, (*_PORTFOLIO, *physical._ECONOMIC_TRIPLE)),
         **effect_lineage(effect, "effect_"),
         "ledger_transaction_id": uuid4(), "transaction_version": 1, "economic_transaction_ordinal": 0,
-        "transaction_kind": "RESERVE", "transaction_amount_minor": _CASH_REQUIRED,
+        "transaction_kind": "RESERVE", "transaction_amount_minor": amount,
         "currency": _CURRENCY, "security_id": effect["security_id"], "created_at": effect["created_at"],
     }
     posting: Row = {
@@ -251,8 +254,8 @@ def _reserve_ledger(conn: Connection, effect: Row, reservation: Row) -> tuple[Ro
     }
     return build_ledger_hashes(conn, tx, (
         {**posting, **reservation_posting_fields(reservation), "posting_ordinal": 0,
-         "account_kind": "CASH_RESERVED", "debit": _CASH_REQUIRED, "credit": 0},
-        {**posting, "posting_ordinal": 1, "account_kind": "CASH_AVAILABLE", "debit": 0, "credit": _CASH_REQUIRED},
+         "account_kind": "CASH_RESERVED", "debit": amount, "credit": 0},
+        {**posting, "posting_ordinal": 1, "account_kind": "CASH_AVAILABLE", "debit": 0, "credit": amount},
     ), _ADMISSION_KIND, _ADMISSION_ROLE)
 
 
@@ -267,7 +270,7 @@ def _plan_ledger(conn: Connection, tx: Row, posts: tuple[Row, ...], member: Row)
     return {
         **wire(fields(tx, ("economic_transaction_ordinal", "ledger_transaction_id", "transaction_version",
                            "currency", "security_id"))),
-        "role": _ADMISSION_ROLE, "source_child_ordinal": 0, "amount": str(_CASH_REQUIRED),
+        "role": _ADMISSION_ROLE, "source_child_ordinal": 0, "amount": str(tx["transaction_amount_minor"]),
         "source_identity": {
             "kind": "ADMISSION_MEMBER",
             "fields": wire(fields(member, (*_SCOPE, "admission_id", "membership_ordinal", "reservation_purpose",
@@ -286,8 +289,9 @@ def _effect_manifest(
 ) -> bytes:
     """参数为固定原生效果、预约、成员和账本计划，返回规范 ADMISSION 14 类清单。编码失败时传播异常。"""
     operation = wire(fields(effect, (*_SCOPE, *_EFFECT_FIELDS)))
+    amount = str(reservation["initial_amount"])
     initial: dict[str, JsonValue] = {
-        "filled": "0", "released": "0", "remaining": str(_CASH_REQUIRED), "state": "HELD",
+        "filled": "0", "released": "0", "remaining": amount, "state": "HELD",
         "row_version": 0, "closed_at": None,
     }
     delta: dict[str, JsonValue] = {
@@ -311,7 +315,7 @@ def _effect_manifest(
     families["admission_members"] = [_entry(
         0, fields(member, (*_SCOPE, "admission_id", "membership_ordinal")),
         {**wire(fields(member, ("membership_ordinal", "reservation_purpose", "resource_kind"))),
-         "required_amount": str(_CASH_REQUIRED)},
+         "required_amount": amount},
     )]
     families["reservation_deltas"] = [_entry(0, fields(reservation, (*_SCOPE, "reservation_id")), {"delta": delta})]
     families["ledger_transactions"] = [_entry(
@@ -325,7 +329,7 @@ def _effect_manifest(
     families["cash_updated"] = [_entry(0, fields(cash, (*_PORTFOLIO, "cash_account_id")), {
         "before_version": 0, "after_version": 1,
         "before_balance_minor": str(cash["balance_minor"]), "after_balance_minor": str(cash["balance_minor"]),
-        "before_reserved_minor": "0", "after_reserved_minor": str(_CASH_REQUIRED),
+        "before_reserved_minor": "0", "after_reserved_minor": amount,
     })]
     return planner._canonical({
         "schema": {"schema_name": "investment.effect-child-manifest-ledger-v2", "schema_version": 1},
@@ -335,12 +339,8 @@ def _effect_manifest(
     })
 
 
-def _write_admission_order(conn: Connection, effect: Row, member: Row, order_key: Row) -> tuple[Row, Row]:
+def _write_admission_order(conn: Connection, effect: Row, member: Row, order_key: Row, sizing: Row) -> tuple[Row, Row]:
     """参数为连接、实际效果和成员及预分配订单键。写入 Q43、Q73 和 Q44/Q45 过渡，失败时传播异常。"""
-    sizing: Row = {
-        "current_quantity": 10, "accepted_target_quantity": 12, "accepted_delta_quantity": _QUANTITY,
-        "side": "BUY", "ordered_quantity": _QUANTITY, "lot_size": 1,
-    }
     admission: Row = {
         **fields(effect, (*_SCOPE, *_EFFECT_FIELDS, *_PROPOSAL)),
         **sizing,
@@ -395,13 +395,19 @@ def _write_order_event(conn: Connection, effect: Row, order: Row, *, ordinal: in
 
 def seed_admission_history(
     conn: Connection, portfolio: Row, risk: Row, authority: Row, opening_lot: Row,
-    *, operation: runtime._Operation, cash: Row,
+    *, operation: runtime._Operation, cash: Row, cash_required: int = _CASH_REQUIRED, sizing: Row | None = None,
+    ledger_as_owner: bool = False,
 ) -> AdmissionHistory:
     """参数为隔离连接及 Q15/Q42/Q74/Q17。写入合成 ADMISSION 历史，失败时传播数据库异常。"""
     assert opening_lot["security_id"] == risk["security_id"]
     assert cash["row_version"] == 0 and cash["reserved_minor"] == 0
     effect = _new_effect(risk, authority)
-    reservation = _new_reservation(effect, cash)
+    if sizing is None:
+        sizing = {
+            "current_quantity": 10, "accepted_target_quantity": 12, "accepted_delta_quantity": _QUANTITY,
+            "side": "BUY", "ordered_quantity": _QUANTITY, "lot_size": 1,
+        }
+    reservation = _new_reservation(effect, cash, cash_required)
     planned_member = _plan_member(conn, effect, reservation, uuid4())
     tx, posts = _reserve_ledger(conn, effect, reservation)
     plan = _plan_ledger(conn, tx, posts, planned_member)
@@ -413,7 +419,7 @@ def seed_admission_history(
         child_manifest_bytes=manifest,
         child_manifest_root_sha256=planner._domain_hash("DAYU_EFFECT_CHILD_MANIFEST_V2", manifest),
     )
-    projection = plan_admission_projection(conn, effect, cash, opening_lot, _CASH_REQUIRED)
+    projection = plan_admission_projection(conn, effect, cash, opening_lot, cash_required)
     effect = projection.effect
     physical._insert(conn, physical._EFFECTS, effect)
 
@@ -430,9 +436,13 @@ def seed_admission_history(
     }
     member["member_sha256"] = phase._named_digest("o15-admission-native-member")
     member["reservation_manifest_root_sha256"] = phase._named_digest("o15-admission-native-members-root")
-    admission, order = _write_admission_order(conn, effect, member, order_key)
+    admission, order = _write_admission_order(conn, effect, member, order_key, sizing)
     tx.update(effect_lineage(effect, "effect_"))
+    if ledger_as_owner:
+        conn.exec_driver_sql(f"SET LOCAL ROLE {_OWNER}")
     assert conn.execute(_POST_LEDGER, {"tx": dumps(tx, default=str), "posts": dumps(posts, default=str)}).scalar_one() == 1
+    if ledger_as_owner:
+        conn.exec_driver_sql("RESET ROLE")
     cash_after = projection.cash
     mutable_columns = (*effect_lineage(effect, "last_"), "reserved_minor", "row_version", "ledger_cursor",
                        "projection_sha256")
@@ -443,4 +453,4 @@ def seed_admission_history(
     """), cash_after)
     assert updated.rowcount == 1
     assert_admission_projection_actual(conn, projection)
-    return AdmissionHistory(effect, admission, reservation, member, cash_after, order, projection)
+    return AdmissionHistory(effect, admission, reservation, member, cash_after, order, projection, tx, posts)

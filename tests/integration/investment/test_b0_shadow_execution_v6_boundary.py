@@ -175,18 +175,33 @@ def shadow_v6_candidate_pg() -> Iterator[tuple[Engine, Engine]]:
 def _seed_request(
     admin: Engine, *, request_proposal_sha: str | None = None,
     seal_fixture: Callable[[Connection, dict[str, SqlScalar]], str] | None = None,
+    retained_proposal: dict[str, SqlScalar] | None = None,
 ) -> tuple[dict[str, SqlScalar], UUID]:
     """参数为管理引擎、可选请求 SHA 与夹具封存函数。返回合成调用参数和 grant ID，写入失败时抛异常。"""
-    portfolio, receipt = genesis._parents_and_genesis(admin)
-    tenant = portfolio["tenant_id"]
+    if retained_proposal is None:
+        portfolio, receipt = genesis._parents_and_genesis(admin)
+        tenant = portfolio["tenant_id"]
+    else:
+        assert seal_fixture is None
+        portfolio = receipt = None
+        tenant = retained_proposal["tenant_id"]
     assert isinstance(tenant, UUID)
     actor, token, request_id, definition, job = (uuid4() for _ in range(5))
     raw_bearer = token_urlsafe(32).encode()
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, tenant)
-        genesis._insert(conn, genesis._PORTFOLIO, portfolio)
-        genesis._insert(conn, genesis._RECEIPT, receipt)
-        proposal = physical.seed_risk_chain(conn, portfolio, runtime._lot(conn, portfolio), side="BUY")
+        if retained_proposal is None:
+            assert portfolio is not None and receipt is not None
+            genesis._insert(conn, genesis._PORTFOLIO, portfolio)
+            genesis._insert(conn, genesis._RECEIPT, receipt)
+            proposal = physical.seed_risk_chain(conn, portfolio, runtime._lot(conn, portfolio), side="BUY")
+        else:
+            proposal = dict(conn.execute(text("""
+                SELECT tenant_id, proposal_id, proposal_version, proposal_sha256
+                FROM dayu_platform.trade_proposals
+                WHERE tenant_id=:tenant_id AND proposal_id=:proposal_id AND proposal_version=:proposal_version
+                  AND state='SEALED' AND row_version=1
+            """), retained_proposal).mappings().one())
         proposal_sha = proposal["proposal_sha256"] if seal_fixture is None else seal_fixture(conn, proposal)
         params: dict[str, SqlScalar] = {
             "tenant": tenant, "actor": actor, "token": token, "bearer": raw_bearer,

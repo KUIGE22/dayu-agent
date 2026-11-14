@@ -10,6 +10,7 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import IntegrityError
 
 from dayu.investment.domain.portfolio_performance import PortfolioMetricResultV1, compute_portfolio_metrics_v1
+from tests.integration.investment.native_model_cost_set import empty_cost_set_rows, install_cost_set_guard, read_empty_cost_set
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger_cut
 from tests.integration.investment import test_b0_same_cut_portfolio_metrics as metrics
@@ -90,7 +91,17 @@ def _boundary(conn: Connection, scope: _Row, observed_at: datetime, xid: int, cu
         WHERE tenant_id=:tenant_id AND experiment_id=:experiment_id AND experiment_version=:experiment_version
     """), {**experiment, "root": population_root})
     assert updated.rowcount == 1
-    cost = _empty_cost_set(conn, experiment, observed_at, xid)
+    cut, native_cost = empty_cost_set_rows(conn, experiment, observed_at, xid)
+    _insert(conn, "model_cost_knowledge_cuts", cut)
+    with pytest.raises(IntegrityError) as rejected, conn.begin_nested():
+        _insert(conn, "model_cost_sets", {
+            **native_cost, "invocation_population_manifest_root_sha256": review._digest("wrong-population-root"),
+        })
+        conn.exec_driver_sql("SET CONSTRAINTS dayu_platform.ct_model_cost_set_manifest_exact_q070_v1 IMMEDIATE")
+    assert isinstance(rejected.value.orig, CheckViolation)
+    assert rejected.value.orig.diag.message_primary == "COST_SET_MANIFEST_CONSTRAINT_VIOLATION"
+    _insert(conn, "model_cost_sets", native_cost)
+    cost = {key: native_cost[key] for key in (*_COST_KEY, "cost_set_sha256")}
     policy = dict(conn.execute(text("""
         SELECT q.policy_snapshot_id, q.policy_snapshot_version, q.policy_snapshot_sha256,
                q.threshold_policy_version, q.threshold_policy_sha256, q.return_method_version,
@@ -168,8 +179,9 @@ def test_cut_sealed_metric_rows_bind_original_o15_prefix(normal_settlement_pg: E
     engine = normal_settlement_pg
     scope = _seed_obligation(engine, full_history=True)
     metrics._seed_arms(engine, scope)
-    writer = engine.execution_options(isolation_level="REPEATABLE READ")
-    with writer.begin() as conn:
+    with engine.begin() as conn:
+        install_cost_set_guard(conn)
+    with engine.begin() as conn:
         evidence = metrics._read_metric_evidence(conn, scope, _CUT)
         inputs = replace(evidence.inputs, cost_contributions=())
         result = compute_portfolio_metrics_v1(inputs, limits=metrics._LIMITS)
@@ -228,6 +240,8 @@ def test_cut_sealed_metric_rows_bind_original_o15_prefix(normal_settlement_pg: E
 
     with engine.begin() as independent:
         stored = _read_stored(independent, keys)
+        stored_cost = read_empty_cost_set(independent, keys)
+        assert stored_cost[0] == keys["cost_set_id"] and stored_cost[-1] == keys["cost_set_sha256"]
         assert stored == (
             "CUT_SEALED", _CUT, evidence.cut_authority[2], tail[7], tail[9], 726, 1800, 0,
             65822, 29535, 115611, 712589, 0, 0, "ARM_EMPTY_NO_APPLICABLE_INVOCATIONS",
@@ -236,6 +250,7 @@ def test_cut_sealed_metric_rows_bind_original_o15_prefix(normal_settlement_pg: E
         _settle(settlement, scope)
     with engine.begin() as independent:
         assert _read_stored(independent, keys) == stored
+        assert read_empty_cost_set(independent, keys) == stored_cost
         later = ledger_cut._tail(independent, scope, 4)
         assert later[3] == 4 and later[-1] == "T1_RELEASE"
         with pytest.raises(IntegrityError) as rejected_tail, independent.begin_nested():

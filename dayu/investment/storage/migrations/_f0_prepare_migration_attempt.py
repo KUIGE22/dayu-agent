@@ -1,4 +1,4 @@
-"""在首次 F0 候选升级的原 0008 根事务内持久化尝试。"""
+"""在 F0 候选升级的原 0008 根事务内持久化尝试。"""
 
 from dataclasses import replace
 from pathlib import Path
@@ -8,7 +8,8 @@ from uuid import UUID
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
+from dayu.investment.storage.migrations._f0_arc_slots import read_f0_retired_arc
+from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt, capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     F0MigrationAttempt,
     F0MigrationAttemptSources,
@@ -17,12 +18,52 @@ from dayu.investment.storage.migrations._f0_migration_attempt import (
     write_f0_migration_attempt,
 )
 from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
-from dayu.investment.storage.migrations._migration_authority_history import read_locked_migration_authority_history
-from dayu.investment.storage.migrations._migration_authority_provision import read_migration_authority_anchor
+from dayu.investment.storage.migrations._f0_retired_endpoint import capture_f0_reup_baseline
+from dayu.investment.storage.migrations._migration_authority_carrier import CarrierIdentity
+from dayu.investment.storage.migrations._migration_authority_history import (
+    AuthorityReceipt,
+    read_locked_migration_authority_history,
+)
+from dayu.investment.storage.migrations._migration_authority_provision import _read_anchor_identity
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _TARGET = "0010_agent_run_outcomes"
+
+
+def read_f0_upgrade_baseline(
+    connection: Connection, lock: MigrationLockWitness, carrier: CarrierIdentity, terminal: AuthorityReceipt,
+) -> F0BaselineReceipt:
+    """在 P 或已核 R 前沿读取精确 B，禁止把未知墓碑作为迁移原像。"""
+    if terminal.node == "P" and terminal.receipt_id == carrier.receipt_id:
+        return capture_f0_baseline_receipt(connection, lock)
+    if terminal.node != "R":
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    retired = read_f0_retired_arc(connection, lock, carrier)
+    if retired.receipt_id != terminal.receipt_id:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return capture_f0_reup_baseline(connection, lock, retired, terminal.after_catalog)
+
+
+def prepare_f0_upgrade_attempt(
+    connection: Connection, lock: MigrationLockWitness, anchor_path: Path, operation_id: UUID,
+    source_hashes: F0MigrationAttemptSources, *, allow_retired: bool = False,
+) -> tuple[F0MigrationAttempt, F0BaselineReceipt]:
+    """在 P 或已核退休 R 后持久化新尝试，返回同根 B 见证。"""
+    carrier = _read_anchor_identity(anchor_path)
+    history = read_locked_migration_authority_history(connection, lock, carrier)
+    terminal = history[-1]
+    if (terminal.node != "P" and not (allow_retired and terminal.node == "R")) or any(
+        row.operation_id == operation_id for row in history
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    baseline = read_f0_upgrade_baseline(connection, lock, carrier, terminal)
+    preimage = read_f0_migration_preimage(connection, lock)
+    attempt = new_f0_migration_attempt(operation_id, carrier, terminal.receipt_id, source_hashes, baseline, preimage)
+    assert_migration_lock(connection, lock)
+    write_f0_migration_attempt(anchor_path, attempt)
+    assert_migration_lock(connection, lock)
+    return replace(attempt, _lock=lock), baseline
 
 
 def prepare_f0_first_upgrade_attempt(
@@ -45,24 +86,15 @@ def prepare_f0_first_upgrade_attempt(
         PlatformMigrationAdmissionError: 锚、已提交前沿、原目录或尝试文件冲突。
         DBAPIError: PostgreSQL 读取或锁定失败。
     """
-    carrier = read_migration_authority_anchor(connection, lock, anchor_path)
-    history = read_locked_migration_authority_history(connection, lock, carrier)
-    if len(history) != 1 or history[0].node != "P" or history[0].receipt_id != carrier.receipt_id:
-        raise PlatformMigrationAdmissionError(_CONFLICT)
-    baseline = capture_f0_baseline_receipt(connection, lock)
-    preimage = read_f0_migration_preimage(connection, lock)
-    attempt = new_f0_migration_attempt(operation_id, carrier, history[0].receipt_id, source_hashes, baseline, preimage)
-    assert_migration_lock(connection, lock)
-    write_f0_migration_attempt(anchor_path, attempt)
-    assert_migration_lock(connection, lock)
-    return replace(attempt, _lock=lock)
+    attempt, _ = prepare_f0_upgrade_attempt(connection, lock, anchor_path, operation_id, source_hashes)
+    return attempt
 
 
 def require_f0_first_upgrade_retry_preimage(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
     operation_id: UUID, source_hashes: F0MigrationAttemptSources,
 ) -> Literal["NOT_COMMITTED_RETRY_ALLOWED"]:
-    """核对首次升级原像与已提交 P 前沿，判定是否可以开启新尝试。
+    """核对升级原像与已提交 P 或 R 前沿，判定是否可以开启新尝试。
 
     Args:
         connection: 供恢复读回的 PostgreSQL 根事务连接。
@@ -72,21 +104,22 @@ def require_f0_first_upgrade_retry_preimage(
         source_hashes: 原请求精确的候选源码和目录规则摘要。
 
     Returns:
-        原 0008 的完整可核原像与 P 都一致时返回允许新操作的状态。
+        原 0008 的完整原像与可信前沿都一致时返回允许新操作的状态。
 
     Raises:
         PlatformMigrationAdmissionError: 尝试、前沿、原像或锁无法支持该状态。
         DBAPIError: PostgreSQL 读取或锁定失败。
     """
-    carrier = read_migration_authority_anchor(connection, lock, anchor_path)
+    carrier = _read_anchor_identity(anchor_path)
     attempt = read_f0_migration_attempt(
         anchor_path, operation_id, resolved_target=_TARGET, carrier=carrier, source_hashes=source_hashes,
     )
     history = read_locked_migration_authority_history(connection, lock, carrier)
-    if len(history) != 1 or history[0].node != "P" or history[0].receipt_id != attempt.trusted_prior_receipt_id:
+    terminal = history[-1]
+    if terminal.receipt_id != attempt.trusted_prior_receipt_id:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     try:
-        baseline = capture_f0_baseline_receipt(connection, lock)
+        baseline = read_f0_upgrade_baseline(connection, lock, carrier, terminal)
         preimage = read_f0_migration_preimage(connection, lock)
     except PlatformMigrationAdmissionError as exc:
         raise PlatformMigrationAdmissionError(_CONFLICT) from exc

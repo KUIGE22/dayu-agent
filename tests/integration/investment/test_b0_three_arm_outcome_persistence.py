@@ -1,5 +1,6 @@
 """在原 P1 保存同一合成窗口的三臂账本截面、零成本边界和指标。"""
 
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -185,6 +186,7 @@ def _seal_fixture_cut(
     conn: Connection, experiment: _Row, q0: _Row, *, ordinals: tuple[int, int, int] = (3, 1, 1),
     tail_kinds: tuple[str, str, str] = ("T1_CREATE", "OPENING", "OPENING"),
     post_settlement: bool = False, forward_count: int = 0,
+    cost_at_cut: Callable[[Connection, _Row, datetime, int], _Row] | None = None,
 ) -> tuple[_Row, list[_Row], datetime]:
     """参数为 RR 连接与实验。锁定真实父链，提交前推进合成 Q53 至 CUT_SEALED，失配时抛异常。"""
     policy = dict(conn.execute(text(f"""
@@ -208,8 +210,9 @@ def _seal_fixture_cut(
     window_end = observed_at if post_settlement else _WINDOW_START + timedelta(seconds=window)
     window_start = window_end - timedelta(seconds=window)
     # 估值和零成本边界属于同一个显式合成历史窗口。Q85 另存本次数据库观察时刻。
-    cost = single._empty_cost_set(conn, experiment, window_end, xid)
-    conn.execute(text(f"""
+    cost = (single._empty_cost_set if cost_at_cut is None else cost_at_cut)(conn, experiment, window_end, xid)
+    if cost_at_cut is None:
+        conn.execute(text(f"""
         INSERT INTO dayu_platform.cost_resolution_knowledge_heads (
             {', '.join(_EXPERIMENT)}, head_cost_knowledge_commit_ordinal,
             head_cost_knowledge_manifest_root_sha256, head_cost_knowledge_commit_sha256, row_version, updated_at
@@ -218,7 +221,7 @@ def _seal_fixture_cut(
                cost_knowledge_manifest_root_sha256, cost_knowledge_commit_sha256, 0, created_at
         FROM dayu_platform.cost_resolution_knowledge_commits
         WHERE {_EXPERIMENT_FILTER} AND cost_knowledge_commit_ordinal=0
-    """), experiment)
+        """), experiment)
     boundary = _insert_draft(conn, experiment, policy, cost, window_start, window_end, observed_at,
                              forward_count=forward_count)
     cuts: list[_Row] = []
@@ -240,7 +243,9 @@ def _seal_fixture_cut(
 
 def _valuations(conn: Connection, q0: _Row, cuts: list[_Row]) -> tuple[PortfolioMetricInputsV1, ...]:
     """参数为同一截面及三个父键。以原账本映射指标输入，缺失或失配时抛断言。"""
-    evidence = metrics._read_metric_evidence(conn, q0, 3)
+    ordinal = cuts[0]["economic_commit_ordinal"]
+    assert isinstance(ordinal, int)
+    evidence = metrics._read_metric_evidence(conn, q0, ordinal)
     primary = replace(evidence.inputs, cost_contributions=())
     assert evidence.cut_authority == tuple(cuts[0][key] for key in ledger._ECONOMIC)
     inputs = [primary]
@@ -263,7 +268,12 @@ def _write_metrics(conn: Connection, boundary: _Row, cut: _Row, inputs: Portfoli
     keys = {**boundary, **{key: cut[key] for key in genesis._IDENTITY}}
     point = inputs.valuation_points[-1]
     cut_input = {key: cut[key] for key in (*ledger._ECONOMIC, "ledger_cut_sha256")}
-    timestamps = (_WINDOW_START, _WINDOW_START + timedelta(seconds=1), window_end)
+    start, = conn.execute(text("""
+        SELECT return_observation_start_at FROM dayu_platform.common_outcome_snapshots
+        WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
+    """), boundary).one()
+    count = len(inputs.valuation_points)
+    timestamps = (*[start + timedelta(seconds=index) for index in range(count - 1)], window_end)
     points: list[JsonValue] = [
         [when.isoformat(), asdict(value)] for when, value in zip(timestamps, inputs.valuation_points, strict=True)
     ]

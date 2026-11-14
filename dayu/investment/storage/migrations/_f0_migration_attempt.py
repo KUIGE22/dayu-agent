@@ -12,7 +12,7 @@ from uuid import UUID
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._f0_arc_slots import _original, _receipt_slots
+from dayu.investment.storage.migrations._f0_arc_slots import _ADDED, _original, _receipt_slots
 from dayu.investment.storage.migrations._f0_baseline import _SOURCES
 from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED, _PREDECESSOR
@@ -96,6 +96,23 @@ class F0MigrationAttemptSources:
         }
 
 
+# f9658b9 发布的候选 Alembic 源包四摘要。仅用于识别已持久化的旧操作。
+_PREVIOUS_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "c8856343414ed9b3e3d1955838909f957804a86099e1020aae99f7c4f59e3f62",
+    "91e2b67e56284b99d2627e9a1c38dcc7d5a5b1115ad8ab5631087fe5280f97f2",
+    "7722baddf41b4678dc7d9a724a57b71507aecc48f1e81415c9e837755ebf654f",
+    "8f4f99d949ecfce58e642bd10786a404839148980e12303da3d3e190d8ad9a10",
+)
+
+
+def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
+    """只承认当前核验源包及唯一冻结的前代源包。"""
+    for candidate in (current, _PREVIOUS_ALEMBIC_SOURCES):
+        if value == candidate.receipt_fields():
+            return candidate
+    raise PlatformMigrationAdmissionError(_CONFLICT)
+
+
 @dataclass(frozen=True, slots=True)
 class F0MigrationAttempt:
     """同一根事务前像的本地记录，后续通过原 operation UUID 读回。"""
@@ -167,8 +184,8 @@ def _table_acl(value: JsonValue) -> None:
         _objects(column["grants"], _GRANT_FIELDS)
 
 
-def _start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
-    """校验首次 0008 前像的固定目录和 carrier 绑定，返回 B 的原规范字节。"""
+def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, retired: bool = False) -> bytes:
+    """校验原 0008 前像及固定槽形状，实际墓碑来源另由已提交 R 核验。"""
     value = _object(value, _BASELINE_FIELDS)
     version = _object(value["version"], {
         "head", "schema_oid", "schema_owner_oid", "schema_raw_acl", "relation_oid", "rowtype_oid",
@@ -216,7 +233,8 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity) -> bytes:
     raw = canonical_json_bytes(value)
     arc = _receipt_slots(raw)
     _original(arc)
-    if arc_relation is None or len(arc.attributes) != len(arc.live()) or (arc.relation_oid, arc.rowtype_oid) != (
+    dropped = len(arc.attributes) - len(arc.live())
+    if arc_relation is None or bool(dropped) != retired or dropped % len(_ADDED) or (arc.relation_oid, arc.rowtype_oid) != (
         arc_relation["relation_oid"], arc_relation["rowtype_oid"],
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -271,7 +289,7 @@ def _decode(
             type(data["format_version"]) is not int or data["format_version"] != 1
             or _uuid(data["operation_id"]) != operation_id or operation_id == carrier.operation_id
             or resolved_target not in {_PREDECESSOR, _F0_REVISION}
-            or prior_is_provision == down
+            or (down and prior_is_provision)
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
             or data["admitted_start_state"] != {
@@ -286,13 +304,16 @@ def _decode(
         anchor = canonical_json_bytes(data["anchor"]) + b"\n"
         if _decode_anchor(anchor, owner) != carrier:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        catalog = _installed_start_catalog if down else _start_catalog
+        catalog = (
+            _installed_start_catalog(data["start_catalog"], carrier) if down
+            else _start_catalog(data["start_catalog"], carrier, retired=not prior_is_provision)
+        )
         preimage = validate_f0_migration_preimage(data["authority_preimage"])
         if down and preimage.receipt_fields()[_ARC] != []:
             raise PlatformMigrationAdmissionError(_CONFLICT)
         attempt = F0MigrationAttempt(
             operation_id, carrier, prior, source_hashes,
-            catalog(data["start_catalog"], carrier), preimage, owner, resolved_target,
+            catalog, preimage, owner, resolved_target,
         )
         if _canonical(_wire(attempt)) != raw:
             raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -409,9 +430,9 @@ def write_f0_migration_attempt(anchor_path: Path, attempt: F0MigrationAttempt) -
 
 def read_f0_migration_attempt(
     anchor_path: Path, operation_id: UUID, *, resolved_target: str, carrier: CarrierIdentity,
-    source_hashes: F0MigrationAttemptSources,
+    source_hashes: F0MigrationAttemptSources, allow_previous_alembic: bool = False,
 ) -> F0MigrationAttempt:
-    """按指定 UUID 读取原尝试；返回前像，提交状态需由数据库另行核对。"""
+    """按指定 UUID 读取原尝试，可选接受冻结前代源包；提交状态另查实库。"""
     name = _file_name(operation_id)
     owner = os.geteuid()
     with _attempt_directory(anchor_path, owner, create=False) as (parent, attempts):
@@ -434,4 +455,11 @@ def read_f0_migration_attempt(
                 raise PlatformMigrationAdmissionError(_REQUIRED)
         finally:
             os.close(descriptor)
-    return _decode(bytes(contents), operation_id, resolved_target, carrier, source_hashes, owner)
+    raw = bytes(contents)
+    if allow_previous_alembic:
+        try:
+            record = _object(json.loads(raw.decode("utf-8")), _RECORD_FIELDS)
+            source_hashes = known_f0_alembic_sources(record["sources"], source_hashes)
+        except (TypeError, ValueError, RecursionError):
+            raise PlatformMigrationAdmissionError(_CONFLICT) from None
+    return _decode(raw, operation_id, resolved_target, carrier, source_hashes, owner)

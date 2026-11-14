@@ -181,7 +181,7 @@ def _check_preserved_catalog(
     }
     version_seen = False
     outcome_seen = False
-    for row in connection.execute(_RELATIONS):
+    for row in connection.execute(_RELATIONS, {"retired_arc": True}):
         (
             namespace, namespace_oid, namespace_owner, namespace_acl,
             name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced,

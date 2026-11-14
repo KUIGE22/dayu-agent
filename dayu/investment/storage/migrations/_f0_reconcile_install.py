@@ -11,6 +11,7 @@ from dayu.investment.storage.migrations._f0_install_authority import f0_install_
 from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_installed_receipt_evidence
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import require_f0_first_upgrade_retry_preimage
+from dayu.investment.storage.migrations._f0_retired_endpoint import retired_baseline_bytes
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
 from dayu.investment.storage.migrations._migration_authority_history import (
     AuthorityReceipt,
@@ -26,17 +27,18 @@ def _verify_f0_first_install(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path, carrier: CarrierIdentity,
     operation_id: UUID, source_hashes: F0MigrationAttemptSources, history: tuple[AuthorityReceipt, ...],
 ) -> None:
-    """核对已读 P/B/F/E/I 与当前候选目录、外部锚和持久升级请求。"""
-    if tuple(row.node for row in history) != ("P", "B", "F", "E", "I"):
+    """核对最新 P/R→B/F/E/I 与实际候选目录及持久升级请求。"""
+    if len(history) < 5 or tuple(row.node for row in history[-4:]) != ("B", "F", "E", "I"):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    provision, baseline, owner, executor, installed = history
+    prior, baseline, owner, executor, installed = history[-5:]
     attempt = read_f0_migration_attempt(
         anchor_path, operation_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=source_hashes,
     )
     if (
-        provision.receipt_id != attempt.trusted_prior_receipt_id
-        or any(row.operation_id != operation_id for row in history[1:])
+        prior.node not in {"P", "R"} or prior.receipt_id != attempt.trusted_prior_receipt_id
+        or any(row.operation_id != operation_id for row in history[-4:])
         or baseline.after_catalog != attempt.start_catalog_bytes
+        or (prior.node == "R" and baseline.after_catalog != retired_baseline_bytes(prior.after_catalog))
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     evidence = reread_f0_installed_receipt_evidence(
@@ -53,7 +55,7 @@ def _verify_f0_first_install(
 
 def reconcile_f0_first_upgrade(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path, operation_id: UUID,
-    source_hashes: F0MigrationAttemptSources,
+    source_hashes: F0MigrationAttemptSources, *, allow_previous_alembic: bool = False,
 ) -> Literal["COMMITTED", "NOT_COMMITTED_RETRY_ALLOWED"]:
     """使用原操作 UUID 重新核对候选 0010 或完整原 0008。
 
@@ -63,6 +65,7 @@ def reconcile_f0_first_upgrade(
         anchor_path: 预先发布的同 UID 信任锚。
         operation_id: 原请求的操作标识。
         source_hashes: 当前可核对的原请求候选源码和规则摘要。
+        allow_previous_alembic: 允许读回唯一冻结前代的候选 Alembic 请求。
 
     Returns:
         已提交或允许发起新操作。恢复不执行 DDL 或更改回执。
@@ -73,8 +76,14 @@ def reconcile_f0_first_upgrade(
     """
     carrier = _read_anchor_identity(anchor_path)
     try:
+        if allow_previous_alembic:
+            attempt = read_f0_migration_attempt(
+                anchor_path, operation_id, resolved_target=_F0_REVISION, carrier=carrier, source_hashes=source_hashes,
+                allow_previous_alembic=True,
+            )
+            source_hashes = attempt.source_hashes
         history = read_locked_migration_authority_history(connection, lock, carrier)
-        if len(history) == 1 and history[0].node == "P":
+        if history[-1].node in {"P", "R"}:
             return require_f0_first_upgrade_retry_preimage(connection, lock, anchor_path, operation_id, source_hashes)
         _verify_f0_first_install(connection, lock, anchor_path, carrier, operation_id, source_hashes, history)
     except PlatformMigrationAdmissionError as exc:

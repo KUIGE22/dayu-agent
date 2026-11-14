@@ -8,6 +8,7 @@ from sqlalchemy.engine import Connection
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_arc_slots import (
+    F0RetiredArc,
     _dropped,
     _installed,
     _original,
@@ -15,7 +16,12 @@ from dayu.investment.storage.migrations._f0_arc_slots import (
     read_f0_arc_slots,
 )
 from dayu.investment.storage.migrations._f0_baseline import read_f0_baseline
-from dayu.investment.storage.migrations._f0_baseline_receipt import _assert_arc, _baseline_fields
+from dayu.investment.storage.migrations._f0_baseline_receipt import (
+    F0BaselineReceipt,
+    _assert_arc,
+    _baseline_fields,
+    capture_f0_baseline_receipt,
+)
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR, _SEARCH_PATH, _SET_SEARCH_PATH
 from dayu.investment.storage.migrations._f0_parent_security import _TABLES as _CHANGED_PARENTS
 from dayu.investment.storage.migrations._f0_predecessor import assert_f0_predecessor_lineage
@@ -24,6 +30,7 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 
 _CONFLICT = "F0_RETIRED_CATALOG_CONFLICT"
 _ARC = "agent_run_correlations"
+_RETIREMENT_FIELDS = frozenset(("resolved_target", "attempt_sha256", "sources_at_retirement"))
 
 
 def _record(value: JsonValue) -> dict[str, JsonValue]:
@@ -62,6 +69,26 @@ def _inverse_projection(catalog: dict[str, JsonValue]) -> dict[str, JsonValue]:
         "relations": [_preserved_relation(table) for table in tables],
         "schema_acl": {key: field for key, field in schema.items() if key != "raw_acl"},
     }
+
+
+def retired_baseline_bytes(catalog: bytes) -> bytes:
+    """从经可信 R 证明的后像提取下一次 B 所需的原目录字节。"""
+    fields = _record(loads(catalog))
+    if fields.get("resolved_target") != _PREDECESSOR or not _RETIREMENT_FIELDS <= fields.keys():
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return canonical_json_bytes({key: value for key, value in fields.items() if key not in _RETIREMENT_FIELDS})
+
+
+def capture_f0_reup_baseline(
+    connection: Connection, lock: MigrationLockWitness, retired: F0RetiredArc, retired_catalog: bytes,
+) -> F0BaselineReceipt:
+    """将同根已核 R、实库目录及物理墓碑逐字绑定至本轮 B。"""
+    if retired._lock is not lock:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    baseline = capture_f0_baseline_receipt(connection, lock, retired_arc=retired.catalog)
+    if baseline.catalog_bytes != retired_baseline_bytes(retired_catalog):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return baseline
 
 
 def read_f0_retired_endpoint(

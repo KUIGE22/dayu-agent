@@ -198,7 +198,7 @@ def apply_f0_inverse_ddl(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_f0_inverse_data_empty(connection, lock)
     carrier = _read_anchor_identity(anchor_path)
-    _, baseline, owner, executor, installed = read_locked_migration_authority_history(connection, lock, carrier)
+    baseline, owner, executor, installed = read_locked_migration_authority_history(connection, lock, carrier)[-4:]
     prior = _receipt_slots(baseline.after_catalog)
     arc = read_f0_installed_arc(connection, lock, prior)
     outcome = read_f0_outcome_catalog(connection, owner.object_oid, runtime_grants_applied=True)

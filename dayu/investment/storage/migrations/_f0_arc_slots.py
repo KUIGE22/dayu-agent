@@ -321,10 +321,11 @@ def read_f0_retired_arc(
         elif receipt.node == "R" and baseline is not None and installed is not None:
             retired = _receipt_slots(receipt.after_catalog, retired=True)
             _original(retired)
+            # 比较物理槽时允许恢复授权后原 ACL 表示变化，当前 R 的全目录另作逐字核验。
             if (
                 (retired.relation_oid, retired.rowtype_oid) != (installed.relation_oid, installed.rowtype_oid)
-                or retired.attributes != (
-                    *baseline.attributes,
+                or tuple(column.without_acl() for column in retired.attributes) != (
+                    *(column.without_acl() for column in baseline.attributes),
                     *(_dropped(column) for column in installed.attributes[len(baseline.attributes):]),
                 )
             ):

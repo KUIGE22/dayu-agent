@@ -168,12 +168,15 @@ def _baseline_fields(baseline: F0BaselineRelations, database_oid: int) -> dict[s
     }
 
 
-def capture_f0_baseline_receipt(connection: Connection, lock: MigrationLockWitness) -> F0BaselineReceipt:
-    """在 U1 的根事务里读取初次安装的原 0008 目录及 ARC 物理槽。
+def capture_f0_baseline_receipt(
+    connection: Connection, lock: MigrationLockWitness, *, retired_arc: F0ArcSlots | None = None,
+) -> F0BaselineReceipt:
+    """在 U1 根事务读取原 0008 目录及 ARC 物理槽。
 
     Args:
         connection: 当前 bootstrap 连接，持有原全局迁移锁。
         lock: 绑定同一连接、数据库和顶层事务的见证。
+        retired_arc: 已通过可信 R 回执核验的全部 ARC 槽。
 
     Returns:
         供 B 前像和后像共用的规范目录字节及摘要。
@@ -182,17 +185,17 @@ def capture_f0_baseline_receipt(connection: Connection, lock: MigrationLockWitne
         PlatformMigrationAdmissionError: 锁、角色、源文件、原目录或数据谱系漂移。
         DBAPIError: PostgreSQL 读取或锁定失败。
 
-    当前严格 `read_f0_baseline` 只接收无墓碑的物理基线；再安装使用独立退休槽见证。
+    初装要求无墓碑；再安装要求实际目录与已核退休槽一致。
     """
     assert_migration_lock(connection, lock)
     assert_migration_authority_roles_absent(connection)
     assert_f0_predecessor_lineage(connection)
-    baseline = read_f0_baseline(connection, lock)
+    baseline = read_f0_baseline(connection, lock, retired_arc=retired_arc is not None)
     search_path = connection.exec_driver_sql("SELECT pg_catalog.current_setting('search_path')").scalar_one()
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
     arc = read_f0_arc_slots(connection, lock)
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
-    if arc.live() != arc.attributes:
+    if (retired_arc is None and arc.live() != arc.attributes) or (retired_arc is not None and arc != retired_arc):
         raise PlatformMigrationAdmissionError(_DRIFT)
     _assert_arc(connection, next(table for table in baseline.relations if table.name == _ARC), arc)
     assert_migration_authority_roles_absent(connection)

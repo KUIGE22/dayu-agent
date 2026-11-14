@@ -129,6 +129,7 @@ SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod),
 FROM pg_catalog.pg_attribute AS a
 LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attrelid = 'dayu_platform.agent_run_correlations'::regclass AND a.attnum > 0
+  AND NOT (:retired_arc AND a.attisdropped)
 ORDER BY a.attnum
 """
 
@@ -193,11 +194,12 @@ def _read_correlation_guard_identity(connection: Connection, body: str) -> tuple
     return relation, routine, trigger
 
 
-def install_f0_correlation_schema(connection: Connection) -> None:
+def install_f0_correlation_schema(connection: Connection, *, retired_arc: bool = False) -> None:
     """在同一迁移事务中按顺序增列、回填和建立 ARC 物理约束。
 
     Args:
         connection: 已通过完整 F0 目录准入的原 Alembic 根事务。
+        retired_arc: 已按原 R 验证物理墓碑，旧列比较只读取活列。
 
     Returns:
         无。调用方继续安装后继 guard、角色、策略及原 owner 接口。
@@ -208,7 +210,7 @@ def install_f0_correlation_schema(connection: Connection) -> None:
     """
 
     assert_f0_predecessor_lineage(connection)
-    legacy_columns = connection.exec_driver_sql(_LEGACY_COLUMN_CATALOG).all()
+    legacy_columns = connection.execute(text(_LEGACY_COLUMN_CATALOG), {"retired_arc": retired_arc}).all()
     _read_correlation_guard_identity(connection, _LEGACY_GUARD_BODY)
     reserved_exists = connection.execute(
         text(_PREEXISTING_OBJECTS), {"names": list(_RESERVED_NAMES)},

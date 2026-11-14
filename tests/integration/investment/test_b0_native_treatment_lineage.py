@@ -2,33 +2,44 @@
 
 from collections.abc import Mapping
 from decimal import Decimal
+from json import dumps, loads
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg.errors import CheckViolation, ForeignKeyViolation
+from psycopg.errors import CheckViolation, ForeignKeyViolation, InsufficientPrivilege
 from sqlalchemy import Connection, Engine, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from dayu.investment.domain import treatment_reducer as treatment
 from dayu.investment.domain.agent_assessment import AssessmentDecisionV1
 from dayu.investment.domain.baseline_allocation import AllocationLine, AllocationTerms, CashBudget, EligibleAllocationInput, allocate_baseline_v1
-from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule
+from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule, buy_cash_ceiling
+from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.native_proposal_constructor import (
     PopulationLineInputV1,
     construct_proposal_v1,
     construct_risk_content_v1,
     construct_treatment_content_v1,
 )
-from dayu.investment.storage._shadow_buy_digests import NativeValue, _verify_single_buy_digests
+from dayu.investment.storage._shadow_buy_digests import NativeValue, _verify_single_buy_digests, read_and_verify_single_buy_digests
+from dayu.investment.storage.db import create_platform_session_factory
+from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from tests.integration.investment import o15_admission_history as admission
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_native_assessment_lineage as research
+from tests.integration.investment import test_b0_o44_planner_bytes as planner
+from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as physical
 from tests.integration.investment import test_b0_opening_cash_lot_identity as opening
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment import test_b0_shadow_buy_digests as c0
-from tests.integration.investment.o15_admission_history import seed_cash
+from tests.integration.investment import test_b0_shadow_buy_population as population
+from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment.admission_projection_recipe import install_admission_projection_recipe
+from tests.integration.investment.o15_fill_manifest import seed_opening_cash_ledger
 from tests.integration.investment.o28_research_parent import Row
-from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_pg as shadow_v6_pg
+from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
 
 pytestmark = pytest.mark.integration
 
@@ -47,21 +58,21 @@ _EVIDENCE = (*research._EVIDENCE, "evidence_state", "consumption_disposition", "
 _PORTFOLIO_FILTER = " AND ".join(f"{key}=:{key}" for key in _PORTFOLIO)
 
 
-def _id(row: c0.FixtureRow, key: str) -> UUID:
+def _id(row: Mapping[str, c0.FixtureValue], key: str) -> UUID:
     """读取原生 UUID 列，类型失配时抛断言。"""
     value = row[key]
     assert isinstance(value, UUID)
     return value
 
 
-def _integer(row: c0.FixtureRow, key: str) -> int:
+def _integer(row: Mapping[str, c0.FixtureValue], key: str) -> int:
     """读取原生整数或整数 numeric，类型或精度失配时抛断言。"""
     value = row[key]
     assert isinstance(value, (Decimal, int)) and not isinstance(value, bool) and value == int(value)
     return int(value)
 
 
-def _str(row: c0.FixtureRow, key: str) -> str:
+def _str(row: Mapping[str, c0.FixtureValue], key: str) -> str:
     """读取原生文本列，类型失配时抛断言。"""
     value = row[key]
     assert isinstance(value, str)
@@ -70,6 +81,7 @@ def _str(row: c0.FixtureRow, key: str) -> str:
 
 def _seed_portfolio(conn: Connection, chain: research.AssessmentChain, arm: str) -> Row:
     """复制隔离创世夹具的形状，为同一证券写入该臂自己的组合、现金与持仓。"""
+    opening_authority = None
     if arm == "Q0":
         portfolio = chain.portfolio
     else:
@@ -80,23 +92,28 @@ def _seed_portfolio(conn: Connection, chain: research.AssessmentChain, arm: str)
             "head_economic_commit_sha256": research._digest(f"economic-commit:{arm}"),
         }
         portfolio = {**chain.portfolio, **keys}
-        manifest, commit = keys["head_economic_manifest_root_sha256"], keys["head_economic_commit_sha256"]
-        receipt: Row = {
-            **chain.opening, **{name: portfolio[name] for name in genesis._IDENTITY}, "projection_receipt_id": uuid4(),
-            "economic_operation_key_sha256": research._digest(f"economic-operation:{arm}"),
-            "economic_manifest_root_sha256": manifest, "economic_commit_sha256": commit,
-            "authority_manifest_root_sha256": manifest, "authority_commit_sha256": commit,
-            "projection_receipt_sha256": research._digest(f"economic-receipt:{arm}"),
-        }
         genesis._insert(conn, genesis._PORTFOLIO, portfolio)
-        genesis._insert(conn, genesis._RECEIPT, receipt)
+        planned = dict(conn.execute(runtime._PLAN, {**portfolio, **runtime._GENESIS.params()}).mappings().one())
+        portfolio.update({head: planned[field] for head, field in zip(genesis._HEAD, genesis._AUTHORITY, strict=True)})
+        conn.execute(runtime._SET_HEAD, portfolio)
+        assert runtime._append(conn, portfolio, runtime._GENESIS) == planned
+        portfolio, opening_authority = runtime._advance(conn, portfolio, runtime._OPENING)
         lot: Row = dict(conn.execute(text("""
             SELECT * FROM dayu_platform.shadow_position_lots WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
         """), chain.portfolio).mappings().one())
         opening._insert_resource(conn, opening._LOT, {
             **lot, **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
         })
-    seed_cash(conn, portfolio)
+        phase._insert(conn, phase._SLOTS, {
+            **{name: chain.scope[name] for name in phase._UNIT_KEY},
+            **{name: portfolio[name] for name in ("arm_id", "arm_code")},
+            "decision_slot_id": uuid4(), "execution_window_id": uuid4(),
+            "slot_policy_sha256": research._digest(f"slot-policy:{arm}"),
+            "slot_sha256": research._digest(f"slot:{arm}"), "created_at": phase._STAMP,
+        })
+    cash = admission.seed_cash(conn, portfolio)
+    if opening_authority is not None:
+        seed_opening_cash_ledger(conn, opening_authority, cash)
     return {**chain.scope, **{name: portfolio[name] for name in genesis._IDENTITY}}
 
 
@@ -348,9 +365,152 @@ def _assert_proposal(conn: Connection, key: Row, retained: c0.FixtureRow) -> Non
     )
 
 
-def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(shadow_v6_pg: tuple[Engine, Engine]) -> None:
+def _install_execution_fixtures(conn: Connection) -> None:
+    """安装已冻结的 O44 后继、ADMISSION 投影及私有 C0 读取器。"""
+    successor = planner._pinned(planner._SUCCESSOR, planner._SUCCESSOR_SHA).decode()
+    conn.exec_driver_sql(successor.replace("CREATE FUNCTION ", "CREATE OR REPLACE FUNCTION "),
+                         execution_options=archive._NO_PARAMETERS)
+    install_admission_projection_recipe(conn)
+    population._install(conn)
+    conn.exec_driver_sql(f"""
+        GRANT SELECT, UPDATE ON dayu_platform.shadow_portfolios TO {v6._OWNER};
+        GRANT SELECT, INSERT ON dayu_platform.shadow_projection_receipts,
+            dayu_platform.shadow_ledger_transactions, dayu_platform.shadow_ledger_postings TO {v6._OWNER};
+        GRANT UPDATE (projection_receipt_sha256) ON dayu_platform.shadow_projection_receipts TO {v6._OWNER};
+        GRANT SELECT, UPDATE (row_version) ON dayu_platform.shadow_reservations,
+            dayu_platform.shadow_cash_accounts, dayu_platform.shadow_position_lots TO {v6._OWNER};
+        GRANT SELECT ON dayu_platform.execution_effect_bundles, dayu_platform.shadow_admission_receipts,
+            dayu_platform.shadow_admission_reservation_memberships, dayu_platform.shadow_orders,
+            dayu_platform.shadow_order_events, dayu_platform.shadow_fills, dayu_platform.shadow_fee_accruals,
+            dayu_platform.shadow_settlement_obligations TO {v6._OWNER};
+    """)
+
+
+def _issue_retained_proposal(admin: Engine, app: Engine, proposal: Row) -> Row:
+    """从实际 A2 Q40 签发并领取请求，确认缺失 producer 时原入口无经济写入。"""
+    params, _ = v6._seed_request(admin, retained_proposal=proposal)
+    with app.begin() as conn:
+        v6._tenant(conn, params)
+        assert conn.execute(v6._LOOKUP, params).one_or_none() is None
+        assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
+    with app.begin() as conn:
+        v6._tenant(conn, params)
+        assert conn.execute(v6._LOOKUP, params).scalar_one() == params["request"]
+        assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
+    tenant = params["tenant"]
+    assert isinstance(tenant, UUID)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-retained-a2-worker").to_scope()
+    claim = PostgresJobStore(create_platform_session_factory(app)).claim(scope, "synthetic-retained-a2-worker")
+    assert claim is not None and claim.job_id == params["job"] and claim.descriptor == v6._DESCRIPTOR
+    execution = {**params, "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
+    before = v6._snapshot(admin)
+    v6._assert_rejected(app, v6._EXECUTE, execution, "55000", "SHADOW_PRODUCER_UNAVAILABLE")
+    assert v6._snapshot(admin) == before
+    return params
+
+
+def _admit_with_original_ledger(admin: Engine, params: Row) -> admission.AdmissionHistory:
+    """从已签发请求解析 A2 全键，夹具构造 ADMISSION 父行并调用唯一原 O14 账本。"""
+    tenant, request = params["tenant"], params["request"]
+    assert isinstance(tenant, UUID) and isinstance(request, UUID)
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        native = read_and_verify_single_buy_digests(conn, tenant, request)
+        conn.exec_driver_sql("RESET ROLE")
+        risk: Row = dict(conn.execute(text("""
+            SELECT * FROM dayu_platform.risk_verdicts WHERE tenant_id=:tenant AND proposal_id=:proposal
+              AND proposal_version=:proposal_version AND proposal_sha256=:proposal_sha
+        """), params).mappings().one())
+        assert loads(native.risk)["verdict_sha256"] == risk["verdict_sha256"]
+        portfolio: Row = dict(conn.execute(text("""
+            SELECT * FROM dayu_platform.shadow_portfolios WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
+        """), risk).mappings().one())
+        cash: Row = dict(conn.execute(text("""
+            SELECT * FROM dayu_platform.shadow_cash_accounts WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
+        """), risk).mappings().one())
+        lot: Row = dict(conn.execute(text("""
+            SELECT * FROM dayu_platform.shadow_position_lots WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
+              AND security_id=:security_id
+        """), risk).mappings().one())
+        baseline = _baseline(conn, risk)
+        slot = conn.execute(text(f"""
+            SELECT execution_window_id FROM dayu_platform.quant_decision_slots
+            WHERE {' AND '.join(f'{name}=:{name}' for name in (*phase._UNIT_KEY, 'arm_id', 'arm_code'))}
+        """), risk).scalar_one()
+        assert isinstance(slot, UUID)
+        accepted = _integer(risk, "accepted_delta_quantity")
+        price = ExecutionPrice(_integer(baseline, "reference_price_minor"), _str(cash, "currency"))
+        cash_required = buy_cash_ceiling(FeeSchedule(price.currency, ()), accepted, price, 0)
+        assert (risk["arm_code"], accepted, cash_required) == ("A2", 2, 40)
+        sizing: Row = {key: _integer(risk, key) for key in (
+            "current_quantity", "accepted_target_quantity", "accepted_delta_quantity", "lot_size",
+        )}
+        sizing.update(side="BUY", ordered_quantity=accepted)
+        operation = runtime._Operation("ADMISSION", 2)
+        authority = runtime._append(conn, portfolio, operation)
+        history = admission.seed_admission_history(
+            conn, portfolio, {**risk, "execution_window_id": slot}, authority, lot,
+            operation=operation, cash=cash, cash_required=cash_required, sizing=sizing, ledger_as_owner=True,
+        )
+        assert genesis._cas_head(conn, portfolio, authority) is not None
+    return history
+
+
+def _assert_retained_ledger(admin: Engine, app: Engine, history: admission.AdmissionHistory) -> None:
+    """独立事务核对账本借贷、原业务计划和同一账本写入的零新增重放。"""
+    admin.dispose()
+    ledger = history.ledger_transaction
+    replay = {"tx": dumps(ledger, default=str), "posts": dumps(history.ledger_postings, default=str)}
+    with pytest.raises(DBAPIError) as denied, app.begin() as conn:
+        phase.snapshots._set_tenant(conn, ledger["tenant_id"])
+        conn.execute(admission._POST_LEDGER, replay)
+    assert isinstance(denied.value.orig, InsufficientPrivilege)
+    with admin.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        phase.snapshots._set_tenant(conn, ledger["tenant_id"])
+        before = tuple(conn.execute(text("""
+            SELECT t.transaction_kind, t.transaction_amount_minor, p.posting_ordinal, p.account_kind, p.debit, p.credit,
+                   p.posting_sha256, t.transaction_fingerprint
+            FROM dayu_platform.shadow_ledger_transactions t JOIN dayu_platform.shadow_ledger_postings p
+                USING (tenant_id, ledger_transaction_id, transaction_version, transaction_fingerprint)
+            WHERE t.tenant_id=:tenant_id AND t.ledger_transaction_id=:ledger_transaction_id ORDER BY p.posting_ordinal
+        """), ledger).tuples())
+        assert [(kind, amount, ordinal, account, debit, credit) for kind, amount, ordinal, account, debit, credit, _, _ in before] == [
+            ("RESERVE", 40, 0, "CASH_RESERVED", 40, 0), ("RESERVE", 40, 1, "CASH_AVAILABLE", 0, 40),
+        ]
+        assert tuple(row[6] for row in before) == tuple(post["posting_sha256"] for post in history.ledger_postings)
+        assert all(row[7] == ledger["transaction_fingerprint"] for row in before)
+        plan = conn.execute(text("""
+            SELECT dayu_platform._ledger_effect_plan_v2(:tenant_id, :execution_effect_bundle_id, :effect_bundle_version)
+        """), history.effect).scalar_one()
+        assert [(row["role"], row["amount"]) for row in plan] == [("RESERVE_CASH", "40")]
+        assert conn.execute(text("""
+            SELECT balance_minor, reserved_minor FROM dayu_platform.shadow_cash_accounts
+            WHERE tenant_id=:tenant_id AND cash_account_id=:cash_account_id
+        """), history.cash).one() == (1000, 40)
+    with admin.begin() as conn:
+        phase.snapshots._set_tenant(conn, ledger["tenant_id"])
+        before_replay = conn.execute(text("""
+            SELECT count(*) FROM dayu_platform.shadow_ledger_postings
+            WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
+        """), ledger).scalar_one()
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert conn.execute(admission._POST_LEDGER, replay).scalar_one() == 1
+        conn.exec_driver_sql("RESET ROLE")
+        assert conn.execute(text("""
+            SELECT count(*) FROM dayu_platform.shadow_ledger_postings
+            WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id
+        """), ledger).scalar_one() == before_replay
+
+
+def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(
+    shadow_v6_candidate_pg: tuple[Engine, Engine],
+) -> None:
     """核对原分配与 reducer 计算，三臂持久化后的父键和 C0 字节必须一致。"""
-    admin, app = shadow_v6_pg
+    admin, app = shadow_v6_candidate_pg
+    with admin.begin() as conn:
+        _install_execution_fixtures(conn)
     chain = research.seed_assessment_chain(admin, app, AssessmentDecisionV1.CAUTION)
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, chain.scope["tenant_id"])
@@ -400,3 +560,6 @@ def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(shadow
             assert calculation.treated_target_quantity == stored["treated_target_quantity"]
             assert calculation.treatment_reason.value == stored["treatment_reason"]
         _assert_proposal(observer, proposal, _stored_treatment(observer, rows[2]))
+    params = _issue_retained_proposal(admin, app, proposal)
+    history = _admit_with_original_ledger(admin, params)
+    _assert_retained_ledger(admin, app, history)

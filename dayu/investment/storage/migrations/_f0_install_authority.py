@@ -13,7 +13,6 @@ from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_receipt import (
     F0BaselineReceipt,
-    capture_f0_baseline_receipt,
 )
 from dayu.investment.storage.migrations._f0_correlation_v2 import F0CorrelationV2PrivateWitness
 from dayu.investment.storage.migrations._f0_installed_receipt import (
@@ -28,6 +27,7 @@ from dayu.investment.storage.migrations._f0_migration_attempt import (
 )
 from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
 from dayu.investment.storage.migrations._f0_outcome_catalog import F0OutcomeCatalog
+from dayu.investment.storage.migrations._f0_prepare_migration_attempt import read_f0_upgrade_baseline
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     _BRANCHES,
     _F0_REVISION,
@@ -65,11 +65,11 @@ INSERT INTO {_RELATION} (
 
 @dataclass(frozen=True, slots=True)
 class F0InstallAuthorityWitness:
-    """第一条候选 DDL 前已核对的 P、持久尝试、原目录及根事务。"""
+    """第一条候选 DDL 前已核对的 P/R、持久尝试、原目录及根事务。"""
 
     attempt: F0MigrationAttempt
     baseline: F0BaselineReceipt
-    provision: AuthorityReceipt
+    history: tuple[AuthorityReceipt, ...]
     _anchor_path: Path = field(repr=False)
     _lock: MigrationLockWitness = field(repr=False, compare=False)
 
@@ -89,7 +89,7 @@ def bind_f0_install_authority(
     connection: Connection, lock: MigrationLockWitness, anchor_path: Path,
     attempt: F0MigrationAttempt, baseline: F0BaselineReceipt,
 ) -> F0InstallAuthorityWitness:
-    """在原 0008 和候选 DDL 之间绑定 P 与已同步的首次升级尝试。
+    """在原 0008 和候选 DDL 之间绑定 P/R 与已同步的升级尝试。
 
     Args:
         connection: 当前引导连接的 PostgreSQL 根事务。
@@ -110,9 +110,11 @@ def bind_f0_install_authority(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     carrier = _durable_attempt(anchor_path, attempt)
     history = read_locked_migration_authority_history(connection, lock, carrier)
+    terminal = history[-1]
     if (
-        len(history) != 1 or history[0].node != "P" or history[0].receipt_id != attempt.trusted_prior_receipt_id
-        or capture_f0_baseline_receipt(connection, lock) != baseline
+        terminal.node not in {"P", "R"} or terminal.receipt_id != attempt.trusted_prior_receipt_id
+        or any(row.operation_id == attempt.operation_id for row in history)
+        or read_f0_upgrade_baseline(connection, lock, carrier, terminal) != baseline
         or baseline.catalog_bytes != attempt.start_catalog_bytes
         or read_f0_migration_preimage(connection, lock) != attempt.authority_preimage
         or connection.exec_driver_sql("SHOW fsync").scalar_one() != "on"
@@ -120,7 +122,7 @@ def bind_f0_install_authority(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     connection.exec_driver_sql("SET LOCAL synchronous_commit = on")
     assert_migration_lock(connection, lock)
-    return F0InstallAuthorityWitness(attempt, baseline, history[0], anchor_path, lock)
+    return F0InstallAuthorityWitness(attempt, baseline, history, anchor_path, lock)
 
 
 def f0_install_catalog_bytes(attempt: F0MigrationAttempt, evidence: F0InstalledReceiptEvidence) -> bytes:
@@ -161,7 +163,7 @@ def _install_receipts(
         (baseline, f0_install_catalog_bytes(witness.attempt, evidence), lock.database_oid),
     )
     rows: list[AuthorityReceipt] = []
-    prior = witness.provision.receipt_id
+    prior = witness.history[-1].receipt_id
     for node, branch, (before, after, oid) in zip("BFEI", _INSTALL_BRANCHES, before_after, strict=True):
         receipt = AuthorityReceipt(
             node, uuid4(), witness.attempt.operation_id, prior, branch[0], branch[1], oid,
@@ -202,8 +204,8 @@ def write_f0_install_authority(
     carrier = _durable_attempt(witness._anchor_path, attempt)
     catalog = _read_locked_authority_catalog(connection, lock, carrier)
     if (
-        witness.provision.after_catalog != catalog
-        or _native_graph(connection, carrier) != (witness.provision,)
+        witness.history[0].after_catalog != catalog
+        or _native_graph(connection, carrier) != witness.history
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     evidence = capture_f0_installed_receipt_evidence(
@@ -232,7 +234,7 @@ def write_f0_install_authority(
         })
     connection.execute(_INSERT, parameters)
     history = _native_graph(connection, carrier)
-    if history != (witness.provision, *rows):
+    if history != (*witness.history, *rows):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     assert_migration_lock(connection, lock)
-    return history[1:]
+    return history[len(witness.history):]

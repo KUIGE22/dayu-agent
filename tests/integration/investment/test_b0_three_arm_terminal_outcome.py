@@ -103,7 +103,9 @@ def _write_observation(conn: Connection, checkpoint: _Row, stamp: datetime) -> _
     return observed
 
 
-def _write_unit_outcome(conn: Connection, boundary: _Row, observed: _Row, eligibility: _Row) -> _Row:
+def _write_unit_outcome(
+    conn: Connection, boundary: _Row, observed: _Row, eligibility: _Row, *, expected_state: str = "SETTLED",
+) -> _Row:
     """参数为连接、边界和实际 Q76、Q12。保存终态 Q56，返回实际插入键，失败时抛异常。"""
     stamp = observed["observed_at"]
     observed_source = {
@@ -111,7 +113,7 @@ def _write_unit_outcome(conn: Connection, boundary: _Row, observed: _Row, eligib
                             "checkpoint_version"), "eligible_"),
         **_fields(observed, _PORTFOLIO, "eligible_source_"),
     }
-    assert observed["observed_checkpoint_state"] == "SETTLED"
+    assert observed["observed_checkpoint_state"] == expected_state
     row: _Row = {
         **_fields(boundary, ledger._BOUNDARY), **_fields(observed, (*_UNIT, *_ARM)),
         **eligibility, **observed_source, "algorithm_version": 1,

@@ -247,8 +247,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 
   若提交确认丢失，在独立连接以 `dayu_reconcile_operation` 传入原 UUID，仍指定
   原命令及目标。恢复核对当前前沿和原源码，返回 `COMMITTED` 或
-  `NOT_COMMITTED_RETRY_ALLOWED`。新尝试使用新 UUID。该配置覆盖首次升级和空库回退到原
-  `0008_candidate_intake`。默认 `alembic` 配置和 `dayu-cli init` 继续使用历史图。
+  `NOT_COMMITTED_RETRY_ALLOWED`。新尝试使用新 UUID。该配置覆盖首次升级、空库回退到原
+  `0008_candidate_intake`，以及验证退休回执和 ARC 槽位后再次升级。再次升级时保留已退休的
+  物理墓碑，并为本轮新增列和角色记录新身份。默认 `alembic` 配置和 `dayu-cli init` 继续使用历史图。
 - downgrade 在任何破坏性 DDL 前执行显式 admission：存在 app/audit
   外部 member、非当前活跃 session 或 `dayu_platform` schema 之外的
   外部依赖时整次 fail closed；通过后按 policy -> 表 -> schema

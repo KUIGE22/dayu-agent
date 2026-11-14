@@ -11,7 +11,6 @@ from alembic.runtime.migration import MigrationContext, MigrationInfo
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._f0_baseline_receipt import capture_f0_baseline_receipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
 from dayu.investment.storage.migrations._f0_install_authority import (
     F0InstallAuthorityWitness,
@@ -20,7 +19,7 @@ from dayu.investment.storage.migrations._f0_install_authority import (
 )
 from dayu.investment.storage.migrations._f0_inverse_ddl import apply_f0_inverse_ddl
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources
-from dayu.investment.storage.migrations._f0_prepare_migration_attempt import prepare_f0_first_upgrade_attempt
+from dayu.investment.storage.migrations._f0_prepare_migration_attempt import prepare_f0_upgrade_attempt
 from dayu.investment.storage.migrations._f0_retire_authority import (
     F0RetirementWitness,
     prepare_f0_retirement,
@@ -43,6 +42,7 @@ class F0AlembicOperation:
     operation_id: UUID
     target: str
     sources: F0MigrationAttemptSources
+    installed_sources: F0MigrationAttemptSources | None = None
     _installed: tuple[F0InstallAuthorityWitness, F0UpgradeDdlWitness] | None = field(default=None, init=False)
     _retiring: F0RetirementWitness | None = field(default=None, init=False)
     _finished: bool = field(default=False, init=False)
@@ -51,24 +51,23 @@ class F0AlembicOperation:
         """在候选版本 CAS 前持久化 UP 尝试并安装原组件，任何失败传播给根事务。"""
         if self.target != _F0_REVISION or self._installed is not None or self._finished:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-        attempt = prepare_f0_first_upgrade_attempt(
-            self.connection, self.lock, self.anchor, self.operation_id, self.sources,
+        attempt, baseline = prepare_f0_upgrade_attempt(
+            self.connection, self.lock, self.anchor, self.operation_id, self.sources, allow_retired=True,
         )
-        baseline = capture_f0_baseline_receipt(self.connection, self.lock)
         authority = bind_f0_install_authority(self.connection, self.lock, self.anchor, attempt, baseline)
         staged = apply_f0_upgrade_ddl(self.connection, self.lock, authority)
         self._installed = authority, staged
 
     def downgrade(self) -> None:
         """在 CAS 前持久化 DOWN 尝试并执行物理逆迁移，任何失败传播给根事务。"""
-        if self.target != _PREDECESSOR or self._retiring is not None or self._finished:
+        if self.target != _PREDECESSOR or self._retiring is not None or self._finished or self.installed_sources is None:
             raise PlatformMigrationAdmissionError(_CONFLICT)
         self._retiring = prepare_f0_retirement(
-            self.connection, self.lock, self.anchor, self.operation_id, self.sources, self.sources,
+            self.connection, self.lock, self.anchor, self.operation_id, self.installed_sources, self.sources,
         )
         apply_f0_inverse_ddl(
             self.connection, self.lock, anchor_path=self.anchor,
-            installed_operation_id=self._retiring.history[-1].operation_id, source_hashes=self.sources,
+            installed_operation_id=self._retiring.history[-1].operation_id, source_hashes=self.installed_sources,
         )
 
     def after_version_apply(

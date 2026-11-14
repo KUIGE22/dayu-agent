@@ -1,4 +1,4 @@
-"""同一 PostgreSQL 根事务内安装已准入的首次 F0 候选。"""
+"""同一 PostgreSQL 根事务内安装已准入的 F0 候选。"""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -65,7 +65,7 @@ def _exec_outcome_sql(connection: Connection, statements: tuple[str, ...]) -> No
 def apply_f0_upgrade_ddl(
     connection: Connection, lock: MigrationLockWitness, authority: F0InstallAuthorityWitness,
 ) -> F0UpgradeDdlWitness:
-    """执行已持久化首次尝试的候选物理升级，核对授权后的完整目录。
+    """执行已持久化尝试的候选物理升级，核对授权后的完整目录。
 
     调用方在同一根事务由 Alembic 更新版本行，随后使用返回的对象证据写入 B/F/E/I。
     任何 PostgreSQL 或目录失败须由调用方整体回滚。
@@ -89,7 +89,7 @@ def apply_f0_upgrade_ddl(
         raise PlatformMigrationAdmissionError(_CONFLICT)
     connection.exec_driver_sql(f"GRANT USAGE ON SCHEMA dayu_platform TO {_OWNER}")
 
-    install_f0_correlation_schema(connection)
+    install_f0_correlation_schema(connection, retired_arc=authority.history[-1].node == "R")
     install_f0_correlation_guard(connection, lock)
     install_f0_outcome_schema(connection)
     _exec_outcome_sql(connection, sql[:2])
