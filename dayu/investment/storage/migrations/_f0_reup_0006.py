@@ -4,8 +4,16 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from json import loads
 
+from sqlalchemy.engine import Connection
+
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_arc_slots import _receipt_slots, read_f0_arc_slots, read_f0_retired_arc
+from dayu.investment.storage.migrations._f0_baseline import read_f0_baseline
+from dayu.investment.storage.migrations._f0_baseline_receipt import (
+    F0BaselineReceipt, _assert_arc, _baseline_fields, capture_f0_baseline_receipt,
+)
+from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR, _SEARCH_PATH, _SET_SEARCH_PATH
 from dayu.investment.storage.migrations._f0_installed_receipt import _record, _records
 from dayu.investment.storage.migrations._f0_retained_0006 import (
     _REMOVED_ROUTINES,
@@ -15,8 +23,14 @@ from dayu.investment.storage.migrations._f0_retained_0006 import (
     _TARGET as _START,
     _project_relations,
     _project_routines,
+    read_f0_retained_0006,
 )
-from dayu.investment.storage.migrations._f0_retained_0007 import _BOUNDARY_FIELDS, _TARGET
+from dayu.investment.storage.migrations._f0_retained_0007 import _BOUNDARY_FIELDS, _REMOVED, _TARGET
+from dayu.investment.storage.migrations._f0_reup_0007 import _candidate_projection
+from dayu.investment.storage.migrations._migration_authority_carrier import CarrierIdentity
+from dayu.investment.storage.migrations._migration_authority_history import AuthorityReceipt
+from dayu.investment.storage.migrations._migration_authority_roles import assert_migration_authority_roles_absent
+from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
 
 _CONFLICT = "MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT"
 _MAX_OID = 2**32 - 1
@@ -194,7 +208,7 @@ def _mapped_relation(table: dict[str, JsonValue], oids: _CatalogOids) -> dict[st
     }
 
 
-def assert_f0_reup_0006_bridge(start_0006: bytes, prior_0007: bytes, recreated_0007: bytes) -> None:
+def _evidence_oids(start_0006: bytes, prior_0007: bytes, recreated_0007: bytes) -> _CatalogOids:
     """核对可信 R 的 0006/0007 与已按冻结定义读取的实际 0007 目录。
 
     两份 0007 目录分别由调用方绑定至回退与再升级事务。本检查核对全部稳定
@@ -217,5 +231,115 @@ def assert_f0_reup_0006_bridge(start_0006: bytes, prior_0007: bytes, recreated_0
             _mapped_relation(before, oids) != after for before, after in tables
         ):
             raise PlatformMigrationAdmissionError(_CONFLICT)
+        return oids
     except (KeyError, TypeError, ValueError) as exc:
         raise PlatformMigrationAdmissionError(_CONFLICT) from exc
+
+
+def assert_f0_reup_0006_bridge(start_0006: bytes, prior_0007: bytes, recreated_0007: bytes) -> None:
+    """核对可信退休边界与实际 0007 目录中的对象身份。"""
+    _evidence_oids(start_0006, prior_0007, recreated_0007)
+
+
+def _evidence_catalog(catalog: dict[str, JsonValue], boundary_sha256: str) -> bytes:
+    """从原 0008 目录投影出其保留 0007，保留原对象身份。"""
+    tables: list[JsonValue] = [row for row in _records(catalog["relations"]) if row["name"] != _REMOVED]
+    return canonical_json_bytes({
+        **catalog,
+        "relations": tables,
+        "version": {**_record(catalog["version"]), "head": _TARGET},
+        "boundary_0008_sha256": boundary_sha256,
+        "resolved_target": _TARGET,
+    })
+
+
+def _retired_boundaries(retired: AuthorityReceipt) -> tuple[bytes, bytes, bytes]:
+    """验证退休 R 中 0006、0007、0008 的规范字节与父摘要。"""
+    bindings = {"attempt_sha256", "sources_at_retirement", "boundary_0008", "boundary_0007"}
+    fields = _record(loads(retired.after_catalog))
+    evidence = canonical_json_bytes(_record(fields.get("boundary_0007")))
+    candidate = canonical_json_bytes(_record(fields.get("boundary_0008")))
+    start = canonical_json_bytes({key: value for key, value in fields.items() if key not in bindings})
+    if (
+        retired.node != "R" or fields.get("resolved_target") != _START or not bindings <= fields.keys()
+        or _evidence_catalog(_record(loads(candidate)), sha256(candidate).hexdigest()) != evidence
+        or _project_start(_boundary(evidence), evidence) != start
+    ):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return start, evidence, candidate
+
+
+def read_f0_reup_0006_start(
+    connection: Connection, lock: MigrationLockWitness, carrier: CarrierIdentity, retired: AuthorityReceipt,
+) -> bytes:
+    """在原 0007 DDL 前核对已退休的 0006、ARC 谱系和真实目录。"""
+    start, evidence, _ = _retired_boundaries(retired)
+    arc = read_f0_retired_arc(connection, lock, carrier, expected_head=_START)
+    if arc.receipt_id != retired.receipt_id or read_f0_retained_0006(connection, lock, evidence) != start:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return start
+
+
+def capture_f0_reup_evidence(
+    connection: Connection, lock: MigrationLockWitness, start: bytes, retired: AuthorityReceipt,
+) -> bytes:
+    """在实际 0007 CAS 后直接读取 33 表、所有受检目录和保留的物理槽。"""
+    admitted, prior, candidate = _retired_boundaries(retired)
+    if admitted != start:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    assert_migration_authority_roles_absent(connection)
+    baseline = read_f0_baseline(connection, lock, retired_arc=True, expected_head=_TARGET)
+    path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
+    connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
+    try:
+        arc = read_f0_arc_slots(connection, lock)
+        _assert_arc(connection, next(row for row in baseline.relations if row.name == "agent_run_correlations"), arc)
+    finally:
+        connection.execute(_SET_SEARCH_PATH, {"path": path})
+    actual = canonical_json_bytes({
+        **_baseline_fields(baseline, lock.database_oid), **arc.receipt_fields(),
+        "boundary_0008_sha256": sha256(candidate).hexdigest(), "resolved_target": _TARGET,
+    })
+    assert_f0_reup_0006_bridge(start, prior, actual)
+    assert_migration_lock(connection, lock)
+    return actual
+
+
+def _candidate_definition(candidate: dict[str, JsonValue], oids: _CatalogOids) -> dict[str, JsonValue]:
+    """重绑定原 0008 候选表引用的重建父表、父索引和原 guard。"""
+    constraints: list[JsonValue] = [
+        {**row, "referenced_relation_oid": oids.relations.resolve(row["referenced_relation_oid"]),
+         "index_oid": oids.relations.resolve(row["index_oid"]) if row["kind"] == "f" else row["index_oid"]}
+        for row in _records(candidate["constraints"])
+    ]
+    triggers: list[JsonValue] = [
+        {**row, "routine_oid": oids.routines.resolve(row["routine_oid"])} for row in _records(candidate["triggers"])
+    ]
+    return {**candidate, "constraints": constraints, "triggers": triggers}
+
+
+def assert_f0_reup_0006_install(start: bytes, baseline: bytes, retired: AuthorityReceipt) -> bytes:
+    """核对实际 B，经重建映射证明唯一的 0007 中间目录并返回其规范字节。"""
+    admitted, prior, prior_candidate = _retired_boundaries(retired)
+    current = _record(loads(baseline))
+    if admitted != start or _record(current["version"]).get("head") != _PREDECESSOR:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    evidence = _evidence_catalog(current, sha256(prior_candidate).hexdigest())
+    oids = _evidence_oids(start, prior, evidence)
+    old, = (row for row in _records(_record(loads(prior_candidate))["relations"]) if row["name"] == _REMOVED)
+    new, = (row for row in _records(current["relations"]) if row["name"] == _REMOVED)
+    before, old_oids = _candidate_projection(_candidate_definition(old, oids))
+    after, new_oids = _candidate_projection(new)
+    if before != after or len(old_oids) != len(new_oids) or not old_oids.isdisjoint(new_oids):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return evidence
+
+
+def capture_f0_reup_0006_bridge(
+    connection: Connection, lock: MigrationLockWitness, start: bytes, retired: AuthorityReceipt, evidence: bytes,
+) -> F0BaselineReceipt:
+    """在 0008 CAS 后核对实际新 B 与同一事务的 0007 读回字节。"""
+    baseline = capture_f0_baseline_receipt(connection, lock, retired_arc=_receipt_slots(start))
+    if assert_f0_reup_0006_install(start, baseline.catalog_bytes, retired) != evidence:
+        raise PlatformMigrationAdmissionError(_CONFLICT)
+    return baseline

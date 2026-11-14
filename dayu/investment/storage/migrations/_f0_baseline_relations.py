@@ -41,6 +41,8 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
+_EVIDENCE = "0007_strict_evidence"
+_CANDIDATE_INTAKE = "candidate_intake_receipts"
 _VERSION_TABLE = "alembic_version"
 _UINT32_MAX = 2**32 - 1
 _SEARCH_PATH = "SELECT pg_catalog.current_setting('search_path')"
@@ -245,13 +247,15 @@ def _read_columns(table: str, raw: JsonValue) -> tuple[F0BaselineColumn, ...]:
 
 def read_f0_baseline_relations(
     connection: Connection, witness: MigrationLockWitness, *, retired_arc: bool = False,
+    expected_head: str = _PREDECESSOR,
 ) -> F0BaselineCatalog:
-    """核对原 0008 平台表集合，返回按名称排序的实际关系身份。
+    """核对原 0007 或 0008 平台表集合，返回按名称排序的实际关系身份。
 
     Args:
         connection: 已取得原迁移全局锁的 bootstrap 根事务连接。
         witness: 同一物理连接和顶层事务的实际锁见证。
         retired_arc: 只读取 ARC 活列，调用方须另外核对物理墓碑。
+        expected_head: 原 0007 或原 0008。
 
     Returns:
         原始平台目录和无外部成员时的 schema、角色、表及列授权。
@@ -262,7 +266,9 @@ def read_f0_baseline_relations(
     """
 
     assert_migration_lock(connection, witness)
-    if connection.exec_driver_sql(_ADMISSION).scalar_one_or_none() is not True:
+    if expected_head not in {_EVIDENCE, _PREDECESSOR} or connection.exec_driver_sql(
+        _ADMISSION
+    ).scalar_one_or_none() is not True:
         raise PlatformMigrationAdmissionError(_DRIFT)
 
     # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
@@ -274,6 +280,7 @@ def read_f0_baseline_relations(
     routines: tuple[F0BaselineRoutine, ...] | None = None
     schema_acl: F0BaselineSchemaACL | None = None
     version: F0BaselineVersion | None = None
+    observed_indexes: set[int] = set()
     # 版本行与关系集合必须来自同一个 READ COMMITTED 语句快照。
     for row in rows:
         (
@@ -285,6 +292,9 @@ def read_f0_baseline_relations(
         if admissible is not True or internal_triggers_bound is not True:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if namespace == "dayu_platform" and kind == "i":
+            if type(relation_oid) is not int or relation_oid in observed_indexes:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            observed_indexes.add(relation_oid)
             continue
         if (
             type(name) is not str or kind != "r" or type(enabled) is not bool or type(forced) is not bool
@@ -295,7 +305,7 @@ def read_f0_baseline_relations(
         constraints, physical_indexes = read_f0_baseline_keys(name, keys, indexes)
         if namespace == "public":
             if (
-                name != _VERSION_TABLE or version is not None or version_heads != [_PREDECESSOR]
+                name != _VERSION_TABLE or version is not None or version_heads != [expected_head]
                 or type(namespace_oid) is not int or not 0 < namespace_oid <= _UINT32_MAX
                 or type(namespace_owner) is not int or not 0 < namespace_owner <= _UINT32_MAX
                 or (namespace_acl is not None and type(namespace_acl) is not str)
@@ -308,7 +318,7 @@ def read_f0_baseline_relations(
             if primary_key.index_oid != primary_index.oid:
                 raise PlatformMigrationAdmissionError(_DRIFT)
             version = F0BaselineVersion(
-                _PREDECESSOR, namespace_oid, namespace_owner, namespace_acl,
+                expected_head, namespace_oid, namespace_owner, namespace_acl,
                 relation_oid, rowtype_oid, owner_oid, column,
                 primary_key, primary_index, read_f0_baseline_version_acl(table_acl, owner_oid, column.name),
             )
@@ -328,7 +338,8 @@ def read_f0_baseline_relations(
     tables.sort(key=_table_name)
     if tuple((t.name, t.rls_enabled, t.rls_forced) for t in tables) != tuple(
         (name, private, private) for name, private in _EXPECTED
-    ):
+        if expected_head == _PREDECESSOR or name != _CANDIDATE_INTAKE
+    ) or observed_indexes != {index.oid for table in tables for index in table.indexes}:
         raise PlatformMigrationAdmissionError(_DRIFT)
     if routines is None or schema_acl is None or version is None:
         raise PlatformMigrationAdmissionError(_DRIFT)

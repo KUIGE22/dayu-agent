@@ -22,6 +22,7 @@ from dayu.investment.storage import db as storage_db
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline_acl import F0BaselineSchemaACL
 from dayu.investment.storage.migrations._f0_baseline_relations import (
+    _PREDECESSOR,
     F0BaselineRelation,
     F0BaselineVersion,
     read_f0_baseline_relations,
@@ -512,6 +513,7 @@ def assert_historical_migration_scripts(
 
 def read_f0_baseline(
     connection: Connection, witness: MigrationLockWitness, *, retired_arc: bool = False,
+    expected_head: str = _PREDECESSOR,
 ) -> F0BaselineRelations:
     """在已持全局迁移锁的根事务中核对原源码及 0008 平台关系。
 
@@ -521,7 +523,7 @@ def read_f0_baseline(
         retired_arc: 只读取 ARC 活列，调用方须另外核对物理墓碑。
 
     Returns:
-        原八份源码、34 张平台表及 Alembic 版本表的实际目录身份。
+        原八份源码、平台表及 Alembic 版本表的实际目录身份。
 
     Raises:
         PlatformMigrationAdmissionError: 连接、源码、head 或平台关系目录不符。
@@ -529,6 +531,6 @@ def read_f0_baseline(
     """
     assert_migration_lock(connection, witness)
     _check_historical_sources(_VERSIONS)
-    catalog = read_f0_baseline_relations(connection, witness, retired_arc=retired_arc)
+    catalog = read_f0_baseline_relations(connection, witness, retired_arc=retired_arc, expected_head=expected_head)
     _check_historical_sources(_VERSIONS)
     return F0BaselineRelations(_SOURCES, catalog.relations, catalog.routines, catalog.schema_acl, catalog.version)

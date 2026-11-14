@@ -21,6 +21,7 @@ from dayu.investment.storage.migrations._f0_installed_receipt import (
     capture_f0_installed_receipt_evidence,
 )
 from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _LOWER_RETAINED,
     F0MigrationAttempt,
     _canonical,
     _wire,
@@ -30,6 +31,7 @@ from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_mi
 from dayu.investment.storage.migrations._f0_outcome_catalog import F0OutcomeCatalog
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import read_f0_upgrade_baseline
 from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0006 import assert_f0_reup_0006_install
 from dayu.investment.storage.migrations._f0_reup_0007 import capture_f0_reup_bridge
 from dayu.investment.storage.migrations._migration_authority_carrier import (
     _BRANCHES,
@@ -127,6 +129,8 @@ def bind_f0_install_authority(
     elif attempt.upgrade_start_head == _RETAINED:
         if capture_f0_reup_bridge(connection, lock, attempt.start_catalog_bytes, terminal) != baseline:
             raise PlatformMigrationAdmissionError(_CONFLICT)
+    elif attempt.upgrade_start_head == _LOWER_RETAINED:
+        assert_f0_reup_0006_install(attempt.start_catalog_bytes, baseline.catalog_bytes, terminal)
     elif (
         read_f0_upgrade_baseline(connection, lock, carrier, terminal) != baseline
         or baseline.catalog_bytes != attempt.start_catalog_bytes
@@ -144,7 +148,7 @@ def f0_install_catalog_bytes(
     installed: JsonValue = json.loads(evidence.catalog_bytes)
     if (
         evidence.observed_head != _F0_REVISION or evidence.database_oid != attempt.carrier.database_oid
-        or (attempt.upgrade_start_head in (_EMPTY, _RETAINED)) != (baseline_catalog is not None)
+        or (attempt.upgrade_start_head in (_EMPTY, _RETAINED, _LOWER_RETAINED)) != (baseline_catalog is not None)
         or evidence.baseline_sha256 != sha256(
             attempt.start_catalog_bytes if baseline_catalog is None else baseline_catalog,
         ).hexdigest()
@@ -178,7 +182,8 @@ def _install_receipts(
         (None, evidence.function_owner_catalog_bytes, b1_private.function_owner_oid),
         (None, evidence.executor_catalog_bytes, b1_private.executor_oid),
         (baseline, f0_install_catalog_bytes(
-            witness.attempt, evidence, baseline if witness.attempt.upgrade_start_head in (_EMPTY, _RETAINED) else None,
+            witness.attempt, evidence,
+            baseline if witness.attempt.upgrade_start_head in (_EMPTY, _RETAINED, _LOWER_RETAINED) else None,
         ), lock.database_oid),
     )
     rows: list[AuthorityReceipt] = []

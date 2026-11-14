@@ -26,6 +26,7 @@ from dayu.investment.storage.migrations._f0_inverse_ddl import apply_f0_inverse_
 from dayu.investment.storage.migrations._f0_migration_attempt import (
     _DOWN_TARGETS, _LOWER_RETAINED, F0MigrationAttempt, F0MigrationAttemptSources,
 )
+from dayu.investment.storage.migrations._f0_migration_preimage import read_f0_migration_preimage
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import (
     prepare_f0_empty_upgrade_attempt,
     prepare_f0_retained_upgrade_attempt,
@@ -40,6 +41,7 @@ from dayu.investment.storage.migrations._f0_retire_authority import (
     write_f0_retirement,
 )
 from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0006 import capture_f0_reup_0006_bridge, capture_f0_reup_evidence
 from dayu.investment.storage.migrations._f0_reup_0007 import capture_f0_reup_bridge
 from dayu.investment.storage.migrations._f0_upgrade_ddl import F0UpgradeDdlWitness, apply_f0_upgrade_ddl
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
@@ -85,9 +87,11 @@ class F0AlembicOperation:
     sources: F0MigrationAttemptSources
     installed_sources: F0MigrationAttemptSources | None = None
     retained_start: AuthorityReceipt | None = None
+    retained_head: str | None = None
     empty_start: bool = False
     _start: F0MigrationAttempt | None = field(default=None, init=False)
     _bridge: F0BaselineReceipt | None = field(default=None, init=False)
+    _recreated_evidence: bytes | None = field(default=None, init=False)
     _history_steps: int = field(default=0, init=False)
     _empty_version_oid: int | None = field(default=None, init=False)
     _installed: tuple[F0InstallAuthorityWitness, F0UpgradeDdlWitness] | None = field(default=None, init=False)
@@ -109,10 +113,12 @@ class F0AlembicOperation:
                 self.connection, self.lock, self.anchor, self.operation_id, self.sources,
             )
             return
+        if self.retained_start is None or self.retained_head not in {_RETAINED, _LOWER_RETAINED}:
+            raise PlatformMigrationAdmissionError(_CONFLICT)
         self._start = prepare_f0_retained_upgrade_attempt(
-            self.connection, self.lock, self.anchor, self.operation_id, self.sources,
+            self.connection, self.lock, self.anchor, self.operation_id, self.sources, expected_head=self.retained_head,
         )
-        if self.retained_start is None or self._start.trusted_prior_receipt_id != self.retained_start.receipt_id:
+        if self._start.trusted_prior_receipt_id != self.retained_start.receipt_id:
             raise PlatformMigrationAdmissionError(_CONFLICT)
 
     def upgrade(self) -> None:
@@ -153,12 +159,37 @@ class F0AlembicOperation:
         if self.empty_start and self._history_steps < len(_SOURCES):
             self._after_empty_history(step, heads)
             return
-        if step.is_upgrade and step.up_revision_id == _PREDECESSOR and set(heads) == {_PREDECESSOR}:
-            if self.retained_start is None or self._start is None or self._bridge is not None:
+        if (
+            step.is_upgrade and self.retained_head == _LOWER_RETAINED and step.up_revision_id == _RETAINED
+            and step.down_revision_ids == (_LOWER_RETAINED,) and set(heads) == {_RETAINED}
+        ):
+            if (
+                self.retained_start is None or self._start is None or self._recreated_evidence is not None
+                or read_f0_migration_preimage(self.connection, self.lock, expected_head=_RETAINED)
+                   != self._start.authority_preimage
+            ):
                 raise PlatformMigrationAdmissionError(_CONFLICT)
-            self._bridge = capture_f0_reup_bridge(
+            self._recreated_evidence = capture_f0_reup_evidence(
                 self.connection, self.lock, self._start.start_catalog_bytes, self.retained_start,
             )
+            return
+        if (
+            step.is_upgrade and step.up_revision_id == _PREDECESSOR and step.down_revision_ids == (_RETAINED,)
+            and set(heads) == {_PREDECESSOR}
+        ):
+            if self.retained_start is None or self._start is None or self._bridge is not None:
+                raise PlatformMigrationAdmissionError(_CONFLICT)
+            if self.retained_head == _LOWER_RETAINED:
+                if self._recreated_evidence is None:
+                    raise PlatformMigrationAdmissionError(_CONFLICT)
+                self._bridge = capture_f0_reup_0006_bridge(
+                    self.connection, self.lock, self._start.start_catalog_bytes, self.retained_start,
+                    self._recreated_evidence,
+                )
+            else:
+                self._bridge = capture_f0_reup_bridge(
+                    self.connection, self.lock, self._start.start_catalog_bytes, self.retained_start,
+                )
             return
         if step.is_upgrade and self._installed is not None and step.up_revision_id == _F0_REVISION and set(heads) == {self.target}:
             authority, staged = self._installed

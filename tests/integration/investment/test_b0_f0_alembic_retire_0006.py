@@ -161,7 +161,7 @@ def test_candidate_down_to_0006_preserves_boundaries_and_recovers_ack(
                         command.upgrade(historical, _PREDECESSOR)
                     readback.attributes[_OPERATION] = uuid4()
                     with pytest.raises(PlatformMigrationAdmissionError, match=_DAG):
-                        command.upgrade(readback, _F0_REVISION)
+                        command.upgrade(readback, _RETAINED)
                     assert not (directory / "attempts" / f"{readback.attributes[_OPERATION]}.json").exists()
             finally:
                 event.remove(observer, "before_cursor_execute", _reject_ddl)

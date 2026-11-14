@@ -19,6 +19,7 @@ from dayu.investment.storage.migrations._migration_lock import MigrationLockWitn
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
 _RETAINED = "0007_strict_evidence"
+_LOWER_RETAINED = "0006_job_request_identity"
 _ARC = "agent_run_correlations"
 _PREDECESSOR_HEAD = """
 SELECT version_num::pg_catalog.text FROM ONLY public.alembic_version LIMIT 2
@@ -231,7 +232,9 @@ def _slots(oid: JsonValue, rowtype: JsonValue, maximum: JsonValue, rows: JsonVal
 def _receipt_slots(catalog: bytes, *, retired: bool = False) -> F0ArcSlots:
     """解码单条已验证回执的 ARC 投影和历史退休目标。"""
     value: JsonValue = json.loads(catalog)
-    if not isinstance(value, dict) or (retired and value.get("resolved_target") not in (_PREDECESSOR, _RETAINED)):
+    if not isinstance(value, dict) or (
+        retired and value.get("resolved_target") not in (_PREDECESSOR, _RETAINED, _LOWER_RETAINED)
+    ):
         raise PlatformMigrationAdmissionError(_DRIFT)
     slots = value.get("arc_slots")
     if not isinstance(slots, dict) or slots.keys() != {"relation_oid", "rowtype_oid", "max_attnum", "attributes"}:
@@ -302,7 +305,7 @@ def read_f0_retired_arc(
     history = read_locked_migration_authority_history(connection, lock, anchor)
     if (
         history[-1].node != "R"
-        or expected_head not in (_PREDECESSOR, _RETAINED)
+        or expected_head not in (_PREDECESSOR, _RETAINED, _LOWER_RETAINED)
         or tuple(connection.exec_driver_sql(_PREDECESSOR_HEAD).scalars()) != (expected_head,)
     ):
         raise PlatformMigrationAdmissionError(_DRIFT)

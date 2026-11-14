@@ -10,10 +10,13 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, assert_f0_empty_bridge
 from dayu.investment.storage.migrations._f0_install_authority import f0_install_catalog_bytes
 from dayu.investment.storage.migrations._f0_installed_receipt import reread_f0_installed_receipt_evidence
-from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
+from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _LOWER_RETAINED, F0MigrationAttemptSources, read_f0_migration_attempt,
+)
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import require_f0_first_upgrade_retry_preimage
 from dayu.investment.storage.migrations._f0_retired_endpoint import retired_baseline_bytes
 from dayu.investment.storage.migrations._f0_retained_0007 import _TARGET as _RETAINED
+from dayu.investment.storage.migrations._f0_reup_0006 import assert_f0_reup_0006_install
 from dayu.investment.storage.migrations._f0_reup_0007 import assert_f0_reup_bridge
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION, CarrierIdentity
 from dayu.investment.storage.migrations._migration_authority_history import (
@@ -42,13 +45,15 @@ def _verify_f0_first_install(
         or any(row.operation_id != operation_id for row in history[-4:])
     ):
         raise PlatformMigrationAdmissionError(_CONFLICT)
-    from_earlier_head = attempt.upgrade_start_head in (_EMPTY, _RETAINED)
+    from_earlier_head = attempt.upgrade_start_head in (_EMPTY, _RETAINED, _LOWER_RETAINED)
     if attempt.upgrade_start_head == _EMPTY:
         if prior.node != "P":
             raise PlatformMigrationAdmissionError(_CONFLICT)
         assert_f0_empty_bridge(attempt.start_catalog_bytes, baseline.after_catalog)
     elif attempt.upgrade_start_head == _RETAINED:
         assert_f0_reup_bridge(attempt.start_catalog_bytes, baseline.after_catalog, prior)
+    elif attempt.upgrade_start_head == _LOWER_RETAINED:
+        assert_f0_reup_0006_install(attempt.start_catalog_bytes, baseline.after_catalog, prior)
     elif (
         baseline.after_catalog != attempt.start_catalog_bytes
         or (prior.node == "R" and baseline.after_catalog != retired_baseline_bytes(prior.after_catalog))

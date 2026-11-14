@@ -17,6 +17,7 @@ from dayu.investment.storage.migrations._f0_baseline import _SOURCES
 from dayu.investment.storage.migrations._f0_baseline_receipt import F0BaselineReceipt
 from dayu.investment.storage.migrations._f0_baseline_relations import _EXPECTED, _PREDECESSOR
 from dayu.investment.storage.migrations._f0_empty_start import _EMPTY, _EMPTY_PREIMAGE
+from dayu.investment.storage.migrations._f0_retained_0006 import _REMOVED_TABLES
 from dayu.investment.storage.migrations._f0_migration_preimage import (
     F0MigrationPreimage,
     validate_f0_migration_preimage,
@@ -138,11 +139,19 @@ _EMPTY_ALEMBIC_SOURCES = F0MigrationAttemptSources(
     "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
 )
 _PRE_0006_ALEMBIC_SOURCES = (*_PRE_EMPTY_ALEMBIC_SOURCES, _EMPTY_ALEMBIC_SOURCES)
+# 26bfaca 已启用 0006 逆迁移，尚未启用 0006 再升级。
+_DOWN_0006_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "ad17b6731108d4ec9b350320014b28dc4a5a42e0cdf496d08cf2ed789afca8c0",
+    "1cc282bd0d5bfe1185a783c4b84e689a698b9d644cf0615393dba73517319265",
+    "1fe6615560278ae09075e08adf62d4b61b543d1c530d2047cf87ba3407269dbf",
+    "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
+)
+_PRE_REUP_0006_ALEMBIC_SOURCES = (*_PRE_0006_ALEMBIC_SOURCES, _DOWN_0006_ALEMBIC_SOURCES)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
     """只承认当前核验源包及固定的前代源包。"""
-    for candidate in (current, *_PRE_0006_ALEMBIC_SOURCES):
+    for candidate in (current, *_PRE_REUP_0006_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)
@@ -222,8 +231,11 @@ def _table_acl(value: JsonValue) -> None:
 
 def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, head: str = _PREDECESSOR, retired: bool = False) -> bytes:
     """校验原历史前像及固定槽形状，墓碑由已提交 R 核验。"""
-    retained = head == _RETAINED
-    value = _object(value, _BASELINE_FIELDS | ({"resolved_target", "boundary_0008_sha256"} if retained else set()))
+    retained = head in {_RETAINED, _LOWER_RETAINED}
+    fields = _BASELINE_FIELDS | ({"resolved_target", "boundary_0008_sha256"} if retained else set())
+    if head == _LOWER_RETAINED:
+        fields = fields | {"boundary_0007_sha256"}
+    value = _object(value, fields)
     version = _object(value["version"], {
         "head", "schema_oid", "schema_owner_oid", "schema_raw_acl", "relation_oid", "rowtype_oid",
         "owner_oid", "column", "primary_key", "primary_index", "acl",
@@ -235,6 +247,7 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, head: str = _P
         value["database_oid"] != carrier.database_oid or not _oid(value["database_oid"])
         or value["sources"] != _historical_source_fields() or version["head"] != head
         or (retained and (value["resolved_target"] != head or not _digest(value["boundary_0008_sha256"])))
+        or (head == _LOWER_RETAINED and not _digest(value["boundary_0007_sha256"]))
         or not all(_oid(version[k]) for k in ("schema_oid", "schema_owner_oid", "relation_oid", "rowtype_oid"))
         or not all(_oid(schema[k]) for k in ("oid", "app_oid", "audit_oid"))
         or version["owner_oid"] != carrier.creator_role_oid or not _oid(version["owner_oid"])
@@ -250,7 +263,10 @@ def _start_catalog(value: JsonValue, carrier: CarrierIdentity, *, head: str = _P
     for routine in _objects(value["routines"], _ROUTINE_FIELDS):
         _objects(routine["effective_grants"], _GRANT_FIELDS)
     relations = _objects(value["relations"], _RELATION_FIELDS)
-    expected = tuple(item for item in _EXPECTED if not retained or item[0] != _CANDIDATE_INTAKE)
+    expected = tuple(
+        item for item in _EXPECTED if (not retained or item[0] != _CANDIDATE_INTAKE)
+        and (head != _LOWER_RETAINED or item[0] not in _REMOVED_TABLES)
+    )
     if len(relations) != len(expected):
         raise PlatformMigrationAdmissionError(_CONFLICT)
     arc_relation: dict[str, JsonValue] | None = None
@@ -354,9 +370,10 @@ def _decode(
             or data["direction"] != ("DOWN" if down else "UP")
             or data["resolved_target"] != resolved_target
             or type(head) is not str or state["version_table_present"] is not (head != _EMPTY)
-            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR, _EMPTY) if prior_is_provision else (_PREDECESSOR, _RETAINED)))
+            or head not in ((_F0_REVISION,) if down else ((_PREDECESSOR, _EMPTY) if prior_is_provision else _DOWN_TARGETS))
             or (head == _EMPTY and source_hashes in _PRE_EMPTY_ALEMBIC_SOURCES)
             or (resolved_target == _LOWER_RETAINED and source_hashes in _PRE_0006_ALEMBIC_SOURCES)
+            or (head == _LOWER_RETAINED and source_hashes in _PRE_REUP_0006_ALEMBIC_SOURCES)
             or data["sources"] != source_fields
             or any(not _digest(source_fields[k])
                    for k in ("env_sha256", "callback_sha256", "target_oracle_sha256", "target_body_sha256"))
