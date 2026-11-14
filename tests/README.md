@@ -52,6 +52,7 @@
   - `test_invocation_authority_slot.py` 用冻结向量核对槽位编码、摘要原文和指纹，覆盖精确类型、非 NFC 原字节和超 64 KiB 文本。架构测试只允许该精确模块绝对导入中立的 C0 编解码器。
   - `tests/contracts/test_agent_canonical_json_budget.py` 核对规范 JSON 的节点、深度和数组长度边界。`test_native_proposal_constructor.py` 与 `test_native_proposal_input_fingerprint.py` 核对 C0 的确定性提案、输入指纹、全人口清单、数量回显和重复裁决拒绝。
   - `test_execution_math.py` 和 `test_native_fill_cost.py` 核对原执行算术的整手、价格带、累计费、增量费、现金上限与 BUY 成本拆分。
+  - `test_portfolio_performance.py` 核对已冻结指标算术的收益、回撤、换手、暴露、净费用及分臂模型成本，包含同一费用确认与清偿的净值等价、预留资金重复扣减防护与整型边界。
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
   - `test_f0_baseline_sources.py` 核对原八份迁移及版本包初始化文件的字节、已加载本地函数、固定 schema／角色绑定，以及 0006 实际使用的包内 0005 函数。另核对 Alembic 实际加载的 0006 十八项、0007 十五项和 0008 九项全局值，包括 DDL、嵌套目录清单、已展开表达式、守卫文本和有序目录查询。其他初始化值和外部依赖仍需验证。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
@@ -93,6 +94,7 @@
   - `test_b0_shadow_buy_population.py` 在隔离候选配置上以原签发入口绑定 Q40/Q41/Q42，在独立只读事务比对三张完整原生行。验证私有权限、请求摘要与实际提案不一致、草稿、声明人口不符、缺失裁决及数量偏离。测试使用合成行。
   - `test_b0_shadow_buy_digests.py` 从独立已提交事务读取 Q40/Q41/Q42、Q65、Q22 和 Q23，沿 Q22 精确父键检查 Q09，重算 C0 内容摘要、输入指纹和四个清单根。核对真实 C0 合成封存与拒绝预置摘要，并覆盖原生约束允许的裁决 lot size 偏离。
   - `test_b0_shadow_buy_fee_math.py` 在隔离 PG16.14 用原 Q09 费用投影与累计费例程核对非零合成费率、现金上限和费用单列成本。篡改费用域摘要时，原例程拒绝。
+  - `test_b0_outcome_ledger_cut_readback.py` 在独立只读重复读事务核对原收益截面的经济账本尾项和五条物理外键。原 O15 实际提交后，历史截面排除后续结算及其他组合。测试覆盖尾项读取和边界键。
   - `test_b0_shadow_prepare_authorization.py` 在原 v6 上运行冻结的私有 prepare 认证候选。真实应用登录验证准备权限与执行权限分别准入、九个原生认证字段、跨租户和撤权后的拒绝，以及相关持久行保持一致。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
