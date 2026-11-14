@@ -386,6 +386,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   同一隔离事务经原 O44 写经济和 LOT 回执，从实际 FILL/LOT 父项生成 Q21 与创建事件，
   调用原 O14 写入两笔成交账本事务和 T1_CREATE，再经原 G04 核对全部子项后推进 Q15。
   提交 ACK 丢失时，独立连接核对留存结果、原账本、订单事件及 T+1 创建证据后返回同一结果。
+  该合成 Q0 BUY 的实际 Q21 经应用入队、SYSTEM 确认和专用领取进入原 O15。
+  隔离结算计划从原 FILL Q66 读取普通 Q48 所需的提案父键，保留 Q48 既定形状。
+  丢失结算提交 ACK 后，独立连接读回同一 T1_RELEASE，随后原 JobStore 写入完成回执。
   FILL 当前通过测试夹具调用私有候选。公开入口和 FILL 部署目录摘要、Q45 最终载荷、
   Q48 额外历史封套、A1/A2 前态、外部供应商验签和原始行情字段语义解码仍待验收。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
