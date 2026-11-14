@@ -15,6 +15,7 @@ DECLARE
     policy_document json;
     brief_envelope json;
     brief_policy_bytes bytea;
+    recovery_slo_us bigint;
     threshold_bytes bytea;
     policy_bytes_sha256 character(64);
     brief_policy_sha256 character(64);
@@ -38,7 +39,7 @@ BEGIN
        OR pg_my_temp_schema()<>0 THEN
         RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
     END IF;
-    IF current_setting('transaction_isolation') NOT IN ('repeatable read','serializable') THEN
+    IF current_setting('transaction_isolation')<>'repeatable read' THEN
         RAISE EXCEPTION USING ERRCODE='25001',MESSAGE='OUTCOME_BRIEF_REQUIRES_STABLE_SNAPSHOT';
     END IF;
     SELECT b.* INTO STRICT brief FROM dayu_platform.human_decision_brief_inputs b
@@ -110,6 +111,8 @@ BEGIN
             IS DISTINCT FROM common.threshold_policy_sha256::text COLLATE "C" THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
+    recovery_slo_us:=(dayu_platform.parse_pg_retained_canonical_document_v1(brief_policy_bytes)
+        ->'recovery'->>'recovery_slo_us')::bigint;
     SELECT k.* INTO STRICT settlement FROM dayu_platform.settlement_knowledge_commits k
     WHERE (k.tenant_id,k.experiment_id,k.experiment_version,k.experiment_config_sha256,k.knowledge_commit_ordinal,
            k.knowledge_manifest_root_sha256,k.knowledge_commit_sha256)
@@ -204,6 +207,14 @@ BEGIN
             =(p_tenant,p_brief,p_version,'OPEN_CONTINUATION')
           AND r.observation_receipt_sha256=dayu_shadow_execution._settled_observation_hash_v1(r)
           AND (r.observed_at,r.created_at)=(common.as_of_at,common.cut_sealed_at)
+          AND r.observed_checkpoint_state='SETTLEMENT_DELEGATED'
+          -- A SEALED Q53 forces the original observer down its immutable
+          -- receipt branch. It can never reach the Q48/Q79 locking writer.
+          AND r IS NOT DISTINCT FROM dayu_platform._observe_brief_pending_checkpoint_v1(common,settlement,i.oc_obligation_id)
+          AND i.oc_recovery_slo_us=recovery_slo_us
+          AND i.oc_age_us::numeric=greatest(0,extract(epoch FROM
+              (brief.settlement_observation_cutoff_at-i.oc_original_available_at))*1000000)
+          AND i.oc_overdue=(i.oc_age_us>recovery_slo_us OR brief.settlement_observation_cutoff_at>=i.oc_deadline_at)
     )
     SELECT count(*),coalesce(jsonb_agg(jsonb_build_object(
         'created_event',dayu_platform._brief_recovery_event_json_v1(h.created_event),

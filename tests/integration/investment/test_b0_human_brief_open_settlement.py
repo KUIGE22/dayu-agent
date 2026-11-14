@@ -35,7 +35,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 
 _RECOVERY_SOURCE = prefix._SOURCE.with_name("brief-settlement-recovery-evidence.sql")
-_RECOVERY_PIN = "e9c3e8f27be897db247f7cd526a12a7b733a15f7543d21f0344077ce7799f08a"
+_RECOVERY_PIN = "905438fb7df1e80b7b18b95c8f83bdef74add24d07c7e6f7ea7e3a88130af431"
 _RECOVERY_ENTRY = "_read_brief_settlement_recovery_evidence_v1"
 _RECOVERY_READ = text(f"""
     SELECT w.* FROM dayu_platform.{_RECOVERY_ENTRY}(
