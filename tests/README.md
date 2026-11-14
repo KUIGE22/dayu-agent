@@ -61,6 +61,7 @@
   - `tests/integration/investment/test_b0_f0_predecessor_catalog.py` 在独占 PG16.14 集群安装原 Main 0001–0008 后，用只读事务核对 F0 五张前驱表的角色、策略、权限及原有主键／唯一键，并验证 F0 待创建的三组权限键和两张待安装表缺席。
   - `tests/integration/investment/test_b0_f0_predecessor_lineage.py` 在原 0008 的独占 PG16.14 上执行 F0 行谱系检查，覆盖历史 lease、跨 Job、fence/token、非终态歧义、四表锁寿命及等待旧写者后的快照。
   - `test_b0_sealed_outcome_views.py` 在独占 PG16.14 核对六个结果视图的完整边界、原列顺序、所有者权限和 SEALED 可见性。Q55 修订在原第十九列恢复 `cost_set_state`。测试夹具复用原表列、RLS 和授权，合成行用于覆盖连接键漂移。
+  - `test_b0_native_sealed_outcome_views.py` 在原 P1 和实际 O33 截面复用六个视图及原权限。覆盖 `CUT_SEALED` 暂存行不可见、应用无底表读取权限、审计可读取底表，以及测试专用 `SEALED` 状态下的租户隔离。
   - `test_b0_snapshot_storage_guards.py` 在独占 PG16.14 验证 Q03–Q06 的四个封存守卫、完整 11 条夹具外键、一次封存、坏摘要、写后回读和并发提交／回滚。Q02 作为合成父行。
   - `test_b0_source_guard_chain.py` 在同一隔离事务串联 Q02 生命周期、Q03–Q06 快照和 Q07／Q08 证据包。检查完整 15 条原外键和独立提交后读回。跨租户工件引用失败后，核对本次写入的七张表全部回滚。
   - `test_b0_policy_snapshot_storage_guard.py` 在隔离 PG16.14 验证 Q09 一次封存、完整行回滚、原列保护和应用／审计权限。Q10／Q12 的外键核验策略身份，Q10 另核验币种。O08 负责规范解码、摘要重算和 SEALED 准入。
