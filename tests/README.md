@@ -162,6 +162,7 @@
   - `test_b0_p09_history_capacity.py` 验证独立审批、知识前缀枚举前容量、最大序号算术以及原截点读回。
   - `test_b0_p09_brief_recovery_metrics.py` 用封存 V2 截点、完整人口和冻结策略验证空历史、首次终态、微秒边界和向下取整成功率。
   - `test_b0_p09_o15_terminal_integration.py` 验证同库旧终态重放、新 BUY 与终态时钟、实际提交 ACK 恢复、原账本和结算后的原生恢复指标。
+  - `test_b0_p09_human_brief_publication.py` 用合成 BUY、O15 和 Q84/O45 验证事故暂停简报。账本恢复精确回放后，Q69/Q60 原子发布同一封存截点的收益、风险、费用和 P09 恢复证据，覆盖独立审核、应用读回及两次提交 ACK 丢失恢复。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
   - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。
