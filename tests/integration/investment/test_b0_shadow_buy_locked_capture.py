@@ -108,12 +108,18 @@ def _seed(conn: Connection, proposal: Row, *, captures: dict[str, JsonValue | by
     return digest
 
 
-def test_locked_buy_capture_seals_and_replays_without_economic_writes(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """从真实领取验证稳定封存字节、原生前像和普通应用权限。"""
-    admin, app = shadow_v6_candidate_pg
-    _install(admin)
+def _issued_locked_capture(admin: Engine, app: Engine) -> tuple[Row, dict[str, JsonValue | bytes], str]:
+    """发布合成配置和来源，通过原入口领取对应 BUY。
+
+    Args:
+        admin: 隔离管理引擎。
+        app: 受限应用引擎。
+    Returns:
+        实际领取绑定、合成来源和配置摘要。
+    Raises:
+        AssertionError: 合成来源结构或摘要类型不符。
+        DBAPIError: PostgreSQL 拒绝发布或领取。
+    """
     captures: dict[str, JsonValue | bytes] = {}
     params, _ = v6._seed_request(admin, seal_fixture=partial(_seed, captures=captures))
     tenant = params["tenant"]
@@ -133,6 +139,16 @@ def test_locked_buy_capture_seals_and_replays_without_economic_writes(
             conn.execute(binding._PUBLISH, release).one()
             conn.execute(binding._ACTIVATE, binding._activate_params(release, expected=(None, None, None))).one()
     claim = sources._issue_and_claim(app, params)
+    return claim, captures, digest
+
+
+def test_locked_buy_capture_seals_and_replays_without_economic_writes(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """从真实领取验证稳定封存字节、原生前像和普通应用权限。"""
+    admin, app = shadow_v6_candidate_pg
+    _install(admin)
+    claim, captures, digest = _issued_locked_capture(admin, app)
     before = v6._snapshot(admin)
     with admin.begin() as conn:
         assert conn.execute(progression._ROW, claim).one_or_none() is None

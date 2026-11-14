@@ -373,8 +373,11 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   核对原始切片与字段，并从同一日历推导 T+1 日期及截止时间。原六参数入口验证领取
   令牌，私有五参数入口在获得业务锁后复核领取。隔离的 Q0 前态捕获读取 Q48、开仓
   组合、资金、持仓、预约人口和经济锚点，在同一事务封存请求绑定的 Q02 模拟意图。
-  同一领取在提交 ACK 丢失后重放，返回相同工件和前态。供应商验签、原始行情字段
-  的独立语义解码、A1/A2 前态、完整 v5 前像、实际 ADMISSION 和 FILL 写入仍待接入。
+  同一领取在提交 ACK 丢失后重放，返回相同工件和前态。隔离的 ADMISSION v5 候选
+  将 18 组前像字节绑定到原 O44 经济权威，复用原 Q48 的 77 字段完整序列化。
+  冻结 009 与 FILL 配置在同一 schema 共装，用于核对 Q66 计划摘要和 Q16 后像。
+  Q48 的额外历史封套、实际 ADMISSION 子项和 FILL 写入、A1/A2 前态，以及外部
+  供应商验签和原始行情字段的独立语义解码仍待验收。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
