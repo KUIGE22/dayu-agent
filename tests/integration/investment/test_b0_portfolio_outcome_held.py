@@ -1,6 +1,6 @@
 """在原 P1 同截面验证有持仓 O35 与纯核逐项一致及 ACK 恢复。"""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from uuid import UUID
@@ -37,7 +37,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _PATH = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
-_PIN = "43b74f87b730f7f5e5a2fc3ae1da7fc04c40fa70f7d7c69653d1cd6fa48b3ba8"
+_PIN = "28740c0e8221fe4d60908a4460e426c57dadeea100a218534ec35336f70d3ecc"
 _ENTRY = "_generate_held_lot_portfolio_outcome_v1"
 _CALL = text(f"SELECT o.* FROM dayu_platform.{_ENTRY}({arm_cost._ARGS}) o")
 _ROWS = text("""
@@ -79,6 +79,37 @@ def _oracle(conn: Connection, boundary: _Row, cuts: list[_Row]) -> list[Portfoli
             PortfolioMetricInputsV1(arm, arms, (opening, peak, closing), fills, (), costs), limits=metrics._LIMITS,
         ))
     return result
+
+
+def _assert_late_window_rejected(rr: Engine, unit: _Row, resolution: _Row, security: UUID) -> None:
+    """建立有完整获批标记及 Q54 的晚起点截面，证明 O35 拒绝重设期初。"""
+    with rr.begin() as conn, conn.begin_nested() as scratch:
+        v6._tenant(conn, {"tenant": unit["tenant_id"]})
+        target_start = execution._OPENING_AT + timedelta(days=1)
+        now = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
+        assert isinstance(now, datetime) and now - target_start > timedelta(days=1)
+        window = (now - target_start) // timedelta(seconds=1)
+        assert conn.execute(text("""
+            UPDATE dayu_platform.quant_policy_snapshots SET return_window_seconds=:window
+            WHERE tenant_id=:tenant_id
+        """), {**unit, "window": window}).rowcount == 1
+        draft, end, _ = ingress.make_draft_in_transaction(
+            conn, unit, cost_at_cut=partial(held._seal_cost, resolution), forward_count=0,
+        )
+        start = end - timedelta(seconds=window)
+        assert start > execution._OPENING_AT
+        grid.bind_daily_mark_grid_fixture(
+            conn, draft, marks=((security, start, _PEAK_PRICE), (security, end, _CLOSE_PRICE)),
+        )
+        q0, *_ = ingress.owner_cut_rows(conn, draft)
+        assert q0["economic_commit_ordinal"] == 4 and q0["arm_code"] == "Q0"
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert held._capture(conn, q0)["market_value_minor"] == 12 * _CLOSE_PRICE
+        with pytest.raises(DBAPIError) as late, conn.begin_nested():
+            conn.execute(_CALL, q0).one()
+        o44._assert_rejection(late.value, "23514", "HELD_PORTFOLIO_OUTCOME_INCEPTION_UNAVAILABLE")
+        assert conn.execute(_ROWS, draft).all() == []
+        scratch.rollback()
 
 
 def _commit_outcomes(
@@ -131,6 +162,8 @@ def test_held_o35_uses_actual_buy_and_o15_ledger_ordered_mark_curve_and_same_cos
         install_held_portfolio_outcome_fixture(conn)
     resolution = execution._prepare_sent_cost(admin, app, unit)
     execution._settle_buy(admin, app, unit, claim)
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    _assert_late_window_rejected(rr, unit, resolution, security)
     draft, end, _ = ingress.make_draft(admin, unit, cost_at_cut=partial(held._seal_cost, resolution))
     boundary = {**draft, **tenant}
     with admin.begin() as conn:
@@ -143,7 +176,6 @@ def test_held_o35_uses_actual_buy_and_o15_ledger_ordered_mark_curve_and_same_cos
             ),
         )
 
-    rr = admin.execution_options(isolation_level="REPEATABLE READ")
     with rr.begin() as writer:
         v6._tenant(writer, boundary)
         arms = ingress.owner_cut_rows(writer, boundary)
