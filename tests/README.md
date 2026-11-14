@@ -81,6 +81,7 @@
     目录核验还覆盖 352 个外键内部触发器、25 个显式触发器、24 个平台函数及 31 条租户策略。
     原始授权检查覆盖 app/audit 角色、未配置外部成员的初始状态，以及 schema、表、列和默认授权。
   - `test_b0_f0_lease_release_guard.py` 在原 0008 的独占 PG16.14 上验证租约只释放一次、释放字段成对、守卫替换前后函数和触发器 OID 及 ACL 一致，并核对事务回滚。
+  - `test_b0_f0_outcome_owner.py` 在独占 PG16.14 的原 0008、B1 和 Q01 上安装 O01 封存稿及类型限定候选，核对例程 owner、ABI、原 ACL 和真实 app/audit 登录。覆盖原生合成提交、独立连接精确读回、同键重放，以及会话存在同名临时类型时的读取。候选 SQL 位于设计目录。
   - `test_b0_o44_planner_bytes.py` 用封存 codec 和原 Q15/Q74 夹具核对 O44 纯规划器。创世与开仓的规范字节在 `bytea_output=hex` 和 `escape` 下均与独立计算一致，NULL 操作类型须拒绝。
   - `test_b0_o44_replay.py` 和 `test_b0_o44_replay_runtime.py` 在独占 PG16.14 安装封存 P1 物理结构和 O44 候选，核对私有 owner、Q74 外键及强制 RLS。合成新提交和重放拒绝确定性 UUID 或操作类型有误的自洽前驱。LOT 首次写入在 Q15 CAS 前执行，首次和重放均逐项拒绝与锚点不一致的操作类型、清单和时间。真实 COMMIT 后注入客户端异常，独立连接在当前或后继头读回原 ECONOMIC_COMMIT 和 LOT 回执。归档目录缺失时可设置 `DAYU_O44_ARCHIVE_ROOT`，测试仍核对文件 SHA-256。
   - `test_b0_o44_reservation_runtime.py` 在同一套 P1 物理结构上构造 CASH 和 QUANTITY 两条合成父链，核对 Q18、原资源、Q42 风险裁决、Q66 效果和 Q74 回执。首次写入在 Q15 CAS 前执行，失配逐项拒绝。真实 COMMIT 后丢弃客户端确认，独立连接在当前头和 Q18 指向后续效果后都能读回同一原回执。

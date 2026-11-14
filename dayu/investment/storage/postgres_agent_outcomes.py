@@ -58,20 +58,22 @@ _FIELDS = (
 _SELECT_COLUMNS = ",".join("o." + name for name in _FIELDS)
 _COMMIT_SQL = (
     f"SELECT {_SELECT_COLUMNS} FROM dayu_platform.commit_agent_run_outcome_v1("
-    "CAST(:tenant_id AS uuid),CAST(:sink_key_sha256 AS text),"
-    "CAST(:job_run_id AS uuid),CAST(:correlation_id AS uuid),CAST(:reserved_host_run_id AS text),"
-    "CAST(:original_invocation_attempt_id AS uuid),CAST(:original_invocation_attempt_fence AS bigint),"
-    "CAST(:original_invocation_attempt_token_sha256 AS text),CAST(:completing_attempt_id AS uuid),"
-    "CAST(:completing_attempt_fence AS bigint),CAST(:completing_attempt_token_sha256 AS text),"
-    "CAST(:host_outcome AS text),CAST(:envelope_bytes AS bytea),CAST(:envelope_sha256 AS text),"
-    "CAST(:result_schema_name AS text),CAST(:result_schema_version AS integer),"
-    "CAST(:result_document_bytes AS bytea),CAST(:result_document_sha256 AS text),"
-    "CAST(:authorizing_attempt_id AS uuid),CAST(:authorizing_fence AS bigint),"
-    "CAST(:authorizing_token_sha256 AS text)) AS o"
+    "CAST(:tenant_id AS pg_catalog.uuid),CAST(:sink_key_sha256 AS pg_catalog.text),"
+    "CAST(:job_run_id AS pg_catalog.uuid),CAST(:correlation_id AS pg_catalog.uuid),"
+    "CAST(:reserved_host_run_id AS pg_catalog.text),CAST(:original_invocation_attempt_id AS pg_catalog.uuid),"
+    "CAST(:original_invocation_attempt_fence AS pg_catalog.int8),"
+    "CAST(:original_invocation_attempt_token_sha256 AS pg_catalog.text),"
+    "CAST(:completing_attempt_id AS pg_catalog.uuid),CAST(:completing_attempt_fence AS pg_catalog.int8),"
+    "CAST(:completing_attempt_token_sha256 AS pg_catalog.text),CAST(:host_outcome AS pg_catalog.text),"
+    "CAST(:envelope_bytes AS pg_catalog.bytea),CAST(:envelope_sha256 AS pg_catalog.text),"
+    "CAST(:result_schema_name AS pg_catalog.text),CAST(:result_schema_version AS pg_catalog.int4),"
+    "CAST(:result_document_bytes AS pg_catalog.bytea),CAST(:result_document_sha256 AS pg_catalog.text),"
+    "CAST(:authorizing_attempt_id AS pg_catalog.uuid),CAST(:authorizing_fence AS pg_catalog.int8),"
+    "CAST(:authorizing_token_sha256 AS pg_catalog.text)) AS o"
 )
 _READ_SQL = (
     f"SELECT {_SELECT_COLUMNS} FROM dayu_platform.read_agent_run_outcome_v1("
-    "CAST(:tenant_id AS uuid),CAST(:sink_key_sha256 AS text)) AS o"
+    "CAST(:tenant_id AS pg_catalog.uuid),CAST(:sink_key_sha256 AS pg_catalog.text)) AS o"
 )
 _SAFE_ERROR_TYPES: Mapping[str, type[Exception]] = {
     "AGENT_OUTCOME_INPUT_INVALID": JobInputError,
