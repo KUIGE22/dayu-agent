@@ -13,6 +13,25 @@ GRANT SELECT (
     created_at
 ) ON dayu_platform.risk_verdicts TO dayu_platform_function_owner;
 
+-- 独立的 Q23 人口及 Q22→Q09 策略三元组供 C0 重算读取。
+GRANT SELECT (
+    tenant_id, experiment_id, experiment_version, experiment_config_sha256,
+    decision_batch_id, decision_batch_version, decision_batch_sha256,
+    arm_id, arm_code, portfolio_id, portfolio_version, portfolio_sha256,
+    baseline_allocation_batch_id, baseline_version, baseline_sha256,
+    policy_snapshot_id, policy_snapshot_version, policy_snapshot_sha256, expected_line_count, state
+) ON dayu_platform.baseline_allocation_batches TO dayu_platform_function_owner;
+GRANT SELECT (
+    tenant_id, experiment_id, experiment_version, experiment_config_sha256,
+    decision_batch_id, decision_batch_version, decision_batch_sha256,
+    arm_id, arm_code, portfolio_id, portfolio_version, portfolio_sha256,
+    baseline_allocation_batch_id, baseline_version, baseline_sha256,
+    unit_id, unit_version, unit_sha256, candidate_id, security_id,
+    line_ordinal, line_sha256, current_quantity, baseline_target_quantity
+) ON dayu_platform.baseline_allocation_lines TO dayu_platform_function_owner;
+GRANT SELECT (tenant_id, policy_snapshot_id, policy_snapshot_version, policy_snapshot_sha256, state)
+ON dayu_platform.quant_policy_snapshots TO dayu_platform_function_owner;
+
 CREATE FUNCTION dayu_shadow_execution._read_single_buy_population_v1(p_tenant uuid, p_request uuid)
 RETURNS TABLE (
     proposal dayu_platform.trade_proposals,

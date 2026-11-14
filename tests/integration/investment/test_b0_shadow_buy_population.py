@@ -19,7 +19,7 @@ from tests.integration.investment.test_postgres_candidate_promotion_auth import 
 pytestmark = pytest.mark.integration
 
 _CANDIDATE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/buy-source-population.sql"
-_CANDIDATE_SHA = "54e7a2c738414975203939834c04b564a4443dcccfb19291d2781815f110617a"
+_CANDIDATE_SHA = "ac83c161c6ff94ef7d3101204e793321bb3c584eab34aa6f741bbcdbecc584e8"
 _READ = text("""
     SELECT to_jsonb(result.proposal)::text, to_jsonb(result.line)::text, to_jsonb(result.risk)::text
     FROM dayu_shadow_execution._read_single_buy_population_v1(:tenant, :request) AS result

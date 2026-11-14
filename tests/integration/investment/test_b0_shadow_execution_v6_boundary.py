@@ -1,6 +1,6 @@
 """在隔离 PostgreSQL 验证冻结 v6 请求的原生权限边界和候选 Job 权限。"""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -174,8 +174,9 @@ def shadow_v6_candidate_pg() -> Iterator[tuple[Engine, Engine]]:
 
 def _seed_request(
     admin: Engine, *, request_proposal_sha: str | None = None,
+    seal_fixture: Callable[[Connection, dict[str, SqlScalar]], str] | None = None,
 ) -> tuple[dict[str, SqlScalar], UUID]:
-    """参数为管理引擎和可选请求提案 SHA。写入合成授权、原生提案和 READY Job，返回调用参数与 grant ID，失败时抛异常。"""
+    """参数为管理引擎、可选请求 SHA 与夹具封存函数。返回合成调用参数和 grant ID，写入失败时抛异常。"""
     portfolio, receipt = genesis._parents_and_genesis(admin)
     tenant = portfolio["tenant_id"]
     assert isinstance(tenant, UUID)
@@ -186,11 +187,12 @@ def _seed_request(
         genesis._insert(conn, genesis._PORTFOLIO, portfolio)
         genesis._insert(conn, genesis._RECEIPT, receipt)
         proposal = physical.seed_risk_chain(conn, portfolio, runtime._lot(conn, portfolio), side="BUY")
+        proposal_sha = proposal["proposal_sha256"] if seal_fixture is None else seal_fixture(conn, proposal)
         params: dict[str, SqlScalar] = {
             "tenant": tenant, "actor": actor, "token": token, "bearer": raw_bearer,
             "request": request_id, "definition": definition, "job": job,
             "proposal": proposal["proposal_id"], "proposal_version": proposal["proposal_version"],
-            "proposal_sha": proposal["proposal_sha256"] if request_proposal_sha is None else request_proposal_sha,
+            "proposal_sha": proposal_sha if request_proposal_sha is None else request_proposal_sha,
         }
         conn.execute(text("""
             INSERT INTO dayu_platform.users (id, tenant_id, subject, display_name, status)

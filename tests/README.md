@@ -90,6 +90,7 @@
   - `test_b0_admission_projection_recipe.py` 在同一物理结构上核对冻结 009 的 owner 权限、四个规范根、独立计算的现金摘要、原 O14 预约账本及实际 Q16/Q17 后像。提交后在独立只读事务核对展开与回读一致，篡改预约金额后即使重算有效行摘要仍拒绝。 `test_b0_admission_projection_overflow.py` 运行封存前三个溢出探针，并直接验证原字符串编码器的 384 MiB 边界，四个预期 SQLSTATE 均实际返回。归档的原第四个探针在递归 JSON 包装过程中发生容器 OOM。
   - `test_b0_shadow_execution_v6_boundary.py` 在独占 PG16.14 原样安装 P1、395 例程和七份 v6 SQL。原权限配置拒绝请求签发。候选配置下由真实应用角色签发、原 Store 领取，核对有效 claim 到达缺失 producer 拒绝、错误 fence/token 拒绝、等待锁期间撤权后拒绝及请求和经济表快照。owner 只能锁定同租户专用 Job，直接改写失败。存在宽泛 owner 策略时安装预检拒绝并保留原目录。
   - `test_b0_shadow_buy_population.py` 在隔离候选配置上以原签发入口绑定 Q40/Q41/Q42，在独立只读事务比对三张完整原生行。验证私有权限、请求摘要与实际提案不一致、草稿、声明人口不符、缺失裁决及数量偏离。测试使用合成行。
+  - `test_b0_shadow_buy_digests.py` 从独立已提交事务读取 Q40/Q41/Q42、Q65、Q22 和 Q23，沿 Q22 精确父键检查 Q09，重算 C0 内容摘要、输入指纹和四个清单根。核对真实 C0 合成封存与拒绝预置摘要，并覆盖原生约束允许的裁决 lot size 偏离。
   - `test_b0_shadow_prepare_authorization.py` 在原 v6 上运行冻结的私有 prepare 认证候选。真实应用登录验证准备权限与执行权限分别准入、九个原生认证字段、跨租户和撤权后的拒绝，以及相关持久行保持一致。
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
@@ -100,6 +101,7 @@
   - `test_b0_f0_migration_lock.py` 在独占 PG16.14 核对全局迁移锁的真实争用、同物理连接和事务身份、失败后的释放及 Alembic 调用方连接的所有权。
     同一入口核对原八份迁移的磁盘字节、线性图头和 `public.alembic_version`，拒绝其他版本目录、未准入端点、stamp、临时同名表及多版本状态。
   - `test_b0_f0_inverse_preflight.py` 在原 0008 和隔离 F0 物理表上验证 B5 回退前的空表检查。持同一 P10A 事务锁并锁定五表后，拒绝任何关联或结果行，包括非活动旧关联。真实等待用例分别观察并发 writer 提交和回滚，核对新语句快照、锁释放及原数据保留。此检查目前为独立迁移组件。
+  - `test_b0_f0_arc_slots.py` 在隔离 PG16.14 用受保护的 B/I/R 回执校验 ARC 列槽。两轮实际增删列核对原列物理身份、已撤销授权后的墓碑和重升后的稠密活列，按实际物理列号核对约束及索引键。覆盖无可信来源的墓碑、错误回退目标和原迁移头漂移。
   - `test_b0_f0_authority_carrier.py` 在独占 PG16.14 验证技术回执表的物理目录、默认授权拒绝、真实提交后的独立回读及身份漂移拒绝。
   - `test_b0_f0_authority_anchor.py` 验证隔离数据库提交后的外部信任锚发布、独立连接回读、路径和内容准入、提交确认丢失及发布冲突。
   - `test_b0_f0_authority_roles.py` 与 `test_b0_f0_authority_history.py` 在独占 PG16 验证角色属性和共享依赖、已提交历史读回、现行角色漂移拒绝以及退休后新角色 OID。端点目录使用测试数据。
