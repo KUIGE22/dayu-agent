@@ -167,6 +167,7 @@
   - `test_b0_ledger_integrity_t1_publication.py` 经专用 owner 写入已证实的分录失衡 Q84，恢复原分录后仍可按原字节重放回执。
   - `test_b0_staged_ledger_safety_incident.py` 使用原生 Q84 写入 Q80/Q81 并更新 Q82，核验原延迟守卫、跨租户拒绝和 Q68/Q72 消费。
   - `test_b0_human_brief_bounded_pause.py` 用独立审核绑定 Q69/Q60 原子发布。应用经原授权链确认完整 Q60 身份，验证丢失提交确认后的恢复。
+  - `test_b0_human_brief_eligible_evidence.py` 以封存 Q68 复算三臂结果、同口径账单和有引用主张，消费原生事故证据并拒绝声明正文漂移。该入口只生成规范化证据字节。
   - `test_b0_human_brief_external_gate.py` 以独立审批绑定三臂账本截面回读的单个门槛候选，拒绝未授权或偏离的来源。
   - `test_b0_common_forward_present.py` 从同一 Q53 的四个获批收盘报价生成原生 Q67，核对标的、基准及超额收益和提交 ACK 丢失后的精确读回。
   - `test_b0_assessment_positive_outcome.py` 经 SYSTEM 的 O41 入口将原生 Q67 接入同截面 Q57 与 O39。用实际合成 BUY/O15 和 PRIMARY REJECT 核对预备案区间、单个非空置信度桶、加权误差及整笔提交 ACK 丢失后在新连接重放。
