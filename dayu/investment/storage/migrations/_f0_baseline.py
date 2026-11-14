@@ -46,6 +46,24 @@ _SCHEMA_ALIAS_REVISIONS = frozenset((
 ))
 _ADMISSION_ERROR_REVISIONS = frozenset((_STRICT_EVIDENCE_REVISION, _CANDIDATE_INTAKE_REVISION))
 # 取自原 Main 2ef42916 的源码赋值。文本直接取 UTF-8 字节，集合排序，元组保持原序。
+_0006_TEXT_BINDINGS = (
+    ("_JOB_TABLE", "dayu_platform.job_runs"),
+    ("_DEFINITION_TABLE", "dayu_platform.job_definitions"),
+    ("_FUNCTION_NAME", "guard_job_runs_request_identity_immutable"),
+    ("_TRIGGER_NAME", "guard_job_runs_request_identity_immutable_trigger"),
+)
+_0006_TEXT_DIGESTS = (
+    ("_FUNCTION_BODY", 351, "86ca155130f02f237d8b684cd2814a79ae691b940e7b394d824e925264cf09a5"),
+)
+_0006_COLLECTION_DIGESTS = (
+    ("_HEX64", 16, True, 1, "932c09e3a324310c0b87feb16d14f6ed225139bf154f8dcf675e7a535de1ef8b"),
+    ("_IDENTITY_COLUMNS", 3, False, 30, "5e866ab2b433e5a46be9800c93512e472870f55e047c260105383cddf063f65a"),
+    ("_CHECK_NAMES", 3, False, 51, "7bd04a745fd7dc02c8d9cfe0c0a4d6950c8553fbdf99fa4e80c40f0c14510863"),
+    ("_OBJECT_NAMES", 5, False, 51, "e8f47a523eb2952a211bd94f1ad85267621fdae9863e0e161216bd75f2e2f0eb"),
+    ("_EXPECTED_0005_TABLES", 27, True, 26, "5434cc2ecc8fe4b079072dbc7a48e2078448db219072dca0e66d5243fb8df661"),
+    ("_APP_JOB_RUN_UPDATE_COLUMNS", 10, True, 22, "9c02dc1d72fe299a38bb8fff854f4b34b63364c5e709bf14d2385072d458dba3"),
+    ("_SENSITIVE_KEYS", 6, True, 13, "2de8e52c4185fc1c24969f018fb1c06beab6b971521ca593a17b6e8c3e5b85e2"),
+)
 # _LOCATOR_FUNCTION 固定的是源码执行 replace 后的值。集合上限取原最长成员的字符数。
 _0007_TEXT_DIGESTS = (
     ("_DECIMAL_FUNCTION", 393, "5422f6be3a6f78c987dda31216dd1433abb693d14003a6c9282b27f2027fa36b"),
@@ -355,7 +373,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验源码、图头、顶层函数代码、有限本地依赖及 0007/0008 的固定迁移全局值。
+        无。校验源码、图头、顶层函数代码、有限本地依赖及 0006–0008 的固定文本和一层集合全局值。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -384,13 +402,15 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
     for node, source in zip(nodes, reversed(sources), strict=True):
         _assert_db_bindings(node.module, node.revision)
         _assert_loaded_functions(node.module, source, Path(node.path))
-        if node.revision == _JOB_IDENTITY_REVISION and (
-            vars(node.module).get("importlib") is not importlib or importlib.import_module is not import_module
-        ):
-            raise PlatformMigrationAdmissionError(_DRIFT)
-        if node.revision == _SOURCE_HEALTH_REVISION:
+        if node.revision == _JOB_IDENTITY_REVISION:
+            if vars(node.module).get("importlib") is not importlib or importlib.import_module is not import_module:
+                raise PlatformMigrationAdmissionError(_DRIFT)
+            _assert_revision_value_bindings(
+                node.module, _0006_TEXT_DIGESTS, _0006_COLLECTION_DIGESTS, _0006_TEXT_BINDINGS,
+            )
+        elif node.revision == _SOURCE_HEALTH_REVISION:
             _assert_source_health_dependency(source)
-        if node.revision == _STRICT_EVIDENCE_REVISION:
+        elif node.revision == _STRICT_EVIDENCE_REVISION:
             _assert_revision_value_bindings(node.module, _0007_TEXT_DIGESTS, _0007_COLLECTION_DIGESTS)
         elif node.revision == _CANDIDATE_INTAKE_REVISION:
             _assert_revision_value_bindings(

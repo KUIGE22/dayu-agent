@@ -18,6 +18,7 @@ from dayu.investment.storage.migrations._f0_baseline import (
 
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 _FIRST = "0001_platform_foundation.py"
+_JOB_IDENTITY = "0006_job_request_identity"
 _STRICT_EVIDENCE = "0007_strict_evidence"
 _CANDIDATE_INTAKE = "0008_candidate_intake"
 _QUALIFIED_0005 = "dayu.investment.storage.migrations.versions.0005_source_connectors_health"
@@ -110,7 +111,7 @@ def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
         ("0001_platform_foundation", "PLATFORM_APP_ROLE", "wrong_app_role"),
         (_STRICT_EVIDENCE, "PlatformMigrationAdmissionError", RuntimeError),
         (_CANDIDATE_INTAKE, "_SCHEMA", "wrong_schema"),
-        ("0006_job_request_identity", "importlib", None),
+        (_JOB_IDENTITY, "importlib", None),
     ),
 )
 def test_historical_scripts_reject_local_binding_drift(
@@ -125,6 +126,11 @@ def test_historical_scripts_reject_local_binding_drift(
 
 
 @pytest.mark.parametrize(("revision", "name"), (
+    *[(_JOB_IDENTITY, name) for name in (
+        "_JOB_TABLE", "_DEFINITION_TABLE", "_FUNCTION_NAME", "_TRIGGER_NAME", "_FUNCTION_BODY",
+        "_HEX64", "_IDENTITY_COLUMNS", "_CHECK_NAMES", "_OBJECT_NAMES", "_EXPECTED_0005_TABLES",
+        "_APP_JOB_RUN_UPDATE_COLUMNS", "_SENSITIVE_KEYS",
+    )],
     *[(_STRICT_EVIDENCE, name) for name in (
         "_TABLES", "_DROP_TABLES", "_BASELINE_TABLES", "_BASELINE_PUBLIC_TABLES", "_FUNCTIONS", "_TRIGGERS",
         "_TABLE_DDL", "_INDEX_DDL", "_NEW_CONSTRAINTS", "_NEW_INDEXES", "_DECIMAL_FUNCTION",
@@ -160,6 +166,10 @@ def test_historical_scripts_reject_changed_runtime_value(revision: str, name: st
 
 
 @pytest.mark.parametrize(("revision", "name", "fault"), (
+    (_JOB_IDENTITY, "_FUNCTION_BODY", "non-text"),
+    (_JOB_IDENTITY, "_OBJECT_NAMES", "list"),
+    (_JOB_IDENTITY, "_CHECK_NAMES", "member-too-long"),
+    (_JOB_IDENTITY, "_HEX64", "mutable-set"),
     (_STRICT_EVIDENCE, "_LOCATOR_FUNCTION", "non-text"),
     (_STRICT_EVIDENCE, "_TABLE_DDL", "member-too-long"),
     (_STRICT_EVIDENCE, "_TRIGGERS", "list"),
