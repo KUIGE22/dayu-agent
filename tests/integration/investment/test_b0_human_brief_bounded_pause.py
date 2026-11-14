@@ -3,7 +3,7 @@
 from hashlib import sha256
 from json import loads
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, PoolProxiedConnection, text
@@ -18,10 +18,12 @@ from tests.integration.investment import test_b0_human_brief_incident_items as s
 from tests.integration.investment import test_b0_human_brief_input_seal as sealing
 from tests.integration.investment import test_b0_human_brief_pause_trace as trace
 from tests.integration.investment import test_b0_human_brief_policy as policy
+from tests.integration.investment import test_b0_human_review_same_cut as human_review
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_shadow_human_review_action as action
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
@@ -30,6 +32,8 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 _PIN = "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31"
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql"
+_ACK_SOURCE = _SOURCE.with_name("bounded-brief-human-ack.sql")
+_ACK_PIN = "c03928e952c74c1613454c9cd18f8472e6a128bd361ffac72c4b0ea97d456255"
 _REVIEWER = "dayu_bounded_brief_registry_reviewer"
 _REVIEW = text("""
     INSERT INTO dayu_platform.staged_bounded_brief_registry_reviews_v1 (
@@ -43,6 +47,12 @@ _SAVE = text("""
         :tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64))) b
 """)
 _ACK = "synthetic bounded Q69 Q60 commit ACK lost"
+_HUMAN_ACK = text("""
+    SELECT a.* FROM dayu_shadow_execution.record_published_brief_acknowledgement_v1(
+        :tenant,:operation,:brief_id,CAST(:brief_version AS bigint),CAST(:brief_sha256 AS char(64)),:bearer
+    ) a
+""")
+_HUMAN_ACK_LOSS = "synthetic published brief human ACK lost"
 
 
 @pytest.mark.parametrize("registry_reviewed", [True, False], ids=["independent-registry", "only-gate-approved"])
@@ -57,6 +67,8 @@ def test_bounded_pause_atomic_brief_requires_separate_registry_and_recovers_exac
         for source, pin in ((gate._SOURCE, gate._PIN), (trace._PATH / "human-brief-pause-trace.sql", trace._PIN),
                             (_SOURCE, _PIN)):
             conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
+        human_review._install_review(conn)
+        conn.exec_driver_sql(codec._pinned(_ACK_SOURCE, _ACK_PIN).decode(), execution_options=archive._NO_PARAMETERS)
         registry = conn.exec_driver_sql("SELECT dayu_platform._bounded_brief_registry_manifest_v1()").scalar_one()
         assert isinstance(registry, dict) and registry["global_registry_ready"] is False
         parent = dict(conn.execute(policy._POLICY, unit).mappings().one())
@@ -166,3 +178,66 @@ def test_bounded_pause_atomic_brief_requires_separate_registry_and_recovers_exac
         with admin.begin() as conn:
             v6._tenant(conn, keys)
             assert conn.execute(trace._NO_WRITES).one() == (1, 1)
+
+        tenant = keys["tenant_id"]
+        assert isinstance(tenant, UUID)
+        with admin.begin() as conn:
+            v6._tenant(conn, keys)
+            principal, historical_authority = human_review._review_actor(conn, tenant)
+        intent = {**written, **principal}
+        v6._assert_rejected(
+            app, _HUMAN_ACK, {**intent, "brief_sha256": "0" * 64}, "23514", "PUBLISHED_BRIEF_ACK_TARGET_INVALID",
+        )
+        v6._assert_rejected(
+            app.execution_options(isolation_level="REPEATABLE READ"), _HUMAN_ACK, intent,
+            "25001", "PUBLISHED_BRIEF_ACK_REQUIRES_READ_COMMITTED",
+        )
+        legacy = {**brief, **principal, "operation": uuid4()}
+        with app.begin() as conn:
+            v6._tenant(conn, legacy)
+            conn.execute(action._RECORD, legacy).scalar_one()
+        v6._assert_rejected(app, _HUMAN_ACK, {**intent, "operation": legacy["operation"]},
+                            "23505", "PUBLISHED_BRIEF_ACK_CONFLICT")
+        acknowledged: final._Row = {}
+        original_commit = app.dialect.do_commit
+        with app.connect() as first:
+            writer_backend = first.connection.driver_connection
+
+            def lose_human_ack(connection: PoolProxiedConnection) -> None:
+                """确认真实提交后，只丢弃当前应用连接的响应。"""
+                original_commit(connection)
+                if connection.driver_connection is writer_backend:
+                    raise OSError(_HUMAN_ACK_LOSS)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.dialect, "do_commit", lose_human_ack)
+                with pytest.raises(OSError, match=_HUMAN_ACK_LOSS), first.begin():
+                    v6._tenant(first, intent)
+                    acknowledged.update(first.execute(_HUMAN_ACK, intent).mappings().one())
+            first.invalidate()
+        with app.begin() as independent:
+            assert independent.connection.driver_connection is not writer_backend
+            v6._tenant(independent, intent)
+            assert dict(independent.execute(_HUMAN_ACK, intent).mappings().one()) == acknowledged
+
+        with pytest.raises(DBAPIError) as raw_write, admin.begin() as conn:
+            v6._tenant(conn, intent)
+            conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+            conn.exec_driver_sql("INSERT INTO dayu_shadow_execution.published_brief_acknowledgements_v1 DEFAULT VALUES")
+        o44._assert_rejection(raw_write.value, "42501", "permission denied for table published_brief_acknowledgements_v1")
+
+        with admin.begin() as conn:
+            v6._tenant(conn, intent)
+            saved = conn.execute(text(f"""
+                SELECT a.actor_id,a.token_id,a.user_role_id,a.role_id,a.role_permission_id,a.permission_id,
+                       p.brief_sha256,b.matched_trace_sha256,p.recorded_at=a.recorded_at
+                FROM {action._ACTION} a
+                JOIN dayu_shadow_execution.published_brief_acknowledgements_v1 p USING (tenant_id,actor_id,operation_id)
+                JOIN dayu_platform.human_decision_briefs b
+                USING (tenant_id,brief_id,brief_version,brief_sha256)
+                WHERE a.operation_id=:operation AND a.brief_input_sha256=p.brief_input_sha256
+            """), intent).one()
+            assert tuple(saved) == (*historical_authority, written["brief_sha256"], written["matched_trace_sha256"], True)
+            assert conn.exec_driver_sql("""
+                SELECT count(*) FROM dayu_shadow_execution.published_brief_acknowledgements_v1
+            """).scalar_one() == 1
