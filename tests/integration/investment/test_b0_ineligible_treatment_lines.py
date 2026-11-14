@@ -124,8 +124,10 @@ def _seed_baseline(conn: Connection, unit: _Fixture, portfolio: _Fixture, quanti
     return identity
 
 
-def _seed(admin: Engine) -> tuple[_Fixture, _Fixture]:
-    """安装冻结原 C12/C13，保留原 O44 创世组合及三臂基线。"""
+def _seed(
+    admin: Engine, *, opening_quantities: tuple[int, int, int] = (10, 11, 12),
+) -> tuple[_Fixture, _Fixture]:
+    """安装冻结原 C12/C13，按 Q0/A1/A2 数量保留创世及基线；数据库拒绝时传播异常。"""
     portfolio, _ = runtime._genesis(admin)
     arms_fixture._seed_arms(admin, portfolio)
     with admin.begin() as conn:
@@ -150,9 +152,9 @@ def _seed(admin: Engine) -> tuple[_Fixture, _Fixture]:
             ORDER BY array_position(ARRAY['Q0','A1','A2'],arm_code::text)
         """), portfolio).mappings().all()
         assert len(native_portfolios) == 3
-        for index, member in enumerate(native_portfolios[:2]):
-            _seed_baseline(conn, unit, dict(member), 10 + index, sealed=True)
-        last = _seed_baseline(conn, unit, dict(native_portfolios[2]), 12, sealed=False)
+        for member, quantity in zip(native_portfolios[:2], opening_quantities[:2], strict=True):
+            _seed_baseline(conn, unit, dict(member), quantity, sealed=True)
+        last = _seed_baseline(conn, unit, dict(native_portfolios[2]), opening_quantities[2], sealed=False)
     return {**unit, "tenant": unit["tenant_id"]}, last
 
 

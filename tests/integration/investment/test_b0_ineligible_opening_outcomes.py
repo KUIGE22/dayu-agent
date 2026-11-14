@@ -45,7 +45,7 @@ def test_all_ineligible_portfolios_have_real_opening_tails_and_cash_outcomes(
         for filename, digest in outcomes._SOURCES:
             conn.exec_driver_sql(codec._pinned(outcomes._PATH / filename, digest).decode(),
                                  execution_options=archive._NO_PARAMETERS)
-    unit, last = treatment._seed(admin)
+    unit, last = treatment._seed(admin, opening_quantities=(0, 0, 0))
     with admin.begin() as conn:
         v6._tenant(conn, unit)
         opening_at = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
