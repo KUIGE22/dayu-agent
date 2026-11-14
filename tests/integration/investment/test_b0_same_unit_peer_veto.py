@@ -75,6 +75,15 @@ class RetainedPeerAssessment:
     raw: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class RetainedPeerProposal:
+    """保存已验证的单臂提案键、原生范围与经济前像。"""
+
+    scope: Row
+    proposal: Row
+    before: dict[str, str]
+
+
 def seed_retained_peer_reject(admin: Engine, app: Engine, unit: Row, scope: Row) -> RetainedPeerAssessment:
     """真实 Job/ARC/O01 提交同一单元 REJECT，保留同一调用的合成已发送费用。
 
@@ -322,12 +331,10 @@ def _verify_peer(
     return risk
 
 
-def test_same_unit_reject_binds_both_peer_zero_delta_proposals(
-    shadow_v6_candidate_pg: tuple[Engine, Engine],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """验证公开成交同一 Q12 能以唯一 PRIMARY 生成两臂原生零增量证据。"""
-    admin, app = shadow_v6_candidate_pg
+def prepare_peer_no_effect(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Row, Row, RetainedPeerAssessment, tuple[RetainedPeerProposal, ...]]:
+    """准备已完成公开 BUY 的同一 Q12 和两条跨臂验证的 C0 零增量来源，异常向上传递。"""
     same_cut._install_lanes(admin)
     q0, claim = same_cut._fill_buy(admin, app, monkeypatch)
     three._seed_peer_portfolios(admin, q0)
@@ -359,8 +366,6 @@ def test_same_unit_reject_binds_both_peer_zero_delta_proposals(
             risk = _risk_input(conn, peer, policy)
             proposal_key = treatment._seal_proposal(conn, baseline, projected, risk_input=risk, stamp=stamp)
             execution.append((peer, proposal_key, projected, risk, before))
-    same_cut._settle_buy(admin, app, q0, claim)
-
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert assessment._durable_raw(conn, prepared.result) == prepared.raw
@@ -382,3 +387,22 @@ def test_same_unit_reject_binds_both_peer_zero_delta_proposals(
             assert read_financial_rows(conn, peer) == before
         assert tuple(verdict["arm_code"] for verdict in verdicts) == _ARM_CODES
         assert verdicts[0]["portfolio_snapshot_sha256"] != verdicts[1]["portfolio_snapshot_sha256"]
+    proposals = tuple(
+        RetainedPeerProposal(peer, {**proposal, "proposal_sha256": verdict["proposal_sha256"]}, before)
+        for (peer, proposal, _, _, before), verdict in zip(execution, verdicts, strict=True)
+    )
+    return q0, claim, prepared, proposals
+
+
+def test_same_unit_reject_binds_both_peer_zero_delta_proposals(
+    shadow_v6_candidate_pg: tuple[Engine, Engine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证公开成交的两臂零增量证据及随后 Q0 原结算，失配时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    q0, claim, _, peers = prepare_peer_no_effect(admin, app, monkeypatch)
+    same_cut._settle_buy(admin, app, q0, claim)
+    with admin.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        for peer in peers:
+            assert read_financial_rows(conn, peer.scope) == peer.before
