@@ -121,6 +121,7 @@
   - `test_b0_buy_combined_public_deployment.py` 经原 v6 应用入口执行已登记的合成 BUY 配置。验证旧配置重放、新配置两项效果和四笔账本事务、真实提交确认丢失后恢复及原 JobStore 终态，并在写入前拒绝分发函数、依赖、ACL、RLS 和配置身份偏离。
   - `test_b0_shadow_execution_runtime.py` 以实际领取经 Python 执行能力调用原 v6，分别覆盖经济提交和原 JobStore 完成 ACK 丢失、新后端恢复、成功及取消回执和释放领取拒绝。
   - `test_b0_shadow_execution_platform_worker.py` 使用原 PlatformWorker 和专用网关领取合成 v6 Job，覆盖实际经济与完成提交后断线、取消回执、普通队列隔离及伪造请求拒绝。
+  - `test_b0_ineligible_treatment_lines.py` 用真实 Q12 物理资格守卫与三臂封存基线运行 O49 第一阶段，检查恰好三条 Q65、无 provider 入口，以及提交 ACK 丢失后的新后端重放。
   - `test_b0_same_unit_peer_veto.py` 基于公开 Q0 BUY 的同一 Q12 和唯一 PRIMARY 保留 REJECT，重算 A1/A2 处理、提案和风险零增量。对照臂父行由合成夹具在原表约束下写入。
   - `test_b0_f0_alembic_reup_0006.py` 从可核对的旧版 0006 退休回执经原 0007、0008 和候选 0010 再升级，验证提交 ACK 恢复和中途失败整体回滚。
   - `test_b0_buy_fill_settlement_chain.py` 将实际 Q0 BUY FILL 父链接入应用入队、SYSTEM 确认和原 O15。覆盖原计划缺失提案父键时的整体回滚、候选计划的同领取成功、真实经济提交 ACK 丢失后新连接恢复、持久 Job 回执，以及旧 Q48 形状的原样结算。
