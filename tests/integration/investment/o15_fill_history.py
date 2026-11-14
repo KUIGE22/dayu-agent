@@ -188,12 +188,14 @@ def _seed_fee(conn: Connection, fill: Row, policy_digest: str) -> Row:
 
 def _seed_order_event(conn: Connection, fill: Row) -> Row:
     """写入合成订单的 FILLED 事件并返回实际键，数据库拒绝时传播异常。"""
+    fill_sha = fill["fill_sha256"]
+    assert isinstance(fill_sha, str)
     payload = planner._canonical({
-        "event_kind": "FILLED", "fill_id": str(fill["fill_id"]), "fill_sha256": fill["fill_sha256"],
+        "event_kind": "FILLED", "fill_id": str(fill["fill_id"]), "fill_sha256": fill_sha,
     })
     row: Row = {
         **fields(fill, (*_SCOPE, *_ORDER_KEY, *_BUNDLE, "occurred_at")),
-        "event_ordinal": 1, "event_kind": "FILLED", "event_bytes": payload,
+        "event_ordinal": 2, "event_kind": "FILLED", "event_bytes": payload,
         "event_sha256": sha256(payload).hexdigest(),
     }
     _insert(conn, "shadow_order_events", row)

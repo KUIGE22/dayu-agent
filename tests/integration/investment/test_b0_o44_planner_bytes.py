@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment.test_b0_experiment_phase_guards import experiment_phase_pg as experiment_phase_pg
@@ -71,12 +72,14 @@ _PLANNER_ACL = text("""
 
 
 def _pinned(path: Path, digest: str) -> bytes:
+    """参数为文件路径和预期摘要。返回原字节，文件读取失败或摘要不同时抛异常。"""
     raw = path.read_bytes()
     assert sha256(raw).hexdigest() == digest
     return raw
 
 
 def _statement(payload: bytes, name: str) -> str:
+    """参数为 SQL 原字节和函数名。返回创建、所有权与撤权语句，定义缺失或结构漂移时抛异常。"""
     target = f"dayu_platform.{name}".encode()
     start = b"CREATE FUNCTION " + target + b"("
     matches = tuple(re.finditer(rb"(?m)^" + re.escape(start), payload))
@@ -94,6 +97,7 @@ def _statement(payload: bytes, name: str) -> str:
 
 @pytest.fixture(scope="module")
 def economic_planner_pg(portfolio_genesis_pg: Engine) -> Engine:
+    """参数为原生组合引擎。安装固定规划函数后返回同一引擎，摘要或安装失败时抛异常。"""
     dependencies = _pinned(_DEPENDENCIES, _DEPENDENCIES_SHA)
     candidate = _pinned(_SUCCESSOR, _SUCCESSOR_SHA)
     with portfolio_genesis_pg.begin() as conn:
@@ -107,20 +111,24 @@ def economic_planner_pg(portfolio_genesis_pg: Engine) -> Engine:
     return portfolio_genesis_pg
 
 
-def _canonical(value: object, *, sorted_keys: bool = True) -> bytes:
+def _canonical(value: JsonValue, *, sorted_keys: bool = True) -> bytes:
+    """参数为 JSON 值和键排序标志。返回紧凑 UTF-8 字节，编码失败时抛异常。"""
     return json.dumps(value, sort_keys=sorted_keys, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _domain_hash(domain: str, value: bytes) -> str:
+    """参数为 ASCII 域和原字节。返回域隔离 SHA-256 十六进制摘要，域编码失败时抛异常。"""
     return sha256(domain.encode("ascii") + b"\x00" + value).hexdigest()
 
 
 def _epoch_microseconds(value: datetime) -> str:
+    """参数为带时区时间。返回相对 PostgreSQL 纪元的微秒字符串，时区不兼容时抛异常。"""
     delta = value - _PG_EPOCH
     return str((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds)
 
 
 def _wire_value(value: SqlScalar) -> str | int | None:
+    """参数为数据库标量。返回 Q74 字段编码值，遇到不支持的类型时抛断言。"""
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, datetime):
@@ -134,8 +142,9 @@ def _expected_q74(
     kind: str,
     columns: tuple[tuple[str, str], ...],
 ) -> tuple[dict[str, SqlScalar], bytes]:
+    """参数为组合、操作类型和 Q74 列。返回独立推导的完整回执和散列原字节，输入失配时抛异常。"""
     identity = {name: portfolio[name] for name in genesis._IDENTITY}
-    scope = {name: _wire_value(value) for name, value in identity.items()}
+    scope: dict[str, JsonValue] = {name: _wire_value(value) for name, value in identity.items()}
     scope_wire = _canonical(scope)
     business = _domain_hash("DAYU_ECONOMIC_BUSINESS_MANIFEST_V1", _MANIFEST)
     if kind == "ECONOMIC_GENESIS":
@@ -151,7 +160,7 @@ def _expected_q74(
         root = _domain_hash(
             "DAYU_ECONOMIC_MANIFEST_ROOT_V1",
             _canonical(
-                [scope, *prior, _OPERATION_KEY, kind, business, _epoch_microseconds(_TIME)],
+                [scope, *(_wire_value(value) for value in prior), _OPERATION_KEY, kind, business, _epoch_microseconds(_TIME)],
             ),
         )
         commit = _domain_hash(
@@ -198,6 +207,7 @@ def _expected_q74(
 
 
 def _planner_acl(conn: Connection) -> None:
+    """参数为测试连接。核验规划函数所有者和执行权限，无返回值，漂移时抛断言。"""
     signature = f"dayu_platform.{_PLANNER}(dayu_platform.shadow_portfolios,character,text,bytea,timestamptz)"
     assert tuple(conn.execute(_PLANNER_ACL, {"function": signature}).one()) == (
         _OWNER,
@@ -218,6 +228,7 @@ def _planner_acl(conn: Connection) -> None:
 
 
 def _retained_portfolio(engine: Engine) -> dict[str, SqlScalar]:
+    """参数为测试引擎。提交原生组合及创世回执并返回组合，写入失败时抛异常。"""
     portfolio, historical = genesis._parents_and_genesis(engine)
     with engine.begin() as writer:
         phase.snapshots._set_tenant(writer, portfolio["tenant_id"])
@@ -228,6 +239,7 @@ def _retained_portfolio(engine: Engine) -> dict[str, SqlScalar]:
 
 @pytest.mark.parametrize("kind", ("ECONOMIC_GENESIS", "OPENING"))
 def test_o44_pure_planner_preserves_canonical_bytes(economic_planner_pg: Engine, kind: str) -> None:
+    """参数为规划引擎和操作类型。核验原生回执字节、ACL 及零写入，无返回值，漂移时抛断言。"""
     portfolio = _retained_portfolio(economic_planner_pg)
     with economic_planner_pg.begin() as reader:
         phase.snapshots._set_tenant(reader, portfolio["tenant_id"])
@@ -265,7 +277,7 @@ def test_o44_pure_planner_preserves_canonical_bytes(economic_planner_pg: Engine,
 
 
 def test_o44_pure_planner_rejects_null_operation_kind(economic_planner_pg: Engine) -> None:
-    """NULL discriminator must fail before a Q74 plan is returned."""
+    """参数为规划引擎。核验空操作类型在返回 Q74 前被拒绝，无返回值，漂移时抛断言。"""
     portfolio = _retained_portfolio(economic_planner_pg)
     with economic_planner_pg.begin() as reader:
         phase.snapshots._set_tenant(reader, portfolio["tenant_id"])

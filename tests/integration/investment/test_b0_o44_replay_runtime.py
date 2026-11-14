@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_opening_cash_lot_identity as opening
 from tests.integration.investment import test_b0_o44_planner_bytes as planner
@@ -260,7 +261,7 @@ def _invalid_opening_ancestor(
     if defect == "receipt-id":
         receipt["projection_receipt_id"] = uuid4()
     else:
-        scope = {name: planner._wire_value(portfolio[name]) for name in genesis._IDENTITY}
+        scope: dict[str, JsonValue] = {name: planner._wire_value(portfolio[name]) for name in genesis._IDENTITY}
         key = receipt["economic_operation_key_sha256"]
         kind = "UNSUPPORTED"
         business = receipt["economic_business_manifest_sha256"]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from typing import cast
 from uuid import uuid4
 
 from sqlalchemy import Connection, text
@@ -101,7 +100,7 @@ def _child(ordinal: int, identity: _Document, detail: _Document) -> _Document:
 
 def _json(raw: str) -> _Document:
     """读取原 PostgreSQL 函数返回的 JSON 对象，非法 JSON 或非对象时抛异常。"""
-    decoded = cast(JsonValue, json.loads(raw))
+    decoded: JsonValue = json.loads(raw)
     assert isinstance(decoded, dict)
     return decoded
 
@@ -225,7 +224,9 @@ def apply_fill_manifest(
     }
     manifest = codec._canonical({
         "schema": {"schema_name": "investment.effect-child-manifest-ledger-v2", "schema_version": 1},
-        "operation": operation, "families": families, "transaction_plan": plan,
+        "operation": operation,
+        "families": {name: members for name, members in families.items()},
+        "transaction_plan": plan,
     })
     counts = {f"expected_{column}_count": len(families[family]) for family, column in _COUNT_NAMES.items()}
     columns = ", ".join(f"{name}=:{name}" for name in counts)

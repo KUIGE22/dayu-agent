@@ -1,6 +1,7 @@
 """为原 G04 全历史校验构造完整的合成 BUY ADMISSION。"""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from json import dumps
 from uuid import uuid4
 
@@ -103,6 +104,9 @@ def wire(row: Row) -> dict[str, JsonValue]:
 
 _ADMISSION_KIND = "ADMISSION"
 _ADMISSION_ROLE = "RESERVE_CASH"
+_ORDER_KEY = ("order_id", "order_version", "order_sha256")
+_ORDER_STATES = ("CREATED", "ACCEPTED")
+_ORDER_EVENT_SCHEMA = "fixture.o15-admission-order-event"
 _PURPOSE = "BUY_CASH_CEILING"
 _CASH_TABLE = "dayu_platform.shadow_cash_accounts"
 _EFFECT_LINEAGE = (*phase._UNIT_KEY[4:], "execution_window_id", "effect_kind", "effect_ordinal")
@@ -127,7 +131,7 @@ _POST_LEDGER = text("""
     ))
 """)
 _INSERT_TABLES = frozenset({
-    "shadow_admission_receipts", "shadow_admission_reservation_memberships", "shadow_orders",
+    "shadow_admission_receipts", "shadow_admission_reservation_memberships", "shadow_orders", "shadow_order_events",
 })
 
 
@@ -168,14 +172,14 @@ def _new_effect(risk: Row, authority: Row) -> Row:
         "effect_kind": _ADMISSION_KIND, "effect_ordinal": 0, "execution_effect_bundle_id": uuid4(),
         "effect_bundle_version": 1, "effect_bundle_sha256": None,
         "effect_key_sha256": authority["economic_operation_key_sha256"],
-        "expected_order_event_count": 0, "expected_fill_count": 0, "expected_fee_accrual_count": 0,
+        "expected_order_event_count": len(_ORDER_STATES), "expected_fill_count": 0, "expected_fee_accrual_count": 0,
         "expected_admission_reservation_membership_count": 1, "expected_reservation_delta_count": 1,
         "expected_ledger_transaction_count": 1, "expected_ledger_posting_count": 2,
         "expected_settlement_obligation_count": 0, "expected_checkpoint_count": 0,
         "expected_reversal_manifest_count": 0, "expected_cash_created_count": 0,
         "expected_cash_updated_count": 1,
         "expected_lot_created_count": 0, "expected_lot_updated_count": 0,
-        "expected_child_count": 6,
+        "expected_child_count": 6 + len(_ORDER_STATES),
         "created_at": authority["created_at"],
     }
 
@@ -278,7 +282,7 @@ def _plan_ledger(conn: Connection, tx: Row, posts: tuple[Row, ...], member: Row)
 
 def _effect_manifest(
     effect: Row, reservation: Row, member: Row, tx: Row, posts: tuple[Row, ...], plan: dict[str, JsonValue],
-    cash: Row,
+    cash: Row, order: Row,
 ) -> bytes:
     """参数为固定原生效果、预约、成员和账本计划，返回规范 ADMISSION 14 类清单。编码失败时传播异常。"""
     operation = wire(fields(effect, (*_SCOPE, *_EFFECT_FIELDS)))
@@ -299,6 +303,11 @@ def _effect_manifest(
         "released_delta": "0",
     }
     families: dict[str, list[JsonValue]] = {name: [] for name in _FAMILIES}
+    families["order_events"] = [
+        _entry(ordinal, {**fields(effect, _SCOPE), **fields(order, _ORDER_KEY[:2]), "event_ordinal": ordinal},
+               {"event_ordinal": ordinal, "event_kind": state})
+        for ordinal, state in enumerate(_ORDER_STATES)
+    ]
     families["admission_members"] = [_entry(
         0, fields(member, (*_SCOPE, "admission_id", "membership_ordinal")),
         {**wire(fields(member, ("membership_ordinal", "reservation_purpose", "resource_kind"))),
@@ -321,13 +330,13 @@ def _effect_manifest(
     return planner._canonical({
         "schema": {"schema_name": "investment.effect-child-manifest-ledger-v2", "schema_version": 1},
         "operation": operation,
-        "families": families,
+        "families": {name: members for name, members in families.items()},
         "transaction_plan": [plan],
     })
 
 
-def _write_admission_order(conn: Connection, effect: Row, member: Row) -> tuple[Row, Row]:
-    """参数为连接及实际效果、成员，写入 Q43、Q73 和初始 Q44，数据库拒绝时传播异常。"""
+def _write_admission_order(conn: Connection, effect: Row, member: Row, order_key: Row) -> tuple[Row, Row]:
+    """参数为连接、实际效果和成员及预分配订单键。写入 Q43、Q73 和 Q44/Q45 过渡，失败时传播异常。"""
     sizing: Row = {
         "current_quantity": 10, "accepted_target_quantity": 12, "accepted_delta_quantity": _QUANTITY,
         "side": "BUY", "ordered_quantity": _QUANTITY, "lot_size": 1,
@@ -349,12 +358,39 @@ def _write_admission_order(conn: Connection, effect: Row, member: Row) -> tuple[
         **sizing, **effect_lineage(effect, "created_"), **effect_lineage(effect, "last_"),
         "admission_effect_key_sha256": admission["effect_key_sha256"],
         "admission_reservation_manifest_root_sha256": admission["reservation_manifest_root_sha256"],
-        "order_id": uuid4(), "order_version": 1, "order_sha256": phase._named_digest("o15-admission-native-order"),
-        "state": "ACCEPTED", "filled_quantity": 0, "row_version": 0, "created_at": effect["created_at"],
-        "projection_sha256": phase._named_digest("o15-admission-native-order-projection"),
+        **order_key,
+        "state": "CREATED", "filled_quantity": 0, "row_version": 1, "created_at": effect["created_at"],
+        "closed_at": None, "projection_sha256": phase._named_digest("o15-admission-created-order"),
     }
     _insert(conn, "shadow_orders", order)
-    return admission, order
+    _write_order_event(conn, effect, order, ordinal=0, prior_version=None)
+    accepted_projection = phase._named_digest("o15-admission-accepted-order")
+    predicates = " AND ".join(f"{column} IS NOT DISTINCT FROM :{column}" for column in order)
+    accepted = dict(conn.execute(text(f"""
+        UPDATE dayu_platform.shadow_orders
+        SET state='ACCEPTED', row_version=row_version+1, projection_sha256=:accepted_projection
+        WHERE {predicates}
+        RETURNING *
+    """), {**order, "accepted_projection": accepted_projection}).mappings().one())
+    assert accepted == {**order, "state": "ACCEPTED", "row_version": 2, "projection_sha256": accepted_projection}
+    _write_order_event(conn, effect, accepted, ordinal=1, prior_version=1)
+    return admission, accepted
+
+
+def _write_order_event(conn: Connection, effect: Row, order: Row, *, ordinal: int, prior_version: int | None) -> None:
+    """参数为实际合成 Q66/Q44、事件序号和旧版本。写入带夹具专用规范载荷的 Q45，失败时传播异常。"""
+    event: Row = {
+        **fields(order, (*_SCOPE, *_ORDER_KEY)), **fields(effect, _EFFECT_FIELDS[2:] + ("effect_bundle_sha256",)),
+        "bundle_effect_kind": effect["effect_kind"], "bundle_effect_ordinal": effect["effect_ordinal"],
+        "event_ordinal": ordinal, "event_kind": order["state"], "occurred_at": effect["created_at"],
+    }
+    payload = planner._canonical({
+        "schema_name": _ORDER_EVENT_SCHEMA, "schema_version": 1,
+        **wire(fields(event, (*_ORDER_KEY, "execution_effect_bundle_id", "effect_bundle_version",
+                              "effect_bundle_sha256", "event_kind", "event_ordinal", "occurred_at"))),
+        "prior_row_version": prior_version, "new_row_version": planner._wire_value(order["row_version"]),
+    })
+    _insert(conn, "shadow_order_events", {**event, "event_bytes": payload, "event_sha256": sha256(payload).hexdigest()})
 
 
 def seed_admission_history(
@@ -369,7 +405,10 @@ def seed_admission_history(
     planned_member = _plan_member(conn, effect, reservation, uuid4())
     tx, posts = _reserve_ledger(conn, effect, reservation)
     plan = _plan_ledger(conn, tx, posts, planned_member)
-    manifest = _effect_manifest(effect, reservation, planned_member, tx, posts, plan, cash)
+    order_key: Row = {
+        "order_id": uuid4(), "order_version": 1, "order_sha256": phase._named_digest("o15-admission-native-order"),
+    }
+    manifest = _effect_manifest(effect, reservation, planned_member, tx, posts, plan, cash, order_key)
     effect.update(
         child_manifest_bytes=manifest,
         child_manifest_root_sha256=planner._domain_hash("DAYU_EFFECT_CHILD_MANIFEST_V2", manifest),
@@ -391,7 +430,7 @@ def seed_admission_history(
     }
     member["member_sha256"] = phase._named_digest("o15-admission-native-member")
     member["reservation_manifest_root_sha256"] = phase._named_digest("o15-admission-native-members-root")
-    admission, order = _write_admission_order(conn, effect, member)
+    admission, order = _write_admission_order(conn, effect, member, order_key)
     tx.update(effect_lineage(effect, "effect_"))
     assert conn.execute(_POST_LEDGER, {"tx": dumps(tx, default=str), "posts": dumps(posts, default=str)}).scalar_one() == 1
     cash_after = projection.cash

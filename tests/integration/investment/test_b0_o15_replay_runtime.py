@@ -1,14 +1,14 @@
 """在原 P1 物理结构验证 O15 调用顺序、回滚和提交确认丢失后的终态回读。
 
 完整历史用例通过原 O15 首次调用提交合成结算，原 O15 终态分支
-负责恢复。另有用例覆盖缺少历史子清单和 FILL 清单摘要漂移的回滚。
+负责恢复。另有用例覆盖缺少历史子清单、ADMISSION 事件和 FILL 摘要漂移的回滚。
 """
 
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from json import dumps
+from json import dumps, loads
 from uuid import uuid4
 
 import pytest
@@ -16,6 +16,7 @@ from psycopg.errors import CheckViolation
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as planner
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -241,6 +242,9 @@ def _seed_execution_parents(
         })
     else:
         order = _fields(accepted_order, _ORDER_KEY)
+        prior_version = accepted_order["row_version"]
+        assert prior_version == 2
+        filled_state["row_version"] = 3
         assignments = ", ".join(f"{name}=:{name}" for name in filled_state)
         result = conn.execute(text(f"""
             UPDATE dayu_platform.shadow_orders SET {assignments}
@@ -248,7 +252,7 @@ def _seed_execution_parents(
               AND order_sha256=:order_sha256 AND state='ACCEPTED' AND row_version=:prior_row_version
             RETURNING order_id
         """), {
-            **scope, **order, **filled_state, "prior_row_version": accepted_order["row_version"],
+            **scope, **order, **filled_state, "prior_row_version": prior_version,
         }).scalar_one()
         assert result == order["order_id"]
     fill: _Row = {
@@ -260,7 +264,9 @@ def _seed_execution_parents(
         "occurred_at": fill_time,
     }
     # 原 FILL 源摘要排除 effect_bundle_sha256 和自身摘要。三个 numeric 列以十进制字符串编码。
-    preimage = {key: planner._wire_value(value) for key, value in fill.items() if key != "effect_bundle_sha256"}
+    preimage: dict[str, JsonValue] = {
+        key: planner._wire_value(value) for key, value in fill.items() if key != "effect_bundle_sha256"
+    }
     for key in ("quantity", "price_minor", "notional_minor"):
         preimage[key] = str(fill[key])
     fill["fill_sha256"] = planner._domain_hash("DAYU_SHADOW_FILL_SOURCE_LEAF_V1", planner._canonical(preimage))
@@ -270,7 +276,7 @@ def _seed_execution_parents(
 
 def _seed_calendar(conn: Connection, tenant: SqlScalar, due: datetime) -> str:
     """参数为连接、租户和到期时钟。封存原 O15 日历形状并返回摘要，异常向上传播。"""
-    document = {
+    document: dict[str, JsonValue] = {
         "schema": "investment.shadow-market-calendar.v1",
         "timezone": "UTC",
         "days": [{"market_date": due.date().isoformat(), "open_pg_us": planner._epoch_microseconds(due)}],
@@ -596,6 +602,49 @@ def _assert_committed_settlement(conn: Connection, obligation: _Row) -> None:
     assert tuple(result) == ("SETTLED", "SETTLED", _QUANTITY, 4, 4, "SETTLED", "T1_RELEASE")
 
 
+def _assert_admission_order_events(conn: Connection, obligation: _Row) -> None:
+    """参数为独立连接和义务。重查订单、事件载荷和原 ADMISSION 清单，漂移时抛断言。"""
+    events = conn.execute(text("""
+        SELECT event.event_ordinal, event.event_kind, event.bundle_effect_kind, event.occurred_at,
+               event.event_bytes, event.event_sha256, event.execution_effect_bundle_id, event.effect_bundle_sha256,
+               q66.expected_order_event_count, q66.expected_child_count, q66.created_at,
+               q44.state, q44.row_version
+        FROM dayu_platform.shadow_order_events AS event
+        JOIN dayu_platform.execution_effect_bundles AS q66 USING (
+            tenant_id, execution_effect_bundle_id, effect_bundle_version, effect_bundle_sha256
+        )
+        JOIN dayu_platform.shadow_orders AS q44 USING (tenant_id, order_id, order_version, order_sha256)
+        WHERE event.tenant_id=:tenant_id AND event.order_id=:order_id AND event.order_version=:order_version
+        ORDER BY event.event_ordinal
+    """), obligation).all()
+    assert [tuple(row[:3]) for row in events] == [
+        (0, "CREATED", "ADMISSION"), (1, "ACCEPTED", "ADMISSION"), (2, "FILLED", "FILL"),
+    ]
+    for ordinal, event in enumerate(events[:2]):
+        raw, digest = event[4:6]
+        assert type(raw) is bytes and sha256(raw).hexdigest() == digest
+        assert event[3] == event[10]
+        assert tuple(event[8:10]) == (2, 8) and tuple(event[11:13]) == ("FILLED", 3)
+        assert loads(raw) == {
+            "schema_name": "fixture.o15-admission-order-event", "schema_version": 1,
+            "order_id": str(obligation["order_id"]), "order_version": obligation["order_version"],
+            "order_sha256": obligation["order_sha256"], "event_ordinal": ordinal, "event_kind": event[1],
+            "execution_effect_bundle_id": str(event[6]), "effect_bundle_version": 1,
+            "effect_bundle_sha256": event[7], "occurred_at": planner._wire_value(event[3]),
+            "prior_row_version": None if ordinal == 0 else 1, "new_row_version": ordinal + 1,
+        }
+
+    phase.snapshots._set_tenant(conn, obligation["tenant_id"])
+    conn.exec_driver_sql(f"SET LOCAL ROLE {_OWNER}")
+    result = conn.execute(text("""
+        SELECT pg_catalog.json_array_length(dayu_platform._ledger_effect_operation_v2(
+            :tenant_id, :bundle_id, 1
+        ))
+    """), {"tenant_id": obligation["tenant_id"], "bundle_id": events[0][6]}).scalar_one()
+    assert result == 1
+    conn.exec_driver_sql("RESET ROLE")
+
+
 @pytest.mark.parametrize("later_head", (False, True), ids=("current-head", "later-head"))
 def test_o15_first_call_commit_ack_loss_with_full_history(
     normal_settlement_pg: Engine, monkeypatch: pytest.MonkeyPatch, later_head: bool,
@@ -604,6 +653,7 @@ def test_o15_first_call_commit_ack_loss_with_full_history(
     engine = normal_settlement_pg
     obligation = _seed_obligation(engine, full_history=True)
     with engine.begin() as conn:
+        _assert_admission_order_events(conn, obligation)
         _assert_order_at_cas(conn)
         before = _snapshot(conn, obligation)
 
@@ -678,3 +728,19 @@ def test_o15_fill_manifest_digest_drift_rolls_back(normal_settlement_pg: Engine)
         assert result.rowcount == 1
         before = _snapshot(conn, obligation)
     _assert_history_rejected(engine, obligation, before, expected_body_line=223)
+
+
+def test_o15_admission_order_event_manifest_drift_rolls_back(normal_settlement_pg: Engine) -> None:
+    """参数为隔离 PG。已提交事件类型与 ADMISSION 清单失配时，核对原 O15 失败且无新增写入。"""
+    engine = normal_settlement_pg
+    obligation = _seed_obligation(engine, full_history=True)
+    with engine.begin() as conn:
+        _assert_order_at_cas(conn)
+        result = conn.execute(text("""
+            UPDATE dayu_platform.shadow_order_events SET event_kind='REJECTED'
+            WHERE tenant_id=:tenant_id AND order_id=:order_id AND order_version=:order_version
+              AND bundle_effect_kind='ADMISSION' AND event_ordinal=1 AND event_kind='ACCEPTED'
+        """), obligation)
+        assert result.rowcount == 1
+        before = _snapshot(conn, obligation)
+    _assert_history_rejected(engine, obligation, before, expected_body_line=234)

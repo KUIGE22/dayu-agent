@@ -47,6 +47,7 @@ _READ_OPENING = text(f"""
 
 @pytest.fixture(scope="module")
 def cash_lot_pg(portfolio_genesis_pg: Engine) -> Engine:
+    """参数为组合原生引擎。安装已核验的开仓 SQL 后返回同一引擎，摘要或安装失败时抛异常。"""
     content = _SOURCE.read_bytes()
     assert sha256(content).hexdigest() == _SOURCE_SHA256
     with portfolio_genesis_pg.begin() as connection:
@@ -55,6 +56,7 @@ def cash_lot_pg(portfolio_genesis_pg: Engine) -> Engine:
 
 
 def _insert_resource(connection: Connection, table: str, row: dict[str, SqlScalar]) -> None:
+    """参数为测试连接、资源表和合成行。插入资源，无返回值，表名非法或写入失败时抛异常。"""
     assert table in {_CASH, _LOT}
     columns = ", ".join(row)
     values = ", ".join(
@@ -66,6 +68,7 @@ def _insert_resource(connection: Connection, table: str, row: dict[str, SqlScala
 def _seed_second_arm(
     engine: Engine, q0: dict[str, SqlScalar], q0_economic: dict[str, SqlScalar], tenant: UUID
 ) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar], UUID]:
+    """参数为引擎、首组组合及其回执和租户。返回第二组合、回执及证券标识，写入失败时抛异常。"""
     experiment = {name: q0[name] for name in genesis._IDENTITY[:4]}
     arm = {**phase._arm(experiment), "arm_code": "A1", "cost_allocation_weight_ppm": 0}
     company, security = uuid4(), uuid4()
@@ -117,6 +120,7 @@ def _open_arm(
     cash_balance: int,
     lot_quantity: int,
 ) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar], dict[str, SqlScalar]]:
+    """参数为连接、组合、经济回执、证券和开仓数量。返回现金、持仓和观察回执，写入失败时抛异常。"""
     identity = {name: portfolio[name] for name in genesis._IDENTITY}
     opening = {
         **identity,
@@ -172,6 +176,7 @@ def _open_arm(
 
 
 def _count(connection: Connection, tenant: UUID) -> tuple[int, ...]:
+    """参数为测试连接和租户。按固定表序返回行数，读取失败时抛异常。"""
     counts = ", ".join(f"(SELECT count(*) FROM {table} WHERE tenant_id=:tenant_id)" for table in _TABLES)
     return tuple(connection.execute(text(f"SELECT {counts}"), {"tenant_id": tenant}).one())
 
@@ -183,6 +188,7 @@ def _assert_readback(
     lot: dict[str, SqlScalar],
     observation: dict[str, SqlScalar],
 ) -> None:
+    """参数为连接、组合、现金、持仓及观察回执。核验持久化关联，无返回值，漂移时抛断言。"""
     assert tuple(connection.execute(_READ_OPENING, portfolio).one()) == (
         cash["cash_account_id"],
         cash["balance_minor"],
@@ -206,6 +212,7 @@ def _assert_readback(
 
 @pytest.mark.parametrize("fail_second_arm", (False, True), ids=("commits-both-arms", "second-arm-rolls-back-all"))
 def test_q16_q17_opening_resources_and_q74_lot_commit_atomically(cash_lot_pg: Engine, fail_second_arm: bool) -> None:
+    """参数为开仓引擎及第二组合失败标志。核验资源和回执的原子提交，无返回值，漂移时抛断言。"""
     q0, q0_economic = genesis._parents_and_genesis(cash_lot_pg)
     tenant = q0["tenant_id"]
     assert isinstance(tenant, UUID)
