@@ -1,4 +1,4 @@
-"""Recompute O47 posting evidence from an actual original O15 settlement."""
+"""从实际原 O15 结算复算 O47 分录证据。"""
 
 from pathlib import Path
 from uuid import uuid4
@@ -30,12 +30,12 @@ _CALL = text(f"""
 
 
 def install_ledger_integrity_t1_source_fixture(conn: Connection) -> None:
-    """Install the pinned private native-ledger witness."""
+    """在隔离连接安装固定摘要的私有账本验证器，失败时传播异常。"""
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def _inspect_source(conn: Connection, keys: Row) -> Row:
-    """Read the exact scoped witness as the original function owner."""
+    """以原 owner 按给定交易键返回验证结果，数据库拒绝向上传递。"""
     conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
     fields = dict(conn.execute(_CALL, keys).mappings().one())
     conn.exec_driver_sql("RESET ROLE")
@@ -45,7 +45,7 @@ def _inspect_source(conn: Connection, keys: Row) -> Row:
 def test_original_o15_posting_verifier_distinguishes_real_source_drift(
     shadow_v6_candidate_pg: tuple[Engine, Engine],
 ) -> None:
-    """Exercise healthy, corrupted and missing retained postings without minting Q84."""
+    """验证健康、损坏和缺失分录的原生复算结果，保持 Q84 空集。"""
     admin, app = shadow_v6_candidate_pg
     cuts.deployment._install(admin)
     unit = settlement._seed_obligation(admin, full_history=True)

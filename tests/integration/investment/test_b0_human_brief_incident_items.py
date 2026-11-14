@@ -1,4 +1,4 @@
-"""Exercise bounded native incident history across different database cuts."""
+"""在不同数据库截点验证有界原生事故历史。"""
 
 from pathlib import Path
 from uuid import NAMESPACE_OID, uuid5
@@ -55,7 +55,7 @@ _PREIMAGES = (
 
 
 def install_brief_incident_items_fixture(conn: Connection) -> None:
-    """Compare exact native codecs and install the private staged source."""
+    """比对原编解码器并安装私有候选，身份不符时抛断言。"""
     genesis.install_brief_incident_genesis_fixture(conn)
     frozen = archive._archived_sql(genesis._ARCHIVE, genesis._ARCHIVE_PIN)
     sql = codec._pinned(_SQL, _PIN)
@@ -67,7 +67,7 @@ def install_brief_incident_items_fixture(conn: Connection) -> None:
 
 
 def _append_fixture(conn: Connection, keys: Row, prior: Row, *, kind: str) -> Row:
-    """Persist synthetic Q84 evidence and an exact-codec Q80/Q81/Q82 append."""
+    """用指定合成类型和前驱追加 Q84 与原生事故链，返回新截点。"""
     # The ledger transaction is real in this synthetic DB. The reported
     # mismatch and owner append below are explicit fixtures pending native O45.
     ledger_id = uuid5(NAMESPACE_OID, f"synthetic-ledger-verifier:{keys['experiment_id']}:{kind}")
@@ -139,7 +139,7 @@ def _append_fixture(conn: Connection, keys: Row, prior: Row, *, kind: str) -> Ro
 
 
 def _read(conn: Connection, keys: Row, cut: Row) -> list[Row]:
-    """Read the immutable Q81 cut through the owner role."""
+    """按指定 Q81 截点以 owner 读取不可变事故来源，返回类型化条目。"""
     conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
     rows = [dict(r) for r in conn.execute(_READ, {**keys, **{name: cut[name] for name in _CUT_FILTER}}).mappings()]
     conn.exec_driver_sql("RESET ROLE")
@@ -149,7 +149,7 @@ def _read(conn: Connection, keys: Row, cut: Row) -> list[Row]:
 def test_o42_retains_non_genesis_safety_incidents_after_head_advances(
     shadow_v6_candidate_pg: tuple[Engine, Engine],
 ) -> None:
-    """Capture current Q82 once, then replay an older Q81 during a later append."""
+    """首次捕获 Q82，并验证后续追加期间原 Q81 仍能精确重放。"""
     admin, app = shadow_v6_candidate_pg
     ingress.deployment._install(admin)
     unit = settlement._seed_obligation(admin, full_history=True)

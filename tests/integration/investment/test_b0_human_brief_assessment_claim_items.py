@@ -1,4 +1,4 @@
-"""Verify the isolated O42 assessment source against persisted native outcome seals."""
+"""使用原生封存结果验证隔离 O42 评估来源。"""
 
 from pathlib import Path
 
@@ -46,12 +46,12 @@ _CLAIMS = text("""
 
 
 def install_brief_assessment_claim_fixture(conn: Connection) -> None:
-    """Install the pinned private assessment source reader."""
+    """在隔离连接安装固定摘要的私有评估读取器，安装失败时传播异常。"""
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def advance_evaluated_assessment_population_fixture(conn: Connection, scope: _Row) -> None:
-    """Advance the eligible fixture through its installed exact C12 and C10 guards."""
+    """以给定连接和截点推进合成 eligible 状态，经原 C12/C10 回读验证，失配时抛断言。"""
     v6._tenant(conn, scope)
     units = [dict(row) for row in conn.execute(text("""
         SELECT u.* FROM dayu_platform.quant_experiment_units u
@@ -75,13 +75,13 @@ def advance_evaluated_assessment_population_fixture(conn: Connection, scope: _Ro
 def test_readonly_brief_claim_items_require_exact_outcome_seal_and_citation_census(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, *, has_claims: bool,
 ) -> None:
-    """Reuse the native publication regressions as setup and capture their exact final Q53."""
+    """复用原生发布时间和精确 Q53，验证主张、引用及漂移拒绝。"""
     admin, app = shadow_v6_candidate_pg
     seen: _Row = {}
     verify_roots = publication._verify_roots
 
     def capture_cut(engine: Engine, keys: _Row, receipt: _Row) -> None:
-        """Run the independent original root check before retaining the cut key."""
+        """独立核对原始结果根后保留精确截点键，失配时抛断言。"""
         verify_roots(engine, keys, receipt)
         assert not seen
         seen.update(keys)

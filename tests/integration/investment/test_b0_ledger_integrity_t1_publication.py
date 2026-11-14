@@ -1,4 +1,4 @@
-"""Exercise the staged Q84 owner using genuine native T1 posting evidence."""
+"""用实际原生 T+1 分录验证候选 Q84 写入入口。"""
 
 from datetime import datetime
 from hashlib import sha256
@@ -46,13 +46,13 @@ _ACK = "synthetic Q84 COMMIT acknowledgement lost"
 
 
 def install_ledger_integrity_t1_publication_fixture(conn: Connection) -> None:
-    """Install the original witness and the pinned staged publication lane."""
+    """在给定连接安装原分录验证器及固定候选，安装失败时传播异常。"""
     integrity.install_ledger_integrity_t1_source_fixture(conn)
     conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def seed_native_t1_ledger_integrity_fixture(admin: Engine) -> Row:
-    """Prepare an original O15 T1 release and install SYSTEM publication authority."""
+    """用隔离管理员准备原 O15 结算并安装写入授权，返回持久交易键。"""
     cuts.deployment._install(admin)
     system.install_staged_o15_confirmation_fixture(admin)
     unit = settlement._seed_obligation(admin, full_history=True)
@@ -78,14 +78,14 @@ def seed_native_t1_ledger_integrity_fixture(admin: Engine) -> Row:
 
 
 def _adjust_posting(admin: Engine, keys: Row, delta: int) -> None:
-    """Change a real physical posting only inside the isolated synthetic database."""
+    """在隔离合成库调整指定分录，行数失配时抛断言。"""
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         assert conn.execute(_ADJUST, {**keys, "delta": delta}).rowcount == 1
 
 
 def publish_staged_t1_imbalance_fixture(admin: Engine, executor: Engine, keys: Row) -> Row:
-    """Publish through the authentic SYSTEM owner, then restore the physical posting."""
+    """以独立 SYSTEM 确认真实失衡并恢复分录，返回留存 Q84。"""
     _adjust_posting(admin, keys, 1)
     try:
         with executor.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
@@ -96,12 +96,12 @@ def publish_staged_t1_imbalance_fixture(admin: Engine, executor: Engine, keys: R
 
 
 def _canonical_value(value: int | str | UUID) -> int | str:
-    """Return the exact JSON literal type for a staged receipt identity field."""
+    """把收到的标识字段转换为准确的 JSON 标量并返回。"""
     return str(value) if isinstance(value, UUID) else value
 
 
 def _assert_receipt_bytes(receipt: Row) -> None:
-    """Independently encode UUIDv8 and the staged full receipt content."""
+    """独立复算给定回执的 UUIDv8 和完整摘要，失配时抛断言。"""
     identity: list[JsonValue] = []
     for name in (
         "tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256", "arm_id", "arm_code",
@@ -137,7 +137,7 @@ def _assert_receipt_bytes(receipt: Row) -> None:
 def test_staged_o47_publishes_only_proven_imbalance_and_reads_back_after_repair(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify authority, first-write serialization, real lost ACK and immutable replay."""
+    """验证授权、首写串行化、真实提交确认丢失及不可变重放。"""
     admin, app = shadow_v6_candidate_pg
     keys = seed_native_t1_ledger_integrity_fixture(admin)
     v6._assert_rejected(app, _CALL, keys, "42501", f"permission denied for function {_ENTRY}")
@@ -163,7 +163,7 @@ def test_staged_o47_publishes_only_proven_imbalance_and_reads_back_after_repair(
                 driver = author.connection.driver_connection
 
                 def commit_then_lose_ack(conn: PoolProxiedConnection) -> None:
-                    """Commit the genuine Q84 row and simulate loss of delivery."""
+                    """先提交真实 Q84，再对指定后端注入确认丢失。"""
                     real_commit(conn)
                     if conn.driver_connection is driver:
                         raise OSError(_ACK)
