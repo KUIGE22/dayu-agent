@@ -367,8 +367,9 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   Q18 创建候选使用冻结 v5 字段矩阵和原生投影序列化。Q48 前态候选按完整业务键持锁
   捕获 `PROPOSAL_INCLUDED`，核对原生摘要和提案、裁决与处理来源。隔离的 Q0 写入候选
   从已领取 BUY 和实际 Q23/Q65 来源初始化 Q48，以原摘要和 CAS 推进到提案纳入。
-  FILL 配置读取候选验证原 Q02 的配置字节、回执与三类父键。受保护的发行和请求绑定、
-  A1/A2 的前态写入、实际 Q66/Q18/ADMISSION 和 FILL 写入仍待接入。
+  隔离 FILL 配置发行候选由独立审批锁定配置字节、Q02 身份和发布登录。专用数据库角色
+  推进 Q02 生命周期。原 v6 签发在同一事务固定当前配置，历史请求继续使用其原配置。
+  模拟来源语义认证、A1/A2 前态、实际 Q66/Q18/ADMISSION 和 FILL 写入仍待接入。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，
