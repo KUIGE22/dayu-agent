@@ -51,7 +51,7 @@
   - `test_agent_execution_outcome_contract.py` 和 `test_agent_run_outcome_storage_contract.py` 核对 C0–C2 原字节、F0 类型契约、同 Session 的 O01 参数与十九列解码，以及提交确认、独立读回和错误映射。此组使用 CPU 夹具。
   - `test_invocation_authority_slot.py` 用冻结向量核对槽位编码、摘要原文和指纹，覆盖精确类型、非 NFC 原字节和超 64 KiB 文本。架构测试只允许该精确模块绝对导入中立的 C0 编解码器。
   - `test_migration_authority_history.py` 验证 0010 回执的联合字段、唯一前驱、同事务安装、跨事务前沿及角色 OID 不复用。
-  - `test_f0_baseline_sources.py` 核对原八份迁移及版本包初始化文件的字节、已加载本地函数、固定 schema／角色绑定，以及 0006 实际使用的包内 0005 函数。另核对 0008 实际加载的九项全局值，包括 DDL、守卫文本、目录查询及顺序、目录预期摘要。其他初始化值和外部依赖仍需验证。
+  - `test_f0_baseline_sources.py` 核对原八份迁移及版本包初始化文件的字节、已加载本地函数、固定 schema／角色绑定，以及 0006 实际使用的包内 0005 函数。另核对 Alembic 实际加载的 0007 十五项和 0008 九项全局值，包括 DDL、已展开表达式、守卫文本和有序目录查询。其他初始化值和外部依赖仍需验证。
   - `tests/investment/test_evidence_domain.py` 与 `test_evidence_storage_contract.py` 验证 S31-A 五类 locator 结构镜像、Decimal/PIT、Claim 状态与链接指纹、六表 ORM/0007 静态 metadata 契约，以及 S31-B 证据仓储协议十三个签名（含必填公司 ID 的 Fact series 列表）、依赖边界与固定错误码；不把结构镜像当成 Fins 实时 owner 验证
 - `tests/integration/investment/`
   - 投资平台 PostgreSQL 16 真实 **integration lane**：`tests/integration/investment/test_platform_migrations_postgres.py` 仍是 0005 plain owner，只更新 full-chain/head/cycle；`tests/integration/investment/test_job_request_identity_migration_postgres.py` 是 0006 唯一 instrumented owner，验证 exact 三列/五对象、proof-only backfill、NOWAIT、empty-only downgrade 与 0005 catalog 恢复

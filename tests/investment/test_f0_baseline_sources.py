@@ -18,6 +18,7 @@ from dayu.investment.storage.migrations._f0_baseline import (
 
 _DRIFT = "^MIGRATION_DAG_ORACLE_MISMATCH$"
 _FIRST = "0001_platform_foundation.py"
+_STRICT_EVIDENCE = "0007_strict_evidence"
 _CANDIDATE_INTAKE = "0008_candidate_intake"
 _QUALIFIED_0005 = "dayu.investment.storage.migrations.versions.0005_source_connectors_health"
 
@@ -107,7 +108,7 @@ def test_historical_scripts_reject_loaded_function_drift(change: str) -> None:
     ("revision", "name", "replacement"),
     (
         ("0001_platform_foundation", "PLATFORM_APP_ROLE", "wrong_app_role"),
-        ("0007_strict_evidence", "PlatformMigrationAdmissionError", RuntimeError),
+        (_STRICT_EVIDENCE, "PlatformMigrationAdmissionError", RuntimeError),
         (_CANDIDATE_INTAKE, "_SCHEMA", "wrong_schema"),
         ("0006_job_request_identity", "importlib", None),
     ),
@@ -123,15 +124,22 @@ def test_historical_scripts_reject_local_binding_drift(
         assert_historical_migration_scripts(script)
 
 
-@pytest.mark.parametrize("name", (
-    "_TABLE", "_TRIGGER", "_GUARD_BODY", "_OWN_NAMES", "_BASELINE_TABLES", "_PUBLIC_TABLES",
-    "_TABLE_DDL", "_EXPECTED_CATALOG_SHA256", "_CATALOG_QUERIES",
+@pytest.mark.parametrize(("revision", "name"), (
+    *[(_STRICT_EVIDENCE, name) for name in (
+        "_TABLES", "_DROP_TABLES", "_BASELINE_TABLES", "_BASELINE_PUBLIC_TABLES", "_FUNCTIONS", "_TRIGGERS",
+        "_TABLE_DDL", "_INDEX_DDL", "_NEW_CONSTRAINTS", "_NEW_INDEXES", "_DECIMAL_FUNCTION",
+        "_PYTHON_STRIP_CHARS_SQL", "_LOCATOR_FUNCTION", "_DIGEST_FUNCTION", "_APPEND_GUARD_FUNCTION",
+    )],
+    *[(_CANDIDATE_INTAKE, name) for name in (
+        "_TABLE", "_TRIGGER", "_GUARD_BODY", "_OWN_NAMES", "_BASELINE_TABLES", "_PUBLIC_TABLES",
+        "_TABLE_DDL", "_EXPECTED_CATALOG_SHA256", "_CATALOG_QUERIES",
+    )],
 ))
-def test_historical_scripts_reject_changed_0008_runtime_value(name: str) -> None:
-    """参数为保留类型与长度的单项运行时偏离。未拒绝或触及冻结源码时抛断言。"""
+def test_historical_scripts_reject_changed_runtime_value(revision: str, name: str) -> None:
+    """参数为原版本及保留类型与长度的单项运行时偏离。未拒绝或触及冻结源码时抛断言。"""
     script = ScriptDirectory(str(_VERSIONS.parent))
     assert_historical_migration_scripts(script)
-    node = script.get_revision(_CANDIDATE_INTAKE)
+    node = script.get_revision(revision)
     namespace = vars(node.module)
     source_path = Path(node.path)
     source = source_path.read_bytes()
@@ -143,22 +151,30 @@ def test_historical_scripts_reject_changed_0008_runtime_value(name: str) -> None
         namespace[name] = (original[1], original[0], *original[2:])
     else:
         assert type(original) is frozenset
-        namespace[name] = (original - {min(original)}) | {"altered-runtime-value"}
+        member = min(original)
+        namespace[name] = (original - {member}) | {member[:-1] + "?"}
     assert type(namespace[name]) is type(original) and len(namespace[name]) == len(original)
     assert source_path.read_bytes() == source
     with pytest.raises(PlatformMigrationAdmissionError, match=_DRIFT):
         assert_historical_migration_scripts(script)
 
 
-@pytest.mark.parametrize(("name", "fault"), (
-    ("_TABLE_DDL", "non-text"), ("_CATALOG_QUERIES", "list"), ("_CATALOG_QUERIES", "member"),
-    ("_PUBLIC_TABLES", "mutable-set"), ("_CATALOG_QUERIES", "missing"),
+@pytest.mark.parametrize(("revision", "name", "fault"), (
+    (_STRICT_EVIDENCE, "_LOCATOR_FUNCTION", "non-text"),
+    (_STRICT_EVIDENCE, "_TABLE_DDL", "member-too-long"),
+    (_STRICT_EVIDENCE, "_TRIGGERS", "list"),
+    (_STRICT_EVIDENCE, "_BASELINE_TABLES", "mutable-set"),
+    (_CANDIDATE_INTAKE, "_TABLE_DDL", "non-text"),
+    (_CANDIDATE_INTAKE, "_CATALOG_QUERIES", "list"),
+    (_CANDIDATE_INTAKE, "_CATALOG_QUERIES", "member"),
+    (_CANDIDATE_INTAKE, "_PUBLIC_TABLES", "mutable-set"),
+    (_CANDIDATE_INTAKE, "_CATALOG_QUERIES", "missing"),
 ))
-def test_historical_scripts_reject_changed_0008_runtime_type(name: str, fault: str) -> None:
-    """参数为运行时绑定名和类型偏离。未拒绝等内容异类型或缺失值时抛断言。"""
+def test_historical_scripts_reject_invalid_runtime_shape(revision: str, name: str, fault: str) -> None:
+    """参数为原版本、运行时绑定名及形状偏离。绑定偏离未拒绝时抛断言。"""
     script = ScriptDirectory(str(_VERSIONS.parent))
     assert_historical_migration_scripts(script)
-    namespace = vars(script.get_revision(_CANDIDATE_INTAKE).module)
+    namespace = vars(script.get_revision(revision).module)
     original = namespace[name]
     if fault == "non-text":
         assert type(original) is str
@@ -168,6 +184,9 @@ def test_historical_scripts_reject_changed_0008_runtime_type(name: str, fault: s
         namespace[name] = set(original)
     elif fault == "missing":
         del namespace[name]
+    elif fault == "member-too-long":
+        assert type(original) is tuple
+        namespace[name] = (max(original, key=len) + "?", *original[1:])
     else:
         assert type(original) is tuple
         namespace[name] = list(original) if fault == "list" else (original[0].encode("utf-8"), *original[1:])

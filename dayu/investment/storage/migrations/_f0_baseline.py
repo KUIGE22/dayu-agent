@@ -34,6 +34,7 @@ _VERSIONS_INIT_SIZE = 176
 _VERSIONS_INIT_SHA256 = "746c54a73aee60a2dc34010c799f49f5b6913ecbb12709cd5cf0a16dd134e313"
 _SOURCE_HEALTH_REVISION = "0005_source_connectors_health"
 _JOB_IDENTITY_REVISION = "0006_job_request_identity"
+_STRICT_EVIDENCE_REVISION = "0007_strict_evidence"
 _CANDIDATE_INTAKE_REVISION = "0008_candidate_intake"
 _DB_LITERAL_BINDINGS = (
     ("PLATFORM_SCHEMA_NAME", "dayu_platform"),
@@ -41,10 +42,30 @@ _DB_LITERAL_BINDINGS = (
     ("PLATFORM_AUDIT_ROLE", "dayu_platform_audit"),
 )
 _SCHEMA_ALIAS_REVISIONS = frozenset((
-    _SOURCE_HEALTH_REVISION, _JOB_IDENTITY_REVISION, "0007_strict_evidence", _CANDIDATE_INTAKE_REVISION,
+    _SOURCE_HEALTH_REVISION, _JOB_IDENTITY_REVISION, _STRICT_EVIDENCE_REVISION, _CANDIDATE_INTAKE_REVISION,
 ))
-_ADMISSION_ERROR_REVISIONS = frozenset(("0007_strict_evidence", _CANDIDATE_INTAKE_REVISION))
-# 取自原 Main 2ef42916 的 0008 源码赋值。文本直接取 UTF-8 字节，集合排序，元组保持原序。
+_ADMISSION_ERROR_REVISIONS = frozenset((_STRICT_EVIDENCE_REVISION, _CANDIDATE_INTAKE_REVISION))
+# 取自原 Main 2ef42916 的源码赋值。文本直接取 UTF-8 字节，集合排序，元组保持原序。
+# _LOCATOR_FUNCTION 固定的是源码执行 replace 后的值。集合上限取原最长成员的字符数。
+_0007_TEXT_DIGESTS = (
+    ("_DECIMAL_FUNCTION", 393, "5422f6be3a6f78c987dda31216dd1433abb693d14003a6c9282b27f2027fa36b"),
+    ("_PYTHON_STRIP_CHARS_SQL", 149, "4314c9c335c1a646e1876f228f5cb2ce782d14ba071f67f33cde07204e7a0205"),
+    ("_LOCATOR_FUNCTION", 5248, "6752746fd4ed6e845dd16a991178ba3a5365c9816a2032e0ee96e31b26105a94"),
+    ("_DIGEST_FUNCTION", 312, "a33c48398618d212f548e380a49b61a5fd7468c7d51a996462c7c7f7f8b6b9ef"),
+    ("_APPEND_GUARD_FUNCTION", 210, "0083540c34cced690985826301602659cf3537790d605e4ccda7afe0462f68aa"),
+)
+_0007_COLLECTION_DIGESTS = (
+    ("_TABLES", 6, False, 19, "d1da119e73b8fe5832c4a42a20291a142074c16ba8e208c8f92b71dee5e68c36"),
+    ("_DROP_TABLES", 6, False, 19, "70ca9f62c8bc7a7cb99566bd8b899a14dd20ecbd0895243bd995ab9587c27a15"),
+    ("_BASELINE_TABLES", 27, True, 26, "5434cc2ecc8fe4b079072dbc7a48e2078448db219072dca0e66d5243fb8df661"),
+    ("_BASELINE_PUBLIC_TABLES", 3, True, 18, "3fe779cac20f9d3568f4021a50119a220b0cde6fc835d54c4a2909196b06ff9a"),
+    ("_FUNCTIONS", 4, False, 27, "08de352c6482693dd17ea8daa3f52e8024978084c9d81c96519b0ac2a9264fcd"),
+    ("_TRIGGERS", 4, False, 36, "b850da7585af6e5def827ee1b32d31377395d11e2cbdd4e78e9f665ffada71b7"),
+    ("_TABLE_DDL", 6, False, 6082, "a5cd0482319035d0434088073887c37be6cae6016628ca3ca3da025aca5aef9b"),
+    ("_INDEX_DDL", 5, False, 180, "8a37dc3daa0765d03561d4f580d9fe1e941700bf30e638acb2ed96fd064e0d0d"),
+    ("_NEW_CONSTRAINTS", 95, False, 46, "46ac9fd5c18225582ba60920f95d7af7a6ca7a2d063e7bb292d7c049331a5c64"),
+    ("_NEW_INDEXES", 5, False, 39, "c1247339e7990fe68544c1b51446bbc0d7fea2b37a5adfff139fa33f0f7d94b9"),
+)
 _0008_TEXT_BINDINGS = (
     ("_TABLE", "candidate_intake_receipts"),
     ("_TRIGGER", "candidate_intake_receipts_append_only_trigger"),
@@ -55,12 +76,11 @@ _0008_TEXT_DIGESTS = (
     ("_TABLE_DDL", 3106, "20f7db4cfd02fd0da387fe4552b9108d82272665d2f8b24ba54fffa18dc1afc5"),
 )
 _0008_COLLECTION_DIGESTS = (
-    ("_OWN_NAMES", 17, False, "0eba4d26a60723c0948027169e4f9a76084564de95d9f63b5d5c940f124139d5"),
-    ("_BASELINE_TABLES", 33, True, "1a0f774aa6df654e8a2eba22867f3aee82856adba76cd8f4a8d7af31bd1cd142"),
-    ("_PUBLIC_TABLES", 3, True, "3fe779cac20f9d3568f4021a50119a220b0cde6fc835d54c4a2909196b06ff9a"),
-    ("_CATALOG_QUERIES", 6, False, "2c9ab2e861e0e443cc549077d9d61660569fd7fd4ac27a23dd55f220bd8723f8"),
+    ("_OWN_NAMES", 17, False, 52, "0eba4d26a60723c0948027169e4f9a76084564de95d9f63b5d5c940f124139d5"),
+    ("_BASELINE_TABLES", 33, True, 26, "1a0f774aa6df654e8a2eba22867f3aee82856adba76cd8f4a8d7af31bd1cd142"),
+    ("_PUBLIC_TABLES", 3, True, 18, "3fe779cac20f9d3568f4021a50119a220b0cde6fc835d54c4a2909196b06ff9a"),
+    ("_CATALOG_QUERIES", 6, False, 465, "2c9ab2e861e0e443cc549077d9d61660569fd7fd4ac27a23dd55f220bd8723f8"),
 )
-_0008_MAX_COLLECTION_MEMBER_CHARS = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,25 +271,42 @@ def _assert_db_bindings(module: ModuleType, revision: str | None) -> None:
         raise PlatformMigrationAdmissionError(_DRIFT)
 
 
-def _assert_candidate_intake_bindings(module: ModuleType) -> None:
-    """参数为 Alembic 实际加载的 0008 模块。核对九项 DDL 和目录全局值，失配抛准入错误。"""
+def _assert_revision_value_bindings(
+    module: ModuleType, text_digests: tuple[tuple[str, int, str], ...],
+    collection_digests: tuple[tuple[str, int, bool, int, str], ...],
+    text_bindings: tuple[tuple[str, str], ...] = (),
+) -> None:
+    """按冻结字面值及摘要校验 Alembic 实际加载的模块全局值。
+
+    Args:
+        module: Alembic 当前持有的迁移模块。
+        text_digests: 独立冻结的文本名称、字符数和 UTF-8 摘要。
+        collection_digests: 集合名称、成员数、无序标记、最大成员字符数和摘要。
+        text_bindings: 独立冻结的短文本名称和值。
+
+    Returns:
+        无。
+
+    Raises:
+        PlatformMigrationAdmissionError: 任何全局值、类型或边界与冻结值不符。
+    """
     namespace = vars(module)
     try:
-        for name, expected in _0008_TEXT_BINDINGS:
+        for name, expected in text_bindings:
             value = namespace.get(name)
             if type(value) is not str or value != expected:
                 raise PlatformMigrationAdmissionError(_DRIFT)
-        for name, length, expected in _0008_TEXT_DIGESTS:
+        for name, length, expected in text_digests:
             value = namespace.get(name)
             if type(value) is not str or len(value) != length or sha256(value.encode("utf-8")).hexdigest() != expected:
                 raise PlatformMigrationAdmissionError(_DRIFT)
-        for name, count, unordered, expected in _0008_COLLECTION_DIGESTS:
+        for name, count, unordered, max_chars, expected in collection_digests:
             items = namespace.get(name)
             if not (type(items) is tuple or type(items) is frozenset):
                 raise PlatformMigrationAdmissionError(_DRIFT)
             if (
                 (type(items) is frozenset) != unordered or len(items) != count
-                or any(type(item) is not str or len(item) > _0008_MAX_COLLECTION_MEMBER_CHARS for item in items)
+                or any(type(item) is not str or len(item) > max_chars for item in items)
             ):
                 raise PlatformMigrationAdmissionError(_DRIFT)
             ordered = sorted(items) if type(items) is frozenset else items
@@ -318,7 +355,7 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
         script: 当前 Alembic 环境实际持有的脚本目录。
 
     Returns:
-        无。校验源码、图头、顶层函数代码、有限本地依赖及 0008 的九项迁移全局值。
+        无。校验源码、图头、顶层函数代码、有限本地依赖及 0007/0008 的固定迁移全局值。
 
     Raises:
         PlatformMigrationAdmissionError: 脚本配置、源码或迁移图偏离。
@@ -353,8 +390,12 @@ def assert_historical_migration_scripts(script: ScriptDirectory | None) -> None:
             raise PlatformMigrationAdmissionError(_DRIFT)
         if node.revision == _SOURCE_HEALTH_REVISION:
             _assert_source_health_dependency(source)
-        if node.revision == _CANDIDATE_INTAKE_REVISION:
-            _assert_candidate_intake_bindings(node.module)
+        if node.revision == _STRICT_EVIDENCE_REVISION:
+            _assert_revision_value_bindings(node.module, _0007_TEXT_DIGESTS, _0007_COLLECTION_DIGESTS)
+        elif node.revision == _CANDIDATE_INTAKE_REVISION:
+            _assert_revision_value_bindings(
+                node.module, _0008_TEXT_DIGESTS, _0008_COLLECTION_DIGESTS, _0008_TEXT_BINDINGS,
+            )
     _check_historical_sources(_VERSIONS)
 
 
