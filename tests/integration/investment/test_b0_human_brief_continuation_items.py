@@ -19,7 +19,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
-_PIN = "c35f5feb3b30aa297d4040867983789229e32b086a4f6c3ae8548d5fdf913356"
+_PIN = "829cdbf7a6f6ced795864142987c563766b19d77c1fee62769a4a2b618736e71"
 _READ = text("""
     SELECT i.* FROM dayu_platform.common_outcome_snapshots s
     JOIN dayu_platform.settlement_knowledge_commits k

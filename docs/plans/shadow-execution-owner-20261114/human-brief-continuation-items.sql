@@ -17,7 +17,7 @@ DECLARE
     invalid constant text:='OUTCOME_BRIEF_CONTINUATION_SOURCE_INVALID';
 BEGIN
     CASE
-    WHEN receipt.arm_code='Q0' AND receipt.observed_checkpoint_state='SETTLED' THEN
+    WHEN receipt.observed_checkpoint_state='SETTLED' THEN
         expected_kind:='SETTLEMENT';
         receipt_domain:='DAYU_SETTLED_CHECKPOINT_CUT_ID_V1';
     WHEN receipt.arm_code IN ('A1','A2') AND receipt.observed_checkpoint_state='NO_EFFECT_CLOSED' THEN
@@ -80,7 +80,8 @@ BEGIN
                   cut.portfolio_id,cut.portfolio_version,cut.portfolio_sha256,cut.economic_commit_ordinal,
                   cut.economic_manifest_root_sha256,cut.economic_commit_sha256)
               AND a.subject_kind='ECONOMIC_COMMIT' AND a.economic_operation_kind=expected_kind
-              AND a.economic_operation_key_sha256=effect.effect_key_sha256 AND a.created_at=effect.created_at
+              AND a.economic_operation_key_sha256=effect.effect_key_sha256
+              AND (expected_kind='SETTLEMENT' OR a.created_at=effect.created_at)
               AND dayu_platform._outcome_cut_q74_valid_v1(a)
         )) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
