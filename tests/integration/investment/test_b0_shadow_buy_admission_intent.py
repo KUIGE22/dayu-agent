@@ -6,8 +6,15 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.storage._shadow_buy_digests import (
+    _READ_DIGEST_INPUT,
+    BuyDigestRows,
+    verify_single_buy_digest_rows,
+)
+from tests.integration.investment import o15_admission_history as native_ledger
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
@@ -23,10 +30,13 @@ _SOURCE = inputs._PLAN / "buy-admission-intent.sql"
 _SHA = "3688112f3435f2b0bb271385a04cea3aed4eedfa31b0bc0e2f498e2c42ffeb59"
 _RESERVE_SOURCE = inputs._PLAN / "buy-admission-reserve-plan.sql"
 _RESERVE_SHA = "b8235e58c43829053373c8b368a9880d1085d6858530e6c13468521a5c47232f"
+_LEDGER_SOURCE = inputs._PLAN / "buy-admission-ledger-plan.sql"
+_LEDGER_SHA = "9b2f40fe8184fbd7596e9a50765f2c5c8f5ee3da8f1ffa2e47755b8a0f35a99e"
 _NAME = "_plan_locked_buy_admission_v1"
 _FUNCTION = f"{inputs._SCHEMA}.{_NAME}"
 _BRIDGE = f"{inputs._SCHEMA}._fixture_buy_admission_intent"
-_CALL = text(f"SELECT * FROM {_BRIDGE}({preflight._ARGS})")
+_CALL = text(f"SELECT plan FROM {_BRIDGE}({preflight._ARGS})")
+_VERIFIED_CALL = text(f"SELECT * FROM {_BRIDGE}({preflight._ARGS})")
 _INTENT_DOMAIN = "DAYU_BUY_ADMISSION_RESERVE_INTENT_V1"
 _OPERATION_DOMAIN = "DAYU_BUY_ADMISSION_RESERVE_OPERATION_V1"
 _RESOURCE_DOMAIN = "DAYU_ADMISSION_RESOURCE_IDENTITY_V1"
@@ -49,6 +59,25 @@ _MORE_RELATIONS = (
     "shadow_admission_receipts", "shadow_admission_reservation_memberships", "shadow_order_events",
     "shadow_settlement_obligations", "unit_arm_continuation_checkpoints",
 )
+_LEDGER_PLAN = text("""
+    SELECT to_jsonb(h.transaction_row) AS tx, to_jsonb(h.posting_rows) AS postings,
+           h.transaction_plan::jsonb AS plan
+    FROM dayu_shadow_execution._read_single_buy_population_v1(:tenant,:request) AS source
+    JOIN dayu_platform.shadow_cash_accounts AS cash
+      ON cash.tenant_id=(source.line).tenant_id AND cash.cash_account_id=:cash_account
+    CROSS JOIN LATERAL dayu_shadow_execution._plan_buy_admission_ledger_v1(
+        jsonb_populate_record(NULL::dayu_platform.execution_effect_bundles,
+            to_jsonb(source.line)||jsonb_build_object(
+                'effect_kind','ADMISSION','effect_ordinal',0,'effect_bundle_version',1,
+                'economic_commit_ordinal',CAST(:economic_ordinal AS bigint),
+                'economic_manifest_root_sha256',CAST(:manifest_sha AS text),
+                'economic_commit_sha256',CAST(:commit_sha AS text),'created_at',CAST(:stamp AS timestamptz),
+                'execution_window_id',CAST(:window AS uuid),'effect_key_sha256',CAST(:operation AS text),
+                'execution_effect_bundle_id',CAST(:effect AS uuid))),
+        source.line,cash,CAST(:admission AS uuid),CAST(:reservation AS uuid),CAST(:resource AS char(64)),
+        CAST(:transaction AS uuid),CAST(:amount AS numeric)
+    ) h
+""")
 
 
 def _assert_private(conn: Connection) -> None:
@@ -83,14 +112,26 @@ def _install(admin: Engine) -> None:
     """
     inputs._install(admin)
     with admin.begin() as conn:
-        for path, digest in ((_RESERVE_SOURCE, _RESERVE_SHA), (_SOURCE, _SHA)):
+        for path, digest in ((_RESERVE_SOURCE, _RESERVE_SHA), (_SOURCE, _SHA), (_LEDGER_SOURCE, _LEDGER_SHA)):
             conn.exec_driver_sql(codec._pinned(path, digest).decode(), execution_options=archive._NO_PARAMETERS)
         _assert_private(conn)
+        digest_query = _READ_DIGEST_INPUT.text.replace(":tenant", "$1").replace(":request", "$2")
         conn.exec_driver_sql(f"""
-            CREATE FUNCTION {_BRIDGE}{inputs._ARGS} RETURNS SETOF jsonb
-            LANGUAGE sql VOLATILE SECURITY DEFINER
+            CREATE FUNCTION {_BRIDGE}{inputs._ARGS} RETURNS TABLE (
+                plan jsonb, c0_proposal text, c0_line text, c0_risk text, c0_treatment text,
+                c0_baseline text, c0_baseline_line text
+            )
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER
             SET search_path=pg_catalog,dayu_shadow_execution,dayu_platform,pg_temp SET row_security=on SET TimeZone='UTC'
-            AS $$ SELECT pg_catalog.to_jsonb(r) FROM {_FUNCTION}($1,$2,$3,$4,$5,$6) AS r $$;
+            AS $$
+                DECLARE r record; c record;
+                BEGIN
+                    SELECT * INTO STRICT r FROM {_FUNCTION}($1,$2,$3,$4,$5,$6);
+                    SELECT * INTO STRICT c FROM ({digest_query}) AS snapshot;
+                    RETURN QUERY SELECT pg_catalog.to_jsonb(r), c.proposal, c.line, c.risk,
+                                        c.treatment, c.baseline, c.baseline_line;
+                END;
+            $$;
             ALTER FUNCTION {_BRIDGE}{inputs._ARGS} OWNER TO {v6._OWNER};
             REVOKE ALL ON FUNCTION {_BRIDGE}{inputs._ARGS} FROM PUBLIC;
             GRANT EXECUTE ON FUNCTION {_BRIDGE}{inputs._ARGS} TO dayu_platform_app;
@@ -252,6 +293,39 @@ def _assert_o44_plan(
         assert planned["prior_commit_sha256"] == portfolio["commit_sha256"]
         assert planned["prior_manifest_root_sha256"] == portfolio["manifest_sha256"]
         assert planned["economic_business_manifest_sha256"] == codec._domain_hash("DAYU_ECONOMIC_BUSINESS_MANIFEST_V1", raw)
+        cash, slot = document["cash"], document["slot"]
+        assert isinstance(cash, dict) and isinstance(slot, dict)
+        ledger_params = {
+            **params, "cash_account": cash["id"], "window": slot["window"], "operation": plan["operation_key_sha256"],
+            "effect": plan["effect_id"], "admission": plan["admission_id"], "reservation": plan["reservation_id"],
+            "resource": plan["resource_identity_sha256"], "transaction": plan["ledger_transaction_id"],
+            "amount": plan["reserve_amount_minor"], "economic_ordinal": planned["economic_commit_ordinal"],
+            "manifest_sha": planned["economic_manifest_root_sha256"], "commit_sha": planned["economic_commit_sha256"],
+            "stamp": stamp,
+        }
+        ledger = conn.execute(_LEDGER_PLAN, ledger_params).one()
+        assert ledger.plan == {
+            "economic_transaction_ordinal": 0, "role": "RESERVE_CASH", "source_child_ordinal": 0,
+            "ledger_transaction_id": plan["ledger_transaction_id"], "transaction_version": 1,
+            "source_identity": plan["reserve_source"], "amount": "290", "currency": cash["currency"],
+            "security_id": ledger.tx["security_id"], "resource_identity": plan["reserve_resources"],
+        }
+        assert ledger.tx["transaction_amount_minor"] == 290 and ledger.tx["effect_effect_bundle_sha256"] is None
+        debit, credit = ledger.postings
+        assert (debit["debit"], debit["credit"], credit["debit"], credit["credit"]) == (290, 0, 0, 290)
+        assert debit["reservation_creation_sha256"] is None and credit["reservation_id"] is None
+        # 在 detached 行回填两项后置摘要，原 O14 指纹和叶摘要仍须一致。
+        bound_tx, bound_postings = native_ledger.build_ledger_hashes(
+            conn, {**ledger.tx, "effect_effect_bundle_sha256": "e" * 64},
+            ({**debit, "reservation_creation_sha256": "c" * 64}, credit), "ADMISSION", "RESERVE_CASH",
+        )
+        assert bound_tx["transaction_fingerprint"] == ledger.tx["transaction_fingerprint"]
+        assert [post["posting_sha256"] for post in bound_postings] == [
+            post["posting_sha256"] for post in ledger.postings
+        ]
+        with pytest.raises(DBAPIError) as denied, conn.begin_nested():
+            conn.execute(_LEDGER_PLAN, {**ledger_params, "amount": "100000000000000000000000000"}).one()
+        o44._assert_rejection(denied.value, "23514", "SHADOW_BUY_ADMISSION_LEDGER_INVALID")
 
 
 def test_buy_admission_intent_replays_exactly_without_materializing_effects(
@@ -282,16 +356,45 @@ def test_buy_admission_intent_replays_exactly_without_materializing_effects(
         wrong = ("1" if token.startswith("0") else "0") + token[1:]
         v6._assert_rejected(app, _CALL, {**params, "lease_token": wrong}, "55000", "SHADOW_CLAIM_LOST")
 
-        with app.begin() as conn:
-            v6._tenant(conn, params)
-            first = conn.execute(_CALL, params).scalar_one()
-            assert isinstance(first, dict)
-            document, raw = _assert_plan(first, params)
-        app.dispose()
-        with app.begin() as conn:
-            v6._tenant(conn, params)
-            assert conn.execute(_CALL, params).scalar_one() == first
+        actual = []
+        for _ in range(2):
+            with app.begin() as conn:
+                v6._tenant(conn, params)
+                plan, *rows = conn.execute(_VERIFIED_CALL, params).one()
+                verified = verify_single_buy_digest_rows(BuyDigestRows(*rows))
+                assert isinstance(plan, dict)
+                document, raw = _assert_plan(plan, params)
+                for field, source, digest in (
+                    ("proposal", verified.proposal, "proposal_sha256"),
+                    ("line", verified.line, "line_sha256"),
+                    ("risk", verified.risk, "verdict_sha256"),
+                ):
+                    bound = document[field]
+                    assert isinstance(bound, dict) and bound["sha256"] == loads(source)[digest]
+                actual.append((plan, verified, document, raw))
+            app.dispose()
+        first, _, document, raw = actual[0]
+        assert actual[1] == actual[0]
         _assert_o44_plan(admin, params, first, document, raw)
+
+        drifted_risk = text("""
+            UPDATE dayu_platform.risk_verdicts SET reason_code=:reason
+            WHERE tenant_id=:tenant AND proposal_id=:proposal AND proposal_version=:proposal_version
+            RETURNING risk_verdict_id
+        """)
+        original_reason = loads(actual[0][1].risk)["reason_code"]
+        with admin.begin() as conn:
+            risk_id = conn.execute(drifted_risk, {**params, "reason": "SYNTHETIC_STALE_REASON"}).scalar_one()
+        try:
+            with app.begin() as conn:
+                v6._tenant(conn, params)
+                plan, *rows = conn.execute(_VERIFIED_CALL, params).one()
+                assert plan["reserve_amount_minor"] == first["reserve_amount_minor"]
+                with pytest.raises(ValueError, match="SHADOW_BUY_DIGEST_MISMATCH"):
+                    verify_single_buy_digest_rows(BuyDigestRows(*rows))
+        finally:
+            with admin.begin() as conn:
+                assert conn.execute(drifted_risk, {**params, "reason": original_reason}).scalar_one() == risk_id
 
         changed = text("""
             UPDATE dayu_platform.shadow_cash_accounts SET balance_minor=:balance

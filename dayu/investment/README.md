@@ -363,7 +363,10 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
   并比较可用现金与预留上限。当前覆盖开仓后尚无经济效果的单一基础币种组合。
 - 隔离的首笔 BUY 预留计划将领取对应的提案、裁决、报价、费率与持锁前像编码为
   确定性意图。候选原像用于原 O44 规划，并生成原 O14 的现金预留来源与两腿资源投影。
-  实际 Q66、Q18 和 ADMISSION 写入仍待接入。
+  原 O14 可在 Q66、Q18 的后置摘要生成前计算交易指纹和分录叶摘要。
+  Q18 创建候选使用冻结 v5 字段矩阵和原生投影序列化。Q48 前态候选按完整业务键持锁
+  捕获 `PROPOSAL_INCLUDED`，核对原生摘要和提案、裁决与处理来源。实际 Q48 前态构造及
+  Q66、Q18 和 ADMISSION 写入仍待接入。
 - `dayu-cli init` 经 `dayu.cli.workspace_migrations.platform_jobs`
   在平台启用且 production 时以既有 bootstrap DSN 环境变量幂等执行
   `upgrade head`；平台禁用 / development / DSN 缺失均 fail closed，

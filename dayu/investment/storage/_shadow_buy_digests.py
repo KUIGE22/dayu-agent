@@ -104,8 +104,11 @@ def _project(row: NativeRecord) -> CanonicalRecord:
 
 def _decode(raw: str) -> dict[str, NativeValue]:
     """把原生行 JSON 解码为精确标量，去掉不参与 C0 的时间列，非标量时拒绝。"""
+    payload = loads(raw, parse_float=Decimal)
+    if not isinstance(payload, dict):
+        raise ValueError(_ERROR)
     result: dict[str, NativeValue] = {}
-    for key, value in loads(raw, parse_float=Decimal).items():
+    for key, value in payload.items():
         if key in _LIFECYCLE_COLUMNS:
             continue
         if value is not None and not isinstance(value, (str, bool, int, Decimal)):
@@ -122,15 +125,22 @@ def read_and_verify_single_buy_digests(connection: Connection, tenant: UUID, req
     rows = connection.execute(_READ_DIGEST_INPUT, {"tenant": tenant, "request": request}).fetchmany(2)
     if len(rows) != 1:
         raise ValueError(_ERROR)
-    native = BuyDigestRows(*rows[0])
+    return verify_single_buy_digest_rows(BuyDigestRows(*rows[0]))
+
+
+def verify_single_buy_digest_rows(rows: BuyDigestRows) -> BuyDigestRows:
+    """参数为同一快照中的六条原生行字节。重算 C0 摘要，失配抛 ValueError。
+
+    由调用者在原事务内确认读取权限及锁。校验成功后返回原字节。
+    """
     try:
         _verify_single_buy_digests(
-            proposal=_decode(native.proposal), line=_decode(native.line), treatment=_decode(native.treatment),
-            risk=_decode(native.risk), baseline=_decode(native.baseline), baseline_line=_decode(native.baseline_line),
+            proposal=_decode(rows.proposal), line=_decode(rows.line), treatment=_decode(rows.treatment),
+            risk=_decode(rows.risk), baseline=_decode(rows.baseline), baseline_line=_decode(rows.baseline_line),
         )
     except (KeyError, ValueError) as error:
         raise ValueError(_ERROR) from error
-    return native
+    return rows
 
 
 def _verify_single_buy_digests(
