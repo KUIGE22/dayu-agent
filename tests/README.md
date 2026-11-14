@@ -158,6 +158,7 @@
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。
   - `test_b0_human_brief_pause_trace.py` 从已封存 Q68/Q72 导出可证实的暂停首因，覆盖事故优先级、条目偏离和旧截点重放。
+  - `test_b0_human_brief_threshold_pause_witness.py` 在独立审核的账本截面上派生原生阈值暂停证据，保留全部观察结果，验证事故优先、未审核拒绝及只读重放。
   - `test_b0_human_brief_policy.py` 绑定全量 Q09 规范策略和简报正文，验证两类已支持的阈值来源及拒绝越界选择器。
   - `test_b0_human_brief_continuation_items.py` 从原 BUY/O15 终态与 Q76 回执核对经证明的续办空集，保留 Q79 与原 Q48 的锁顺序。
   - `test_b0_brief_pending_checkpoint_observation.py` 验证隔离待结算回执及内部开放续办投影，原 O15 结算后从旧 Q78 精确回读。
