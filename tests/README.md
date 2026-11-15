@@ -136,6 +136,8 @@
   - `test_b0_staged_sell_admission_job.py` 通过原 v6 签发、专用领取和受保护执行入口验证 SELL 准入。覆盖混合配置共装后的原 BUY 与 O15、SELL 封存行情与原生 Q48、两种费用、租约拒绝，以及经济提交和 Job 完成回执的 ACK 恢复。
   - `test_b0_staged_sell_fill_plan.py` 验证 SELL 成交草案的原生类型、O44 预像、费用与借贷分录。草案测试读取已经提交的原受保护准入和批准行情。开仓资金测试经真实 Job 触发原 G04 来源拒绝并核对整组回滚。
   - `test_b0_staged_sell_fill_fee_population.py` 从真实 SELL 准入重算正费用分录和 Q47 绑定。覆盖清单及摘要篡改、字节输出格式变更、实际行缺失拒绝，以及 Q18 费用余款释放和 Q48 当日结清的候选后像。
+  - `test_b0_staged_sell_fill_t0_write.py` 共装原生 Q48、G04 和原 O14，验证零费用 SELL 在同一事务写入成交、账本和 T0 终态。覆盖 O44 回执先于 Q15、CAS 前失败全量回滚，以及独立连接在提交断线后精确重放。
+  - `test_b0_staged_sell_fill_fresh_source.py` 用最终 Q09 策略和新批准窗口签发真实 SELL 请求，走私有锁后来源读取及原生 T0 写入。较早的合成 BUY 前史沿原 O44、O14 和 O15 构建。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。原生 O33 与合成成本父链在同一 RR 事务记录截点。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂、前向结果和最终派生封存使用显式夹具。
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
   - `test_b0_common_outcome_cash_valuation.py` 验证 O34 在原 O33 截点事务内从开仓账本及现金投影写入 Q54，以及丢失提交确认后按历史账本恢复并拒绝跨事务首次补写。

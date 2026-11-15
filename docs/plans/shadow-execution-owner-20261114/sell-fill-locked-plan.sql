@@ -144,7 +144,9 @@ BEGIN
             convert_to(dayu_platform._economic_q017_hash_json_v1_internal(lot_before),'UTF8'))
         AND checkpoint_before.checkpoint_sha256=(admission_preimage->>2)::character(64)
         AND cash_before.cash_account_id=(admission_preimage->4->>13)::uuid
-        AND cash_before.projection_sha256=dayu_fill_control._admission_q016_projection_v1(cash_before)
+        AND cash_before.projection_sha256=CASE WHEN cash_before.last_effect_kind='FILL' THEN
+            dayu_shadow_execution._buy_fill_cash_projection_sha256_v1(cash_before)
+        ELSE dayu_fill_control._admission_q016_projection_v1(cash_before) END
         AND CASE WHEN fee_member.required_amount=0 THEN
             (cash_before.row_version,cash_before.projection_sha256)
                 =((admission_preimage->4->>14)::bigint,(admission_preimage->4->>15)::character(64))

@@ -53,7 +53,7 @@ _PINS = (
     ("sell-fill-source.sql", "f938d46a913f36bf4ea4d397d069508cc7900fcac9300a43f8e23f5702d0ff44"),
     ("sell-fill-native-leaves.sql", "1af8c406e8cad67001d2ba36175e91b66fceece453a206a77acd6d9cd8aa3464"),
     ("sell-fill-ledger-plan.sql", "a3c7db7d9bdba6bcac1f2180023ec8367a50d2c31dbf5f6b6f9bb0f3bd1101f5"),
-    ("sell-fill-locked-plan.sql", "3b3f26968c6b85ffd7f324ca71619663ab7afe4bf3871b1bfcc92434ac63312b"),
+    ("sell-fill-locked-plan.sql", "dabdc26d8c39d2ce0d5af89001517ee2ed0bace56b73ac7a15229039afdb141c"),
     ("sell-fill-candidate.sql", "0238757c078fb3a25f7a4335e0fd7229e5da4ffd6dc3b33b44018df2da8f85fc"),
 )
 _WORKER = "synthetic-sell-fill-plan"
