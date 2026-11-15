@@ -28,6 +28,11 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_cost_cuts as cost_cuts
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_unit_outcome_realized as realized
+from tests.integration.investment.held_buy_veto_evaluation_fixture import (
+    assert_buy_veto_evaluation_waits_for_sealed_outcome,
+    evaluate_held_buy_veto_fixture,
+    install_held_buy_veto_evaluation_fixture,
+)
 from tests.integration.investment.held_buy_veto_human_ack_fixture import (
     append_held_buy_veto_incident_fixture,
     approve_held_buy_veto_human_publication_fixture,
@@ -403,6 +408,7 @@ def _seal_assessed_common_cut(
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": fixture.unit["tenant_id"]})
         install_held_buy_veto_stage_fixture(conn, fixture.unit)
+        install_held_buy_veto_evaluation_fixture(conn)
         install_held_buy_veto_o42_fixture(conn)
     gate_review = approve_held_buy_veto_ledger_gate_fixture(admin, {**fixture.unit, "tenant": fixture.unit["tenant_id"]})
     publication_review = approve_held_buy_veto_human_publication_fixture(admin, fixture.unit, monkeypatch, gate_review)
@@ -419,12 +425,14 @@ def _seal_assessed_common_cut(
         assert isinstance(approved, datetime) and approved >= market.as_of_at
         assert cas._read(conn, cas._EXPERIMENT, keys) == frozen
         _assert_stage_absent(conn, keys)
+    assert_buy_veto_evaluation_waits_for_sealed_outcome(admin, app, keys)
     v6._assert_rejected(app, _STAGE, keys, "42501", f"permission denied for function {_STAGE_NAME}")
     v6._assert_rejected(app, realized._CALL, {**keys, "arm_code": "Q0"}, "42501",
                         "permission denied for function generate_realized_unit_outcome_v1")
     _reject_late_checkpoint_lock(admin, keys, fixture.checkpoints[-1])
     results, xid, backend_pid = _commit_held_stage(admin, keys, monkeypatch)
     assert [row["arm_code"] for row in results] == list(o11._ARMS)
+    assert_buy_veto_evaluation_waits_for_sealed_outcome(admin, app, keys)
     rr = admin.execution_options(isolation_level="REPEATABLE READ")
     with rr.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -535,6 +543,7 @@ def _seal_assessed_common_cut(
     published = publish_held_buy_veto_outcome(admin, keys, monkeypatch)
     assert published["ledger_cut_manifest_root_sha256"] == snapshot["ledger_cut_manifest_root_sha256"]
     assert published["materialized_unit_manifest_root_sha256"] == population_key["materialized_unit_manifest_root_sha256"]
+    evaluate_held_buy_veto_fixture(admin, app, keys, published, monkeypatch)
     brief, incident_and_proof = seal_held_buy_veto_brief_inputs(
         admin, app, keys, published, monkeypatch, before_seal_incident=append_held_buy_veto_incident_fixture,
     )
