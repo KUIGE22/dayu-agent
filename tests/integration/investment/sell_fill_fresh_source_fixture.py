@@ -1,5 +1,6 @@
 """先固定 SELL 来源，再由原账本和 O15 形成可卖合成批次。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from json import dumps, loads
@@ -128,7 +129,7 @@ def _unit_policy(
 
 
 def _make_sources(
-    conn: Connection, tenant: UUID, security: UUID, window: UUID, profile: str, fixed_minor: int, slippage_ppm: int,
+    conn: Connection, tenant: UUID, security: UUID, window: UUID, fixed_minor: int, slippage_ppm: int,
 ) -> _Sources:
     """先准备 SELL 源字节，实际 SELL 裁决会在旧 BUY 结算后创建。"""
     now = o15._database_clock(conn)
@@ -145,9 +146,8 @@ def _make_sources(
     trading, carrier, _ = sources._tradability_artifact(conn, tenant, scope, knowledge, tradable=True)
     weights, unit = _unit_policy(conn, tenant, knowledge, quote)
     config_doc, _ = config._config(tenant, [price_source, trading, calendar])
-    producer, source_window = config_doc["producer"], knowledge["window"]
-    assert isinstance(producer, dict) and isinstance(source_window, dict)
-    config_doc["producer"] = {**producer, "body_sha256": profile}
+    source_window = knowledge["window"]
+    assert isinstance(source_window, dict)
     config_doc["window"] = {**source_window, "knowledge_cutoff": market._CUT}
     sell_fees: list[JsonValue] = []
     if fixed_minor:
@@ -263,8 +263,9 @@ def _old_buy(
 def seed_fresh_sell_fill_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
     profile: str, fixed_minor: int = 0, slippage_ppm: int = 0,
+    install_after_buy: Callable[[Engine], str] | None = None, pre_admit: bool = True,
 ) -> FreshSellFillFixture:
-    """接受隔离引擎、配置摘要、合成费用和滑点。返回原 SELL 领取与费用边界，失配时抛断言。"""
+    """从合成前史生成真实 SELL 领取，可在发布前安装新配置或保留待准入状态。"""
     component = FeeComponent("commission", _NOTIONAL_RATE, _QUANTITY_RATE, fixed_minor, 0, None)
     schedule = FeeSchedule("USD", (component,) if fixed_minor else ())
     price = ExecutionPrice(sell._PRICE, "USD")
@@ -277,7 +278,7 @@ def seed_fresh_sell_fill_fixture(
     def insert_final_policy(conn: Connection, tenant: SqlScalar) -> Row:
         """构造最终策略再走原夹具首次插入，原封存行无需随后改写。"""
         assert isinstance(tenant, UUID)
-        source = _make_sources(conn, tenant, security, window, profile, fixed_minor, slippage_ppm)
+        source = _make_sources(conn, tenant, security, window, fixed_minor, slippage_ppm)
         build_source.append(source)
 
         def insert_policy_row(connection: Connection, table: str, row: Row) -> None:
@@ -295,6 +296,8 @@ def seed_fresh_sell_fill_fixture(
         portfolio, _ = economic._genesis(admin)
     source, = build_source
     obligation = _old_buy(admin, portfolio, security, source, monkeypatch)
+    if install_after_buy is not None:
+        profile = install_after_buy(admin)
     tenant = portfolio["tenant_id"]
     assert isinstance(tenant, UUID)
     def insert_sell_slot(conn: Connection, table: str, row: Row) -> None:
@@ -324,7 +327,10 @@ def seed_fresh_sell_fill_fixture(
         assert risk["execution_window_id"] == window
         sources._bind_snapshot_sources(conn, risk, source.market, source.calendar)
         risk["proposal_sha256"] = c0._seal_fixture(conn, risk)
-    config_sha = preparation._publish(admin, tenant, profile, source.config_doc, source.approvals, monkeypatch)
+    producer = source.config_doc["producer"]
+    assert isinstance(producer, dict)
+    document = {**source.config_doc, "producer": {**producer, "body_sha256": profile}}
+    config_sha = preparation._publish(admin, tenant, profile, document, source.approvals, monkeypatch)
     params, _ = v6._seed_request(admin, retained_proposal=risk)
     with app.begin() as conn:
         v6._tenant(conn, params)
@@ -334,8 +340,9 @@ def seed_fresh_sell_fill_fixture(
     store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
     claim = store.claim(scope, worker)
     assert claim is not None and claim.job_id == params["job"]
-    admitted = execute_claimed_shadow_request(store, scope, claim)
-    assert not admitted.replayed
-    assert [ref["economic_commit_ordinal"] for ref in loads(admitted.document.canonical_bytes)["effects"]] == [5]
+    if pre_admit:
+        admitted = execute_claimed_shadow_request(store, scope, claim)
+        assert not admitted.replayed
+        assert [ref["economic_commit_ordinal"] for ref in loads(admitted.document.canonical_bytes)["effects"]] == [5]
     args = {**risk, **params, "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
     return FreshSellFillFixture(args, scope, claim, store, risk, obligation, config_sha, expected_fee, fee_ceiling)
