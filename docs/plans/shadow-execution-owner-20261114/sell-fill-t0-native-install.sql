@@ -96,7 +96,7 @@ BEGIN
             ('dayu_shadow_execution._plan_sell_fill_t0_checkpoint_v1(dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.execution_effect_bundles,dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders,dayu_platform.shadow_fills)',
              '57277247483dc2a13e903fa122351a138776799f8db0ab06c6057d970c5ef4a4','i',false,true,'plpgsql','pg_catalog.record'),
             ('dayu_shadow_execution._read_sell_fill_t0_native_evidence_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders)',
-             '661f93ab8f55fb1cc12e894d2168336f6bfd5ddcbe4b4ab3b9033af29b619e41','s',false,true,'plpgsql','pg_catalog.record'),
+             '4aeca2f1c5fe444dbc54360e4620c12d39b754ae07f5d25bb5ce308bca0a723a','s',false,true,'plpgsql','pg_catalog.record'),
             ('dayu_shadow_execution._sell_fill_t0_witness_hash_v1(dayu_shadow_execution.sell_fill_t0_checkpoint_witnesses_v1,json)',
              '6cb67aff7366cc116eeaf451154122cbfe74ed086a65a2e1c94b42c160f843c4','i',false,false,'sql','pg_catalog.bpchar'),
             ('dayu_shadow_execution._read_sell_fill_t0_anchor_v1(dayu_platform.execution_effect_bundles)',

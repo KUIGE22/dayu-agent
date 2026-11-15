@@ -9,6 +9,14 @@ import pytest
 from sqlalchemy import Connection, Engine, text
 
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.domain.execution_math import (
+    ExecutionPrice,
+    FeeComponent,
+    FeeRate,
+    FeeSchedule,
+    cumulative_fee,
+    sell_fee_cash_ceiling,
+)
 from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
 from dayu.investment.domain.jobs import JobClaim
 from dayu.investment.storage._shadow_execution_runtime import execute_claimed_shadow_request
@@ -34,6 +42,9 @@ from tests.integration.investment.o15_fill_manifest import seed_opening_cash_led
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
+_NOTIONAL_RATE = FeeRate(1, 100)
+_QUANTITY_RATE = FeeRate(3, 2)
+
 
 @dataclass(frozen=True, slots=True)
 class FreshSellFillFixture:
@@ -47,6 +58,7 @@ class FreshSellFillFixture:
     prior_obligation: Row
     config_sha256: str
     expected_fee_minor: int
+    fee_ceiling_minor: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +128,7 @@ def _unit_policy(
 
 
 def _make_sources(
-    conn: Connection, tenant: UUID, security: UUID, window: UUID, profile: str, fixed_minor: int,
+    conn: Connection, tenant: UUID, security: UUID, window: UUID, profile: str, fixed_minor: int, slippage_ppm: int,
 ) -> _Sources:
     """先准备 SELL 源字节，实际 SELL 裁决会在旧 BUY 结算后创建。"""
     now = o15._database_clock(conn)
@@ -140,12 +152,14 @@ def _make_sources(
     sell_fees: list[JsonValue] = []
     if fixed_minor:
         sell_fees.append({
-            "component_key": "commission", "notional_rate": {"numerator": 1, "denominator": 100},
-            "quantity_rate": {"numerator": 3, "denominator": 2}, "fixed_minor": fixed_minor,
+            "component_key": "commission",
+            "notional_rate": {"numerator": _NOTIONAL_RATE.numerator, "denominator": _NOTIONAL_RATE.denominator},
+            "quantity_rate": {"numerator": _QUANTITY_RATE.numerator, "denominator": _QUANTITY_RATE.denominator},
+            "fixed_minor": fixed_minor,
             "minimum_minor": 0, "maximum_minor": {"kind": "NONE"},
         })
     projection: dict[str, JsonValue] = {
-        "buy_fees": [], "sell_fees": sell_fees, "slippage_ppm": 0,
+        "buy_fees": [], "sell_fees": sell_fees, "slippage_ppm": slippage_ppm,
         "currency_unit": quote["currency_unit"], "fee_method": "CUMULATIVE_AFFINE_CEILING_V1",
         "unit_policy_manifest": unit,
     }
@@ -247,9 +261,15 @@ def _old_buy(
 
 
 def seed_fresh_sell_fill_fixture(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, profile: str, fixed_minor: int = 0,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
+    profile: str, fixed_minor: int = 0, slippage_ppm: int = 0,
 ) -> FreshSellFillFixture:
-    """用同一已封存策略通过原入口准入 SELL，返回仍有效的领取供 FILL。"""
+    """接受隔离引擎、配置摘要、合成费用和滑点。返回原 SELL 领取与费用边界，失配时抛断言。"""
+    component = FeeComponent("commission", _NOTIONAL_RATE, _QUANTITY_RATE, fixed_minor, 0, None)
+    schedule = FeeSchedule("USD", (component,) if fixed_minor else ())
+    price = ExecutionPrice(sell._PRICE, "USD")
+    expected_fee = cumulative_fee(schedule, sell._QUANTITY, sell._QUANTITY * sell._PRICE)
+    fee_ceiling = sell_fee_cash_ceiling(schedule, sell._QUANTITY, price, slippage_ppm)
     security, window = uuid4(), uuid4()
     build_source: list[_Sources] = []
     insert_policy, insert_phase, seed_unit = phase._insert_policy, phase._insert, cases._unit_scope
@@ -257,7 +277,7 @@ def seed_fresh_sell_fill_fixture(
     def insert_final_policy(conn: Connection, tenant: SqlScalar) -> Row:
         """构造最终策略再走原夹具首次插入，原封存行无需随后改写。"""
         assert isinstance(tenant, UUID)
-        source = _make_sources(conn, tenant, security, window, profile, fixed_minor)
+        source = _make_sources(conn, tenant, security, window, profile, fixed_minor, slippage_ppm)
         build_source.append(source)
 
         def insert_policy_row(connection: Connection, table: str, row: Row) -> None:
@@ -277,8 +297,6 @@ def seed_fresh_sell_fill_fixture(
     obligation = _old_buy(admin, portfolio, security, source, monkeypatch)
     tenant = portfolio["tenant_id"]
     assert isinstance(tenant, UUID)
-    expected_fee = sell._fixed_fee(fixed_minor)
-
     def insert_sell_slot(conn: Connection, table: str, row: Row) -> None:
         """把已封存窗口放入实测持仓产生的原生 SELL 决策槽。"""
         insert_phase(conn, table, {**row, "execution_window_id": window} if table == phase._SLOTS else row)
@@ -302,7 +320,7 @@ def seed_fresh_sell_fill_fixture(
         assert total == 10 + sell._QUANTITY
         with monkeypatch.context() as patch:
             patch.setattr(cases, "_unit_scope", seed_sell_unit)
-            risk = sell._seed_sell_risk(conn, current, acquired_lot, int(total), expected_fee, monkeypatch)
+            risk = sell._seed_sell_risk(conn, current, acquired_lot, int(total), fee_ceiling, monkeypatch)
         assert risk["execution_window_id"] == window
         sources._bind_snapshot_sources(conn, risk, source.market, source.calendar)
         risk["proposal_sha256"] = c0._seal_fixture(conn, risk)
@@ -320,4 +338,4 @@ def seed_fresh_sell_fill_fixture(
     assert not admitted.replayed
     assert [ref["economic_commit_ordinal"] for ref in loads(admitted.document.canonical_bytes)["effects"]] == [5]
     args = {**risk, **params, "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
-    return FreshSellFillFixture(args, scope, claim, store, risk, obligation, config_sha, expected_fee)
+    return FreshSellFillFixture(args, scope, claim, store, risk, obligation, config_sha, expected_fee, fee_ceiling)

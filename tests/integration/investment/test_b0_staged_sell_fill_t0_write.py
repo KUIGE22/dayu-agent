@@ -35,8 +35,10 @@ _PINS = (
     (fees._Q48_SQL, fees._Q48_PIN),
     ("sell-fill-effect-manifest.sql", "edb1d34bbf9971186462a2f5e2c2c1b31359c6eb580a25f57c547c255b6459b1"),
     ("sell-fill-t0-positive-native.sql", "74d200d26d599a166390478cce7b912b710352d51f8b9d9e63c32deef405376f"),
-    ("sell-fill-t0-native-install.sql", "a421e5a3a8d532948351190075d2c4f1e03d9ed609608becc6a13469926c2452"),
-    ("sell-fill-t0-write.sql", "0c90fa34b090f87574ec16b5e92522ddb3aa7b0134fd1ac5410668e7008f087b"),
+    (fees._Q18_SQL, fees._Q18_PIN),
+    ("sell-fill-t0-surplus-native.sql", "34a2432e320c166a7118e38bfb6b0fa061877ecc04a4b800b52afa5d4beee15e"),
+    ("sell-fill-t0-native-install.sql", "e8403e7dd100de1fde63704875bb82a2b9bbb09334332d6256f51ea91badf6fa"),
+    ("sell-fill-t0-write.sql", "112900fda11adf12c54905e3c844e12ba1acd3b48c451088e4b050def1eddc2b"),
 )
 _Q18_ARCHIVE = "full88-P2a-C9-transition-authoring-20261024/q018-storage.sql"
 _Q18_PIN = "9af7426eeb58cdf53d024b8883350b9fe04b958c61dff471e3c4f2819d32863d"

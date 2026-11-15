@@ -105,6 +105,12 @@ DECLARE
     member dayu_platform.shadow_admission_reservation_memberships;
     reserved_posting dayu_platform.shadow_ledger_postings;
     member_index integer;
+    fee_surplus numeric;
+    release_tx dayu_platform.shadow_ledger_transactions;
+    release_debit dayu_platform.shadow_ledger_postings;
+    release_credit dayu_platform.shadow_ledger_postings;
+    release_posting_key jsonb;
+    release_entry record;
     planned record;
     bound record;
     invalid constant text:='SHADOW_SELL_T0_EVIDENCE_INVALID';
@@ -151,7 +157,7 @@ BEGIN
     ELSE
         IF ((planned.fee_row).incremental_fee_minor>0
             AND (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count,
-                 p_effect.expected_reservation_delta_count)=(4,8,2)) IS NOT TRUE THEN
+                 p_effect.expected_reservation_delta_count) IN ((4,8,2),(5,10,2))) IS NOT TRUE THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         -- G04 needs the physical Q48 before O14 inserts Q19 and Q20. Only the
@@ -163,7 +169,8 @@ BEGIN
                positive_population.fee_row,positive_population.order_event) IS DISTINCT FROM
             ROW(p_effect,fill_row,actual_fee,actual_event)
            OR (pg_catalog.cardinality(positive_population.transaction_rows),
-               pg_catalog.cardinality(positive_population.posting_rows)) IS DISTINCT FROM (4,8) THEN
+               pg_catalog.cardinality(positive_population.posting_rows)) IS DISTINCT FROM
+              (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count) THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         fee_accrual_tx:=positive_population.transaction_rows[3];
@@ -186,7 +193,8 @@ BEGIN
                     =(admission.effect_key_sha256,p_order_before.admission_reservation_manifest_root_sha256)
                 AND member.member_sha256=dayu_shadow_execution._buy_admission_member_hash_v1(member)
                 AND reserved_posting.posting_ordinal=1 AND reserved_posting.debit=0
-                AND reserved_posting.credit=member.required_amount
+                AND reserved_posting.credit=CASE member_index WHEN 1 THEN fill_row.quantity
+                    ELSE (planned.fee_row).incremental_fee_minor END
                 AND (reserved_posting.reservation_id,reserved_posting.reservation_effect_key_sha256,
                      reserved_posting.reservation_purpose,reserved_posting.reservation_resource_kind,
                      reserved_posting.reservation_resource_identity_sha256,reserved_posting.reservation_creation_sha256)
@@ -200,14 +208,49 @@ BEGIN
                         =('SELL_QUANTITY','QUANTITY',fill_row.quantity,'POSITION_RESERVED',member.reservation_position_lot_id,
                           member.reservation_position_security_id,member.reservation_position_lot_creation_sha256)
                 ELSE
-                    (member.reservation_purpose,member.resource_kind,member.required_amount,
+                    (member.reservation_purpose,member.resource_kind,
                      reserved_posting.account_kind,reserved_posting.cash_account_id,reserved_posting.cash_currency)
-                        =('SELL_FEE_CASH_CEILING','CASH',(planned.fee_row).incremental_fee_minor,
-                          'CASH_RESERVED',member.reservation_cash_account_id,member.reservation_cash_currency)
+                        =('SELL_FEE_CASH_CEILING','CASH','CASH_RESERVED',
+                          member.reservation_cash_account_id,member.reservation_cash_currency)
                 END) IS NOT TRUE THEN
                 RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
             END IF;
         END LOOP;
+
+        fee_surplus:=(members[2]).required_amount-(planned.fee_row).incremental_fee_minor;
+        IF (fee_surplus>=0 AND p_effect.expected_ledger_transaction_count=
+                CASE WHEN fee_surplus=0 THEN 4 ELSE 5 END) IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        IF fee_surplus>0 THEN
+            -- Reuse the exact cash account of FILL_CASH_SELL and the exact
+            -- Q73 reserved account of FEE_SETTLEMENT. Rebuild native Q19/Q20
+            -- identities and hashes for the additional release without reparsing.
+            release_tx:=fee_settlement_tx;
+            release_tx.ledger_transaction_id:=dayu_platform._economic_uuid_v1_internal(
+                pg_catalog.convert_to(p_effect.effect_key_sha256::text||':LEDGER:4:RELEASE_CASH','UTF8'));
+            release_tx.economic_transaction_ordinal:=4;
+            release_tx.transaction_kind:='RELEASE';
+            release_tx.transaction_amount_minor:=fee_surplus;
+            release_posting_key:=pg_catalog.jsonb_build_object('ledger_transaction_id',release_tx.ledger_transaction_id,
+                'transaction_version',release_tx.transaction_version);
+            release_debit:=pg_catalog.jsonb_populate_record(positive_population.posting_rows[1],
+                release_posting_key||pg_catalog.jsonb_build_object('debit',fee_surplus));
+            release_credit:=pg_catalog.jsonb_populate_record(positive_population.posting_rows[8],
+                release_posting_key||pg_catalog.jsonb_build_object('credit',fee_surplus));
+            IF (release_debit.posting_ordinal,release_debit.account_kind,release_debit.cash_account_id,
+                 release_debit.cash_currency,release_debit.credit) IS DISTINCT FROM
+               (0,'CASH_AVAILABLE',(members[2]).reservation_cash_account_id,(members[2]).reservation_cash_currency,0)
+            THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            SELECT h.* INTO STRICT release_entry FROM dayu_platform._ledger_build_native_hashes_v1_internal(
+                release_tx,ARRAY[release_debit,release_credit],'FILL','RELEASE_CASH') h;
+            IF (release_entry.transaction_row,release_entry.posting_rows) IS DISTINCT FROM
+               (positive_population.transaction_rows[5],positive_population.posting_rows[9:10]) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        END IF;
     END IF;
     SELECT b.* INTO STRICT bound FROM dayu_shadow_execution._bind_sell_fill_native_leaves_v1(
         p_effect,p_order_before,planned.fill_row,planned.fee_row,planned.order_event,
