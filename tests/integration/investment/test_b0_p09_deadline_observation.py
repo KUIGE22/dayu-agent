@@ -13,6 +13,7 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
+from dayu.contracts.agent_execution import UsageKindV1
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
@@ -46,6 +47,7 @@ from tests.integration.investment import test_b0_p09_human_brief_publication as 
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_settlement_job_recovery as recovery
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_staged_billing_cost_writers as cost_writers
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
 from tests.integration.investment.o15_deadline_commit_install import (
     approve_staged_settlement_deadline_fixture,
@@ -798,12 +800,20 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
     monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=30))
     prepare_assessment = eligible.peer.seed_retained_peer_reject
     if conflict:
-        prepare_assessment = partial(
-            eligible.peer.seed_retained_peer_reject,
-            build_outcome=billing_conflict.build_observed_conflict_outcome,
-            prepare_sent_cost=billing_conflict.prepare_pending_sent_cost_fixture,
-            revise_sent_cost=billing_conflict.prepare_conflicted_sent_cost_fixture,
-        )
+        if billing_mode == _V5_BILLING_MODE:
+            prepare_assessment = partial(
+                eligible.peer.seed_retained_peer_reject,
+                build_outcome=partial(cost_writers._provider_outcome, usage_kind=UsageKindV1.UNAVAILABLE),
+                prepare_sent_cost=cost_writers._prepare_before_cost_writers,
+                revise_sent_cost=cost_writers._settle_with_cost_writers,
+            )
+        else:
+            prepare_assessment = partial(
+                eligible.peer.seed_retained_peer_reject,
+                build_outcome=billing_conflict.build_observed_conflict_outcome,
+                prepare_sent_cost=billing_conflict.prepare_pending_sent_cost_fixture,
+                revise_sent_cost=billing_conflict.prepare_conflicted_sent_cost_fixture,
+            )
     unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(
         admin, app, monkeypatch, prepare_assessment=prepare_assessment,
     )
