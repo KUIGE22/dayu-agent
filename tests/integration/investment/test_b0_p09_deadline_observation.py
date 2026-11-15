@@ -2,6 +2,7 @@
 
 from base64 import b64decode, b64encode
 from datetime import datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from json import loads
 from time import sleep
@@ -67,6 +68,11 @@ _V5_BUILDER_PIN = "5de8a819df0f770c1bd8342c5a6aaf9b07ebcddea5064b717d154760004af
 _V5_PUBLISH_PIN = "28b05e5ca6ad8ccef1aa4b72bb02d38d4c54515ae2a1d2ea991b4843c00936ec"
 _V5_REVIEW_TABLE = "staged_p09_recovery_registry_reviews_v5"
 _V5_BILLING_MODE = "REQUIRE_ACTUAL_FOR_PROMOTION"
+_V6_BILLING_MODE = "REQUIRE_ACTUAL_ALWAYS"
+_V6_REVIEW_PIN = "fc5d9537158884a55d187bc2ea82567c3103c2c33020a536167d308cfecc834b"
+_V6_BUILDER_PIN = "87ed4e146ed36e3f6fb6c67e34b3cf3bc90947b2227f9f9b9d50b2e6747fd746"
+_V6_PUBLISH_PIN = "8e04b92d2f2190ae6d8de17e72decb85afc4235f8aabefb986d906392702bc44"
+_V6_REVIEW_TABLE = "staged_p09_billing_pause_registry_reviews_v6"
 _V5_RECOVERY_LIMITS = {
     "minimum_matured_observation_count": 1,
     "minimum_success_ppm": 1_000_000,
@@ -79,9 +85,18 @@ _V5_REVIEW = text(f"""
     VALUES (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,5,:policy_bytes_sha256,
         :registry_sha256,:gate_review_id,:review_id,:review_sha256)
 """)
+_V6_REVIEW = text(f"""
+    INSERT INTO dayu_platform.{_V6_REVIEW_TABLE} (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,profile_version,policy_bytes_sha256,
+        registry_sha256,gate_review_id,review_id,review_sha256)
+    VALUES (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,6,:policy_bytes_sha256,
+        :registry_sha256,:gate_review_id,:review_id,:review_sha256)
+""")
 _V5_ENTRY = "persist_p09_recovery_brief_v5"
+_V6_ENTRY = "persist_p09_billing_pause_brief_v6"
 _INPUT_KEY = ":tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64))"
 _V5_PUBLISH = text(f"SELECT b.* FROM dayu_platform.{_V5_ENTRY}({_INPUT_KEY}) b")
+_V6_PUBLISH = text(f"SELECT b.* FROM dayu_platform.{_V6_ENTRY}({_INPUT_KEY}) b")
 _V5_TRACE = text(f"""
     SELECT t.precedence_ordinal,t.condition_code,t.matched,t.trace_sha256,i.source_kind,i.input_item_sha256,
            t.observed_value_bytes,t.threshold_value_bytes
@@ -107,6 +122,22 @@ _V5_MATCHED_ONLY_BRIEF = text(f"""
     SELECT (planned.brief).* FROM dayu_platform.human_decision_brief_inputs b
     CROSS JOIN LATERAL dayu_platform._build_p09_recovery_brief_v5(b,CAST(:planned_at AS timestamptz)) planned
     WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version,b.brief_input_sha256)=({_INPUT_KEY})
+""")
+_V6_ORPHAN = text(f"""
+    INSERT INTO dayu_platform.human_decision_brief_precedence_traces
+    SELECT t.* FROM dayu_platform.human_decision_brief_inputs b
+    CROSS JOIN LATERAL dayu_platform._build_p09_billing_pause_brief_v6(b,clock_timestamp()) planned
+    CROSS JOIN LATERAL unnest(planned.traces) t
+    WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version,b.brief_input_sha256)=({_INPUT_KEY})
+      AND t.precedence_ordinal=0
+""")
+_Q51 = text("""
+    SELECT b.source_kind,b.billing_status,b.request_receipt_sha256,b.match_sha256
+    FROM dayu_platform.provider_bill_matches b
+    WHERE (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+           b.invocation_id,b.invocation_version,b.intent_sha256,b.bill_match_generation,b.match_id,b.match_version,b.match_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:bs_invocation_id,:bs_invocation_version,
+          :bs_invocation_intent_sha256,:bs_bill_match_generation,:bs_match_id,:bs_match_version,:bs_match_sha256)
 """)
 _HISTORICAL = text("""
     SELECT to_jsonb(s)::text,to_jsonb(u)::text,to_jsonb(r)::text
@@ -209,12 +240,22 @@ def _install_publisher_predecessors(conn: Connection) -> None:
         (bounded._ACK_SOURCE, bounded._ACK_PIN),
         (publication._READ_SOURCE, publication._READ_PIN),
         (p09._SOURCE / "p09-human-brief-recovery-review.sql", _V5_REVIEW_PIN),
+        (p09._SOURCE / "p09-human-brief-billing-pause-review.sql", _V6_REVIEW_PIN),
     ):
         conn.exec_driver_sql(codec._pinned(source, pin).decode(),
                              execution_options=archive._NO_PARAMETERS)
 
 
-def _prepare_recovery_policy(conn: Connection, unit: _Row) -> _Row:
+def _install_billing_pause_publisher(conn: Connection) -> None:
+    """在完整 V5 后安装受审的新发布入口和同表守卫。"""
+    for name, pin in (
+        ("p09-human-brief-billing-pause-builder.sql", _V6_BUILDER_PIN),
+        ("p09-human-brief-billing-pause-publish.sql", _V6_PUBLISH_PIN),
+    ):
+        conn.exec_driver_sql(codec._pinned(p09._SOURCE / name, pin).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def _prepare_recovery_policy(conn: Connection, unit: _Row, *, billing_mode: str) -> _Row:
     """在审批前把明确的合成恢复阈值写入原 Q09 规范封套。"""
     prepared = gate._prepare_policy(conn, unit)
     assert isinstance(previous := prepared["policy_bytes"], bytes)
@@ -228,7 +269,7 @@ def _prepare_recovery_policy(conn: Connection, unit: _Row) -> _Row:
     policy_sha = sha256(body).hexdigest()
     envelope.update(byte_length=len(body), canonical_bytes_base64=b64encode(body).decode(), raw_sha256=policy_sha)
     full_policy["brief_policy_sha256"] = policy_sha
-    full_policy["billing_limitation_mode"] = _V5_BILLING_MODE
+    full_policy["billing_limitation_mode"] = billing_mode
     wire = codec._canonical(full_policy)
     assert conn.execute(text("""
         UPDATE dayu_platform.quant_policy_snapshots
@@ -237,9 +278,9 @@ def _prepare_recovery_policy(conn: Connection, unit: _Row) -> _Row:
             =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
           AND policy_bytes=:previous
     """), {**prepared, "wire": wire, "policy_sha": policy_sha, "previous": previous,
-            "billing_mode": _V5_BILLING_MODE}).rowcount == 1
+            "billing_mode": billing_mode}).rowcount == 1
     return {**prepared, "policy_bytes": wire, "policy_bytes_sha256": sha256(wire).hexdigest(),
-            "brief_policy_sha256": policy_sha, "billing_limitation_mode": _V5_BILLING_MODE}
+            "brief_policy_sha256": policy_sha, "billing_limitation_mode": billing_mode}
 
 
 def _approve_recovery_registry(
@@ -274,6 +315,33 @@ def _approve_recovery_registry(
                     v6._tenant(conn, registry)
                     assert conn.execute(_V5_REVIEW, registry).rowcount == 1
     return registry
+
+
+def _approve_billing_pause_registry(admin: Engine, earlier: _Row, monkeypatch: pytest.MonkeyPatch) -> _Row:
+    """让独立注册表审核人以同一真实账本门槛核准 V6。"""
+    with admin.begin() as conn:
+        v6._tenant(conn, earlier)
+        manifest: JsonValue = conn.exec_driver_sql(
+            "SELECT dayu_platform._p09_billing_pause_registry_manifest_v6()",
+        ).scalar_one()
+    assert isinstance(manifest, dict) and manifest["global_registry_ready"] is False
+    review = {
+        **earlier,
+        "review_id": uuid4(),
+        "review_sha256": sha256(b"synthetic strict unavailable billing review").hexdigest(),
+        "registry_sha256": codec._domain_hash("DAYU_P09_BILLING_PAUSE_REGISTRY_V6", codec._canonical(manifest)),
+    }
+    with gate._reviewer(admin) as reviewer:
+        v6._assert_rejected(reviewer, _V6_REVIEW, review, "42501", f"permission denied for table {_V6_REVIEW_TABLE}")
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "_ROLE", incident_pub._REVIEWER)
+        with gate._reviewer(admin) as reviewer:
+            v6._assert_rejected(reviewer, _V6_REVIEW, {**review, "registry_sha256": "f" * 64},
+                                "23514", "P09_BILLING_PAUSE_REVIEW_INVALID")
+            with reviewer.begin() as conn:
+                v6._tenant(conn, review)
+                assert conn.execute(_V6_REVIEW, review).rowcount == 1
+    return review
 
 
 def _publish_pending_outcome(
@@ -389,7 +457,7 @@ def _assert_recovery_metrics(result: _Row, terminal: _Row, item: _Row, due: date
 def _verify_recovery_publication(
     admin: Engine, app: Engine, system: Engine, params: _Row, item: _Row, result: _Row, review: _Row,
     monkeypatch: pytest.MonkeyPatch, *, release: bool,
-) -> None:
+) -> tuple[_Row, _Row] | None:
     """验证原 Q69 双行、Q60 发布回执与应用真实确认。"""
     v6._assert_rejected(app, _V5_PUBLISH, params, "42501", f"permission denied for function {_V5_ENTRY}")
     if not release:
@@ -480,6 +548,14 @@ def _verify_recovery_publication(
                 assert condition["primary_threshold"] == {"kind": "BOOLEAN", "value": True}
         assert written["matched_precedence_ordinal"] == 1
         actor, _ = human._review_actor(conn, tenant)
+    _verify_app_ack(admin, app, params, written, actor, monkeypatch)
+    return written, actor
+
+
+def _verify_app_ack(
+    admin: Engine, app: Engine, params: _Row, written: _Row, actor: _Row, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """走原应用受限读取及确认，绑定精确简报身份并重放真实提交。"""
     v6._assert_rejected(app, publication._READ, {**params, **actor, "brief_input_sha256": "f" * 64},
                         "23514", "PUBLISHED_BRIEF_READ_TARGET_INVALID")
     v6._assert_rejected(app, bounded._HUMAN_ACK, {**written, **actor, "brief_sha256": "f" * 64},
@@ -487,12 +563,119 @@ def _verify_recovery_publication(
     threshold._verify_application_adapter(admin, app, written, actor, monkeypatch)
 
 
-@pytest.mark.parametrize("release", [True, False], ids=["recovery-reviewed", "recovery-unreviewed"])
+def _coinstall_and_replay_existing_v5(
+    admin: Engine, app: Engine, system: Engine, params: _Row, written: _Row, actor: _Row,
+) -> None:
+    """升级守卫后重新读取并确认升级前真实发布的 V5。"""
+    with app.begin() as conn:
+        v6._tenant(conn, actor)
+        acknowledged = dict(conn.execute(bounded._HUMAN_ACK, {**written, **actor}).mappings().one())
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        prior_traces = conn.execute(_V5_TRACE, params).all()
+        _install_billing_pause_publisher(conn)
+    with system.begin() as conn:
+        v6._tenant(conn, params)
+        assert dict(conn.execute(_V5_PUBLISH, params).mappings().one()) == written
+    app.dispose()
+    with app.begin() as conn:
+        v6._tenant(conn, actor)
+        read = conn.execute(publication._READ, {**params, **actor}).mappings().one()
+        assert (read["brief_id"], read["brief_version"], read["brief_sha256"], read["brief_bytes"]) == (
+            written["brief_id"], written["brief_version"], written["brief_sha256"], written["brief_bytes"],
+        )
+        assert dict(conn.execute(bounded._HUMAN_ACK, {**written, **actor}).mappings().one()) == acknowledged
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        assert conn.execute(_V5_TRACE, params).all() == prior_traces
+        assert conn.execute(trace._NO_WRITES).one() == (2, 1)
+
+
+def _verify_billing_pause(
+    admin: Engine, app: Engine, system: Engine, params: _Row, bill_item: _Row, failed_item: _Row,
+    result: _Row, review: _Row, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """核对严格账单第一命中、Q72 完整父键、发布和应用回执恢复。"""
+    v6._assert_rejected(app, _V6_PUBLISH, params, "42501", f"permission denied for function {_V6_ENTRY}")
+    v6._assert_rejected(system, _V5_PUBLISH, params, "55000", "P09_BRIEF_RECOVERY_PROFILE_UNAVAILABLE")
+    v6._assert_rejected(system, _V6_PUBLISH, {**params, "brief_input_sha256": "f" * 64},
+                        "23514", "BOUNDED_BRIEF_PAIR_INVALID")
+    with admin.execution_options(isolation_level="REPEATABLE READ").connect() as conn:
+        transaction = conn.begin()
+        v6._tenant(conn, params)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        assert conn.execute(_V6_ORPHAN, params).rowcount == 1
+        with pytest.raises(DBAPIError) as orphan:
+            transaction.commit()
+    o44._assert_rejection(orphan.value, "23514", "BOUNDED_BRIEF_PAIR_INVALID")
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        assert conn.execute(trace._NO_WRITES).one() == (0, 0)
+    written = publication._commit_replay(system, _V6_PUBLISH, params, monkeypatch)
+    assert (written["algorithm_version"], written["verdict"], written["review_status"]) == (
+        6, "PAUSE_AND_INVESTIGATE", "REVIEW_REQUIRED",
+    )
+    assert tuple(written[name] for name in ("executable", "live_activation_allowed", "writes_broker")) == (False, False, False)
+    assert written["matched_precedence_ordinal"] == 0
+    assert isinstance(raw := written["brief_bytes"], bytes)
+    body: JsonValue = loads(raw)
+    assert isinstance(body, dict) and codec._canonical(body) == raw
+    assert body["scope"] == "P09_RECOVERY_BILLING_PAUSE_V6" and body["global_registry_ready"] is False
+    assert body["registry_sha256"] == review["registry_sha256"]
+    assert body["p09_recovery_evidence_sha256"] == result["evidence_sha256"]
+    assert codec._canonical(body["p09_recovery_evidence"]) == result["evidence_bytes"]
+    assert isinstance(failed := body["failed_open_continuation"], dict)
+    assert failed["economic_state"] == "FAILED_CLOSED" and failed["overdue"] is True
+    assert failed["event_sha256"] == failed_item["oc_obligation_event_sha256"]
+    assert isinstance(primary := body["primary_billing_pause"], dict)
+    assert primary["predicate"] == "BILLING_ACTUAL_ALWAYS" and primary["billing_status"] == "UNAVAILABLE"
+    assert primary["effective_basis"] == bill_item["bs_effective_cost_basis"]
+    assert primary["billing_limitation_mode"] == params["billing_limitation_mode"] == _V6_BILLING_MODE
+    assert primary["source"] == {
+        "input_item_ordinal": bill_item["input_item_ordinal"],
+        "source_kind": "BILLING_STATUS",
+        "input_item_sha256": bill_item["input_item_sha256"],
+        "source_sha256": bill_item["source_sha256"],
+    }
+    assert isinstance(disclosure := body["eligible_evidence"], dict) and isinstance(bills := disclosure["billing"], list)
+    bill, = bills
+    assert isinstance(bill, dict) and bill == primary["retained_bill"] and bill["billing_status"] == "UNAVAILABLE"
+    assert bill["cost_resolution_sha256"] == bill_item["bs_cost_resolution_sha256"]
+    assert bill["billing_limitation"] == "ACTUAL_MATCHED_BILL_NOT_AVAILABLE_AT_CUT"
+    assert isinstance(tenant := params["tenant_id"], UUID)
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        original = conn.execute(_Q51, {**params, **bill_item}).one()
+        assert original == ("NO_BILL_CAPABILITY", "UNAVAILABLE", bill["request_receipt_sha256"], bill["bill_match_sha256"])
+        matched, = conn.execute(_V5_TRACE, params).all()
+        assert matched[:6] == (0, "PAUSE_SAFETY_OR_INTEGRITY", True, written["matched_trace_sha256"],
+                               "BILLING_STATUS", bill_item["input_item_sha256"])
+        assert isinstance(observed_bytes := matched[6], bytes) and isinstance(threshold_bytes := matched[7], bytes)
+        observed: JsonValue = loads(observed_bytes)
+        required: JsonValue = loads(threshold_bytes)
+        assert isinstance(observed, dict) and codec._canonical(observed) == observed_bytes
+        assert isinstance(required, dict) and codec._canonical(required) == threshold_bytes
+        assert observed["condition_value"] is True and required["required_condition_value"] is True
+        assert observed["primary_predicate"] == {"kind": "SYSTEM_RULE", "code": "BILLING_ACTUAL_ALWAYS"}
+        assert observed["primary_observed"] == {"kind": "BOOLEAN", "value": False}
+        assert required["primary_threshold"] == {"kind": "BOOLEAN", "value": True}
+        assert conn.execute(trace._NO_WRITES).one() == (1, 1)
+        actor, _ = human._review_actor(conn, tenant)
+    _verify_app_ack(admin, app, params, written, actor, monkeypatch)
+
+
+@pytest.mark.parametrize(("release", "billing_mode"), [
+    pytest.param(True, _V5_BILLING_MODE, id="recovery-reviewed"),
+    pytest.param(False, _V5_BILLING_MODE, id="recovery-unreviewed"),
+    pytest.param(True, _V6_BILLING_MODE, id="billing-pause-reviewed"),
+])
 def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, release: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, release: bool, billing_mode: str,
 ) -> None:
     """从原生委托到期走到独立 SYSTEM 封存、受审发布和应用确认。"""
     admin, app = shadow_v6_candidate_pg
+    strict_billing = billing_mode == _V6_BILLING_MODE
+    upgrade_after_v5 = release and not strict_billing
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=30))
     unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(admin, app, monkeypatch)
@@ -524,8 +707,11 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
         with admin.begin() as conn:
             v6._tenant(conn, deadline_keys)
             population = eligible._freeze_population(conn, unit)
-            end = eligible._prepare_evaluation_window(conn, unit, _prepare_recovery_policy, lead_seconds=12)
+            prepare = partial(_prepare_recovery_policy, billing_mode=billing_mode)
+            end = eligible._prepare_evaluation_window(conn, unit, prepare, lead_seconds=12)
         approval = _approve_recovery_registry(admin, deadline_keys, monkeypatch, release=release)
+        if strict_billing:
+            approval = _approve_billing_pause_registry(admin, approval, monkeypatch)
         with admin.begin() as conn:
             v6._tenant(conn, deadline_keys)
             keys = eligible._draft(conn, unit, assessment.resolution, population, monkeypatch, None, prepared_end=end)
@@ -553,6 +739,8 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
             ):
                 conn.exec_driver_sql(codec._pinned(p09._SOURCE / name, pin).decode(),
                                      execution_options=archive._NO_PARAMETERS)
+            if not upgrade_after_v5:
+                _install_billing_pause_publisher(conn)
         p09._approve_capacity(admin, keys, settlement_events=3)
         assert isinstance(writer_login := writer.url.username, str)
         approve_staged_settlement_deadline_fixture(admin, tenant, writer_login)
@@ -598,8 +786,8 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
             with admin.begin() as conn:
                 v6._tenant(conn, keys)
                 p09._verify_staged_hashes(conn, sealed)
-                item, = [dict(row) for row in conn.execute(brief._READ, sealed).mappings()
-                         if row["source_kind"] == "OPEN_CONTINUATION"]
+                rows = [dict(row) for row in conn.execute(brief._READ, sealed).mappings()]
+            item, = [row for row in rows if row["source_kind"] == "OPEN_CONTINUATION"]
             _assert_failed_item(item, sealed, terminal, q77, retained, due, deadline)
 
             first_metrics = opened._read_p09_metrics(admin, {**keys, **sealed})
@@ -608,8 +796,17 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
                 v6._tenant(conn, keys)
                 assert dict(conn.execute(p09._SEAL, keys).mappings().one()) == sealed
             assert opened._read_p09_metrics(admin, {**keys, **sealed}) == first_metrics
-            _verify_recovery_publication(admin, app, rr, {**keys, **sealed}, item, first_metrics, approval,
-                                         monkeypatch, release=release)
+            params = {**keys, **sealed}
+            if strict_billing:
+                bill_item, = [row for row in rows if row["source_kind"] == "BILLING_STATUS"]
+                _verify_billing_pause(admin, app, rr, params, bill_item, item, first_metrics, approval, monkeypatch)
+            else:
+                published = _verify_recovery_publication(
+                    admin, app, rr, params, item, first_metrics, approval, monkeypatch, release=release,
+                )
+                if upgrade_after_v5:
+                    assert published is not None
+                    _coinstall_and_replay_existing_v5(admin, app, rr, params, *published)
 
     assert _historical_snapshot(admin, keys) == old_outcome
     assert deadline_proof._source_snapshot(admin, deadline_keys) == closed
