@@ -174,11 +174,11 @@ def _seed_portfolio(
     return portfolio
 
 
-def _seed_buy_parents(
+def prepare_native_buy_preproposal_scope(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
     *, slot_sha256: str, assessment_funding: Row | None = None,
-) -> Row:
-    """把已有 Q12 及合成经济前置链交给原 C0 规范器和 O44 开仓。"""
+) -> tuple[Row, Row, Row, datetime]:
+    """按原 Q12 和行情准备 Q15、开仓批次及执行槽。时点或范围失配时抛异常。"""
     tenant = policy["tenant_id"]
     assert isinstance(tenant, UUID) and unit["security_id"] == market.security_id
     assert all(unit[key] == experiment[key] for key in phase._EXPERIMENT_KEY)
@@ -203,6 +203,17 @@ def _seed_buy_parents(
         "slot_policy_sha256": phase._named_digest("o08-buy-slot-policy"),
         "slot_sha256": slot_sha256, "created_at": stamp,
     })
+    return portfolio, lot, scope, stamp
+
+
+def _seed_buy_parents(
+    conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
+    *, slot_sha256: str, assessment_funding: Row | None = None,
+) -> Row:
+    """把已有 Q12 及合成经济前置链交给原 C0 规范器和 O44 开仓。"""
+    portfolio, lot, scope, stamp = prepare_native_buy_preproposal_scope(
+        conn, policy, experiment, unit, market, slot_sha256=slot_sha256, assessment_funding=assessment_funding,
+    )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(physical, "_unit_scope", lambda *_: (scope, {key: policy[key] for key in physical._POLICY_KEY}))
         patch.setattr(physical, "_STAMP", stamp)

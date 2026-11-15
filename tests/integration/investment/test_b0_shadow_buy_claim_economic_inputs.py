@@ -124,9 +124,23 @@ def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> N
         )
         WHERE (q.tenant_id,q.proposal_id,q.proposal_version) = (:tenant_id,:proposal_id,:proposal_version)
     """), proposal).mappings().one())
+    seed_opening_for_portfolio(conn, portfolio, balance=balance)
 
+
+def seed_opening_for_portfolio(
+    conn: Connection, portfolio: Row, *, balance: int, opening_time: datetime | None = None,
+) -> None:
+    """参数为隔离事务、已写入 Q15 与合成余额。沿原 O44/O14 写入开仓，失配时抛异常。"""
+    genesis_override: Row = {}
+    opening_override: Row = {}
+    if opening_time is not None:
+        assert isinstance(origin := portfolio["created_at"], datetime) and origin <= opening_time
+        genesis_override["operation_time"] = origin
+        opening_override["operation_time"] = opening_time
     # 仅移除准备夹具的结构占位行。Q15 外键延迟到提交，以便 O44 写入真实替代行。
-    plan = dict(conn.execute(runtime._PLAN, {**portfolio, **runtime._GENESIS.params()}).mappings().one())
+    plan = dict(conn.execute(
+        runtime._PLAN, {**portfolio, **runtime._GENESIS.params(), **genesis_override},
+    ).mappings().one())
     updated = {**portfolio, **{head: plan[key] for head, key in zip(genesis._HEAD, genesis._AUTHORITY, strict=True)}}
     conn.execute(runtime._SET_HEAD, updated)
     assert conn.execute(text("""
@@ -135,9 +149,9 @@ def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> N
             = (:tenant_id,:portfolio_id,0,:head_economic_commit_sha256)
         RETURNING projection_receipt_id
     """), portfolio).scalar_one() is not None
-    assert runtime._append(conn, updated, runtime._GENESIS) == plan
-    opened, opening = runtime._advance(conn, updated, runtime._OPENING)
-    cash = admission.seed_cash(conn, opened)
+    assert runtime._append(conn, updated, runtime._GENESIS, overrides=genesis_override) == plan
+    opened, opening = runtime._advance(conn, updated, runtime._OPENING, overrides=opening_override)
+    cash = admission.seed_cash(conn, opened, created_at=opening_time)
     if balance != cash["balance_minor"]:
         cash["balance_minor"] = balance
         assert conn.execute(text("""

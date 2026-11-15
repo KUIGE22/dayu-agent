@@ -106,9 +106,10 @@ def _genesis(engine: Engine) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar]
 
 def _advance(
     conn: Connection, portfolio: dict[str, SqlScalar], operation: _Operation,
+    *, overrides: dict[str, SqlScalar] | None = None,
 ) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar]]:
     """执行 O44 和夹具 Q15 CAS，返回头和回执，失配时抛断言。"""
-    receipt = _append(conn, portfolio, operation)
+    receipt = _append(conn, portfolio, operation, overrides=overrides)
     updated = genesis._cas_head(conn, portfolio, receipt)
     assert updated is not None
     assert receipt["economic_commit_ordinal"] == operation.ordinal
