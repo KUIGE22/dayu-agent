@@ -1,5 +1,6 @@
 """用同一真实 BUY 单元的三臂终态装配 O11 批次夹具。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
@@ -22,6 +23,7 @@ from tests.integration.investment.o28_no_effect import read_financial_rows
 from tests.integration.investment.o28_research_parent import Row
 
 _ARMS = ("Q0", "A1", "A2")
+_PREPARE_ASSESSMENT = partial(veto.seed_retained_peer_reject, require_materializing_batch=True)
 _UNIT_DOMAIN = "DAYU_STAGED_O11_UNIT_MANIFEST_V1"
 _SLOT_DOMAIN = "DAYU_STAGED_O11_SLOT_MANIFEST_V1"
 _ORDER = "array_position(ARRAY['Q0','A1','A2'],arm_code::text)"
@@ -64,6 +66,7 @@ class O11BuyVetoFixture:
 
 def _prepare_inputs(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch,
+    prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment],
 ) -> tuple[Row, Row, tuple[veto.RetainedPeerProposal, ...]]:
     """参数为隔离引擎和夹具替换器，在首次 Q13 插入绑定两个根，返回实际 BUY 义务、领取与同行提案。"""
     unit_sha = phase._named_digest(f"o11-synthetic-unit:{uuid4()}")
@@ -94,8 +97,7 @@ def _prepare_inputs(
         patch.setattr(phase, "_insert", insert_with_declared_manifests)
         patch.setattr(same_cut.settlement, "_DUE_LEAD", timedelta(seconds=15))
         obligation, claim, _, peers = veto.prepare_peer_no_effect(
-            admin, app, patch,
-            prepare_assessment=partial(veto.seed_retained_peer_reject, require_materializing_batch=True),
+            admin, app, patch, prepare_assessment=prepare_assessment,
         )
     assert all(obligation[key] == batch[key] for key in phase._BATCH_KEY)
     return obligation, claim, peers
@@ -124,6 +126,7 @@ def _complete_inputs(conn: Connection, obligation: Row) -> Row:
 
 def prepare_o11_buy_veto_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, defer_last_peer: bool = False,
+    prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment] = _PREPARE_ASSESSMENT,
 ) -> O11BuyVetoFixture:
     """从真实受保护 BUY、应用 O15 和两个原生 VETO 装配 O11 当前正例。
 
@@ -132,6 +135,7 @@ def prepare_o11_buy_veto_fixture(
         app: 正常受限执行、研究和结算的应用引擎。
         monkeypatch: 仅在输入种子分配时替换各行首次插入的精确摘要。
         defer_last_peer: 保留真正 A2 提案和槽，由调用者在缺失终态的拒绝后执行原生 O28。
+        prepare_assessment: 在 Q13 物化期间提交同一单元的 REJECT 评估和首份解析。
 
     Returns:
         三槽已存在、执行仍为 OPEN 的 Q13 和当前已提交的各臂终态。
@@ -143,7 +147,7 @@ def prepare_o11_buy_veto_fixture(
     with admin.begin() as conn:
         conn.exec_driver_sql(codec._pinned(batch_guard._SOURCE, batch_guard._SOURCE_SHA256).decode(),
                             execution_options=archive._NO_PARAMETERS)
-    obligation, claim, peers = _prepare_inputs(admin, app, monkeypatch)
+    obligation, claim, peers = _prepare_inputs(admin, app, monkeypatch, prepare_assessment)
     with admin.begin() as conn:
         batch = _complete_inputs(conn, obligation)
         effect.install_peer_no_effect_fixture(conn)
