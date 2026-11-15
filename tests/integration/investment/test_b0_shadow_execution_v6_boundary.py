@@ -120,7 +120,9 @@ _UNCHANGED_RELATIONS = (
 )
 
 
-def _shadow_v6_database(candidate: bytes | None = None) -> Iterator[tuple[Engine, Engine]]:
+def _shadow_v6_database(
+    candidate: bytes | None = None, *, install_platform: Callable[[Engine, bytes], None] | None = None,
+) -> Iterator[tuple[Engine, Engine]]:
     """参数为已核验的候选 SQL。产出独占管理和应用引擎，缺件或安装失败时抛异常。"""
     bootstrap = archive._archived_sql(archive._BOOTSTRAP, archive._BOOTSTRAP_SHA)
     native = archive._archived_sql(_NATIVE, _NATIVE_SHA)
@@ -131,11 +133,14 @@ def _shadow_v6_database(candidate: bytes | None = None) -> Iterator[tuple[Engine
         _create_database(cluster.bootstrap_dsn, database)
         admin = create_engine(cluster.dsn_for_database(database, "postgres"), hide_parameters=True)
         try:
+            if install_platform is not None:
+                install_platform(admin, bootstrap)
             with admin.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
                 assert conn.exec_driver_sql("SHOW server_version_num").scalar_one() == "160014"
-                conn.exec_driver_sql("SET dayu.bootstrap_profile = 'root-owned-fresh-empty-v1'")
-                conn.exec_driver_sql(bootstrap.decode(), execution_options=archive._NO_PARAMETERS)
-                conn.exec_driver_sql("RESET dayu.bootstrap_profile")
+                if install_platform is None:
+                    conn.exec_driver_sql("SET dayu.bootstrap_profile = 'root-owned-fresh-empty-v1'")
+                    conn.exec_driver_sql(bootstrap.decode(), execution_options=archive._NO_PARAMETERS)
+                    conn.exec_driver_sql("RESET dayu.bootstrap_profile")
                 conn.exec_driver_sql(native.decode(), execution_options=archive._NO_PARAMETERS)
             with admin.begin() as conn:
                 for source in sources:

@@ -48,7 +48,10 @@ def _complete_reject_outcome(arc: Row, invocation: Row, raw: bytes) -> tuple[Run
 
 def prepare_o10_buy_veto_assessed_source(
     admin: Engine, app: Engine, unit: Row, scope: Row, *,
-    prepare_source_item: Callable[[Connection, Row, Row], None] = assessment._seed_source_item,
+    prepare_source_item: Callable[[Connection, Row, Row], None] | None = assessment._seed_source_item,
+    read_assessment_context: Callable[[Connection, Row], tuple[assessment.AssessmentExpectedContext, Row]] = (
+        assessment._read_assessment_context
+    ),
 ) -> veto.RetainedPeerAssessment:
     """在 Q13 物化期间提交 REJECT 原生评估及该调用的首版费用估算。
 
@@ -58,6 +61,7 @@ def prepare_o10_buy_veto_assessed_source(
         unit: 正式 BUY 所属的完整 Q12 身份。
         scope: 原 Q0 投资组合的完整身份。
         prepare_source_item: 核对或准备原生评估的证据来源。
+        read_assessment_context: 沿实际 Q12 验证评估来源与字节。
     Returns:
         同一调用的原生评估、实际已提交结果和 4 minor 的估算。
     Raises:
@@ -66,7 +70,7 @@ def prepare_o10_buy_veto_assessed_source(
     source = veto.seed_retained_peer_reject(
         admin, app, unit, scope, require_materializing_batch=True,
         build_outcome=_complete_reject_outcome, prepare_sent_cost=complete._prepare_p09_complete,
-        prepare_source_item=prepare_source_item,
+        prepare_source_item=prepare_source_item, read_assessment_context=read_assessment_context,
         revise_sent_cost=cuts._commit_p09_initial_estimate,
     )
     keys = {**unit, **source.result, "tenant": unit["tenant_id"]}

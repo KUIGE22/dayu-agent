@@ -16,6 +16,7 @@ from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_snapshot_storage_guards as snapshots
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment.o08_native_buy_evidence_fixture import seal_native_buy_evidence_fixture
+from tests.integration.investment.o08_native_buy_m1_assessment_fixture import validate_retained_m1_bundle
 from tests.integration.investment.o28_research_parent import Row
 
 _POLICY_KEY = ("tenant_id", "policy_snapshot_id", "policy_snapshot_version", "policy_snapshot_sha256")
@@ -230,7 +231,7 @@ def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: dateti
 def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
     *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
-    assessment_funding: Row | None = None,
+    assessment_funding: Row | None = None, retained_evidence: Row | None = None,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -245,6 +246,7 @@ def _seed_unit(
         quote_knowledge: 首次写入 Q03/Q04 的实际报价和日历截点。
         population: 可选的单一 Q12 和三个执行槽的预声明摘要。
         assessment_funding: 首次物化时应封存进 Q07 的期初资金工件。
+        retained_evidence: 已提交的原生证据包完整键。
     Returns:
         新插入的 Q12 MATERIALIZED 整行。
     Raises:
@@ -279,7 +281,13 @@ def _seed_unit(
         "input_row_version": 0, "execution_row_version": 0, "ineligible_finalization_row_version": 0,
         "created_at": stamp,
     })
-    if assessment_funding is None:
+    if retained_evidence is not None:
+        assert assessment_funding is None and retained_evidence["tenant_id"] == tenant
+        assert set(retained_evidence) == {
+            "tenant_id", "evidence_bundle_id", "evidence_bundle_version", "evidence_bundle_sha256",
+        }
+        evidence = retained_evidence
+    elif assessment_funding is None:
         evidence = {"tenant_id": tenant, **snapshots._ids("evidence_bundle")}
         phase._insert(conn, phase._EVIDENCE, {
             **evidence, "expected_item_count": 0, "manifest_bytes": b'{"fixture":"phase evidence"}',
@@ -321,6 +329,7 @@ def _quote_knowledge(policy: Row, quote: Row) -> Row:
 def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
     population: NativeBuyPopulationPlan | None = None, assessment_funding: Row | None = None,
+    retained_evidence: Row | None = None,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -331,6 +340,7 @@ def attach_native_buy_policy_parents(
         market_quote: 可选已发布市场报价整行。省略时仅核对首批物理外键。
         population: 可选的 O11 同批次清单计划，在 Q13 和 Q12 首次插入时承诺。
         assessment_funding: 可选已提交 Q02 资金工件，在 Q12 首次绑定前封存同一证据包。
+        retained_evidence: 可选实际 Q07 完整键，用于 Q12 首次物化。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -358,10 +368,14 @@ def attach_native_buy_policy_parents(
             _seed_security(writer, security_id, currency)
             stamp = writer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
             assert isinstance(stamp, datetime) and stamp >= policy_sealed_at
+            if retained_evidence is not None:
+                assert retained_evidence["tenant_id"] == tenant
+                validate_retained_m1_bundle(writer, retained_evidence, security_id, stamp)
             experiment = _seed_experiment(writer, policy, currency, stamp)
             assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
-                              quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding)
+                              quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding,
+                              retained_evidence=retained_evidence)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid

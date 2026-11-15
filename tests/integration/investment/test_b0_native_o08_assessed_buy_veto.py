@@ -1,8 +1,10 @@
 """在同一原生 USD 策略和组合 BUY 上验证三臂评估及持久人工确认。"""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from json import loads
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -26,6 +28,13 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o08_policy_seal as o08
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.held_buy_veto_market_fixture import held_buy_veto_return_window_seconds
+from tests.integration.investment.m1_protected_buy_coinstall import install_m1_protected_buy_capture
+from tests.integration.investment.m1_protected_buy_source_fixture import (
+    bootstrap_m1_protected_buy_database,
+    capture_m1_buy_evidence,
+    read_native_m1_evidence_physical,
+    upgrade_protected_buy_to_m1_source_revision,
+)
 from tests.integration.investment.o08_genesis8_coinstall import (
     GENESIS_VERIFY_SHA256,
     install_genesis8_for_protected_buy,
@@ -49,6 +58,7 @@ from tests.integration.investment.o08_native_buy_execution_fixture import (
     execute_native_buy_with_o08_policy,
     prepare_native_buy_market,
 )
+from tests.integration.investment.o08_native_buy_m1_assessment_fixture import validate_retained_m1_bundle
 from tests.integration.investment.o08_native_buy_policy_parents import (
     attach_native_buy_policy_parents,
     plan_native_buy_population,
@@ -122,25 +132,67 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
 ) -> None:
     """以真实 BUY、Q21、O15 和同行来源驱动同 Q09 的评估与人工确认，失配时抛断言。"""
     admin, app = shadow_v6_candidate_pg
+    _run_assessed_buy(admin, app, monkeypatch)
+
+
+def test_native_m1_capture_is_first_q12_source_for_protected_buy_and_human_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在保护过的组合 BUY 同库使用实际 M1 归档证据，经过原账本直至人工 ACK。"""
+    with contextmanager(v6._shadow_v6_database)(
+        codec._pinned(v6._CANDIDATE, v6._CANDIDATE_SHA), install_platform=bootstrap_m1_protected_buy_database,
+    ) as (admin, app):
+        _run_assessed_buy(admin, app, monkeypatch, m1_path=tmp_path)
+
+
+def _run_assessed_buy(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, m1_path: Path | None = None,
+) -> None:
+    """按隔离引擎和可选原 M1 来源运行同一 BUY、评估及人工回执流程，失配时抛断言。"""
     tenant = uuid4()
     buy._install(admin)
+    if m1_path is not None:
+        with admin.begin() as conn:
+            assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+            original = parents._protected_routines(conn)
+        upgrade_protected_buy_to_m1_source_revision(admin)
+        with admin.begin() as conn:
+            assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+            current = parents._protected_routines(conn)
+            assert all(current.get(oid) == definition for oid, definition in original.items())
     with admin.begin() as conn:
         install_genesis8_for_protected_buy(conn)
         o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
-        conn.execute(
-            text("""
-                INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
-                VALUES (:id,:slug,'Synthetic native assessed BUY','active')
-            """),
-            {"id": tenant, "slug": f"native-assessed-buy-{tenant.hex}"},
-        )
+        if m1_path is None:
+            conn.execute(
+                text("""
+                    INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
+                    VALUES (:id,:slug,'Synthetic native assessed BUY','active')
+                """),
+                {"id": tenant, "slug": f"native-assessed-buy-{tenant.hex}"},
+            )
     install_native_buy_settlement(admin)
     with admin.begin() as conn:
         p09.install_terminal_clock_fixture(conn)
         install_native_buy_assessed_peers(conn)
         install_native_buy_evidence_guards(conn)
+        if m1_path is not None:
+            install_m1_protected_buy_capture(conn)
+        assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+    m1_evidence = capture_m1_buy_evidence(admin, m1_path) if m1_path is not None else None
+    if m1_evidence is not None:
+        tenant = m1_evidence.tenant
+        with admin.begin() as conn:
+            v6._tenant(conn, {"tenant": tenant})
+            stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            with pytest.raises(AssertionError, match="exact unit security"):
+                validate_retained_m1_bundle(conn, m1_evidence.bundle, uuid4(), stamp)
+            assert conn.exec_driver_sql("SELECT count(*) FROM dayu_platform.quant_experiment_units").scalar_one() == 0
+            assert conn.exec_driver_sql("SELECT count(*) FROM dayu_platform.execution_effect_bundles").scalar_one() == 0
+    with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
-        assessment_funding = genesis._typed_artifact(conn, tenant, "funding")
+        assessment_funding = genesis._typed_artifact(conn, tenant, "funding") if m1_evidence is None else None
         same_cut.native_cut.install_common_outcome_cut_fixture(conn)
         same_cut.human._install_review(conn)
         same_cut.install_settled_observation_fixture(conn)
@@ -157,27 +209,31 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
     policy, security, locator = usd._commit_policy(
         admin, tenant, cutoff, due, monkeypatch,
         return_window_seconds=return_window, required_external_gate_codes=(brief.gate._GATE,),
+        security_id=m1_evidence.security if m1_evidence is not None else None,
     )
     retained_policy = o08._read_committed(admin, locator)
     market = prepare_native_buy_market(admin, policy)
     population = plan_native_buy_population()
     experiment, unit = attach_native_buy_policy_parents(
         admin, policy, security, market_quote=market.quote, population=population,
-        assessment_funding=assessment_funding,
+        assessment_funding=assessment_funding, retained_evidence=m1_evidence.bundle if m1_evidence is not None else None,
     )
+    read_evidence = read_native_buy_unit_evidence if m1_evidence is None else read_native_m1_evidence_physical
     with admin.begin() as observer:
         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
         v6._tenant(observer, {"tenant": tenant})
-        sealed_evidence = read_native_buy_unit_evidence(observer, unit)
-    with admin.begin() as negative:
-        v6._tenant(negative, {"tenant": tenant})
-        assert_native_buy_evidence_immutable(negative, unit)
+        sealed_evidence = read_evidence(observer, unit)
+    if m1_evidence is None:
+        with admin.begin() as negative:
+            v6._tenant(negative, {"tenant": tenant})
+            assert_native_buy_evidence_immutable(negative, unit)
     claim, obligation = execute_native_buy_with_o08_policy(
         admin, app, policy, experiment, unit, market, monkeypatch, slot_sha256=population.slot_sha256["Q0"],
         assessment_funding=assessment_funding,
     )
     peers = prepare_native_buy_assessed_peers(
         admin, app, claim, obligation, monkeypatch, slot_sha256=population.slot_sha256,
+        use_m1_evidence=m1_evidence is not None,
     )
     settled = settle_native_policy_buy(admin, app, obligation, monkeypatch, p09_terminal_clock=True)
     assert settled.unit_id == unit["unit_id"] and settled.obligation_id == obligation["obligation_id"]
@@ -199,7 +255,7 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
         v6._tenant(observer, keys)
         assert cas._read(observer, cas._EXPERIMENT, keys)["state"] == "EVALUATED"
         assert cas._read(observer, cas._UNIT, keys)["unit_state"] == "EVALUATED"
-        assert read_native_buy_unit_evidence(observer, unit) == sealed_evidence
+        assert read_evidence(observer, unit) == sealed_evidence
         assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
         _assert_retained_routines(protected, parents._protected_routines(observer))
     assert o08._read_committed(admin, locator) == retained_policy

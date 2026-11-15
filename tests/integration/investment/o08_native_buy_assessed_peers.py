@@ -22,6 +22,7 @@ from tests.integration.investment import test_b0_provider_operation_c1_compat as
 from tests.integration.investment import test_b0_same_unit_peer_veto as veto
 from tests.integration.investment.o10_buy_veto_assessed_cost_fixture import prepare_o10_buy_veto_assessed_source
 from tests.integration.investment.o08_native_buy_evidence_fixture import read_native_buy_evidence_fixture
+from tests.integration.investment.o08_native_buy_m1_assessment_fixture import read_native_buy_m1_assessment_context
 from tests.integration.investment.o28_no_effect import read_financial_rows
 from tests.integration.investment.o28_research_parent import Row, install_fixture_research_routines
 from tests.integration.investment.test_b0_staged_o15_research_owner_coinstall import (
@@ -57,7 +58,7 @@ def install_native_buy_assessed_peers(conn: Connection) -> None:
 
 def prepare_native_buy_assessed_peers(
     admin: Engine, app: Engine, claim: Row, obligation: Row, monkeypatch: pytest.MonkeyPatch, *,
-    slot_sha256: Mapping[str, str],
+    slot_sha256: Mapping[str, str], use_m1_evidence: bool = False,
 ) -> NativeBuyAssessedPeers:
     """从刚提交的原生 Q0 FILL 建立同单元评估和两臂零增量。
 
@@ -68,6 +69,7 @@ def prepare_native_buy_assessed_peers(
         obligation: 该 FILL 留下的真实初代 Q21 整行。
         monkeypatch: 仅用于将旧夹具复用到现有 BUY 和预声明槽。
         slot_sha256: Q13 首次写入时承诺的三个槽摘要。
+        use_m1_evidence: 从首次 Q12 直接读取已核验的 M1 证据。
     Returns:
         原 Q21、现有 Q13 的 INPUT_COMPLETE 后像、原生评估及已完成 O28 的两个提案。
     Raises:
@@ -107,10 +109,14 @@ def prepare_native_buy_assessed_peers(
         scoped_patch.setattr(same_cut, "_install_lanes", installed)
         scoped_patch.setattr(same_cut, "_fill_buy", read_committed_buy)
         scoped_patch.setattr(phase, "_insert", insert_declared_peer_slot)
+        if use_m1_evidence:
+            prepare_assessment = partial(prepare_o10_buy_veto_assessed_source, prepare_source_item=None,
+                                         read_assessment_context=read_native_buy_m1_assessment_context)
+        else:
+            prepare_assessment = partial(prepare_o10_buy_veto_assessed_source,
+                                         prepare_source_item=read_native_buy_evidence_fixture)
         retained, observed_claim, assessment, peers = veto.prepare_peer_no_effect(
-            admin, app, scoped_patch,
-            prepare_assessment=partial(prepare_o10_buy_veto_assessed_source,
-                                       prepare_source_item=read_native_buy_evidence_fixture),
+            admin, app, scoped_patch, prepare_assessment=prepare_assessment,
         )
     assert retained == obligation and observed_claim == claim
     assert tuple(peer.scope["arm_code"] for peer in peers) == _PEERS
