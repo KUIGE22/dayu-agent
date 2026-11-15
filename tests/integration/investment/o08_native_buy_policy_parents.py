@@ -184,7 +184,9 @@ def _expect_policy_fk(conn: Connection, table: str, row: Row, expected: set[str]
     assert cause.sqlstate == "23503" and cause.diag.constraint_name in expected
 
 
-def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: datetime) -> Row:
+def _seed_experiment(
+    conn: Connection, policy: Row, currency: str, stamp: datetime, *, planned_arms: tuple[Row, ...],
+) -> Row:
     """使用真实 Q09 和合成其余参数构造首行 Q10。
 
     Args:
@@ -192,6 +194,7 @@ def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: dateti
         policy: 已提交的精确 Q09。
         currency: 策略确定的费用币种。
         stamp: 已封存策略之后的数据库时钟。
+        planned_arms: 需要由原 Q11 DRAFT 守卫登记的预分配实验臂。
     Returns:
         供 Q12 写入使用的 Q10 RUNNING 整行。
     Raises:
@@ -218,6 +221,10 @@ def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: dateti
     _expect_policy_fk(conn, phase._EXPERIMENTS, {**draft, "cost_base_currency": other_currency},
                       {"fk_experiment_cost_currency"})
     phase._insert(conn, phase._EXPERIMENTS, draft)
+    for arm in planned_arms:
+        phase._insert(conn, phase._ARMS, {
+            **arm, **{key: draft[key] for key in phase._EXPERIMENT_KEY}, "created_at": stamp,
+        })
     admitted = dict(conn.execute(_ADVANCE, {**draft, "old_state": "DRAFT", "old_version": 0,
                                            "new_state": "ADMITTED"}).mappings().one())
     running = dict(conn.execute(_ADVANCE, {**draft, "old_state": "ADMITTED", "old_version": 1,
@@ -329,7 +336,7 @@ def _quote_knowledge(policy: Row, quote: Row) -> Row:
 def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
     population: NativeBuyPopulationPlan | None = None, assessment_funding: Row | None = None,
-    retained_evidence: Row | None = None,
+    retained_evidence: Row | None = None, planned_arms: tuple[Row, ...] = (),
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -341,6 +348,7 @@ def attach_native_buy_policy_parents(
         population: 可选的 O11 同批次清单计划，在 Q13 和 Q12 首次插入时承诺。
         assessment_funding: 可选已提交 Q02 资金工件，在 Q12 首次绑定前封存同一证据包。
         retained_evidence: 可选实际 Q07 完整键，用于 Q12 首次物化。
+        planned_arms: 可选原 Q11 草稿期登记成员，先于 Q10 准入。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -371,7 +379,7 @@ def attach_native_buy_policy_parents(
             if retained_evidence is not None:
                 assert retained_evidence["tenant_id"] == tenant
                 validate_retained_m1_bundle(writer, retained_evidence, security_id, stamp)
-            experiment = _seed_experiment(writer, policy, currency, stamp)
+            experiment = _seed_experiment(writer, policy, currency, stamp, planned_arms=planned_arms)
             assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
                               quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding,

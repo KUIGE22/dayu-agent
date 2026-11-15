@@ -146,11 +146,16 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
 
 def _seed_portfolio(
     conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, *, assessment_funding: Row | None = None,
+    registered_arm_id: UUID | None = None,
 ) -> Row:
-    """按隔离事务与同一 Q10 写入 Q0/Q15。已有评估资金来源直接复用，外键失配时抛异常。"""
-    arm = {**phase._arm({name: experiment[name] for name in phase._EXPERIMENT_KEY}), "created_at": stamp}
-    phase._insert(conn, phase._ARMS, arm)
-    identity = {**{name: arm[name] for name in (*phase._EXPERIMENT_KEY, "arm_id", "arm_code")},
+    """在指定事务、实验及时间写入 Q0/Q15，返回 Q15，父键或资金来源失配时报错。"""
+    experiment_key = {name: experiment[name] for name in phase._EXPERIMENT_KEY}
+    if registered_arm_id is None:
+        arm = {**phase._arm(experiment_key), "created_at": stamp}
+        phase._insert(conn, phase._ARMS, arm)
+        registered_arm_id = arm["arm_id"]
+        assert isinstance(registered_arm_id, UUID)
+    identity = {**experiment_key, "arm_id": registered_arm_id, "arm_code": "Q0",
                 **phase.snapshots._ids("portfolio")}
     root, commit = phase._named_digest("o08-genesis-manifest"), phase._named_digest("o08-genesis-commit")
     funding_source = genesis._typed_artifact(conn, tenant, "funding") if assessment_funding is None else assessment_funding
@@ -176,7 +181,7 @@ def _seed_portfolio(
 
 def prepare_native_buy_preproposal_scope(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
-    *, slot_sha256: str, assessment_funding: Row | None = None,
+    *, slot_sha256: str, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
 ) -> tuple[Row, Row, Row, datetime]:
     """按原 Q12 和行情准备 Q15、开仓批次及执行槽。时点或范围失配时抛异常。"""
     tenant = policy["tenant_id"]
@@ -184,7 +189,9 @@ def prepare_native_buy_preproposal_scope(
     assert all(unit[key] == experiment[key] for key in phase._EXPERIMENT_KEY)
     stamp = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
     assert isinstance(stamp, datetime) and market.cutoff_at <= stamp < market.next_open_at
-    portfolio = _seed_portfolio(conn, experiment, tenant, stamp, assessment_funding=assessment_funding)
+    portfolio = _seed_portfolio(
+        conn, experiment, tenant, stamp, assessment_funding=assessment_funding, registered_arm_id=registered_arm_id,
+    )
     lot: Row = {
         **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
         "security_id": market.security_id, "acquired_market_date": market.cutoff_at.date().isoformat(),

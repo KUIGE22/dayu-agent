@@ -1,4 +1,4 @@
-"""在 Q40/Q42 与请求尚未建立时核对合格 BUY 的原生开仓和行情。"""
+"""在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
 from datetime import datetime, timedelta, timezone
 from json import loads
@@ -6,14 +6,19 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg.errors import CheckViolation, LockNotAvailable
+from psycopg.errors import ActiveSqlTransaction, CheckViolation, LockNotAvailable
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
+from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
+from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_ineligible_treatment_lines as o49
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
+from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_reservation_runtime as original_scope
 from tests.integration.investment import test_b0_shadow_fill_source_selection as approvals
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
@@ -27,7 +32,12 @@ from tests.integration.investment.o08_native_buy_execution_fixture import (
     prepare_native_buy_market,
     prepare_native_buy_preproposal_scope,
 )
-from tests.integration.investment.o08_native_buy_policy_parents import attach_native_buy_policy_parents
+from tests.integration.investment.o08_native_buy_policy_parents import (
+    NativeBuyPopulationPlan,
+    _seed_security,
+    attach_native_buy_policy_parents,
+    plan_native_buy_population,
+)
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
@@ -40,6 +50,7 @@ pytestmark = pytest.mark.integration
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _PINS = (
+    ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
     ("o26-eligible-market-source.sql", "0b7f810d7df2163a54efd237a56ec0497b30433507ec0cc840f2499025cf2fb3"),
 )
@@ -60,11 +71,24 @@ _MARKET = text("""
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
 """)
+_POPULATION = text("""
+    SELECT to_jsonb(p.experiment) AS experiment,to_jsonb(p.batch) AS batch,
+           to_jsonb(p.unit) AS unit,to_jsonb(p.slots) AS slots
+    FROM dayu_platform._read_o26_eligible_population_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),
+        :unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:candidate_id,:security_id
+    ) p
+""")
 _SLOT = text("""
     SELECT decision_slot_id FROM dayu_platform.quant_decision_slots
     WHERE (tenant_id,unit_id,unit_version,unit_sha256,arm_id,arm_code)
         =(:tenant_id,:unit_id,:unit_version,:unit_sha256,:arm_id,:arm_code)
 """)
+_READ_UNIT = text(f"SELECT * FROM dayu_platform.{phase._UNITS} WHERE "
+                  + " AND ".join(f"{key}=:{key}" for key in phase._UNIT_KEY))
+_READ_SLOTS = text(f"SELECT * FROM dayu_platform.{phase._SLOTS} WHERE "
+                   + " AND ".join(f"{key}=:{key}" for key in phase._UNIT_KEY))
 _ABSENT = text("""
     SELECT (SELECT count(*) FROM dayu_platform.trade_proposals WHERE tenant_id=:tenant_id),
            (SELECT count(*) FROM dayu_platform.risk_verdicts WHERE tenant_id=:tenant_id),
@@ -99,15 +123,40 @@ _ECONOMIC = (
     "dayu_platform.shadow_projection_receipts", "dayu_platform.shadow_ledger_transactions",
     "dayu_platform.shadow_ledger_postings",
 )
+_INPUTS = tuple(f"dayu_platform.{table}" for table in (
+    phase._EXPERIMENTS, phase._BATCHES, phase._UNITS, phase._SLOTS,
+))
+_INPUT_LOCKS = (
+    (phase._EXPERIMENTS, phase._EXPERIMENT_KEY),
+    (phase._BATCHES, phase._BATCH_KEY),
+    (phase._UNITS, phase._UNIT_KEY),
+)
 
 
-def _stage_preproposal(admin: Engine, patch: pytest.MonkeyPatch) -> tuple[Row, NativeBuyMarket]:
-    """在隔离库封存原 O08，准备 Q22/Q23/Q65 夹具和真实开仓。父键或审核失败时抛异常。"""
+def _stage_preproposal(
+    admin: Engine, patch: pytest.MonkeyPatch,
+) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan]:
+    """准备尚未完成 C13 转移的合格 BUY 输入。
+
+    Args:
+        admin: 独占合成数据库的管理引擎。
+        patch: 临时控制市场审批及合成 Q22/Q23/Q65 起始时间的夹具。
+    Returns:
+        Q0 及直接父键、原行情、Q13 首次写入前声明的单元和槽清单。
+    Raises:
+        AssertionError: 时点、完整父键、资格或前置状态失配。
+        DBAPIError: 持久化或源安装触发数据库拒绝。
+    """
     tenant = uuid4()
     buy._install(admin)
     with admin.begin() as conn:
         install_genesis8_for_protected_buy(conn)
         o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
+        phase_source, phase_sha = phase._SQL_FILES[-1]
+        conn.exec_driver_sql(_pinned(phase_source, phase_sha).decode(), execution_options=_NO_PARAMETERS)
+        conn.exec_driver_sql(_pinned(batch_guard._SOURCE, batch_guard._SOURCE_SHA256).decode(),
+                             execution_options=_NO_PARAMETERS)
+        o49.install_ineligible_treatment_fixture(conn)
         conn.execute(text("""
             INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
             VALUES (:tenant,:slug,'Synthetic O26 source','active')
@@ -120,12 +169,27 @@ def _stage_preproposal(admin: Engine, patch: pytest.MonkeyPatch) -> tuple[Row, N
                  due.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1))
     policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch)
     market = prepare_native_buy_market(admin, policy)
-    experiment, unit = attach_native_buy_policy_parents(admin, policy, security, market_quote=market.quote)
+    plan = plan_native_buy_population()
+    arms: tuple[Row, ...] = tuple({
+        **phase._arm({}), "arm_code": code, "cost_allocation_weight_ppm": 1_000_000 if code == "Q0" else 0,
+    } for code in o11._ARMS)
+    q0_arm, *peers = arms
+    assert isinstance(q0_arm_id := q0_arm["arm_id"], UUID)
+    experiment, unit = attach_native_buy_policy_parents(
+        admin, policy, security, market_quote=market.quote, population=plan, planned_arms=arms,
+    )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
         portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
-            conn, policy, experiment, unit, market, slot_sha256=original_scope._DIGEST("o26-source-eligible-slot"),
+            conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
         )
+        for arm in peers:
+            assert isinstance(code := arm["arm_code"], str)
+            phase._insert(conn, phase._SLOTS, {
+                **scope, "arm_id": arm["arm_id"], "arm_code": code, "decision_slot_id": uuid4(),
+                "slot_policy_sha256": phase._named_digest(f"o26-source-{code}-slot-policy"),
+                "slot_sha256": plan.slot_sha256[code], "created_at": stamp,
+            })
         lineage = {**portfolio, **scope}
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
         opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
@@ -148,11 +212,11 @@ def _stage_preproposal(admin: Engine, patch: pytest.MonkeyPatch) -> tuple[Row, N
     with patch.context() as scoped:
         scoped.setattr(approvals, "_approve", approve_non_quote)
         _activate_buy_config(admin, tenant, market, _settlement_deadline_us(policy), scoped)
-    return keys, market
+    return keys, market, plan
 
 
 def _install_sources(conn: Connection) -> None:
-    """安装两份固定的私有读取器。原 BUY 身份或源码失配时抛异常。"""
+    """在连接中安装固定的私有读取器。原 BUY 身份或源码失配时抛异常。"""
     assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
     before = parents._protected_routines(conn)
     for name, digest in _PINS:
@@ -162,12 +226,80 @@ def _install_sources(conn: Connection) -> None:
     assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
 
 
-def test_eligible_buy_sources_bind_native_opening_and_approved_market_before_proposal(
+def _stage_mixed_inputs(
+    conn: Connection, source: Row, complete: Row, *, wrong_root: str | None = None,
+) -> tuple[Row, Row]:
+    """在真实守卫下生出两个合格单元和一个不合格单元。
+
+    Args:
+        conn: 隔离管理事务，已选择合成租户。
+        source: 已在同一 Q10 下登记的单元和三槽，用作物理形状样例。
+        complete: 原本已完成的同租户 Q13，用作批次形状样例。
+        wrong_root: 首写时故意写错的单元根或槽根字段，正常用例省略。
+    Returns:
+        新批次的第二个合格单元及不合格单元全键。
+    Raises:
+        AssertionError: 复制用行或物理状态错误。
+        DBAPIError: 原相位、外键或 C13 拒绝候选行。
+    """
+    source_unit = dict(conn.execute(_READ_UNIT, source).mappings().one())
+    source_slots = {slot["arm_code"]: dict(slot) for slot in conn.execute(_READ_SLOTS, source).mappings()}
+    assert tuple(sorted(source_slots)) == tuple(sorted(o11._ARMS))
+    identity = phase.snapshots._ids("decision_batch")
+    unit_specs = ("ELIGIBLE", "ELIGIBLE", "INELIGIBLE")
+    unit_manifest: list[JsonValue] = []
+    slot_manifest: list[JsonValue] = []
+    units: list[Row] = []
+    slots: list[Row] = []
+    for ordinal, eligibility in enumerate(unit_specs):
+        unit_keys = phase.snapshots._ids("unit")
+        security = uuid4()
+        _seed_security(conn, security, "USD")
+        unit: Row = {
+            **source_unit, **identity, **unit_keys, "unit_ordinal": ordinal, "security_id": security,
+            "candidate_id": uuid4(), "unit_state": "MATERIALIZED", "row_version": 0,
+            "last_transition_source_kind": "INITIAL_MATERIALIZATION",
+            "transition_source_manifest_sha256": phase._named_digest(f"mixed-unit-{ordinal}"),
+            "eligibility_result": None, "ineligible_reason": None,
+            **dict.fromkeys(o49._BATCH_ELIGIBILITY),
+        }
+        assert isinstance(unit_sha := unit["unit_sha256"], str)
+        unit_manifest.append([ordinal, unit_sha])
+        units.append(unit)
+        if eligibility == "ELIGIBLE":
+            for arm in o11._ARMS:
+                digest = phase._named_digest(f"mixed-{unit_sha}-{arm}")
+                slots.append({
+                    **source_slots[arm], **{key: unit[key] for key in phase._UNIT_KEY},
+                    "decision_slot_id": uuid4(), "slot_sha256": digest,
+                })
+                slot_manifest.append([arm, digest])
+    batch = {
+        **complete, **identity, "expected_unit_count": len(units), "eligible_unit_count": 2,
+        "ineligible_unit_count": 1, "expected_slot_count": len(slots), "input_state": "MATERIALIZING",
+        "input_row_version": 0, "ineligible_expected_treatment_count": 3, "ineligible_expected_proposal_line_count": 3,
+        "unit_manifest_root_sha256": codec._domain_hash(o11._UNIT_DOMAIN, codec._canonical(unit_manifest)),
+        "slot_manifest_root_sha256": codec._domain_hash(o11._SLOT_DOMAIN, codec._canonical(slot_manifest)),
+    }
+    if wrong_root is not None:
+        batch[wrong_root] = phase._named_digest(f"invalid-{wrong_root}")
+    phase._insert(conn, phase._BATCHES, batch)
+    for unit, eligibility in zip(units, unit_specs, strict=True):
+        phase._insert(conn, phase._UNITS, unit)
+        phase._seed_unit_eligibility(conn, unit, eligibility)
+    for slot in slots:
+        phase._insert(conn, phase._SLOTS, slot)
+    # C13 本身仅保护行状态。错误根用真实 CAS 保存，验证 O26 独立重算。
+    assert batch_guard._write_projection(conn, batch, batch_guard._COMPLETE) == {**batch, **batch_guard._COMPLETE}
+    return units[1], units[2]
+
+
+def test_eligible_buy_sources_bind_populations_opening_and_market_before_proposal(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """以原 owner 读取真实开仓和同窗批准报价，核对锁、外键及无写入，失配时抛异常。"""
+    """经隔离管理及应用引擎验证完整输入、开仓和批准报价，失配时抛断言或数据库异常。"""
     admin, app = shadow_v6_candidate_pg
-    keys, market = _stage_preproposal(admin, monkeypatch)
+    keys, market, plan = _stage_preproposal(admin, monkeypatch)
     tenant = keys["tenant_id"]
     assert isinstance(tenant, UUID)
     with admin.begin() as conn:
@@ -176,8 +308,23 @@ def test_eligible_buy_sources_bind_native_opening_and_approved_market_before_pro
         active = conn.execute(_ACTIVE, keys).scalar_one()
         baseline_at = conn.execute(_BASELINE_SEAL, keys).scalar_one()
         assert isinstance(active, str)
-    for endpoint, suffix in ((_OPENING, "opening"), (_MARKET, "market")):
+    for endpoint, suffix in ((_OPENING, "opening"), (_MARKET, "market"), (_POPULATION, "population")):
         v6._assert_rejected(app, endpoint, keys, "42501", f"permission denied for function _read_o26_eligible_{suffix}_v1")
+
+    with pytest.raises(DBAPIError) as incomplete, admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        owner.execute(_POPULATION, keys).one()
+    assert isinstance(incomplete.value.orig, CheckViolation)
+    with admin.begin() as writer:
+        batch = o11._complete_inputs(writer, keys)
+        before_inputs = _read_economic_rows(writer, tenant, _INPUTS)
+
+    with pytest.raises(DBAPIError) as unsupported, admin.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        owner.execute(_POPULATION, keys).one()
+    assert isinstance(unsupported.value.orig, ActiveSqlTransaction)
 
     with pytest.raises(DBAPIError) as no_approval, admin.begin() as owner:
         v6._tenant(owner, keys)
@@ -192,8 +339,20 @@ def test_eligible_buy_sources_bind_native_opening_and_approved_market_before_pro
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
         v6._tenant(owner, keys)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        population = owner.execute(_POPULATION, keys).mappings().one()
         opening = owner.execute(_OPENING, keys).mappings().one()
         quote = owner.execute(_MARKET, keys).mappings().one()
+        assert population["experiment"]["state"] == "RUNNING"
+        assert population["batch"]["input_state"] == "INPUT_COMPLETE" and population["batch"]["execution_state"] == "OPEN"
+        assert (population["batch"]["unit_manifest_root_sha256"], population["batch"]["slot_manifest_root_sha256"]) == (
+            batch["unit_manifest_root_sha256"], batch["slot_manifest_root_sha256"],
+        ) == plan.manifest_roots()
+        assert (population["unit"]["unit_id"], population["unit"]["unit_sha256"], population["unit"]["unit_state"]) == (
+            str(keys["unit_id"]), plan.unit_sha256, "ELIGIBLE",
+        )
+        assert [(slot["arm_code"], slot["slot_sha256"]) for slot in population["slots"]] == list(plan.slot_sha256.items())
+        q0 = population["slots"][0]
+        assert (q0["decision_slot_id"], q0["arm_id"]) == (str(keys["decision_slot_id"]), str(keys["arm_id"]))
         assert (opening["portfolio"]["portfolio_id"], opening["portfolio"]["head_economic_commit_ordinal"]) == (
             str(keys["portfolio_id"]), 1,
         )
@@ -218,13 +377,31 @@ def test_eligible_buy_sources_bind_native_opening_and_approved_market_before_pro
         with pytest.raises(DBAPIError) as blocked, admin.begin() as observer:
             observer.execute(_LOCK_PORTFOLIO, keys).one()
         assert isinstance(blocked.value.orig, LockNotAvailable)
+        for table, names in _INPUT_LOCKS:
+            predicate = " AND ".join(f"{name}=:{name}" for name in names)
+            lock = text(f"SELECT 1 FROM dayu_platform.{table} WHERE {predicate} FOR UPDATE NOWAIT")
+            with pytest.raises(DBAPIError) as input_locked, admin.begin() as observer:
+                observer.execute(lock, keys).one()
+            assert isinstance(input_locked.value.orig, LockNotAvailable)
         for query, modified in (
             (_OPENING, {"portfolio_sha256": "f" * 64}),
             (_MARKET, {"baseline_line_sha256": "f" * 64}),
+            (_POPULATION, {"unit_sha256": "f" * 64}),
+            (_POPULATION, {"candidate_id": uuid4()}),
+            (_POPULATION, {"decision_batch_sha256": "f" * 64}),
         ):
             with pytest.raises(DBAPIError) as refused, owner.begin_nested():
                 owner.execute(query, {**keys, **modified}).one()
             assert isinstance(refused.value.orig, CheckViolation)
+
+    with admin.begin() as fixture:
+        v6._tenant(fixture, keys)
+        actual_slot = dict(fixture.execute(_READ_SLOTS, keys).mappings().first() or {})
+        assert actual_slot
+        with pytest.raises(DBAPIError) as after_complete, fixture.begin_nested():
+            phase._insert(fixture, phase._SLOTS, {**actual_slot, "decision_slot_id": uuid4()})
+        assert isinstance(late_slot := after_complete.value.orig, CheckViolation)
+        assert late_slot.diag.message_primary == "QUANT_PARENT_PHASE_INVALID"
 
     for drift_query, expected in ((_DRIFT_CASH, 1001), (_DRIFT_LOT_TIME, UUID(lot["lot_id"]))):
         with admin.execution_options(isolation_level="REPEATABLE READ").begin() as fixture:
@@ -240,4 +417,24 @@ def test_eligible_buy_sources_bind_native_opening_and_approved_market_before_pro
         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert observer.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
         assert _read_economic_rows(observer, tenant, _ECONOMIC) == before
+        assert _read_economic_rows(observer, tenant, _INPUTS) == before_inputs
         assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+
+    with admin.begin() as writer:
+        v6._tenant(writer, keys)
+        accepted, ineligible = _stage_mixed_inputs(writer, keys, batch)
+        mismatches = tuple(_stage_mixed_inputs(writer, keys, batch, wrong_root=field)[0]
+                           for field in ("unit_manifest_root_sha256", "slot_manifest_root_sha256"))
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        actual = owner.execute(_POPULATION, accepted).mappings().one()
+        assert (actual["batch"]["expected_unit_count"], actual["batch"]["expected_slot_count"]) == (3, 6)
+        assert [(slot["arm_code"], slot["unit_id"]) for slot in actual["slots"]] == [
+            (arm, str(accepted["unit_id"])) for arm in o11._ARMS
+        ]
+        for rejected in (ineligible, *mismatches):
+            with pytest.raises(DBAPIError) as denied, owner.begin_nested():
+                owner.execute(_POPULATION, rejected).one()
+            assert isinstance(source_error := denied.value.orig, CheckViolation)
+            assert source_error.diag.message_primary == "O26_ELIGIBLE_POPULATION_SOURCE_INVALID"
