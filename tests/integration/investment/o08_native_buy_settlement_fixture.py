@@ -1,0 +1,205 @@
+"""从原生 O08 策略的首笔 BUY 继续验证同一物理义务的 O15 结算。"""
+
+from datetime import datetime
+from json import loads
+from time import monotonic, sleep
+from uuid import UUID
+
+import pytest
+from psycopg import Connection as PsycopgConnection
+from psycopg import OperationalError
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
+
+from dayu.investment.domain.identifiers import Principal, TenantId
+from dayu.investment.domain.jobs import AttemptReceiptOutcome
+from dayu.investment.storage._settlement_job_dispatch import execute_claimed_settlement
+from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
+from dayu.investment.storage._settlement_job_terminal_readback import read_completed_settlement_job
+from dayu.investment.storage._shadow_settlement_readback import ShadowSettlementReadback, read_shadow_settlement
+from dayu.investment.storage.db import create_platform_session_factory
+from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
+from tests.integration.investment import test_b0_buy_fill_settlement_chain as chain
+from tests.integration.investment import test_b0_o15_replay_runtime as o15
+from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
+from tests.integration.investment.o08_native_buy_execution_fixture import _read_economic_rows
+from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
+from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_staged_o15_dispatch_fixture
+
+SETTLEMENT_PLANNER = (
+    "dayu_platform._normal_settlement_effect_plan_v2_internal("
+    "dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_settlement_obligation_events,"
+    "dayu_platform.shadow_position_lots,dayu_platform.unit_arm_continuation_checkpoints,"
+    "dayu_platform.shadow_portfolios,timestamptz,integer)"
+)
+SETTLEMENT_PLANNER_ORIGINAL_SHA256 = "eddf6bb57cd8d187343da1c4b424979174257a0cb1ec2c022dfadcf4369b9425"
+SETTLEMENT_PLANNER_STAGED_SHA256 = "6556b7b91b10a4a1c4404df48e92acf139a893d4c36c844661a9f84fa37dd6a5"
+_SYSTEM_AUTH = "dayu_platform._stage_o15_assert_system_v1(uuid)"
+_SYSTEM_AUTH_SHA256 = "b62dda1586c256ad544c31b431e1853cb993a9ccb4e0bcbf78013660ec6a8c14"
+_CONFIRMATION_START = b"CREATE FUNCTION dayu_platform._stage_o15_confirmation_request_v1("
+_WORKER = "synthetic-o08-policy-t1"
+_VERIFY_BUY = text("SELECT dayu_shadow_execution._verify_buy_combined_deployment_v1()")
+_ROUTINE = text("""
+    SELECT p.oid::bigint, (pg_catalog.to_jsonb(p)-'prosrc')::text,
+           pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc,'UTF8')),'hex')
+    FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure(:signature)
+""")
+_ECONOMIC_TABLES = tuple(f"dayu_platform.{table}" for table in o15._SNAPSHOT_TABLES)
+_JOB_STATE = text("SELECT state FROM dayu_platform.job_runs WHERE (tenant_id,id)=(:tenant_id,:job_id)")
+
+
+def _routine(conn: Connection, signature: str) -> tuple[int, str, str]:
+    """参数为隔离管理连接及唯一例程签名。返回 OID、元数据及正文摘要，缺失或类型错误时抛异常。"""
+    oid, metadata, digest = conn.execute(_ROUTINE, {"signature": signature}).one()
+    assert isinstance(oid, int) and isinstance(metadata, str) and isinstance(digest, str)
+    return oid, metadata, digest
+
+
+def install_native_buy_settlement(admin: Engine) -> None:
+    """参数为已安装公开 BUY 与 O08 的管理引擎。装入同库 O15 结算夹具，目录或原校验不符时抛异常。"""
+    source = codec._pinned(confirmation._SOURCE, confirmation._SHA)
+    assert source.count(_CONFIRMATION_START) == 1
+    with admin.begin() as conn:
+        before = _routine(conn, _SYSTEM_AUTH)
+        assert before[2] == _SYSTEM_AUTH_SHA256
+        conn.exec_driver_sql(
+            codec._pinned(confirmation._CODEC_SOURCE, confirmation._CODEC_SHA).decode(),
+            execution_options=archive._NO_PARAMETERS,
+        )
+        conn.exec_driver_sql(
+            source[source.index(_CONFIRMATION_START):].decode(), execution_options=archive._NO_PARAMETERS,
+        )
+        assert _routine(conn, _SYSTEM_AUTH) == before
+    install_staged_o15_dispatch_fixture(admin)
+    install_staged_o15_claim_fixture(admin)
+    with admin.begin() as conn:
+        conn.exec_driver_sql(f"""
+            GRANT UPDATE (enqueue_state,continuation_job_run_id,job_request_receipt_id,job_request_receipt_version,
+                job_request_receipt_sha256,continuation_sha256,economic_state,closed_at,{chain._LAST_EFFECT})
+                ON dayu_platform.shadow_settlement_obligations TO {v6._OWNER};
+            GRANT UPDATE (settled_quantity,projection_sha256,{chain._LAST_EFFECT})
+                ON dayu_platform.shadow_position_lots TO {v6._OWNER};
+            GRANT UPDATE (closed_at) ON dayu_platform.unit_arm_continuation_checkpoints TO {v6._OWNER};
+        """)
+        oid, metadata, original = _routine(conn, SETTLEMENT_PLANNER)
+        assert original == SETTLEMENT_PLANNER_ORIGINAL_SHA256
+        chain._install_adaptation(conn)
+        assert _routine(conn, SETTLEMENT_PLANNER) == (oid, metadata, SETTLEMENT_PLANNER_STAGED_SHA256)
+        assert conn.execute(_VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+
+
+def settle_native_policy_buy(
+    admin: Engine, app: Engine, pending: Row, monkeypatch: pytest.MonkeyPatch,
+) -> ShadowSettlementReadback:
+    """以真实 Q21 到期 Job 结算并恢复一次实际提交确认丢失。
+
+    Args:
+        admin: 观察持久结果的隔离管理引擎。
+        app: 受原应用权限约束的入队与结算引擎。
+        pending: 已提交 BUY FILL 生成的真实初代 Q21 整行。
+        monkeypatch: 只用于丢弃首个经济事务提交确认。
+    Returns:
+        由原持久 Q21、Q75、Q78、Q74 和 T1_RELEASE 账本验证的结算结果。
+    Raises:
+        AssertionError: 义务、时钟、原持久键、恢复行为或账本不符。
+        SQLAlchemyError: 原生入口拒绝调用或隔离数据库操作失败。
+    """
+    tenant, obligation, identity = (
+        pending["tenant_id"], pending["obligation_id"], pending["continuation_request_identity_sha256"],
+    )
+    due, deadline = pending["original_available_at"], pending["deadline_at"]
+    assert isinstance(tenant, UUID) and isinstance(obligation, UUID) and isinstance(identity, str)
+    assert isinstance(due, datetime) and isinstance(deadline, datetime) and due < deadline
+    keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation}
+    with admin.begin() as conn:
+        o15._assert_order_at_cas(conn)
+        assert conn.execute(chain._CHAIN, keys).one() == (
+            "PENDING", "PENDING_T1", None, ["CREATED"], ["ADMISSION", "FILL"], 0,
+        )
+        assert conn.execute(chain._CHECKPOINT, pending).one() == ("FILLED_SETTLEMENT_PENDING", None, None, None, None, None)
+
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
+    sessions = create_platform_session_factory(app)
+    generic = PostgresJobStore(sessions)
+    dedicated = PostgresJobStore(sessions, settlement_only=True)
+    queued = enqueue_settlement_job(generic, scope, obligation, identity)
+    assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
+    keys["job_id"] = queued.job_id
+    with confirmation.staged_system_engine(admin) as executor:
+        with executor.begin() as conn:
+            v6._tenant(conn, keys)
+            confirmed = conn.execute(confirmation._CONFIRM, pending).mappings().one()
+            assert (confirmed["job_run_id"], confirmed["request_identity_sha256"]) == (queued.job_id, identity)
+        with executor.begin() as conn:
+            v6._tenant(conn, keys)
+            assert conn.execute(confirmation._READ, {**pending, "job_id": queued.job_id}).mappings().one() == confirmed
+    assert enqueue_settlement_job(generic, scope, obligation, identity) == queued
+    with admin.connect() as conn:
+        assert conn.execute(chain._CHAIN, keys).one() == (
+            "CONFIRMED", "PENDING_T1", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED"], ["ADMISSION", "FILL"], 1,
+        )
+    remaining = (due - chain._clock(admin)).total_seconds()
+    assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
+    stop = monotonic() + remaining + 5
+    while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
+        assert monotonic() < stop
+        sleep(min(remaining, 1))
+    assert chain._clock(admin) < deadline
+    assert generic.claim(scope, _WORKER) is None
+    claim = dedicated.claim(scope, _WORKER)
+    assert claim is not None and claim.job_id == queued.job_id and claim.payload == queued.payload
+
+    commit = app.dialect.do_commit
+    backends: list[int] = []
+    committed: dict[str, tuple[str, ...]] | None = None
+
+    def lose_economic_ack(connection: PoolProxiedConnection) -> None:
+        """参数为应用驱动连接。提交后观察独立持久结果，只在首次关闭连接并抛出模拟确认错误。"""
+        nonlocal committed
+        driver = connection.driver_connection
+        assert isinstance(driver, PsycopgConnection)
+        backends.append(driver.info.backend_pid)
+        commit(connection)
+        if len(backends) == 1:
+            with admin.begin() as observer:
+                observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+                assert observer.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one() != backends[0]
+                assert observer.execute(_JOB_STATE, keys).scalar_one() == "leased"
+                o15._assert_committed_settlement(observer, pending)
+                committed = _read_economic_rows(observer, tenant, _ECONOMIC_TABLES)
+            driver.close()
+            raise OperationalError("synthetic O08 BUY O15 COMMIT acknowledgement loss")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.dialect, "do_commit", lose_economic_ack)
+        receipt = execute_claimed_settlement(dedicated, scope, claim)
+    assert len(backends) == 3 and backends[0] != backends[1] and committed is not None
+    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
+    assert read_completed_settlement_job(
+        dedicated, scope, job_id=queued.job_id, attempt_id=claim.attempt_id,
+        fence=claim.lease.fence, result=receipt.result,
+    ) == receipt
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        assert observer.execute(_JOB_STATE, keys).scalar_one() == "succeeded"
+        assert _read_economic_rows(observer, tenant, _ECONOMIC_TABLES) == committed
+        assert observer.execute(chain._CHECKPOINT, pending).one() == ("SETTLED", None, None, None, None, None)
+        assert observer.execute(chain._CHAIN, keys).one() == (
+            "CONFIRMED", "SETTLED", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED", "DUE", "SETTLED"],
+            ["ADMISSION", "FILL", "SETTLEMENT"], 1,
+        )
+        retained = read_shadow_settlement(observer, tenant, obligation)
+        assert (retained.portfolio_id, retained.unit_id) == (pending["portfolio_id"], pending["unit_id"])
+        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", 4, 4)
+        assert retained.quantity == pending["quantity"] and due <= retained.settled_at < deadline
+        result = loads(receipt.result.canonical_bytes)
+        assert result["economic_commit_sha256"] == retained.economic_commit_sha256
+        assert result["ledger_transaction_id"] == str(retained.ledger_transaction_id)
+        assert result["event_sha256"] == retained.settlement_event_sha256
+        assert result["knowledge_commit_sha256"] == retained.knowledge_commit_sha256
+        assert observer.execute(_VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+    return retained

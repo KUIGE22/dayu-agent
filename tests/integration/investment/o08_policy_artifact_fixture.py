@@ -282,6 +282,7 @@ def plan_o08_policy_artifacts(
     conn: Connection, policy_bytes: bytes, genesis_refs: Sequence[Mapping[str, JsonValue]], *,
     tenant_id: UUID, policy_snapshot_id: UUID, policy_snapshot_version: int = 1, security_id: UUID | None = None,
     strategy_fault: Literal["root", "security"] | None = None,
+    market_opens: tuple[datetime, datetime] | None = None,
 ) -> O08PolicyArtifacts:
     """只读核对真实 Genesis8 Q02，并用原 full34 策略构造六项完整待发布后像。
 
@@ -294,6 +295,7 @@ def plan_o08_policy_artifacts(
         policy_snapshot_version: 将交给原生 O08 的策略版本。
         security_id: 可选的实际证券标识，默认生成一个合成标识。
         strategy_fault: 可选负例，改变两处共同声明的权重根或让实际权重指向另一证券。
+        market_opens: 可选的当前和下一市场开盘，用于实际合成 FILL 的日历。
     Returns:
         六项待发布完整 Q02、有序来源，以及独立审核所需的参数。
     Raises:
@@ -313,11 +315,20 @@ def plan_o08_policy_artifacts(
         sha256(b"synthetic reviewed O08 producer profile").hexdigest(),
         sha256(b"synthetic reviewed O08 producer configuration").hexdigest(), stamp.astimezone(timezone.utc),
     )
+    if market_opens is None:
+        midnight = calendar_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        opens = (midnight, midnight + timedelta(days=1))
+    else:
+        first, following = market_opens
+        assert first.utcoffset() == following.utcoffset() == timedelta(0)
+        assert first.date() == calendar_date.date() < following.date()
+        assert first <= calendar_date < following
+        opens = market_opens
     calendar = _plan_direct_leaf(scope, _CALENDAR, {
         "schema": "investment.shadow-market-calendar.v1", "timezone": "UTC", "days": [
             {"market_date": day.date().isoformat(),
-             "open_pg_us": codec._epoch_microseconds(day.replace(hour=0, minute=0, second=0, microsecond=0))}
-            for day in (calendar_date, calendar_date + timedelta(days=1))
+             "open_pg_us": codec._epoch_microseconds(day)}
+            for day in opens
         ],
     })
     timezone_material = _plan_direct_leaf(scope, _TIMEZONE, {"timezone_name": "UTC"})

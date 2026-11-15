@@ -1,0 +1,170 @@
+"""验证原生策略驱动的合成 BUY 经原保护入口进入 Q22 和独立账本。"""
+
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import Engine, text
+
+from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
+from tests.integration.investment import test_b0_human_brief_external_gate as reviewers
+from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
+from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
+from tests.integration.investment import test_b0_staged_o08_policy_seal as o08
+from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
+from tests.integration.investment.o08_genesis8_coinstall import (
+    GENESIS_VERIFY_SHA256,
+    install_genesis8_for_protected_buy,
+)
+from tests.integration.investment.o08_native_buy_execution_fixture import (
+    execute_native_buy_with_o08_policy,
+    prepare_native_buy_market,
+)
+from tests.integration.investment.o08_native_buy_genesis_profile import publish_buy_genesis_profile
+from tests.integration.investment.o08_native_buy_policy_parents import attach_native_buy_policy_parents
+from tests.integration.investment.o08_native_buy_settlement_fixture import (
+    SETTLEMENT_PLANNER,
+    SETTLEMENT_PLANNER_STAGED_SHA256,
+    _routine,
+    install_native_buy_settlement,
+    settle_native_policy_buy,
+)
+from tests.integration.investment.o08_policy_artifact_fixture import o02_intake_parameters, plan_o08_policy_artifacts
+from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
+    shadow_v6_candidate_pg as shadow_v6_candidate_pg,
+)
+
+pytestmark = pytest.mark.integration
+_SETTLEMENT_LEAD = timedelta(minutes=2)
+_SETTLEMENT_WINDOW = timedelta(minutes=2)
+_Q22 = text("""
+    SELECT b.* FROM dayu_platform.baseline_allocation_batches b
+    WHERE (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+           b.decision_batch_id,b.decision_batch_version,b.decision_batch_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :decision_batch_id,:decision_batch_version,:decision_batch_sha256)
+""")
+
+
+def _commit_policy(
+    admin: Engine,
+    tenant: UUID,
+    cutoff: datetime,
+    due: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Row, UUID, Row]:
+    """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
+    genesis = publish_buy_genesis_profile(
+        admin,
+        tenant,
+        as_of_at=cutoff,
+        execution_window_id=uuid4(),
+        window_start=cutoff - timedelta(seconds=1),
+        window_end=cutoff + timedelta(seconds=1),
+        reference_max_age_microseconds=2_000_000,
+        settlement_deadline_after_due_us=_SETTLEMENT_WINDOW // timedelta(microseconds=1),
+    )
+    policy_id = uuid4()
+    scope: Row = {**genesis.scope, "policy_snapshot_id": policy_id, "policy_snapshot_version": 1}
+    market_open = cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
+    with admin.begin() as conn:
+        v6._tenant(conn, scope)
+        origin_sha = conn.execute(o08._CAPTURE, scope).scalar_one()
+        refs = conn.execute(o08._ORIGINS, scope).scalars().all()
+        assert list(refs) == list(genesis.refs)
+        plan = plan_o08_policy_artifacts(
+            conn,
+            genesis.policy_bytes,
+            refs,
+            tenant_id=tenant,
+            policy_snapshot_id=policy_id,
+            market_opens=(market_open, due),
+        )
+
+    intake = {**scope, **o02_intake_parameters(plan, uuid4())}
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewers, "_ROLE", o02._INTAKE_REVIEWER)
+        with reviewers._reviewer(admin) as reviewer, reviewer.begin() as conn:
+            v6._tenant(conn, intake)
+            assert conn.execute(o02._INTAKE, intake).rowcount == 1
+    with system.staged_system_engine(admin) as executor, executor.begin() as conn:
+        published = o02._execute_publication(conn, intake, (6, 12, 0))
+    rows, receipt_count = o02._observe(admin, plan, intake)
+    assert receipt_count == 1
+    assert {row["artifact_id"]: row for row in rows} == {row["artifact_id"]: row for row in published}
+
+    locator = {**scope, **o08._artifact_locator(plan.aggregate)}
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewers, "_ROLE", o08._REVIEWER)
+        with reviewers._reviewer(admin) as reviewer, reviewer.begin() as conn:
+            v6._tenant(conn, locator)
+            assert conn.execute(o08._APPROVE, plan.approval).rowcount == 1
+    with system.staged_system_engine(admin) as executor:
+        with executor.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+            v6._tenant(conn, locator)
+            policy = dict(conn.execute(o08._SEAL, locator).mappings().one())
+    assert o08._read_committed(admin, locator)[:2] == (policy, origin_sha)
+    assert (policy["state"], policy["row_version"], policy["currency"]) == ("SEALED", 1, "USD")
+    assert policy["policy_bytes"] == plan.policy_bytes
+    return policy, plan.security_id, locator
+
+
+def test_original_combined_buy_and_t1_consume_native_o08_policy(
+    shadow_v6_candidate_pg: tuple[Engine, Engine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在独占合成库核对 O08–Q22 的真实关联和原 BUY 账本执行，失配时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    tenant = uuid4()
+    buy._install(admin)
+    with admin.begin() as conn:
+        assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+        protected = parents._protected_routines(conn)
+        install_genesis8_for_protected_buy(conn)
+        o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
+        conn.execute(
+            text("""
+            INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
+            VALUES (:id,:slug,'Synthetic native policy BUY','active')
+        """),
+            {"id": tenant, "slug": f"native-o08-buy-{tenant.hex}"},
+        )
+    install_native_buy_settlement(admin)
+    with admin.connect() as clock:
+        now = clock.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(now, datetime)
+    now = now.astimezone(timezone.utc)
+    due = now + _SETTLEMENT_LEAD
+    due_midnight = due.replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = min(now.replace(microsecond=0) - timedelta(seconds=1), due_midnight - timedelta(seconds=1))
+    policy, security, locator = _commit_policy(admin, tenant, cutoff, due, monkeypatch)
+    before = o08._read_committed(admin, locator)
+    market = prepare_native_buy_market(admin, policy)
+    experiment, unit = attach_native_buy_policy_parents(admin, policy, security, market_quote=market.quote)
+
+    _, obligation = execute_native_buy_with_o08_policy(admin, app, policy, experiment, unit, market, monkeypatch)
+    assert obligation["security_id"] == security
+    assert (obligation["original_available_at"], obligation["deadline_at"]) == (due, due + _SETTLEMENT_WINDOW)
+    settled = settle_native_policy_buy(admin, app, obligation, monkeypatch)
+    assert (settled.unit_id, settled.obligation_id, settled.quantity, settled.economic_ordinal) == (
+        unit["unit_id"],
+        obligation["obligation_id"],
+        2,
+        4,
+    )
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(observer, locator)
+        baseline = dict(observer.execute(_Q22, unit).mappings().one())
+        assert all(baseline[key] == experiment[key] == unit[key] == policy[key] for key in parents._POLICY_KEY)
+        assert baseline["state"] == "SEALED"
+        assert isinstance(sealed_at := policy["sealed_at"], datetime)
+        assert isinstance(opened_at := baseline["created_at"], datetime) and opened_at >= sealed_at
+        assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+        current = parents._protected_routines(observer)
+        planner_oid, _, planner_sha = _routine(observer, SETTLEMENT_PLANNER)
+        assert planner_sha == SETTLEMENT_PLANNER_STAGED_SHA256
+        assert {oid for oid, definition in protected.items() if current.get(oid) != definition} == {planner_oid}
+    assert o08._read_committed(admin, locator) == before

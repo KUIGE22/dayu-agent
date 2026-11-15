@@ -193,6 +193,7 @@ def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: dateti
 
 def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
+    *, quote_knowledge: Row | None = None,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -204,6 +205,7 @@ def _seed_unit(
         security_id: 合成单位使用的证券标识。
         currency: 策略确定的估值币种。
         stamp: 已封存策略之后的数据库时钟。
+        quote_knowledge: 首次写入 Q03/Q04 的实际报价和日历截点。
     Returns:
         新插入的 Q12 MATERIALIZED 整行。
     Raises:
@@ -216,6 +218,8 @@ def _seed_unit(
         if "artifact_content_sha256" in sealed:
             sealed.update({key: artifact[key] for key in _ARTIFACT_KEY[1:]})
             sealed.update(as_of_at=stamp, cutoff_at=stamp)
+            if quote_knowledge is not None:
+                sealed.update(quote_knowledge)
         if "currency" in sealed:
             sealed["currency"] = currency
         snapshots._insert(conn, table.name, sealed)
@@ -250,8 +254,24 @@ def _seed_unit(
     return dict(conn.execute(_UNIT_READ, unit).mappings().one())
 
 
+def _quote_knowledge(policy: Row, quote: Row) -> Row:
+    """参数为已封存策略与实际报价。返回首批快照截点，报价与策略知识窗失配时抛断言。"""
+    assert quote["schema_name"] == "investment.market-price-input"
+    assert isinstance(policy_bytes := policy["policy_bytes"], bytes)
+    assert isinstance(quote_bytes := quote["inline_bytes"], bytes)
+    document: JsonValue = loads(policy_bytes)
+    market: JsonValue = loads(quote_bytes)
+    assert isinstance(document, dict) and isinstance(market, dict)
+    assert isinstance(knowledge := document["knowledge"], dict) and knowledge == market["knowledge"]
+    assert isinstance(calendar := knowledge["calendar"], dict)
+    assert isinstance(as_of := knowledge["as_of_at"], str) and isinstance(cutoff := knowledge["cutoff_at"], str)
+    assert isinstance(calendar_sha := calendar["artifact_content_sha256"], str)
+    return {"as_of_at": datetime.fromisoformat(as_of), "cutoff_at": datetime.fromisoformat(cutoff),
+            "calendar_snapshot_sha256": calendar_sha}
+
+
 def attach_native_buy_policy_parents(
-    admin: Engine, policy: Row, security_id: UUID, *, artifact: Row | None = None,
+    admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -259,7 +279,7 @@ def attach_native_buy_policy_parents(
         admin: 已装载原表和真实 O08 的隔离管理引擎。
         policy: 独立事务已封存的 Q09 整行。
         security_id: 合成单位使用的证券标识。
-        artifact: 可选已发布 Q02 整行，省略时使用 Q09 对应的单位策略工件。
+        market_quote: 可选已发布市场报价整行。省略时仅核对首批物理外键。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -280,13 +300,17 @@ def attach_native_buy_policy_parents(
             assert isinstance(manifest, dict) and isinstance(members := manifest["unit_policies"], list)
             member, = members
             assert isinstance(member, dict) and member["security_id"] == str(security_id)
-            source = unit_policy if artifact is None else _read_artifact(writer, policy, artifact)
-            assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= policy_sealed_at
+            assert isinstance(unit_sealed_at := unit_policy["sealed_at"], datetime)
+            assert unit_sealed_at <= policy_sealed_at
+            source = unit_policy if market_quote is None else _read_artifact(writer, policy, market_quote)
+            knowledge = None if market_quote is None else _quote_knowledge(policy, source)
             _seed_security(writer, security_id, currency)
             stamp = writer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
             assert isinstance(stamp, datetime) and stamp >= policy_sealed_at
             experiment = _seed_experiment(writer, policy, currency, stamp)
-            unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp)
+            assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
+            unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
+                              quote_knowledge=knowledge)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid
@@ -296,7 +320,7 @@ def attach_native_buy_policy_parents(
             assert (actual_experiment, actual_unit) == (experiment, unit)
             assert _read_policy(observer, policy) == before
             assert _read_artifact(observer, policy, source) == source
-            if artifact is not None:
+            if market_quote is not None:
                 assert _read_artifact(observer, policy, unit_policy) == unit_policy
             assert all(actual_experiment[key] == actual_unit[key] == policy[key] for key in _POLICY_KEY)
             assert (actual_experiment["cost_base_currency"], actual_unit["security_id"], actual_unit["unit_state"]) == (
