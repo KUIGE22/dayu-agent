@@ -1,5 +1,6 @@
 """为 O10 同一评估群体封存原生实付费用。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -7,7 +8,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 
 from dayu.contracts.agent_execution import RunOutcomeEnvelopeV1
 from tests.integration.investment import p09_native_billing_conflict as observed
@@ -45,7 +46,10 @@ def _complete_reject_outcome(arc: Row, invocation: Row, raw: bytes) -> tuple[Run
     return complete._complete_outcome(invocation, arc, complete._P09_COMPLETE_COUNTS, raw=raw)
 
 
-def prepare_o10_buy_veto_assessed_source(admin: Engine, app: Engine, unit: Row, scope: Row) -> veto.RetainedPeerAssessment:
+def prepare_o10_buy_veto_assessed_source(
+    admin: Engine, app: Engine, unit: Row, scope: Row, *,
+    prepare_source_item: Callable[[Connection, Row, Row], None] = assessment._seed_source_item,
+) -> veto.RetainedPeerAssessment:
     """在 Q13 物化期间提交 REJECT 原生评估及该调用的首版费用估算。
 
     Args:
@@ -53,6 +57,7 @@ def prepare_o10_buy_veto_assessed_source(admin: Engine, app: Engine, unit: Row, 
         app: 原生 Job、ARC 和 O01 的受限应用引擎。
         unit: 正式 BUY 所属的完整 Q12 身份。
         scope: 原 Q0 投资组合的完整身份。
+        prepare_source_item: 核对或准备原生评估的证据来源。
     Returns:
         同一调用的原生评估、实际已提交结果和 4 minor 的估算。
     Raises:
@@ -61,6 +66,7 @@ def prepare_o10_buy_veto_assessed_source(admin: Engine, app: Engine, unit: Row, 
     source = veto.seed_retained_peer_reject(
         admin, app, unit, scope, require_materializing_batch=True,
         build_outcome=_complete_reject_outcome, prepare_sent_cost=complete._prepare_p09_complete,
+        prepare_source_item=prepare_source_item,
         revise_sent_cost=cuts._commit_p09_initial_estimate,
     )
     keys = {**unit, **source.result, "tenant": unit["tenant_id"]}

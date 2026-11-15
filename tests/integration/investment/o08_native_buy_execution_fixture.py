@@ -144,15 +144,18 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
     )
 
 
-def _seed_portfolio(conn: Connection, experiment: Row, tenant: UUID, stamp: datetime) -> Row:
-    """用现有原物理夹具语义写同一 Q10 下的合成 Q0、Q15 及结构占位。"""
+def _seed_portfolio(
+    conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, *, assessment_funding: Row | None = None,
+) -> Row:
+    """按隔离事务与同一 Q10 写入 Q0/Q15。已有评估资金来源直接复用，外键失配时抛异常。"""
     arm = {**phase._arm({name: experiment[name] for name in phase._EXPERIMENT_KEY}), "created_at": stamp}
     phase._insert(conn, phase._ARMS, arm)
     identity = {**{name: arm[name] for name in (*phase._EXPERIMENT_KEY, "arm_id", "arm_code")},
                 **phase.snapshots._ids("portfolio")}
     root, commit = phase._named_digest("o08-genesis-manifest"), phase._named_digest("o08-genesis-commit")
+    funding_source = genesis._typed_artifact(conn, tenant, "funding") if assessment_funding is None else assessment_funding
     portfolio: Row = {
-        **identity, **genesis._typed_artifact(conn, tenant, "funding"), **genesis._typed_artifact(conn, tenant, "opening"),
+        **identity, **funding_source, **genesis._typed_artifact(conn, tenant, "opening"),
         "base_currency": "USD", "opening_manifest_sha256": phase._named_digest("o08-opening"),
         "head_economic_commit_ordinal": 0, "head_economic_manifest_root_sha256": root,
         "head_economic_commit_sha256": commit, "state": "OPEN", "row_version": 0, "created_at": stamp,
@@ -173,7 +176,7 @@ def _seed_portfolio(conn: Connection, experiment: Row, tenant: UUID, stamp: date
 
 def _seed_buy_parents(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
-    *, slot_sha256: str,
+    *, slot_sha256: str, assessment_funding: Row | None = None,
 ) -> Row:
     """把已有 Q12 及合成经济前置链交给原 C0 规范器和 O44 开仓。"""
     tenant = policy["tenant_id"]
@@ -181,7 +184,7 @@ def _seed_buy_parents(
     assert all(unit[key] == experiment[key] for key in phase._EXPERIMENT_KEY)
     stamp = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
     assert isinstance(stamp, datetime) and market.cutoff_at <= stamp < market.next_open_at
-    portfolio = _seed_portfolio(conn, experiment, tenant, stamp)
+    portfolio = _seed_portfolio(conn, experiment, tenant, stamp, assessment_funding=assessment_funding)
     lot: Row = {
         **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
         "security_id": market.security_id, "acquired_market_date": market.cutoff_at.date().isoformat(),
@@ -271,7 +274,7 @@ def _buy_replay_state(admin: Engine, tenant: UUID) -> dict[str, tuple[str, ...]]
 
 def execute_native_buy_with_o08_policy(
     admin: Engine, app: Engine, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
-    monkeypatch: pytest.MonkeyPatch, *, slot_sha256: str | None = None,
+    monkeypatch: pytest.MonkeyPatch, *, slot_sha256: str | None = None, assessment_funding: Row | None = None,
 ) -> tuple[Row, Row]:
     """经原公开入口签发、领取及执行已连接原生 Q09 的首笔合成 BUY。
 
@@ -283,6 +286,8 @@ def execute_native_buy_with_o08_policy(
         unit: 首写已使用真实 Q02 报价及同日历窗的 Q12。
         market: 首写 Q03/Q04 使用的同一已提交报价和出版来源。
         monkeypatch: 固定原组合生产者版本并在真实提交后模拟连接丢失确认。
+        slot_sha256: Q13 预声明的 Q0 槽摘要。
+        assessment_funding: Q07 使用的期初资金工件，首份 Q15 同时引用该工件。
     Returns:
         原执行 Job 的领取参数以及该次提交创建的完整 Q21。
     Raises:
@@ -300,6 +305,7 @@ def execute_native_buy_with_o08_policy(
         proposal = _seed_buy_parents(
             conn, policy, experiment, unit, market,
             slot_sha256=slot_sha256 if slot_sha256 is not None else phase._named_digest("o08-buy-slot"),
+            assessment_funding=assessment_funding,
         )
         settlement._seed_pending_job_definition(conn, tenant, UUID(int=1), due, deadline)
         head, _ = settlement.seed_settlement_knowledge_genesis(conn, experiment)

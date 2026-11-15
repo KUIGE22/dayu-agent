@@ -93,6 +93,7 @@ def seed_retained_peer_reject(
     scope: Row,
     *,
     build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = assessment._typed_outcome,
+    prepare_source_item: Callable[[Connection, Row, Row], None] = assessment._seed_source_item,
     prepare_sent_cost: Callable[[Connection, Row], Row] = billing.prepare_sent_cost_fixture,
     revise_sent_cost: Callable[[Connection, Row], Row] | None = None,
     require_materializing_batch: bool = False,
@@ -105,6 +106,7 @@ def seed_retained_peer_reject(
         unit: 正式成交所属原 Q12 全键。
         scope: 原 Q0 组合全键。
         build_outcome: 生成此原生 O01 调用的合成回执和用量摘要。
+        prepare_source_item: 准备旧夹具证据或只读核对已封存的同一来源。
         prepare_sent_cost: 在评估事务中建立该调用的首份费用解析。
         revise_sent_cost: 首份解析提交后可选的独立费用后继。
         require_materializing_batch: 校验原批次仍在初始物化，保持真实 O11 夹具的输入相位。
@@ -126,7 +128,7 @@ def seed_retained_peer_reject(
         else:
             phase._set_batch_phase(conn, unit, "FROZEN")
         portfolio = dict(conn.execute(genesis._READ_PORTFOLIO, scope).mappings().one())
-        assessment._seed_source_item(conn, portfolio, unit)
+        prepare_source_item(conn, portfolio, unit)
         context, _ = assessment._read_assessment_context(conn, unit)
         arms: Row = {}
         for arm in conn.execute(

@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 
 import pytest
 from sqlalchemy import Connection, Engine
@@ -20,6 +21,7 @@ from tests.integration.investment import test_b0_peer_no_effect as effect
 from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
 from tests.integration.investment import test_b0_same_unit_peer_veto as veto
 from tests.integration.investment.o10_buy_veto_assessed_cost_fixture import prepare_o10_buy_veto_assessed_source
+from tests.integration.investment.o08_native_buy_evidence_fixture import read_native_buy_evidence_fixture
 from tests.integration.investment.o28_no_effect import read_financial_rows
 from tests.integration.investment.o28_research_parent import Row, install_fixture_research_routines
 from tests.integration.investment.test_b0_staged_o15_research_owner_coinstall import (
@@ -106,7 +108,9 @@ def prepare_native_buy_assessed_peers(
         scoped_patch.setattr(same_cut, "_fill_buy", read_committed_buy)
         scoped_patch.setattr(phase, "_insert", insert_declared_peer_slot)
         retained, observed_claim, assessment, peers = veto.prepare_peer_no_effect(
-            admin, app, scoped_patch, prepare_assessment=prepare_o10_buy_veto_assessed_source,
+            admin, app, scoped_patch,
+            prepare_assessment=partial(prepare_o10_buy_veto_assessed_source,
+                                       prepare_source_item=read_native_buy_evidence_fixture),
         )
     assert retained == obligation and observed_claim == claim
     assert tuple(peer.scope["arm_code"] for peer in peers) == _PEERS

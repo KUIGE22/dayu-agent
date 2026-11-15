@@ -20,6 +20,7 @@ from tests.integration.investment import test_b0_o10_buy_veto_population as outc
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o11_buy_veto_batch as o11
 from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09
+from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
 from tests.integration.investment import test_b0_staged_o08_policy_seal as o08
@@ -38,6 +39,11 @@ from tests.integration.investment.o08_native_buy_brief_fixture import native_bri
 from tests.integration.investment.o08_native_buy_confidence_fixture import (
     install_native_calibration_interval,
     install_native_confidence_partition,
+)
+from tests.integration.investment.o08_native_buy_evidence_fixture import (
+    assert_native_buy_evidence_immutable,
+    install_native_buy_evidence_guards,
+    read_native_buy_unit_evidence,
 )
 from tests.integration.investment.o08_native_buy_execution_fixture import (
     execute_native_buy_with_o08_policy,
@@ -132,6 +138,9 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
     with admin.begin() as conn:
         p09.install_terminal_clock_fixture(conn)
         install_native_buy_assessed_peers(conn)
+        install_native_buy_evidence_guards(conn)
+        v6._tenant(conn, {"tenant": tenant})
+        assessment_funding = genesis._typed_artifact(conn, tenant, "funding")
         same_cut.native_cut.install_common_outcome_cut_fixture(conn)
         same_cut.human._install_review(conn)
         same_cut.install_settled_observation_fixture(conn)
@@ -154,9 +163,18 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
     population = plan_native_buy_population()
     experiment, unit = attach_native_buy_policy_parents(
         admin, policy, security, market_quote=market.quote, population=population,
+        assessment_funding=assessment_funding,
     )
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(observer, {"tenant": tenant})
+        sealed_evidence = read_native_buy_unit_evidence(observer, unit)
+    with admin.begin() as negative:
+        v6._tenant(negative, {"tenant": tenant})
+        assert_native_buy_evidence_immutable(negative, unit)
     claim, obligation = execute_native_buy_with_o08_policy(
         admin, app, policy, experiment, unit, market, monkeypatch, slot_sha256=population.slot_sha256["Q0"],
+        assessment_funding=assessment_funding,
     )
     peers = prepare_native_buy_assessed_peers(
         admin, app, claim, obligation, monkeypatch, slot_sha256=population.slot_sha256,
@@ -181,6 +199,7 @@ def test_native_o08_buy_t1_assesses_three_arms_and_retains_human_ack(
         v6._tenant(observer, keys)
         assert cas._read(observer, cas._EXPERIMENT, keys)["state"] == "EVALUATED"
         assert cas._read(observer, cas._UNIT, keys)["unit_state"] == "EVALUATED"
+        assert read_native_buy_unit_evidence(observer, unit) == sealed_evidence
         assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
         _assert_retained_routines(protected, parents._protected_routines(observer))
     assert o08._read_committed(admin, locator) == retained_policy
