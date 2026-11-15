@@ -178,7 +178,10 @@ _ACCOUNTING = text(f"""
 """)
 
 
-def _make_draft(conn: Connection, experiment: Row, population: Row, cost: Row) -> Row:
+def _make_draft(
+    conn: Connection, experiment: Row, population: Row, cost: Row,
+    *, forward_count: int = 0, label_count: int = 0, calibration_count: int = 0,
+) -> Row:
     """绑定原 QPOP 和已封存 O43 成本；父键或窗口不合时拒绝写入。"""
     v6._tenant(conn, {"tenant": experiment["tenant_id"]})
     policy = dict(conn.execute(native._POLICY, experiment).mappings().one())
@@ -208,7 +211,8 @@ def _make_draft(conn: Connection, experiment: Row, population: Row, cost: Row) -
         "expected_arm_cut_count": len(_ARMS), "ledger_cut_manifest_root_sha256": three._digest("CUTS", b"[]"),
         "expected_portfolio_snapshot_count": len(_ARMS), "expected_portfolio_outcome_count": len(_ARMS),
         "expected_unit_outcome_count": len(_ARMS) * unit_count, "expected_pair_comparison_count": len(_ARMS) * unit_count,
-        "expected_forward_snapshot_count": 0, "expected_label_count": 0, "expected_calibration_metric_count": 0,
+        "expected_forward_snapshot_count": forward_count, "expected_label_count": label_count,
+        "expected_calibration_metric_count": calibration_count,
         "row_version": 0, "snapshot_bytes": snapshot_bytes, "created_at": stamp,
     })
     return {**boundary, "tenant": experiment["tenant_id"], "as_of_at": stamp}
