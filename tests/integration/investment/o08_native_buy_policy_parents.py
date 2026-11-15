@@ -1,5 +1,6 @@
 """在隔离库以已封存 Q09 构造 BUY 的首份 Q10/Q12 父链。"""
 
+from dataclasses import dataclass
 from datetime import datetime
 from json import loads
 from uuid import UUID, uuid4
@@ -11,7 +12,9 @@ from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_snapshot_storage_guards as snapshots
+from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment.o28_research_parent import Row
 
 _POLICY_KEY = ("tenant_id", "policy_snapshot_id", "policy_snapshot_version", "policy_snapshot_sha256")
@@ -34,6 +37,11 @@ _UNIT_READ = text(f"""
     SELECT u.* FROM dayu_platform.quant_experiment_units u
     WHERE ({','.join(phase._UNIT_KEY)})=({','.join(f':{key}' for key in phase._UNIT_KEY)})
 """)
+_BATCH_MANIFESTS = text(f"""
+    SELECT expected_unit_count,expected_slot_count,unit_manifest_root_sha256,slot_manifest_root_sha256
+    FROM dayu_platform.quant_decision_batches
+    WHERE ({','.join(phase._BATCH_KEY)})=({','.join(f':{key}' for key in phase._BATCH_KEY)})
+""")
 _ADVANCE = text("""
     UPDATE dayu_platform.quant_experiments SET state=:new_state,row_version=row_version+1
     WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,state,row_version)
@@ -52,6 +60,33 @@ _POLICY_FKS = text("""
                'fk_experiment_policy','fk_experiment_cost_currency'))
             OR (c.conrelid='dayu_platform.quant_experiment_units'::regclass AND c.conname='fk_unit_policy'))
 """)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBuyPopulationPlan:
+    """保存 Q13 首写前承诺的单一 Q12 和 Q0/A1/A2 三个槽摘要。"""
+
+    unit_sha256: str
+    slot_digests: tuple[str, str, str]
+
+    @property
+    def slot_sha256(self) -> dict[str, str]:
+        """按原 O11 槽顺序返回独立映射，避免调用方改动预声明值。"""
+        return dict(zip(o11._ARMS, self.slot_digests, strict=True))
+
+    def manifest_roots(self) -> tuple[str, str]:
+        """用原 O11 顺序和域计算单元、槽两个清单根。"""
+        units: list[JsonValue] = [[0, self.unit_sha256]]
+        slots: list[JsonValue] = [[arm, digest] for arm, digest in self.slot_sha256.items()]
+        return (codec._domain_hash(o11._UNIT_DOMAIN, codec._canonical(units)),
+                codec._domain_hash(o11._SLOT_DOMAIN, codec._canonical(slots)))
+
+
+def plan_native_buy_population() -> NativeBuyPopulationPlan:
+    """在任何父行写入前分配一个合成单元和原三臂槽的摘要。"""
+    slots = [phase._named_digest(f"o08-native-buy-slot:{arm}:{uuid4()}") for arm in o11._ARMS]
+    q0, a1, a2 = slots
+    return NativeBuyPopulationPlan(phase._named_digest(f"o08-native-buy-unit:{uuid4()}"), (q0, a1, a2))
 
 
 def _read_policy(conn: Connection, policy: Row) -> tuple[Row, int]:
@@ -193,7 +228,7 @@ def _seed_experiment(conn: Connection, policy: Row, currency: str, stamp: dateti
 
 def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
-    *, quote_knowledge: Row | None = None,
+    *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -206,6 +241,7 @@ def _seed_unit(
         currency: 策略确定的估值币种。
         stamp: 已封存策略之后的数据库时钟。
         quote_knowledge: 首次写入 Q03/Q04 的实际报价和日历截点。
+        population: 可选的单一 Q12 和三个执行槽的预声明摘要。
     Returns:
         新插入的 Q12 MATERIALIZED 整行。
     Raises:
@@ -225,10 +261,16 @@ def _seed_unit(
         snapshots._insert(conn, table.name, sealed)
         snapshot_keys.update((key, value) for key, value in sealed.items() if key.startswith(_SNAPSHOT_PREFIXES))
     batch = {**{key: experiment[key] for key in phase._EXPERIMENT_KEY}, **snapshots._ids("decision_batch")}
+    unit_ids = snapshots._ids("unit")
+    unit_root = phase._named_digest("unit-manifest")
+    slot_root = phase._named_digest("slot-manifest")
+    if population is not None:
+        unit_ids["unit_sha256"] = population.unit_sha256
+        unit_root, slot_root = population.manifest_roots()
     phase._insert(conn, phase._BATCHES, {
         **batch, "expected_unit_count": 1, "eligible_unit_count": 1, "ineligible_unit_count": 0,
-        "expected_slot_count": 3, "unit_manifest_root_sha256": phase._named_digest("unit-manifest"),
-        "slot_manifest_root_sha256": phase._named_digest("slot-manifest"), "batch_cutoff_at": stamp,
+        "expected_slot_count": 3, "unit_manifest_root_sha256": unit_root,
+        "slot_manifest_root_sha256": slot_root, "batch_cutoff_at": stamp,
         "input_state": "MATERIALIZING", "execution_state": "OPEN", "ineligible_finalization_state": "DRAFT",
         "ineligible_expected_treatment_count": 0, "ineligible_expected_proposal_line_count": 0,
         "input_row_version": 0, "execution_row_version": 0, "ineligible_finalization_row_version": 0,
@@ -240,7 +282,7 @@ def _seed_unit(
         "state": "SEALED", "row_version": 1, "created_at": stamp, "sealed_at": stamp,
     })
     unit: Row = {
-        **batch, **snapshots._ids("unit"), **snapshot_keys, **evidence,
+        **batch, **unit_ids, **snapshot_keys, **evidence,
         **{key: experiment[key] for key in _POLICY_KEY},
         "candidate_id": uuid4(), "security_id": security_id, "unit_ordinal": 0, "horizon_id": _HORIZON,
         "unit_state": "MATERIALIZED", "last_transition_source_kind": "INITIAL_MATERIALIZATION",
@@ -272,6 +314,7 @@ def _quote_knowledge(policy: Row, quote: Row) -> Row:
 
 def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
+    population: NativeBuyPopulationPlan | None = None,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -280,6 +323,7 @@ def attach_native_buy_policy_parents(
         policy: 独立事务已封存的 Q09 整行。
         security_id: 合成单位使用的证券标识。
         market_quote: 可选已发布市场报价整行。省略时仅核对首批物理外键。
+        population: 可选的 O11 同批次清单计划，在 Q13 和 Q12 首次插入时承诺。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -310,7 +354,7 @@ def attach_native_buy_policy_parents(
             experiment = _seed_experiment(writer, policy, currency, stamp)
             assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
-                              quote_knowledge=knowledge)
+                              quote_knowledge=knowledge, population=population)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid
@@ -326,6 +370,9 @@ def attach_native_buy_policy_parents(
             assert (actual_experiment["cost_base_currency"], actual_unit["security_id"], actual_unit["unit_state"]) == (
                 currency, security_id, "MATERIALIZED",
             )
+            if population is not None:
+                assert actual_unit["unit_sha256"] == population.unit_sha256
+                assert observer.execute(_BATCH_MANIFESTS, actual_unit).one() == (1, 3, *population.manifest_roots())
             columns = list(_POLICY_KEY)
             assert {name: (match, valid, deferred, local, parent)
                     for name, match, valid, deferred, local, parent in observer.execute(_POLICY_FKS)} == {

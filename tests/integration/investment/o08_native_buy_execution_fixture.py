@@ -173,6 +173,7 @@ def _seed_portfolio(conn: Connection, experiment: Row, tenant: UUID, stamp: date
 
 def _seed_buy_parents(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
+    *, slot_sha256: str,
 ) -> Row:
     """把已有 Q12 及合成经济前置链交给原 C0 规范器和 O44 开仓。"""
     tenant = policy["tenant_id"]
@@ -197,7 +198,7 @@ def _seed_buy_parents(
     phase._insert(conn, phase._SLOTS, {
         **scope, "arm_id": portfolio["arm_id"], "arm_code": portfolio["arm_code"], "decision_slot_id": uuid4(),
         "slot_policy_sha256": phase._named_digest("o08-buy-slot-policy"),
-        "slot_sha256": phase._named_digest("o08-buy-slot"), "created_at": stamp,
+        "slot_sha256": slot_sha256, "created_at": stamp,
     })
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(physical, "_unit_scope", lambda *_: (scope, {key: policy[key] for key in physical._POLICY_KEY}))
@@ -270,7 +271,7 @@ def _buy_replay_state(admin: Engine, tenant: UUID) -> dict[str, tuple[str, ...]]
 
 def execute_native_buy_with_o08_policy(
     admin: Engine, app: Engine, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, *, slot_sha256: str | None = None,
 ) -> tuple[Row, Row]:
     """经原公开入口签发、领取及执行已连接原生 Q09 的首笔合成 BUY。
 
@@ -296,7 +297,10 @@ def execute_native_buy_with_o08_policy(
         predecessor = parents._read_policy(conn, policy)
         deadline_us = _settlement_deadline_us(policy)
         deadline = due + timedelta(microseconds=deadline_us)
-        proposal = _seed_buy_parents(conn, policy, experiment, unit, market)
+        proposal = _seed_buy_parents(
+            conn, policy, experiment, unit, market,
+            slot_sha256=slot_sha256 if slot_sha256 is not None else phase._named_digest("o08-buy-slot"),
+        )
         settlement._seed_pending_job_definition(conn, tenant, UUID(int=1), due, deadline)
         head, _ = settlement.seed_settlement_knowledge_genesis(conn, experiment)
         settlement._insert(conn, "settlement_knowledge_heads", head)

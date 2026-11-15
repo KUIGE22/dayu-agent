@@ -58,6 +58,7 @@ def _wire_timestamp(value: datetime) -> str:
 def _artifact(
     conn: Connection, tenant: UUID, schema: str, content: bytes,
     *, content_sha: str | None = None, receipt: bytes | None = None, artifact: UUID | None = None,
+    stamp: datetime | None = None, schema_version: int = 1,
 ) -> dict[str, JsonValue]:
     """将合成来源持久化为受原物理约束的 Q02 并返回完整身份。"""
     identity = artifact or uuid4()
@@ -65,12 +66,12 @@ def _artifact(
     receipt = receipt or codec._canonical({"fixture_artifact_id": str(identity)})
     result: dict[str, JsonValue] = {
         "tenant_id": str(tenant), "artifact_id": str(identity), "artifact_version": 1,
-        "artifact_content_sha256": source_sha, "schema_name": schema, "schema_version": 1,
+        "artifact_content_sha256": source_sha, "schema_name": schema, "schema_version": schema_version,
         "state": "SEALED", "producer_receipt_schema_name": market._RECEIPT,
         "producer_receipt_schema_version": 1, "producer_receipt_sha256": sha256(receipt).hexdigest(),
     }
     conn.execute(config._INSERT, {**result, "tenant_id": tenant, "artifact_id": identity,
-                                 "inline_bytes": content, "producer_receipt_bytes": receipt, "stamp": _STAMP})
+                                 "inline_bytes": content, "producer_receipt_bytes": receipt, "stamp": _STAMP if stamp is None else stamp})
     return result
 
 

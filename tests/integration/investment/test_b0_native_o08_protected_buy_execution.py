@@ -54,6 +54,7 @@ def _commit_policy(
     cutoff: datetime,
     due: datetime,
     monkeypatch: pytest.MonkeyPatch,
+    *, return_window_seconds: int = 1, required_external_gate_codes: tuple[str, ...] = (),
 ) -> tuple[Row, UUID, Row]:
     """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
     genesis = publish_buy_genesis_profile(
@@ -64,6 +65,8 @@ def _commit_policy(
         window_start=cutoff - timedelta(seconds=1),
         window_end=cutoff + timedelta(seconds=1),
         reference_max_age_microseconds=2_000_000,
+        return_window_seconds=return_window_seconds,
+        required_external_gate_codes=required_external_gate_codes,
         settlement_deadline_after_due_us=_SETTLEMENT_WINDOW // timedelta(microseconds=1),
     )
     policy_id = uuid4()

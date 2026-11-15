@@ -94,6 +94,7 @@ def install_native_buy_settlement(admin: Engine) -> None:
 
 def settle_native_policy_buy(
     admin: Engine, app: Engine, pending: Row, monkeypatch: pytest.MonkeyPatch,
+    *, p09_terminal_clock: bool = False,
 ) -> ShadowSettlementReadback:
     """以真实 Q21 到期 Job 结算并恢复一次实际提交确认丢失。
 
@@ -102,6 +103,7 @@ def settle_native_policy_buy(
         app: 受原应用权限约束的入队与结算引擎。
         pending: 已提交 BUY FILL 生成的真实初代 Q21 整行。
         monkeypatch: 只用于丢弃首个经济事务提交确认。
+        p09_terminal_clock: 读回时启用原 P09 终态验证器要求的 owner 和同租户范围。
     Returns:
         由原持久 Q21、Q75、Q78、Q74 和 T1_RELEASE 账本验证的结算结果。
     Raises:
@@ -192,7 +194,12 @@ def settle_native_policy_buy(
             "CONFIRMED", "SETTLED", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED", "DUE", "SETTLED"],
             ["ADMISSION", "FILL", "SETTLEMENT"], 1,
         )
+        if p09_terminal_clock:
+            v6._tenant(observer, keys)
+            observer.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
         retained = read_shadow_settlement(observer, tenant, obligation)
+        if p09_terminal_clock:
+            observer.exec_driver_sql("RESET ROLE")
         assert (retained.portfolio_id, retained.unit_id) == (pending["portfolio_id"], pending["unit_id"])
         assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", 4, 4)
         assert retained.quantity == pending["quantity"] and due <= retained.settled_at < deadline

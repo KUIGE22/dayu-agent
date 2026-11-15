@@ -114,13 +114,17 @@ def bind_complete_outcome_calendar_fixture(
     def original_calendar(
         connection: Connection, organization: UUID, schema: str, raw: bytes, *,
         content_sha: str | None = None, receipt: bytes | None = None, artifact: UUID | None = None,
+        stamp: datetime | None = None, schema_version: int = 1,
     ) -> dict[str, JsonValue]:
         """将通用父工件占位替换为真实原生日历，捕获保留身份。"""
         if schema == "fixture.o34-calendar":
-            result = normal_artifact(connection, organization, "investment.shadow-market-calendar", calendar_raw, artifact=artifact)
+            result = normal_artifact(connection, organization, "investment.shadow-market-calendar", calendar_raw, artifact=artifact, stamp=stamp, schema_version=schema_version)
             calendar_identity.update(result)
             return result
-        return normal_artifact(connection, organization, schema, raw, content_sha=content_sha, receipt=receipt, artifact=artifact)
+        return normal_artifact(
+            connection, organization, schema, raw, content_sha=content_sha, receipt=receipt, artifact=artifact,
+            stamp=stamp, schema_version=schema_version,
+        )
 
     def original_quote_ordinal(
         template: dict[str, JsonValue], marks: grid.Marks, instrument: dict[str, JsonValue],
@@ -177,11 +181,9 @@ def bind_complete_outcome_calendar_fixture(
         "economic_cut_selection": "CREATED_AT_ONLY" if defect == "wrong-selector" else "LOGICAL_OPERATION_AT_INCLUSIVE_V1",
         "first_local_date": start.date().isoformat(), "last_local_date": end.date().isoformat(), "days": schedule_days,
     })
-    source = sources._artifact(conn, tenant, "investment.staged-outcome-close-calendar", schedule)
-    assert conn.execute(text("""
-        UPDATE dayu_platform.quant_artifacts SET schema_version=2
-        WHERE tenant_id=:tenant_id AND artifact_id=CAST(:artifact_id AS uuid) AND artifact_version=:artifact_version
-    """), {**source, "tenant_id": tenant}).rowcount == 1
+    source = sources._artifact(
+        conn, tenant, "investment.staged-outcome-close-calendar", schedule, schema_version=2,
+    )
     artifact_id, version, content_sha, receipt_sha = (
         source["artifact_id"], source["artifact_version"], source["artifact_content_sha256"],
         source["producer_receipt_sha256"],

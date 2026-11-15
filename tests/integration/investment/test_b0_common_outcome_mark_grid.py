@@ -149,12 +149,9 @@ def _market(
                            "signature_base64": b64encode(bytes(64)).decode()},
         "source_refs": roster,
     })
-    identity = sources._artifact(conn, tenant, market._SCHEMA, raw, content_sha=content_sha, receipt=receipt, artifact=artifact)
-    # The generic source helper uses the older execution fixture clock. Valuation has an independent as-of.
-    assert conn.execute(text("""
-        UPDATE dayu_platform.quant_artifacts SET created_at=:cutoff_at,sealed_at=:cutoff_at
-        WHERE (tenant_id,artifact_id,artifact_version)=(:tenant_id,:artifact_id,1)
-    """), {**context, "artifact_id": artifact}).rowcount == 1
+    identity = sources._artifact(
+        conn, tenant, market._SCHEMA, raw, content_sha=content_sha, receipt=receipt, artifact=artifact, stamp=cutoff,
+    )
     return identity, calendar, sha256(raw).hexdigest(), sha256(receipt).hexdigest(), roster_review
 
 
