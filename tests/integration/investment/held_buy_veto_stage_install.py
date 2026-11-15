@@ -1,7 +1,9 @@
 """安装隔离 BUY/VETO 结果链并在模拟执行前绑定合成策略。"""
 
 from base64 import b64decode
+from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from json import loads
 from pathlib import Path
@@ -40,8 +42,23 @@ _POLICY = text("""
 """)
 
 
-def _seed_policy(conn: Connection, proposal: Row, captures: dict[str, JsonValue | bytes], *, due: datetime) -> None:
-    """在受保护执行发布前封存路径所需的策略投影和前向观察窗口。"""
+def _seed_policy(
+    conn: Connection, proposal: Row, captures: dict[str, JsonValue | bytes], *, due: datetime,
+    prepare_brief_policy: Callable[[Connection, Row], None] | None = None,
+) -> None:
+    """在受保护执行发布前准备当前策略、前向观察窗口及可选的简报策略。
+
+    Args:
+        conn: 同一合成策略的管理事务。
+        proposal: 首次模拟执行的完整提案身份。
+        captures: 原生受保护配置的输入证据。
+        due: 真实隔离时钟上的市场开盘。
+        prepare_brief_policy: 在合成配置首次发布前准备简报规则的回调。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原策略身份、时间窗或唯一写入不符。
+    """
     assert due > buy._OPENING_AT
     buy.settlement._seed_source(conn, proposal, captures)
     parent = dict(conn.execute(_POLICY, proposal).mappings().one())
@@ -64,11 +81,24 @@ def _seed_policy(conn: Connection, proposal: Row, captures: dict[str, JsonValue 
         WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
             =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
     """), {**parent, "wire": codec._canonical(document), "threshold": threshold, "window": window}).rowcount == 1
+    if prepare_brief_policy is not None:
+        prepare_brief_policy(conn, proposal)
 
 
-def prepare_held_buy_veto_policy_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
-    """替换同批首次源编排，其他测试保持自己的策略窗口。"""
-    monkeypatch.setattr(buy, "_seed_cut_source", _seed_policy)
+def prepare_held_buy_veto_policy_fixture(
+    monkeypatch: pytest.MonkeyPatch, *, prepare_brief_policy: Callable[[Connection, Row], None] | None = None,
+) -> None:
+    """为隔离测试配置同批首次源编排。
+
+    Args:
+        monkeypatch: 对当前合成场景生效的补丁。
+        prepare_brief_policy: 可在首次发布前补齐简报规则的回调。
+    Returns:
+        无。
+    Raises:
+        AttributeError: 原受保护配置的装配入口已变化。
+    """
+    monkeypatch.setattr(buy, "_seed_cut_source", partial(_seed_policy, prepare_brief_policy=prepare_brief_policy))
 
 
 def install_held_buy_veto_stage_fixture(conn: Connection, scope: Row) -> None:

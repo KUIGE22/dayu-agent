@@ -145,7 +145,7 @@
   - `test_b0_staged_buy_combined_legacy_after_sell_t0.py` 核对共装前签发的旧组合 BUY 经专用 Worker 完成原 ADMISSION、FILL、账本和待结算 Q21，普通作业仍由普通队列领取。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。原生 O33 与合成成本父链在同一 RR 事务记录截点。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂、前向结果和最终派生封存使用显式夹具。
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
-  - `test_b0_o10_buy_veto_population.py` 以同批原 O11、受保护 BUY/O15 和两条 VETO 驱动 O10 两次完整 CAS，再由 O09 用原 QPOP 冻结真实成员。验证失败外层回滚、真实提交确认丢失和独立重放。将同一 REJECT 调用的合成实付经原 O43 绑定到 Q53，核对原 SYSTEM 三臂 Q85 及账本前缀。
+  - `test_b0_o10_buy_veto_population.py` 以同批受保护 BUY、P09 时钟见证下的原 O15、原 O11 和两条 VETO 驱动 O10 与 O09。将同一 REJECT 调用的合成实付经原 O43 绑定到三臂 Q85、Q54/Q55 和 Q76，再核对原生 Q53 的七个封存根。隔离夹具短暂注入并恢复一条合成分录差额，经 O47/O45 留存事故。随后从同批 Q53 封存 O42 Q68/Q72，发布 Q69/Q60 并经受限应用写入持久人工确认。验证真实提交后丢失 ACK、独立回读及精确重放。
   - `test_b0_o11_buy_veto_batch.py` 以受保护 BUY、原 O15 和两条 VETO 的实际终态调用 SYSTEM O11。缺槽拒绝并全笔回滚，齐全时追加九条 Q61、三个 Q62，再分两步关闭和冻结 Q13。检查终态时钟、旧 C9 共装拒绝、提交确认丢失后独立重放。
   - `test_b0_protected_shared_outcome_cut.py` 用合成 BUY 前史、原 O15 结算和受保护 SELL Job 冻结两个 Q12，对照臂仅开仓。两条 NO_SEND 经原 O43 封存成本。零交易费和费用余款两组从真实 SYSTEM 入口同事务写入三臂 Q85/Q54/Q55 及 BUY 头 4、SELL T0 头 6 的 Q76。独立连接复算账本、批准收盘点、指标和回执摘要，核对 Q48 锁冲突回滚、历史重放及拒绝跨事务补写。
   - `test_b0_common_outcome_cash_valuation.py` 验证 O34 在原 O33 截点事务内从开仓账本及现金投影写入 Q54，以及丢失提交确认后按历史账本恢复并拒绝跨事务首次补写。

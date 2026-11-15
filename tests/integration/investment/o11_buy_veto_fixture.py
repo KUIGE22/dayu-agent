@@ -127,6 +127,7 @@ def _complete_inputs(conn: Connection, obligation: Row) -> Row:
 def prepare_o11_buy_veto_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, defer_last_peer: bool = False,
     prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment] = _PREPARE_ASSESSMENT,
+    before_settlement: Callable[[Connection], None] | None = None,
 ) -> O11BuyVetoFixture:
     """从真实受保护 BUY、应用 O15 和两个原生 VETO 装配 O11 当前正例。
 
@@ -136,6 +137,7 @@ def prepare_o11_buy_veto_fixture(
         monkeypatch: 仅在输入种子分配时替换各行首次插入的精确摘要。
         defer_last_peer: 保留真正 A2 提案和槽，由调用者在缺失终态的拒绝后执行原生 O28。
         prepare_assessment: 在 Q13 物化期间提交同一单元的 REJECT 评估和首份解析。
+        before_settlement: 在首次应用结算前装配本用例批准的终态时钟。
 
     Returns:
         三槽已存在、执行仍为 OPEN 的 Q13 和当前已提交的各臂终态。
@@ -151,6 +153,8 @@ def prepare_o11_buy_veto_fixture(
     with admin.begin() as conn:
         batch = _complete_inputs(conn, obligation)
         effect.install_peer_no_effect_fixture(conn)
+        if before_settlement is not None:
+            before_settlement(conn)
     same_cut._settle_buy(admin, app, obligation, claim)
     committed_peers = peers[:-1] if defer_last_peer else peers
     for peer in committed_peers:

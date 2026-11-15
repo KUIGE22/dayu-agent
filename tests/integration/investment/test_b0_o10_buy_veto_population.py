@@ -21,15 +21,27 @@ from tests.integration.investment import test_b0_native_cost_population as nativ
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o11_buy_veto_batch as o11
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
+from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09_terminal
 from tests.integration.investment import test_b0_portfolio_outcome_held as held_outcome
 from tests.integration.investment import test_b0_protected_shared_outcome_cut as shared
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_cost_cuts as cost_cuts
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_unit_outcome_realized as realized
+from tests.integration.investment.held_buy_veto_human_ack_fixture import (
+    append_held_buy_veto_incident_fixture,
+    approve_held_buy_veto_human_publication_fixture,
+    publish_and_ack_held_buy_veto_brief_fixture,
+)
 from tests.integration.investment.held_buy_veto_market_fixture import (
     assert_held_buy_veto_metrics,
     bind_held_buy_veto_market_fixture,
+)
+from tests.integration.investment.held_buy_veto_o42_fixture import (
+    approve_held_buy_veto_ledger_gate_fixture,
+    install_held_buy_veto_o42_fixture,
+    prepare_held_buy_veto_o42_policy_fixture,
+    seal_held_buy_veto_brief_inputs,
 )
 from tests.integration.investment.held_buy_veto_publication_fixture import publish_held_buy_veto_outcome
 from tests.integration.investment.held_buy_veto_stage_install import (
@@ -391,6 +403,11 @@ def _seal_assessed_common_cut(
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": fixture.unit["tenant_id"]})
         install_held_buy_veto_stage_fixture(conn, fixture.unit)
+        install_held_buy_veto_o42_fixture(conn)
+    gate_review = approve_held_buy_veto_ledger_gate_fixture(admin, {**fixture.unit, "tenant": fixture.unit["tenant_id"]})
+    publication_review = approve_held_buy_veto_human_publication_fixture(admin, fixture.unit, monkeypatch, gate_review)
+    with admin.begin() as conn:
+        v6._tenant(conn, {"tenant": fixture.unit["tenant_id"]})
         keys = {**fixture.unit, **shared._make_draft(
             conn, experiment, population_key, cost, forward_count=1, label_count=1, calibration_count=16,
         )}
@@ -518,6 +535,12 @@ def _seal_assessed_common_cut(
     published = publish_held_buy_veto_outcome(admin, keys, monkeypatch)
     assert published["ledger_cut_manifest_root_sha256"] == snapshot["ledger_cut_manifest_root_sha256"]
     assert published["materialized_unit_manifest_root_sha256"] == population_key["materialized_unit_manifest_root_sha256"]
+    brief, incident_and_proof = seal_held_buy_veto_brief_inputs(
+        admin, app, keys, published, monkeypatch, before_seal_incident=append_held_buy_veto_incident_fixture,
+    )
+    assert incident_and_proof is not None
+    incident, proof = incident_and_proof
+    publish_and_ack_held_buy_veto_brief_fixture(admin, app, keys, brief, publication_review, incident, proof, monkeypatch)
 
 
 def test_o10_o09_buy_veto_population_replays_one_actual_commit(
@@ -526,13 +549,16 @@ def test_o10_o09_buy_veto_population_replays_one_actual_commit(
     """在真实结算和 VETO 后推进 O10/O09，验证先决拒绝、外层原子性及独立重放。"""
     admin, app = shadow_v6_candidate_pg
     with monkeypatch.context() as patch:
-        prepare_held_buy_veto_policy_fixture(patch)
-        fixture = prepare_o11_buy_veto_fixture(admin, app, patch, prepare_assessment=prepare_o10_buy_veto_assessed_source)
+        prepare_held_buy_veto_policy_fixture(patch, prepare_brief_policy=prepare_held_buy_veto_o42_policy_fixture)
+        fixture = prepare_o11_buy_veto_fixture(
+            admin, app, patch, prepare_assessment=prepare_o10_buy_veto_assessed_source,
+            before_settlement=p09_terminal.install_terminal_clock_fixture,
+        )
     unit = fixture.unit
     keys = {**unit, **o11._keys(fixture.batch)}
     admin_rr = admin.execution_options(isolation_level="REPEATABLE READ")
     with admin.begin() as conn:
-        install_o11_buy_veto_fixture(conn)
+        install_o11_buy_veto_fixture(conn, use_p09_terminal_clock=True)
         install_o10_buy_veto_population_fixture(conn)
         v6._tenant(conn, keys)
         conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
