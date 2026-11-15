@@ -37,6 +37,7 @@ _O08_SOURCES = (
     ("staged-o08-policy-source.sql", "110ef7b04d7ed22bdd9fea12fca559a6e7c90e6e3f1d867ce54e59cdf3f83465"),
     ("staged-o08-policy-seal.sql", "0997a01f2be5e1cb6468c3b38f7b6468ecb923cd903a02beeb65dcea9a2dfb60"),
 )
+_ORIGINAL_ORIGIN_VERIFIER_SHA = "f75f705a27b8a8e1dd4afff96d37da792af09441818d8614260482ccb7b76999"
 _REVIEWER = "dayu_o08_policy_source_reviewer"
 _ENTRY = "seal_staged_execution_policy_snapshot_v1"
 _APPROVE = text("""
@@ -81,8 +82,8 @@ _HASH_FUNCTIONS = ("count_pg_retained_nested_payload_nodes_v1", "hash_pg_retaine
                    "profile_pg_retained_target_v1", "sources_pg_retained_business_v1")
 
 
-def _install(conn: Connection) -> None:
-    """安装固定 Q09 守卫、原 SYSTEM 身份检查以及本用例的 O08 链。"""
+def _install(conn: Connection, *, genesis_verifier_sha: str = _ORIGINAL_ORIGIN_VERIFIER_SHA) -> None:
+    """参数为隔离事务及所安装 Genesis 校验函数的固定摘要。安装 Q09 和 O08，摘要漂移时抛异常。"""
     auth_path = _SQL / "staged-o15-buy-t1-confirmation.sql"
     auth = codec._pinned(auth_path, _AUTH_PIN)
     conn.exec_driver_sql(full34._definitions(
@@ -96,7 +97,11 @@ def _install(conn: Connection) -> None:
     """, execution_options=archive._NO_PARAMETERS)
     for directory, sources in ((_GUARD, _Q09_SOURCES), (_SQL, _O08_SOURCES)):
         for name, digest in sources:
-            conn.exec_driver_sql(codec._pinned(directory / name, digest).decode(), execution_options=archive._NO_PARAMETERS)
+            source = codec._pinned(directory / name, digest).decode()
+            if name == _O08_SOURCES[0][0]:
+                assert source.count(_ORIGINAL_ORIGIN_VERIFIER_SHA) == 1
+                source = source.replace(_ORIGINAL_ORIGIN_VERIFIER_SHA, genesis_verifier_sha)
+            conn.exec_driver_sql(source, execution_options=archive._NO_PARAMETERS)
 
 
 def _read_committed(admin: Engine, keys: Row) -> tuple[Row | None, str | None, int | None]:
