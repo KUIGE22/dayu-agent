@@ -167,6 +167,7 @@
   - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
   - `test_b0_staged_billing_cost_writers.py` 从合成 C1 的已提交用量调用 O31/O32，覆盖四次提交 ACK 丢失后的同键读回、单次 MAX 预算扣费、账单冲突零调整，以及 `COMPLETE` 用量进入 MAX 路径时的拒绝和状态不变。
   - `test_b0_staged_complete_estimate.py` 从已提交的合成 C1 和封存 Q25 核验五类费率，用独立 Decimal 计算检验 HALF_EVEN 的两个半值及超 HOLD 回退。覆盖 Q33 与 O32 预算、费用知识链同事务提交和回滚、ACK 丢失恢复、先到的 Q51 冲突按代补齐，以及 `UNAVAILABLE` 沿原 MAX 路径重放。
+  - `test_b0_staged_billing_actual.py` 使用独立审核的合成账单和原生账本守卫，覆盖 O30 导入、O31 精确匹配 OBSERVED 操作、O32 有符号差额及三步 ACK 丢失恢复。核对原估算和预约终态、零差额、超预算冻结、并发导入的歧义拒绝及晚到更正账单留存。
   - `test_b0_staged_no_send_cost.py` 通过应用角色取消已领取的合成 Job，再由两个独立 SYSTEM 登录执行 O20 未签发关闭和 O32 零费用释放。验证同一事务提前释放回滚、两次提交 ACK 丢失恢复、O01 单独不能证明关闭及已提交发送结果的拒绝。持锁测试观察 O32 等待 Q87 时 O01 仍被同一 Job 阻塞。旧 Q88 截点和后续 Q70/Q71 零费用人口均可独立核对。
   - `test_b0_staged_late_no_send.py` 在隔离库并装 O01 迟到入库保护，按已提交的 Q30 重建 C1 无发送证据及空收据集。原 O01 拒绝矛盾结果和证明偏离，接受正确回调。SYSTEM 写入 Q31 审计并独立复算零计数摘要，O01、Q31 与原 O32 回执均可重放。安装前已有迟到结果时，候选 DDL 整体回滚。
   - `test_b0_p09_deadline_observation.py` 从合成 BUY、原 Q77 确认和真实委托生成早期 Q76/Q56。提交到期失败后恢复委托 ACK，并由另一 SYSTEM 登录封存 Q68/Q72。测试覆盖 V5 继续影子评估，以及实际账单缺失或合成账单冲突时 V6 的序号 0 暂停。O31/O32 分别在 MAX 和 COMPLETE 估算用例写入 `PENDING → CONFLICT`。估算用例复核 Q33、Q88 选中的 Q52、Q71 分摊和同一 Q53 的三臂费用。发布、人工确认及共装后的既有 V5 简报均可重放。
