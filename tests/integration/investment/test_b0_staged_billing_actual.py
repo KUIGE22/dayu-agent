@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from json import dumps, loads
 from queue import Queue
@@ -76,6 +77,23 @@ _IMPORT_READ = text("""
              provider_account_version,provider_account_digest,route_digest)
     WHERE (b.tenant_id,b.authenticated_export_receipt_sha256,l.provider_bill_line_id)
         =(:tenant_id,:authenticated_export_receipt_sha256,:provider_bill_line_id)
+""")
+_PENDING_ESTIMATE = text("""
+    SELECT r.*
+    FROM dayu_platform.model_invocation_cost_resolutions r
+    JOIN dayu_platform.provider_bill_matches b
+      ON (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+          r.invocation_id,r.invocation_version,r.intent_sha256,r.billing_source_generation,
+          r.billing_source_id,r.billing_source_version,r.billing_source_sha256,r.billing_source_status,r.billing_status)
+       = (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+          b.invocation_id,b.invocation_version,b.intent_sha256,b.bill_match_generation,
+          b.match_id,b.match_version,b.match_sha256,b.billing_status,b.billing_status)
+    WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+           r.invocation_id,r.invocation_version,r.intent_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :invocation_id,:invocation_version,:intent_sha256)
+      AND (r.cost_resolution_version,r.source_kind,r.effective_cost_basis,r.billing_status,b.bill_match_generation,b.source_kind)
+         =(1,'CONFIGURED_ESTIMATE','ESTIMATE','PENDING',1,'PENDING_RECEIPT')
 """)
 
 
@@ -225,6 +243,46 @@ def _check_adjustment(before: writers._SourceSnapshot, after: writers._SourceSna
         str(delta),
     ]
     assert effect["effect_fingerprint"] == codec._domain_hash("DAYU_STAGED_O32_ACTUAL_EFFECT_V1", canonical_json_bytes(identity))
+
+
+def _advance_actual(
+    admin: Engine, keys: Row, receipt: Row, net: int = 3, *, monkeypatch: pytest.MonkeyPatch | None = None,
+) -> tuple[Row, Row]:
+    """在首份估算提交后，独立批准、导入和匹配合成实付账单。"""
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        prior = dict(conn.execute(_PENDING_ESTIMATE, keys).mappings().one())
+    assert (prior["terminal_reservation_charged_minor"], prior["effective_charge_minor"], prior["adjustment_minor"]) == (4, 4, 0)
+    pending = {f"match_{field}": prior[f"billing_source_{field}"] for field in ("id", "version", "sha256")}
+    persist = writers._call if monkeypatch is None else partial(writers._commit_and_replay, monkeypatch=monkeypatch)
+    with (
+        _reviewer_engine(admin) as reviewer,
+        system_login.staged_system_engine(admin) as bill_writer,
+        system_login.staged_system_engine(admin) as cost_writer,
+    ):
+        source = _export_request(keys, receipt, net, "actual")
+        _approve_export(reviewer, source)
+        imported = persist(bill_writer, _IMPORT, source)
+        _check_import(admin, keys, source, imported, receipt, net)
+        match_params = {**keys, **imported, "prior_match_sha256": pending["match_sha256"]}
+        matched = persist(bill_writer, _MATCH, match_params)
+        _check_match(admin, keys, pending, imported, matched, receipt)
+        before = writers._snapshot(admin, keys)
+        actual_params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
+        actual = persist(cost_writer, _ACTUAL, actual_params)
+        after = writers._snapshot(admin, keys)
+        assert (actual["cost_resolution_version"], actual["effective_cost_basis"], actual["billing_status"],
+                actual["effective_charge_minor"], actual["adjustment_minor"]) == (2, "ACTUAL", "MATCHED", net, net - 4)
+        _check_adjustment(before, after, actual, net)
+        writers._verify_cost_authority(admin, keys, actual, prior, actual)
+        assert writers._call(cost_writer, _ACTUAL, {
+            **keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"],
+        }) == prior
+        assert writers._call(bill_writer, _IMPORT, source) == imported
+        assert writers._call(bill_writer, _MATCH, match_params) == matched
+        assert writers._call(cost_writer, _ACTUAL, actual_params) == actual
+        assert writers._snapshot(admin, keys) == after
+    return matched, actual
 
 
 @pytest.mark.parametrize("net", [
