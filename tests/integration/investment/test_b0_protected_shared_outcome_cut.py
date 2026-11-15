@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.portfolio_performance import (
     ArmCode,
     FeeDirection,
@@ -25,6 +26,7 @@ from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
 from tests.integration.investment import test_b0_common_outcome_mark_grid as grid
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
+from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
@@ -34,6 +36,7 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
+from tests.integration.investment.b5_settled_stage_fixture import install_b5_settled_stage_fixture
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.protected_shared_cut_arms_fixture import seed_protected_shared_cut_arms
 from tests.integration.investment.protected_shared_cut_cost_fixture import seal_protected_shared_cut_cost
@@ -65,6 +68,48 @@ _METRIC_LIMITS = PortfolioMetricLimitsV1(
     max_cost_contributions=2,
 )
 _SCOPE = " AND ".join(f"r.{column}=:{column}" for column in genesis._IDENTITY)
+_STAGE = text(f"SELECT c.* FROM dayu_platform.stage_held_common_outcome_v2({native._CUT_ARGS}) c")
+_ECONOMIC = ("economic_commit_ordinal", "economic_manifest_root_sha256", "economic_commit_sha256")
+_TERMINAL_RECEIPTS = text(f"""
+    SELECT r.*,to_jsonb(r)::text AS receipt_wire FROM dayu_platform.unit_arm_checkpoint_observation_receipts r
+    WHERE {" AND ".join(f"r.{key}=:{key}" for key in phase._EXPERIMENT_KEY)}
+    ORDER BY r.unit_id,r.observation_receipt_id
+""")
+_TERMINAL_SOURCE = text(f"""
+    SELECT r.checkpoint_sha256,r.state,r.failure_code,r.row_version,r.closed_at,
+           e.effect_kind,e.economic_commit_ordinal,e.economic_manifest_root_sha256,e.economic_commit_sha256,
+           e.effect_bundle_sha256,e.created_at,a.projection_receipt_sha256
+    FROM dayu_platform.unit_arm_continuation_checkpoints r
+    JOIN dayu_platform.execution_effect_bundles e
+      ON (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+       = (r.tenant_id,r.last_effect_bundle_id,r.last_effect_bundle_version,r.last_effect_bundle_sha256)
+    JOIN dayu_platform.shadow_projection_receipts a
+      ON (a.tenant_id,a.portfolio_id,a.portfolio_version,a.authority_commit_ordinal,
+          a.authority_manifest_root_sha256,a.authority_commit_sha256)
+       = (e.tenant_id,e.portfolio_id,e.portfolio_version,e.economic_commit_ordinal,
+          e.economic_manifest_root_sha256,e.economic_commit_sha256)
+     AND a.subject_kind='ECONOMIC_COMMIT' AND a.economic_operation_kind=e.effect_kind
+     AND a.economic_operation_key_sha256=e.effect_key_sha256 AND a.created_at=e.created_at
+    WHERE {_SCOPE} AND {" AND ".join(f"r.{key}=:{key}" for key in phase._UNIT_KEY[4:])}
+      AND (r.execution_window_id,r.checkpoint_id,r.checkpoint_version)
+        =(:execution_window_id,:checkpoint_id,:checkpoint_version)
+""")
+_LOCK_BUY_CHECKPOINT = text(f"""
+    SELECT r.checkpoint_id FROM dayu_platform.unit_arm_continuation_checkpoints r
+    WHERE {_SCOPE} AND {" AND ".join(f"r.{key}=:{key}" for key in phase._UNIT_KEY[4:])}
+      AND r.execution_window_id=:execution_window_id AND r.state='SETTLED'
+    FOR UPDATE OF r
+""")
+_STAGE_EVIDENCE = text("""
+    SELECT s.ledger_cut_manifest_root_sha256,cardinality(s.checkpoints),
+           ARRAY(SELECT c.checkpoint_id FROM unnest(s.checkpoints) c
+                 JOIN dayu_platform.unit_arm_continuation_checkpoints p
+                   ON (p.tenant_id,p.checkpoint_id,p.checkpoint_version)=(c.tenant_id,c.checkpoint_id,c.checkpoint_version)
+                 WHERE p IS NOT DISTINCT FROM c)
+    FROM dayu_outcome_held.settled_stage_v2 s
+    WHERE (s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version,s.outcome_snapshot_sha256)
+        =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+""")
 _STORED = text("""
     SELECT to_jsonb(c)::text
     FROM dayu_platform.common_outcome_ledger_cuts c
@@ -166,7 +211,7 @@ def _make_draft(conn: Connection, experiment: Row, population: Row, cost: Row) -
         "expected_forward_snapshot_count": 0, "expected_label_count": 0, "expected_calibration_metric_count": 0,
         "row_version": 0, "snapshot_bytes": snapshot_bytes, "created_at": stamp,
     })
-    return {**boundary, "tenant": experiment["tenant_id"]}
+    return {**boundary, "tenant": experiment["tenant_id"], "as_of_at": stamp}
 
 
 def _assert_portfolio_cut(conn: Connection, cut: Row, portfolio: Row, ordinal: int,
@@ -247,26 +292,106 @@ def _assert_accounting(conn: Connection, cut: Row, *, trade: bool, sell_fee: int
     assert amounts == [0] and not balances
 
 
-def _capture_valuations_and_outcomes(conn: Connection, cuts: list[Row]) -> tuple[list[Row], list[Row]]:
-    """参数为当前同截面 RR 事务和三臂 Q85，按 owner 边界写入或重放 Q54/Q55，数据库失败时传播。"""
-    conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-    valuations = [held_value._capture(conn, cut) for cut in cuts]
-    outcomes = [dict(conn.execute(held_outcome._CALL, cut).mappings().one()) for cut in cuts]
-    conn.exec_driver_sql("RESET ROLE")
-    return valuations, outcomes
+def _stage_rows(conn: Connection, keys: Row) -> list[Row]:
+    """通过实际 SYSTEM 入口提交或读取同一原生 Q85，数据库拒绝时传播。"""
+    return [dict(row) for row in conn.execute(_STAGE, keys).mappings()]
 
 
-def _assert_unavailable_sell_proof_rejected(conn: Connection, cut: Row) -> None:
-    """在隔离保存点隐藏原 SELL 核验器，确认 Q54 拒绝写入且不留下估值。"""
-    with pytest.raises(DBAPIError) as missing, conn.begin_nested():
-        conn.exec_driver_sql("""
-            ALTER FUNCTION dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platform.execution_effect_bundles)
-            RENAME TO _test_unavailable_sell_fill_t0_ledger
-        """)
-        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-        held_value._capture(conn, cut)
-    o44._assert_rejection(missing.value, "23514", "OUTCOME_HELD_VALUATION_LEDGER_INVALID")
-    assert not conn.execute(held_value._Q54, cut).all()
+def _assert_uncommitted_stage_absent(conn: Connection, keys: Row) -> None:
+    """独立事务应只看见 DRAFT，且没有截面、估值、指标或终态回执。"""
+    state, version, _, sealed_at = conn.execute(native._HEAD, keys).one()
+    assert (state, version, sealed_at) == ("DRAFT", 0, None)
+    assert conn.execute(native._CUT_COUNT, keys).scalar_one() == 0
+    assert not conn.execute(held_value._Q54, keys).all()
+    assert not conn.execute(held_outcome._ROWS, keys).all()
+    assert not conn.execute(_TERMINAL_RECEIPTS, keys).all()
+    assert not conn.execute(_STAGE_EVIDENCE, keys).all()
+
+
+def _assert_checkpoint_lock_is_retryable(admin: Engine, executor: Engine, keys: Row, buy: Row) -> None:
+    """用不同后端持有真实 BUY Q48 行锁，验证竞争者立即拒绝且写入全部回滚。"""
+    with admin.begin() as holder:
+        v6._tenant(holder, keys)
+        assert isinstance(holder.execute(_LOCK_BUY_CHECKPOINT, buy).scalar_one(), UUID)
+        holder_pid = holder.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        with pytest.raises(DBAPIError) as rejected, executor.begin() as contender:
+            v6._tenant(contender, keys)
+            assert contender.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != holder_pid
+            contender.exec_driver_sql("SET LOCAL lock_timeout='0'")
+            contender.exec_driver_sql("SET LOCAL statement_timeout='15s'")
+            _stage_rows(contender, keys)
+        o44._assert_rejection(rejected.value, "40001", "OUTCOME_SETTLED_STAGE_CHECKPOINT_LOCKED")
+
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, keys)
+        _assert_uncommitted_stage_absent(reader, keys)
+
+
+def _read_valuations_and_outcomes(conn: Connection, keys: Row) -> tuple[list[Row], list[Row]]:
+    """独立读取三臂原生 Q54/Q55，缺行、顺序或组合范围漂移时失败。"""
+    by_arm = {row["arm_code"]: dict(row) for row in conn.execute(held_value._Q54, keys).mappings()}
+    outcomes = [dict(row) for row in conn.execute(held_outcome._ROWS, keys).mappings()]
+    assert set(by_arm) == set(_ARMS) and tuple(row["arm_code"] for row in outcomes) == _ARMS
+    return [by_arm[arm] for arm in _ARMS], outcomes
+
+
+def _terminal_receipt_id(cut: Row, receipt: Row, anchors: tuple[str, int, str, str]) -> UUID:
+    """独立编码原经济 UUIDv8，使用范围、截面和终点权威的版本化预像。"""
+    version, cut_hash, cp_version = (
+        cut["outcome_snapshot_version"], cut["ledger_cut_sha256"], receipt["checkpoint_version"],
+    )
+    assert isinstance(version, int) and isinstance(cut_hash, str) and isinstance(cp_version, int)
+    seed: list[JsonValue] = [
+        "DAYU_SETTLED_CHECKPOINT_CUT_ID_V2", str(receipt["tenant_id"]), str(cut["outcome_snapshot_id"]),
+        version, str(cut["outcome_snapshot_sha256"]), cut_hash,
+        str(receipt["checkpoint_id"]), cp_version, *anchors,
+    ]
+    out = bytearray.fromhex(codec._domain_hash("DAYU_ECONOMIC_UUID8_V1", codec._canonical(seed))[:32])
+    out[6] = (out[6] & 0x0F) | 0x80
+    out[8] = (out[8] & 0x3F) | 0x80
+    return UUID(bytes=bytes(out))
+
+
+def _assert_terminal_receipts(
+    conn: Connection, keys: Row, cut: Row, buy: Row, sell: Row, ordered_root: str,
+) -> list[Row]:
+    """从原表独立核对两个 Q76、各自 Q48 终点和所属经济前缀。"""
+    rows = [dict(row) for row in conn.execute(_TERMINAL_RECEIPTS, keys).mappings()]
+    assert len(rows) == 2 and {row["unit_id"] for row in rows} == {buy["unit_id"], sell["unit_id"]}
+    assert len({row["observation_receipt_id"] for row in rows}) == 2
+    evidence_root, evidence_count, checkpoint_ids = conn.execute(_STAGE_EVIDENCE, keys).one()
+    assert (evidence_root, evidence_count) == (ordered_root, 2)
+    assert set(checkpoint_ids) == {row["checkpoint_id"] for row in rows}
+    as_of, observed_at, cut_hash = keys["as_of_at"], cut["cut_observed_at"], cut["ledger_cut_sha256"]
+    assert isinstance(as_of, datetime) and isinstance(observed_at, datetime) and isinstance(cut_hash, str)
+    for unit, ordinal, effect_kind in ((buy, 4, "SETTLEMENT"), (sell, 6, "FILL")):
+        receipt = next(row for row in rows if row["unit_id"] == unit["unit_id"])
+        assert all(receipt[key] == unit[key] for key in (*phase._UNIT_KEY, "execution_window_id"))
+        assert all(receipt[key] == cut[key] for key in genesis._IDENTITY)
+        assert (receipt["observed_checkpoint_state"], receipt["observed_failure_code"],
+                receipt["observation_receipt_version"]) == ("SETTLED", None, 1)
+        assert receipt["created_at"] == receipt["observed_at"] == observed_at
+        source = conn.execute(_TERMINAL_SOURCE, receipt).mappings().one()
+        assert (source["checkpoint_sha256"], source["state"], source["failure_code"], source["row_version"]) == (
+            receipt["observed_checkpoint_sha256"], receipt["observed_checkpoint_state"],
+            receipt["observed_failure_code"], receipt["observed_row_version"],
+        )
+        assert (source["economic_commit_ordinal"], source["effect_kind"]) == (ordinal, effect_kind)
+        assert source["created_at"] == source["closed_at"] <= as_of <= observed_at
+        assert tuple(source[key] for key in _ECONOMIC) == ledger._tail(conn, cut, ordinal)[:3]
+        anchor_hash, effect_hash = source["projection_receipt_sha256"], source["effect_bundle_sha256"]
+        raw = receipt["receipt_wire"]
+        assert isinstance(anchor_hash, str) and isinstance(effect_hash, str) and isinstance(raw, str)
+        assert receipt["observation_receipt_id"] == _terminal_receipt_id(
+            cut, receipt, (effect_kind, ordinal, anchor_hash, effect_hash),
+        )
+        wire = loads(raw)
+        digest = wire.pop("observation_receipt_sha256")
+        assert digest == codec._domain_hash("DAYU_SETTLED_CHECKPOINT_OBSERVATION_V2", codec._canonical([
+            wire, cut_hash, anchor_hash, effect_hash,
+        ]))
+    return rows
 
 
 def _assert_metric_rows(
@@ -332,7 +457,7 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
     fixed_minor: int, slippage_ppm: int, sell_fee: int, q0_tail: tuple[int, str], q0_transaction_count: int,
 ) -> None:
-    """原 SYSTEM 建立三臂 Q85，Q54/Q55 同事务提交，丢失确认后独立读回。"""
+    """真实 SYSTEM 一次提交 Q85、Q54/Q55 及 BUY/SELL Q76，丢失确认后独立读回。"""
     admin, app = shadow_v6_candidate_pg
     fixture = seed_fresh_sell_fill_fixture(
         admin, app, monkeypatch, profile=sell._install(admin), fixed_minor=fixed_minor, slippage_ppm=slippage_ppm,
@@ -357,17 +482,19 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
         grid.install_outcome_mark_grid_fixture(conn)
         held_value.install_held_valuation_fixture(conn)
         held_outcome.install_held_portfolio_outcome_fixture(conn)
+        install_b5_settled_stage_fixture(conn)
         keys = _make_draft(conn, {key: fixture.risk[key] for key in three._EXPERIMENT}, population, cost)
         bind_protected_shared_cut_market(conn, keys, portfolios[0], monkeypatch)
 
     v6._assert_rejected(app, native._CUT, keys, "42501",
                         "permission denied for function seal_common_outcome_snapshot_v1")
-    first_values: list[Row] = []
-    first_outcomes: list[Row] = []
+    v6._assert_rejected(app, _STAGE, keys, "42501", "permission denied for function stage_held_common_outcome_v2")
     with system.staged_system_engine(admin) as executor:
-        login = executor.url.username
-        assert login is not None and login.isidentifier()
-        rr = admin.execution_options(isolation_level="REPEATABLE READ")
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        if sell_fee == 0:
+            v6._assert_rejected(rr, _STAGE, {**keys, "tenant": uuid4()}, "42501",
+                                "SETTLEMENT_SYSTEM_AUTHORIZATION_DENIED")
+            _assert_checkpoint_lock_is_retryable(admin, rr, keys, fixture.prior_obligation)
         real_commit = rr.dialect.do_commit
         first: list[Row] = []
         xid: int | None = None
@@ -386,23 +513,14 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
                 with pytest.raises(OSError, match=native._ACK), writer.begin():
                     v6._tenant(writer, keys)
                     first_pid = writer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
-                    # 仍由真实独立 SYSTEM 身份调用原公开入口，然后在同一物理事务核验 owner 写入。
-                    writer.exec_driver_sql(f'SET LOCAL SESSION AUTHORIZATION "{login}"')
-                    first.extend(native.conn_rows(writer, keys))
-                    writer.exec_driver_sql("RESET SESSION AUTHORIZATION")
+                    first.extend(_stage_rows(writer, keys))
                     xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text::bigint").scalar_one()
                     assert [row["arm_code"] for row in first] == list(_ARMS)
                     assert {row["cut_transaction_snapshot_xid"] for row in first} == {xid}
-                    _assert_unavailable_sell_proof_rejected(writer, first[0])
-                    valuations, outcomes = _capture_valuations_and_outcomes(writer, first)
-                    first_values.extend(valuations)
-                    first_outcomes.extend(outcomes)
                     with admin.connect() as observer:
                         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
                         v6._tenant(observer, keys)
-                        assert observer.execute(native._CUT_COUNT, keys).scalar_one() == 0
-                        assert not observer.execute(held_value._Q54, keys).all()
-                        assert not observer.execute(held_outcome._ROWS, keys).all()
+                        _assert_uncommitted_stage_absent(observer, keys)
             writer.invalidate()
         assert first and type(xid) is int and type(first_pid) is int
 
@@ -431,19 +549,49 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
         assert ordered_root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
             [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in first
         ]))
-        assert {row["arm_code"]: dict(row) for row in reader.execute(held_value._Q54, keys).mappings()} == {
-            row["arm_code"]: row for row in first_values
-        }
-        assert [dict(row) for row in reader.execute(held_outcome._ROWS, keys).mappings()] == first_outcomes
+        first_values, first_outcomes = _read_valuations_and_outcomes(reader, keys)
         _assert_metric_rows(reader, keys, first, first_values, first_outcomes, sell_fee=sell_fee)
+        assert isinstance(ordered_root, str)
+        first_observations = _assert_terminal_receipts(
+            reader, keys, first[0], fixture.prior_obligation, fixture.risk, ordered_root,
+        )
 
-    with system.staged_system_engine(admin) as observer:
+    # 重放读取原后像。即使另一个事务持有当前 BUY Q48 行锁，仍可恢复。
+    with admin.begin() as holder, system.staged_system_engine(admin) as observer:
+        v6._tenant(holder, keys)
+        assert isinstance(holder.execute(_LOCK_BUY_CHECKPOINT, fixture.prior_obligation).scalar_one(), UUID)
         with observer.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, keys)
+            conn.exec_driver_sql("SET LOCAL statement_timeout='45s'")
             assert conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != first_pid
-            assert native.conn_rows(conn, keys) == first
+            assert _stage_rows(conn, keys) == first
 
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        reader.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
         v6._tenant(reader, keys)
         assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != first_pid
-        assert _capture_valuations_and_outcomes(reader, first) == (first_values, first_outcomes)
+        assert _read_valuations_and_outcomes(reader, keys) == (first_values, first_outcomes)
+        assert _assert_terminal_receipts(
+            reader, keys, first[0], fixture.prior_obligation, fixture.risk, ordered_root,
+        ) == first_observations
+
+    # 单独用原 O33 先提交另一个合法截面，确认组合入口不能事后补写该事务应有的证据。
+    with admin.begin() as conn:
+        late = _make_draft(conn, {key: fixture.risk[key] for key in three._EXPERIMENT}, population, cost)
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        with rr.begin() as conn:
+            v6._tenant(conn, late)
+            assert len(native.conn_rows(conn, late)) == 3
+        v6._assert_rejected(
+            rr, _STAGE, late, "23514", "OUTCOME_SETTLED_STAGE_REQUIRES_ORIGINAL_CUT_TRANSACTION",
+        )
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, late)
+        assert reader.execute(native._CUT_COUNT, late).scalar_one() == 3
+        assert not reader.execute(held_value._Q54, late).all()
+        assert not reader.execute(held_outcome._ROWS, late).all()
+        assert not reader.execute(_STAGE_EVIDENCE, late).all()
+        assert len(reader.execute(_TERMINAL_RECEIPTS, late).all()) == len(first_observations)

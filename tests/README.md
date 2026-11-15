@@ -145,7 +145,7 @@
   - `test_b0_staged_buy_combined_legacy_after_sell_t0.py` 核对共装前签发的旧组合 BUY 经专用 Worker 完成原 ADMISSION、FILL、账本和待结算 Q21，普通作业仍由普通队列领取。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。原生 O33 与合成成本父链在同一 RR 事务记录截点。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂、前向结果和最终派生封存使用显式夹具。
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
-  - `test_b0_protected_shared_outcome_cut.py` 用合成 BUY 前史、原 O15 结算和受保护 SELL Job 冻结两个 Q12，对照臂仅开仓。两条 NO_SEND 经原 O43 封存成本。零交易费和费用余款两组均在同一事务写入三臂 Q85/Q54/Q55，独立连接核对提交前隔离、提交后 ACK 重放、原账本、批准收盘点及纯核计算。
+  - `test_b0_protected_shared_outcome_cut.py` 用合成 BUY 前史、原 O15 结算和受保护 SELL Job 冻结两个 Q12，对照臂仅开仓。两条 NO_SEND 经原 O43 封存成本。零交易费和费用余款两组从真实 SYSTEM 入口同事务写入三臂 Q85/Q54/Q55 及 BUY 头 4、SELL T0 头 6 的 Q76。独立连接复算账本、批准收盘点、指标和回执摘要，核对 Q48 锁冲突回滚、历史重放及拒绝跨事务补写。
   - `test_b0_common_outcome_cash_valuation.py` 验证 O34 在原 O33 截点事务内从开仓账本及现金投影写入 Q54，以及丢失提交确认后按历史账本恢复并拒绝跨事务首次补写。
   - `test_b0_common_outcome_mark_grid.py` 校验同一 Q53 的独立审批、原 Q04/Q02 收盘价和同币种无公司行动范围，覆盖错摘要、缺失或重复报价及迟发拒绝。
   - `test_b0_common_outcome_calendar_grid.py` 将独立审核的逐日收盘或休市日历与原开盘工件、附带日历序号的报价和同一 Q53 网格比对，验证漏日、漏报价、错时和未经审批的账本序号选择规则均被拒绝。
