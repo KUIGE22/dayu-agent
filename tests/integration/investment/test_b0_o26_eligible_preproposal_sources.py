@@ -52,8 +52,24 @@ _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-
 _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
-    ("o26-eligible-market-source.sql", "0b7f810d7df2163a54efd237a56ec0497b30433507ec0cc840f2499025cf2fb3"),
+    ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
+    ("o16-first-opening-sources.sql", "0cb2b31fad0ef1419ce5878724111a0f7b1b5057bff525fd8f45b1f8886fa3cf"),
 )
+_O16 = text("""
+    SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.slot) AS slot,to_jsonb(c.portfolio) AS portfolio,
+           to_jsonb(c.opening_commit) AS opening_commit,to_jsonb(c.cash) AS cash,to_jsonb(c.lots) AS lots,
+           to_jsonb(c.transactions) AS transactions,to_jsonb(c.postings) AS postings,c.opening_at,
+           to_jsonb(c.policy)-'policy_bytes' AS policy,c.policy_artifact,c.weight_artifact,c.weight_document,
+           c.target_weight_ppm,c.fee_projection,c.market_artifact,c.market_event_snapshot_sha256,
+           c.fill_reference_quote,c.fill_reference_raw_bytes,c.fill_reference_price_minor,c.lot_size,
+           c.fill_reference_config_hash,c.fill_reference_knowledge_cutoff_at,c.calendar_artifact,c.unit_policy_artifact
+    FROM dayu_platform._read_o16_first_opening_sources_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),
+        :unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:candidate_id,:security_id,
+        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
+    ) c
+""")
 _OPENING = text("""
     SELECT to_jsonb(o.portfolio) AS portfolio,to_jsonb(o.cash) AS cash,to_jsonb(o.lots) AS lots,
            to_jsonb(o.genesis) AS genesis,to_jsonb(o.opening) AS opening,
@@ -95,6 +111,16 @@ _ABSENT = text("""
            (SELECT count(*) FROM dayu_shadow_execution.shadow_execution_requests WHERE tenant_id=:tenant_id),
            (SELECT count(*) FROM dayu_platform.execution_effect_bundles WHERE tenant_id=:tenant_id)
 """)
+_BASELINE_RELS = (
+    "dayu_platform.baseline_allocation_batches", "dayu_platform.baseline_allocation_lines",
+    "dayu_platform.treatment_lines",
+)
+_O08_ARTIFACT = text("""
+    SELECT aggregate_content_sha256,aggregate_receipt_sha256
+    FROM dayu_o08_policy_source.seal_receipts_v1
+    WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+        =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+""")
 _LOCK_PORTFOLIO = text("""
     SELECT portfolio_id FROM dayu_platform.shadow_portfolios
     WHERE (tenant_id,portfolio_id,portfolio_version,portfolio_sha256)
@@ -118,6 +144,13 @@ _DRIFT_LOT_TIME = text("""
         =(:tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256)
     RETURNING lot_id
 """)
+_DRIFT_BASELINE_PRICE = text("""
+    UPDATE dayu_platform.baseline_allocation_lines SET reference_price_minor=reference_price_minor+1
+    WHERE (tenant_id,baseline_allocation_batch_id,baseline_version,baseline_sha256,line_ordinal,line_sha256)
+        =(:tenant_id,:baseline_allocation_batch_id,:baseline_version,:baseline_sha256,
+          :baseline_line_ordinal,:baseline_line_sha256)
+    RETURNING reference_price_minor
+""")
 _ECONOMIC = (
     "dayu_platform.shadow_portfolios", "dayu_platform.shadow_cash_accounts", "dayu_platform.shadow_position_lots",
     "dayu_platform.shadow_projection_receipts", "dayu_platform.shadow_ledger_transactions",
@@ -140,7 +173,7 @@ def _stage_preproposal(
 
     Args:
         admin: 独占合成数据库的管理引擎。
-        patch: 临时控制市场审批及合成 Q22/Q23/Q65 起始时间的夹具。
+        patch: 临时控制市场审批的夹具。
     Returns:
         Q0 及直接父键、原行情、Q13 首次写入前声明的单元和槽清单。
     Raises:
@@ -195,12 +228,7 @@ def _stage_preproposal(
         opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(opening_time, datetime) and stamp <= opening_time
         seed_opening_for_portfolio(conn, portfolio, balance=1000, opening_time=opening_time)
-        baseline_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-        assert isinstance(baseline_time, datetime) and opening_time <= baseline_time
-        with patch.context() as scoped:
-            scoped.setattr(original_scope, "_STAMP", baseline_time)
-            baseline, _, _ = original_scope._seed_baseline_and_treatment(conn, lineage, pkeys, side="BUY")
-        keys = {**lineage, **baseline, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
+        keys = {**lineage, **pkeys, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
     approve = approvals._approve
 
@@ -294,7 +322,7 @@ def _stage_mixed_inputs(
     return units[1], units[2]
 
 
-def test_eligible_buy_sources_bind_populations_opening_and_market_before_proposal(
+def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """经隔离管理及应用引擎验证完整输入、开仓和批准报价，失配时抛断言或数据库异常。"""
@@ -306,9 +334,11 @@ def test_eligible_buy_sources_bind_populations_opening_and_market_before_proposa
         _install_sources(conn)
         before = _read_economic_rows(conn, tenant, _ECONOMIC)
         active = conn.execute(_ACTIVE, keys).scalar_one()
-        baseline_at = conn.execute(_BASELINE_SEAL, keys).scalar_one()
+        aggregate_identity = conn.execute(_O08_ARTIFACT, keys).one()
         assert isinstance(active, str)
-    for endpoint, suffix in ((_OPENING, "opening"), (_MARKET, "market"), (_POPULATION, "population")):
+        assert not any(_read_economic_rows(conn, tenant, _BASELINE_RELS).values())
+    v6._assert_rejected(app, _O16, keys, "42501", "permission denied for function _read_o16_first_opening_sources_v1")
+    for endpoint, suffix in ((_OPENING, "opening"), (_POPULATION, "population")):
         v6._assert_rejected(app, endpoint, keys, "42501", f"permission denied for function _read_o26_eligible_{suffix}_v1")
 
     with pytest.raises(DBAPIError) as incomplete, admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
@@ -326,10 +356,10 @@ def test_eligible_buy_sources_bind_populations_opening_and_market_before_proposa
         owner.execute(_POPULATION, keys).one()
     assert isinstance(unsupported.value.orig, ActiveSqlTransaction)
 
-    with pytest.raises(DBAPIError) as no_approval, admin.begin() as owner:
+    with pytest.raises(DBAPIError) as no_approval, admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
         v6._tenant(owner, keys)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
-        owner.execute(_MARKET, keys).one()
+        owner.execute(_O16, keys).one()
     assert isinstance(failure := no_approval.value.orig, CheckViolation)
     assert failure.diag.message_primary == "SHADOW_FILL_SOURCE_APPROVAL_INVALID"
     with admin.begin() as reviewer:
@@ -339,9 +369,58 @@ def test_eligible_buy_sources_bind_populations_opening_and_market_before_proposa
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
         v6._tenant(owner, keys)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        capture = owner.execute(_O16, keys).mappings().one()
+        assert capture["target_weight_ppm"] == 1_000_000
+        assert capture["weight_document"]["strategy_weight_plan"] == [
+            {"security_id": market.security_id.hex, "target_weight_ppm": 1_000_000},
+        ]
+        assert capture["weight_artifact"] in market.approvals
+        assert capture["policy"]["policy_snapshot_sha256"] == keys["policy_snapshot_sha256"]
+        assert (capture["policy_artifact"]["artifact_content_sha256"],
+                capture["policy_artifact"]["producer_receipt_sha256"]) == aggregate_identity
+        assert capture["fee_projection"]["currency_unit"]["currency"] == "USD"
+        assert (capture["fill_reference_price_minor"], capture["lot_size"]) == (137, 1)
+        assert capture["fill_reference_config_hash"] == active
+        assert capture["fill_reference_knowledge_cutoff_at"] == market.cutoff_at
+        assert capture["opening_commit"]["economic_commit_ordinal"] == 1
+        assert capture["market_artifact"] == market.quote_source and capture["calendar_artifact"] == market.calendar
+        assert capture["fill_reference_raw_bytes"] == b'{"fixture":"official-close"}'
+        with pytest.raises(DBAPIError) as spliced, owner.begin_nested():
+            owner.execute(_O16, {**keys, "portfolio_sha256": "f" * 64}).one()
+        assert isinstance(spliced.value.orig, CheckViolation)
+
+    with admin.begin() as writer:
+        v6._tenant(writer, keys)
+        assert not any(_read_economic_rows(writer, tenant, _BASELINE_RELS).values())
+        assert _read_economic_rows(writer, tenant, _ECONOMIC) == before
+        baseline_at = writer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(baseline_at, datetime) and capture["opening_at"] <= baseline_at
+        with monkeypatch.context() as patch:
+            patch.setattr(original_scope, "_STAMP", baseline_at)
+            policy_keys = {key: keys[key] for key in original_scope._POLICY_KEY}
+            baseline, _, _ = original_scope._seed_baseline_and_treatment(writer, keys, policy_keys, side="BUY")
+        keys.update(baseline)
+        assert writer.execute(_BASELINE_SEAL, keys).scalar_one() == baseline_at
+    v6._assert_rejected(app, _MARKET, keys, "42501", "permission denied for function _read_o26_eligible_market_v1")
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as fixture:
+        v6._tenant(fixture, keys)
+        with pytest.raises(DBAPIError) as changed_echo, fixture.begin_nested():
+            assert fixture.execute(_DRIFT_BASELINE_PRICE, keys).scalar_one() == 138
+            fixture.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            assert fixture.execute(_O16, keys).mappings().one() == capture
+            fixture.execute(_MARKET, keys).one()
+        assert isinstance(wrong_echo := changed_echo.value.orig, CheckViolation)
+        assert wrong_echo.diag.message_primary == "O26_ELIGIBLE_MARKET_SOURCE_INVALID"
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
         population = owner.execute(_POPULATION, keys).mappings().one()
         opening = owner.execute(_OPENING, keys).mappings().one()
         quote = owner.execute(_MARKET, keys).mappings().one()
+        assert owner.execute(_O16, keys).mappings().one() == capture
+        assert quote["quote"] == capture["fill_reference_quote"]
         assert population["experiment"]["state"] == "RUNNING"
         assert population["batch"]["input_state"] == "INPUT_COMPLETE" and population["batch"]["execution_state"] == "OPEN"
         assert (population["batch"]["unit_manifest_root_sha256"], population["batch"]["slot_manifest_root_sha256"]) == (

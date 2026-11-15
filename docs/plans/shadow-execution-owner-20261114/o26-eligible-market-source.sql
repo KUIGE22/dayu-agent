@@ -1,12 +1,10 @@
--- O26 私有前置行情证明。调用者已鉴权并持有本租户的 O26 上游锁。
--- 本层只在同一快照重读原行、现行配置及审核来源，不消费 Q40/Q42 或执行请求。
-CREATE FUNCTION dayu_shadow_execution._read_o26_eligible_market_v1(
-    p_tenant uuid,p_unit uuid,p_unit_version bigint,p_unit_sha character,
-    p_slot uuid,p_baseline uuid,p_baseline_version bigint,p_baseline_sha character,
-    p_line_ordinal integer,p_line_sha character
+-- 私有已批准行情。使用已封存单元和 Q0 槽，允许 O16 在 Q22/Q23 首写前核验。
+CREATE FUNCTION dayu_shadow_execution._read_shadow_q0_approved_market_v1(
+    p_tenant uuid,p_unit uuid,p_unit_version bigint,p_unit_sha character,p_slot uuid
 ) RETURNS TABLE (
     market_artifact json,market_event_snapshot_sha256 character,quote json,quote_raw_bytes bytea,
-    reference_price_minor numeric,lot_size numeric,quote_event_at timestamptz,config_hash character
+    reference_price_minor numeric,lot_size numeric,quote_event_at timestamptz,config_hash character,
+    calendar_artifact json,unit_policy_artifact json,knowledge_cutoff_at timestamptz
 )
 LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -33,7 +31,7 @@ DECLARE
     event_at timestamptz;
     published_at timestamptz;
     max_age_us bigint;
-    invalid constant text:='O26_ELIGIBLE_MARKET_SOURCE_INVALID';
+    invalid constant text:='SHADOW_Q0_APPROVED_MARKET_INVALID';
 BEGIN
     IF CURRENT_USER<>'dayu_platform_function_owner' OR p_tenant IS NULL
        OR current_setting('app.tenant_id',true) IS DISTINCT FROM p_tenant::text
@@ -59,25 +57,13 @@ BEGIN
 
     SELECT a.artifact_content_sha256,a.inline_bytes,a.producer_receipt_bytes,a.media_type,a.content_mode,
            m.market_event_snapshot_sha256,m.as_of_at,m.cutoff_at,m.calendar_snapshot_sha256,
-           d.timezone_name,u.security_id,s.currency,slot.execution_window_id,p.policy_bytes,p.sealed_at AS policy_sealed_at,
-           l.reference_price_minor,l.lot_size
+           d.timezone_name,u.security_id,s.currency,slot.execution_window_id,p.policy_bytes,p.sealed_at AS policy_sealed_at
     INTO STRICT selected
     FROM dayu_platform.quant_experiment_units u
     JOIN dayu_platform.quant_decision_slots slot USING (
         tenant_id,experiment_id,experiment_version,experiment_config_sha256,
         decision_batch_id,decision_batch_version,decision_batch_sha256,
         unit_id,unit_version,unit_sha256,candidate_id,security_id
-    )
-    JOIN dayu_platform.baseline_allocation_lines l USING (
-        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
-        decision_batch_id,decision_batch_version,decision_batch_sha256,
-        unit_id,unit_version,unit_sha256,candidate_id,security_id,arm_id,arm_code
-    )
-    JOIN dayu_platform.baseline_allocation_batches b USING (
-        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
-        decision_batch_id,decision_batch_version,decision_batch_sha256,
-        arm_id,arm_code,portfolio_id,portfolio_version,portfolio_sha256,
-        baseline_allocation_batch_id,baseline_version,baseline_sha256
     )
     JOIN dayu_platform.quant_input_snapshots i USING (
         tenant_id,input_snapshot_id,input_snapshot_version,input_snapshot_sha256,
@@ -97,8 +83,6 @@ BEGIN
     JOIN dayu_platform.quant_policy_snapshots p
       ON (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
        = (u.tenant_id,u.policy_snapshot_id,u.policy_snapshot_version,u.policy_snapshot_sha256)
-     AND (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
-       = (b.tenant_id,b.policy_snapshot_id,b.policy_snapshot_version,b.policy_snapshot_sha256)
     JOIN dayu_o08_policy_source.seal_receipts_v1 sealed
       ON (sealed.tenant_id,sealed.policy_snapshot_id,sealed.policy_snapshot_version,sealed.policy_snapshot_sha256)
        = (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
@@ -106,10 +90,7 @@ BEGIN
     JOIN dayu_platform.securities s ON s.id=u.security_id AND s.currency=p.currency
     WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
       AND slot.decision_slot_id=p_slot AND slot.arm_code='Q0'
-      AND (l.baseline_allocation_batch_id,l.baseline_version,l.baseline_sha256,l.line_ordinal,l.line_sha256)
-        = (p_baseline,p_baseline_version,p_baseline_sha,p_line_ordinal,p_line_sha)
       AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE'
-      AND b.state='SEALED' AND b.row_version=1 AND b.sealed_at IS NOT NULL
       AND i.state='SEALED' AND d.state='SEALED' AND m.state='SEALED'
       AND p.state='SEALED' AND p.row_version=1 AND p.sealed_at IS NOT NULL
       AND (d.as_of_at,d.cutoff_at,d.calendar_snapshot_sha256)=(m.as_of_at,m.cutoff_at,m.calendar_snapshot_sha256)
@@ -190,8 +171,9 @@ BEGIN
     WHERE q.value->>'security_id'=selected.security_id::text AND q.value->>'purpose'='OFFICIAL_UNADJUSTED_CLOSE';
     event_at:=(quote->>'event_at')::timestamptz;
     published_at:=(quote->>'published_at')::timestamptz;
-    IF ((quote->>'price_minor')::numeric>0 AND (quote->>'price_minor')::numeric=selected.reference_price_minor
-        AND selected.lot_size>0 AND selected.lot_size=(unit_policy->>'lot_size')::numeric
+    reference_price_minor:=(quote->>'price_minor')::numeric;
+    lot_size:=(unit_policy->>'lot_size')::numeric;
+    IF (reference_price_minor>0 AND lot_size>0
         AND quote->'currency_unit'->>'currency'=selected.currency::text
         AND quote->'quantity_unit'->>'security_id'=selected.security_id::text
         AND (quote->'quantity_unit'->>'integer_unit_multiplier')::numeric=1
@@ -220,12 +202,78 @@ BEGIN
     IF quote_raw_bytes IS NULL THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     market_artifact:=market_source;
     market_event_snapshot_sha256:=selected.market_event_snapshot_sha256;
-    reference_price_minor:=selected.reference_price_minor;
-    lot_size:=selected.lot_size;
     quote_event_at:=event_at;
     config_hash:=config.config_hash;
+    calendar_artifact:=calendar_source;
+    unit_policy_artifact:=unit_source;
+    knowledge_cutoff_at:=cutoff;
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+
+ALTER FUNCTION dayu_shadow_execution._read_shadow_q0_approved_market_v1(uuid,uuid,bigint,character,uuid)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_shadow_execution._read_shadow_q0_approved_market_v1(uuid,uuid,bigint,character,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_shadow_fill_publisher;
+
+-- O26 对已封存 Q22/Q23 增加独立回显约束，价格/整手仍源于同一个批准行情入口。
+CREATE FUNCTION dayu_shadow_execution._read_o26_eligible_market_v1(
+    p_tenant uuid,p_unit uuid,p_unit_version bigint,p_unit_sha character,
+    p_slot uuid,p_baseline uuid,p_baseline_version bigint,p_baseline_sha character,
+    p_line_ordinal integer,p_line_sha character
+) RETURNS TABLE (
+    market_artifact json,market_event_snapshot_sha256 character,quote json,quote_raw_bytes bytea,
+    reference_price_minor numeric,lot_size numeric,quote_event_at timestamptz,config_hash character
+)
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    approved record;
+    retained record;
+    invalid constant text:='O26_ELIGIBLE_MARKET_SOURCE_INVALID';
+BEGIN
+    BEGIN
+        SELECT * INTO STRICT approved FROM dayu_shadow_execution._read_shadow_q0_approved_market_v1(
+            p_tenant,p_unit,p_unit_version,p_unit_sha,p_slot);
+    EXCEPTION WHEN check_violation THEN
+        IF SQLERRM<>'SHADOW_Q0_APPROVED_MARKET_INVALID' THEN RAISE; END IF;
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END;
+    SELECT l.reference_price_minor,l.lot_size INTO STRICT retained
+    FROM dayu_platform.quant_experiment_units u
+    JOIN dayu_platform.quant_decision_slots s USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+        decision_batch_id,decision_batch_version,decision_batch_sha256,
+        unit_id,unit_version,unit_sha256,candidate_id,security_id
+    )
+    JOIN dayu_platform.baseline_allocation_lines l USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+        decision_batch_id,decision_batch_version,decision_batch_sha256,
+        unit_id,unit_version,unit_sha256,candidate_id,security_id,arm_id,arm_code
+    )
+    JOIN dayu_platform.baseline_allocation_batches b USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+        decision_batch_id,decision_batch_version,decision_batch_sha256,
+        arm_id,arm_code,portfolio_id,portfolio_version,portfolio_sha256,
+        baseline_allocation_batch_id,baseline_version,baseline_sha256
+    )
+    WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
+      AND s.decision_slot_id=p_slot AND s.arm_code='Q0'
+      AND (l.baseline_allocation_batch_id,l.baseline_version,l.baseline_sha256,l.line_ordinal,l.line_sha256)
+        = (p_baseline,p_baseline_version,p_baseline_sha,p_line_ordinal,p_line_sha)
+      AND (b.policy_snapshot_id,b.policy_snapshot_version,b.policy_snapshot_sha256)
+        = (u.policy_snapshot_id,u.policy_snapshot_version,u.policy_snapshot_sha256)
+      AND b.state='SEALED' AND b.row_version=1 AND b.sealed_at IS NOT NULL;
+    IF (retained.reference_price_minor,retained.lot_size)
+       IS DISTINCT FROM (approved.reference_price_minor,approved.lot_size) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN QUERY SELECT approved.market_artifact,approved.market_event_snapshot_sha256,approved.quote,
+        approved.quote_raw_bytes,approved.reference_price_minor,approved.lot_size,approved.quote_event_at,approved.config_hash;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 END;
 $body$;
