@@ -54,6 +54,21 @@ _FEE_FIELDS = ("buy_fees", "sell_fees", "slippage_ppm", "currency_unit", "fee_me
 _POLICY_BYTES = text("""
     SELECT policy_bytes FROM dayu_platform.quant_policy_snapshots WHERE tenant_id=:tenant_id
 """)
+_COST_BOUNDARY = (*three._EXPERIMENT, *cost_rows._COST_KEY, "cost_set_sha256")
+_COST_KNOWLEDGE = (
+    "cost_knowledge_cut_id", "cost_knowledge_cut_version", "cost_knowledge_cut_sha256",
+    "cost_knowledge_commit_ordinal", "cost_knowledge_manifest_root_sha256", "cost_knowledge_commit_sha256",
+)
+_READ_SEALED_COST = text(f"""
+    SELECT {', '.join(f's.{name}' for name in (*_COST_BOUNDARY, *_COST_KNOWLEDGE))}
+    FROM dayu_platform.model_cost_sets s
+    JOIN dayu_platform.model_cost_knowledge_cuts c USING (
+        {', '.join((*three._EXPERIMENT, *cost_rows._COST_KEY, *_COST_KNOWLEDGE))},
+        idempotency_request_id, request_identity_sha256
+    )
+    WHERE {' AND '.join(f's.{name}=:{name}' for name in _COST_BOUNDARY)} AND s.state='SEALED'
+      AND c.cost_cutoff_at=c.cut_observed_at AND c.cost_cutoff_at=c.created_at
+""")
 
 
 def _freeze_population(conn: Connection, unit: _Row) -> str:
@@ -152,19 +167,37 @@ def _prepare_evaluation_window(
 def _draft(
     conn: Connection, unit: _Row, resolution: _Row, root: str, monkeypatch: pytest.MonkeyPatch,
     prepare_brief_policy: Callable[[Connection, _Row], _Row] | None, *, prepared_end: datetime | None = None,
+    cost_set: _Row | None = None, benchmark_security_id: UUID | None = None,
 ) -> _Row:
     """绑定真实 QPOP、成本、开仓时点及完整收盘日历，来源校验失败时传播异常。"""
     start = execution._OPENING_AT
     end = prepared_end if prepared_end is not None else _prepare_evaluation_window(conn, unit, prepare_brief_policy)
+    experiment = terminal._fields(unit, three._EXPERIMENT)
+    raw_input: dict[str, JsonValue] = {"fixture": "eligible publication", "start": start.isoformat(), "end": end.isoformat()}
+    retained: _Row | None = None
+    if cost_set is not None:
+        assert all(cost_set[name] == experiment[name] for name in three._EXPERIMENT)
+        retained = dict(conn.execute(_READ_SEALED_COST, cost_set).mappings().one())
+        cutoff = retained["cost_cutoff_at"]
+        assert isinstance(cutoff, datetime) and cutoff <= end
+        identity: dict[str, JsonValue] = {}
+        for name, value in retained.items():
+            if isinstance(value, (datetime, UUID)):
+                value = value.isoformat() if isinstance(value, datetime) else str(value)
+            assert isinstance(value, (str, int))
+            identity[name] = value
+        raw_input["cost_set"] = identity
     stamp, xid = conn.execute(text("""
         SELECT clock_timestamp(),pg_current_xact_id()::text::bigint
         FROM pg_sleep(greatest(extract(epoch FROM CAST(:end AS timestamptz)-clock_timestamp()),0)::double precision)
     """), {"end": end}).one()
     assert isinstance(stamp, datetime) and isinstance(xid, int) and stamp >= end
-    experiment = terminal._fields(unit, three._EXPERIMENT)
-    cost = valuation._seal_cost(resolution, conn, experiment, end, xid)
+    if retained is None:
+        cost = valuation._seal_cost(resolution, conn, experiment, end, xid)
+    else:
+        cost = terminal._fields(retained, (*cost_rows._COST_KEY, "cost_set_sha256"))
     policy = dict(conn.execute(ingress._POLICY, experiment).mappings().one())
-    raw = codec._canonical({"fixture": "eligible publication", "start": start.isoformat(), "end": end.isoformat()})
+    raw = codec._canonical(raw_input)
     boundary = {
         **experiment, **cost, "outcome_snapshot_id": uuid4(), "outcome_snapshot_version": 1,
         "outcome_snapshot_sha256": three._digest("ELIGIBLE_PUBLICATION", raw),
@@ -186,7 +219,8 @@ def _draft(
     keys = {**unit, **boundary, "tenant": unit["tenant_id"]}
     tenant, security = keys["tenant_id"], keys["security_id"]
     assert isinstance(tenant, UUID) and isinstance(security, UUID)
-    benchmark = forward.seed_forward_benchmark_fixture(conn, tenant)
+    benchmark = benchmark_security_id or forward.seed_forward_benchmark_fixture(conn, tenant)
+    assert benchmark != security
     mid = start + timedelta(days=1)
     marks = ((security, start, 176), (security, mid, 200), (security, end, realized._CLOSE_MINOR),
              (benchmark, start, 100), (benchmark, mid, 100), (benchmark, end, 100))
@@ -200,7 +234,7 @@ def _draft(
         **keys, "method_bytes": realized._METHOD, "policy_drift": False, "review_id": realized._REVIEW,
         "review_sha256": realized._REVIEW_SHA,
     }).scalar_one(), datetime)
-    return keys
+    return {**keys, "benchmark_security_id": benchmark}
 
 
 def publish_eligible_outcomes(

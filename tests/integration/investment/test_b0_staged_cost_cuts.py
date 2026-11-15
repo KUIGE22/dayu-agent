@@ -17,6 +17,7 @@ from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from tests.integration.investment import native_model_cost_set as native_io
+from tests.integration.investment import p09_native_billing_conflict as observed
 from tests.integration.investment import test_b0_eligible_outcome_publication as eligible
 from tests.integration.investment import test_b0_native_cost_population as population
 from tests.integration.investment import test_b0_nonempty_cost_knowledge as native_cost
@@ -129,13 +130,43 @@ def _install_cost_cut_owners(conn: Connection) -> None:
         (_Q71, "ct_model_cost_set_manifest_exact_q071_v1"),
     ):
         conn.exec_driver_sql(f"ALTER TABLE dayu_platform.{table} ENABLE ALWAYS TRIGGER {trigger}")
-    conn.exec_driver_sql("""
-        CREATE SCHEMA dayu_ineligible_identity;
-        REVOKE ALL ON SCHEMA dayu_ineligible_identity FROM PUBLIC;
-        CREATE EXTENSION "uuid-ossp" WITH SCHEMA dayu_ineligible_identity;
-    """, execution_options=archive._NO_PARAMETERS)
+    if not conn.exec_driver_sql("SELECT EXISTS (SELECT FROM pg_extension WHERE extname='uuid-ossp')").scalar_one():
+        conn.exec_driver_sql("""
+            CREATE SCHEMA IF NOT EXISTS dayu_ineligible_identity;
+            REVOKE ALL ON SCHEMA dayu_ineligible_identity FROM PUBLIC;
+            CREATE EXTENSION "uuid-ossp" WITH SCHEMA dayu_ineligible_identity;
+        """, execution_options=archive._NO_PARAMETERS)
+    assert conn.exec_driver_sql("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_extension e JOIN pg_depend d ON (d.refclassid,d.refobjid,d.classid,d.deptype)
+                =('pg_extension'::regclass,e.oid,'pg_proc'::regclass,'e')
+            JOIN pg_proc p ON p.oid=d.objid AND p.pronamespace=e.extnamespace
+            WHERE e.extname='uuid-ossp' AND p.oid=to_regprocedure('dayu_ineligible_identity.uuid_generate_v5(uuid,text)')
+              AND p.prorettype='uuid'::regtype AND p.prokind='f'
+        )
+    """).scalar_one()
     for name, pin in _CANDIDATES:
         late._install_candidate(conn, name, pin)
+
+
+def _commit_p09_initial_estimate(conn: Connection, unit: Row) -> Row:
+    """在独立 SYSTEM 事务提交首代 PENDING 账单和估算，供旧截点先行封存。"""
+    invocation, receipt = observed._sent_source(conn, unit)
+    keys = {**unit, **invocation, "tenant": invocation["tenant_id"]}
+    with (
+        system_login.staged_system_engine(conn.engine) as bill_writer,
+        system_login.staged_system_engine(conn.engine) as cost_writer,
+    ):
+        assert bill_writer.url.username != cost_writer.url.username
+        request = writers._bill_request(bill_writer, keys, receipt)
+        pending = writers._call(bill_writer, writers._O31, request)
+        writers._check_bill(conn.engine, pending, request, receipt)
+        initial = writers._call(cost_writer, complete._ESTIMATE, {
+            **keys, "bill_match_generation": pending["bill_match_generation"], "match_sha256": pending["match_sha256"],
+        })
+    assert (initial["cost_resolution_version"], initial["effective_cost_basis"], initial["billing_status"],
+            initial["effective_charge_minor"], initial["adjustment_minor"]) == (1, "ESTIMATE", "PENDING", 4, 0)
+    return initial
 
 
 def _snapshot(admin: Engine, keys: Row) -> dict[str, tuple[str, ...]]:
@@ -237,6 +268,55 @@ def _seal_with_same_request_waiter(admin: Engine, api: Engine, request: Row) -> 
     return sealed, writer_xid
 
 
+def _read_verified_native_cost_cut(conn: Connection, request: Row, cost: Row) -> Row:
+    """在已选租户同一只读事务内回读 Q88，通过独立 UUIDv5 与原像摘要校验精确 Q70 父键。"""
+    conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+    cut = dict(conn.execute(population._PERSISTED_CUT, cost).mappings().one())
+    key = (*population._EXPERIMENT, "horizon_id", "evaluation_version", "cost_cutoff_at", "cost_set_id",
+           "cost_set_version", *population._COMMIT)
+    assert all(cut[name] == cost[name] for name in key)
+    assert all(cut[name] == request[name] for name in ("tenant_id", "experiment_id", "experiment_version", "horizon_id", "evaluation_version"))
+    assert cut["idempotency_request_id"] == request["idempotency_request_id"]
+    assert cut["request_identity_sha256"] == cost["request_identity_sha256"] == cut.pop("expected_request")
+    assert isinstance(stamp := cut["cost_cutoff_at"], datetime)
+    assert stamp == cut["cut_observed_at"] == cut["created_at"] == cost["sealed_at"]
+    wire = conn.execute(_CUT_WIRE, cost).scalar_one()
+    document: dict[str, JsonValue] = loads(wire)
+    cut_digest = document.pop("cost_knowledge_cut_sha256")
+    assert cut_digest == codec._domain_hash("DAYU_STAGED_O43_KNOWLEDGE_CUT_V1", canonical_json_bytes(document))
+    identity = [
+        "COST_KNOWLEDGE_CUT_V1",
+        *(late._json_scalar(cut[name]) for name in (
+            *population._EXPERIMENT, "horizon_id", "evaluation_version", "idempotency_request_id", "request_identity_sha256",
+        )),
+        codec._epoch_microseconds(stamp),
+        *(late._json_scalar(cut[name]) for name in ("cost_set_id", "cost_set_version", *population._COMMIT)),
+    ]
+    assert uuid5(_COST_CUT_NS, canonical_json_bytes(identity).decode()) == cut["cost_knowledge_cut_id"]
+    content = conn.execute(native_io._SET_CONTENT, cost).scalar_one()
+    assert isinstance(content, bytes) and sha256(content).hexdigest() == cost["cost_set_sha256"]
+    return cut
+
+
+def _seal_native_cost_cut(
+    admin: Engine, resolution: Row, *, horizon_id: str, evaluation_version: int, request_id: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Row, Row, Row]:
+    """分别提交 O23/Q35 和 O43/Q70，独立回读 Q88 并匹配实际提交的事务号。"""
+    request = {**resolution, "tenant": resolution["tenant_id"], "horizon_id": horizon_id,
+               "evaluation_version": evaluation_version, "idempotency_request_id": request_id}
+    with system_login.staged_system_engine(admin) as system:
+        allocation = writers._commit_and_replay(system, _O23, request, monkeypatch)
+        cost, writer_xid = _seal_with_ack(system, request, monkeypatch)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(conn, request)
+        cut = _read_verified_native_cost_cut(conn, request, cost)
+        assert cut["cut_transaction_snapshot_xid"] == writer_xid
+        assert all(cut[name] == resolution[name] for name in population._COMMIT)
+    return allocation, cost, cut
+
+
 def _verify_cut(
     admin: Engine, request: Row, cost: Row, allocation: Row, resolution: Row, amount: int, writer_xid: int,
 ) -> None:
@@ -257,28 +337,11 @@ def _verify_cut(
         assert (allocation["source_effective_cost_basis"], allocation["source_billing_status"]) == (
             resolution["effective_cost_basis"], resolution["billing_status"],
         )
-        cut = dict(conn.execute(population._PERSISTED_CUT, cost).mappings().one())
-        assert all(cut[key] == resolution[key] == cost[key] for key in population._COMMIT)
-        assert (cut["idempotency_request_id"], cut["request_identity_sha256"], cut["expected_request"]) == (
-            request["idempotency_request_id"], cost["request_identity_sha256"], cost["request_identity_sha256"],
-        )
+        cut = _read_verified_native_cost_cut(conn, request, cost)
+        assert all(cut[key] == resolution[key] for key in population._COMMIT)
         assert isinstance(stamp := cut["cost_cutoff_at"], datetime)
         assert isinstance(resolved_at := resolution["created_at"], datetime) and resolved_at <= stamp
-        assert stamp == cut["cut_observed_at"] == cut["created_at"] == cost["cost_cutoff_at"] == cost["sealed_at"]
-        wire = conn.execute(_CUT_WIRE, cost).scalar_one()
         assert cut["cut_transaction_snapshot_xid"] == writer_xid
-        document: dict[str, JsonValue] = loads(wire)
-        cut_digest = document.pop("cost_knowledge_cut_sha256")
-        assert cut_digest == codec._domain_hash("DAYU_STAGED_O43_KNOWLEDGE_CUT_V1", canonical_json_bytes(document))
-        identity = [
-            "COST_KNOWLEDGE_CUT_V1",
-            *(late._json_scalar(cut[key]) for key in (
-                *population._EXPERIMENT, "horizon_id", "evaluation_version", "idempotency_request_id", "request_identity_sha256",
-            )),
-            codec._epoch_microseconds(stamp),
-            *(late._json_scalar(cut[key]) for key in ("cost_set_id", "cost_set_version", *population._COMMIT)),
-        ]
-        assert uuid5(_COST_CUT_NS, canonical_json_bytes(identity).decode()) == cut["cost_knowledge_cut_id"]
 
         preimage, numbers = population._read_cost_population_at_cut(conn, cost)
         assert numbers == ((resolution["invocation_id"], Decimal(amount)),)
@@ -317,8 +380,6 @@ def _verify_cut(
         body = '{"declared_count":' + str(len(fields)) + ',"members":[' + ",".join(fields) + "]}"
         manifest = b"\0".join((b"DAYU_MODEL_COST_ENTRY_MANIFEST_V1", scope, body.encode()))
         assert sha256(manifest).hexdigest() == cost["entry_manifest_root_sha256"]
-        preimage = conn.execute(native_io._SET_CONTENT, cost).scalar_one()
-        assert isinstance(preimage, bytes) and sha256(preimage).hexdigest() == cost["cost_set_sha256"]
 
 
 def _reject_late_children(admin: Engine, allocation: Row, cost: Row) -> None:
@@ -376,8 +437,12 @@ def test_staged_native_allocations_and_cost_cuts_retain_old_estimate_after_actua
         v6._assert_rejected(system, _O43, {**old_request, "horizon_id": "synthetic-wrong-horizon"}, "23514", "STAGED_O43_COST_CUT_INVALID")
         v6._assert_rejected(system, _O43, old_request, "23514", "COST_SET_MANIFEST_CONSTRAINT_VIOLATION")
         assert _snapshot(admin, keys) == before_allocation
-        old_allocation = writers._commit_and_replay(system, _O23, {**keys, **old_resolution}, monkeypatch)
-        old_cut, old_writer_xid = _seal_with_ack(system, old_request, monkeypatch)
+        assert isinstance(old_request_id := old_request["idempotency_request_id"], UUID)
+        old_allocation, old_cut, old_boundary = _seal_native_cost_cut(
+            admin, old_resolution, horizon_id="fixture-horizon", evaluation_version=2, request_id=old_request_id,
+            monkeypatch=monkeypatch,
+        )
+        assert isinstance(old_writer_xid := old_boundary["cut_transaction_snapshot_xid"], int)
         _verify_cut(admin, old_request, old_cut, old_allocation, old_resolution, 4, old_writer_xid)
 
         matched, applied = actual._advance_actual(admin, keys, observed, monkeypatch=monkeypatch)
