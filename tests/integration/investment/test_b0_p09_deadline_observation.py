@@ -2,6 +2,7 @@
 
 from base64 import b64decode, b64encode
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from hashlib import sha256
 from json import loads
@@ -35,6 +36,7 @@ from tests.integration.investment import test_b0_human_brief_pause_trace as trac
 from tests.integration.investment import test_b0_human_brief_policy as policy
 from tests.integration.investment import test_b0_human_brief_threshold_pause as threshold
 from tests.integration.investment import test_b0_human_review_same_cut as human
+from tests.integration.investment import test_b0_native_cost_population as cost_population
 from tests.integration.investment import test_b0_o15_deadline_commit as deadline_commit
 from tests.integration.investment import test_b0_o15_deadline_proof as deadline_proof
 from tests.integration.investment import test_b0_o15_deadline_witness as witness
@@ -48,6 +50,7 @@ from tests.integration.investment import test_b0_settlement_delegation as delega
 from tests.integration.investment import test_b0_settlement_job_recovery as recovery
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_billing_cost_writers as cost_writers
+from tests.integration.investment import test_b0_staged_complete_estimate as complete
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
 from tests.integration.investment.o15_deadline_commit_install import (
     approve_staged_settlement_deadline_fixture,
@@ -175,6 +178,54 @@ _Q52_CONFLICT_CHAIN = text("""
         =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
           :bs_invocation_id,:bs_invocation_version,:bs_invocation_intent_sha256)
     ORDER BY r.cost_resolution_version
+""")
+_ESTIMATE_LINEAGE = text("""
+    SELECT i.pricing_snapshot_id,i.pricing_snapshot_version,i.pricing_snapshot_sha256,
+           r.result_id,r.result_version,r.result_sha256,r.usage_observation_sha256
+    FROM dayu_platform.configured_cost_estimates e
+    JOIN dayu_platform.agent_research_invocations i
+      ON (i.tenant_id,i.experiment_id,i.experiment_version,i.experiment_config_sha256,
+          i.invocation_id,i.invocation_version,i.intent_sha256,
+          i.pricing_snapshot_id,i.pricing_snapshot_version,i.pricing_snapshot_sha256)
+       = (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,
+          e.invocation_id,e.invocation_version,e.intent_sha256,
+          e.pricing_snapshot_id,e.pricing_snapshot_version,e.pricing_snapshot_sha256)
+    JOIN dayu_platform.agent_research_invocation_results r
+      ON (r.tenant_id,r.invocation_id,r.invocation_version,r.intent_sha256,
+          r.result_id,r.result_version,r.result_sha256,r.usage_observation_sha256)
+       = (e.tenant_id,e.invocation_id,e.invocation_version,e.intent_sha256,
+          e.result_id,e.result_version,e.result_sha256,e.usage_observation_sha256)
+    WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,
+           e.invocation_id,e.invocation_version,e.intent_sha256,e.estimate_id,e.estimate_version,e.estimate_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :invocation_id,:invocation_version,:intent_sha256,:estimate_id,:estimate_version,:estimate_sha256)
+""")
+_ARM_MODEL_COST = text("""
+    SELECT o.arm_code,o.outcome_sha256,o.model_cost_minor,coalesce((
+        SELECT sum(e.arm_allocated_minor) FROM dayu_platform.model_cost_set_entries e
+        WHERE (e.tenant_id,e.cost_set_id,e.cost_set_version,e.cost_set_sha256,e.cost_set_state)
+            =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED')
+          AND (e.recipient_kind,e.arm_recipient_arm_id,e.arm_recipient_arm_code)=('ARM',o.arm_id,o.arm_code)
+    ),0) AS allocated_minor
+    FROM dayu_platform.portfolio_outcomes o
+    WHERE (o.tenant_id,o.outcome_snapshot_id,o.outcome_snapshot_version,o.outcome_snapshot_sha256)
+        =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+    ORDER BY o.arm_code
+""")
+_ALLOCATION_DISCLOSURE = text("""
+    SELECT e.entry_ordinal AS ordinal,e.entry_sha256,e.recipient_kind,e.arm_recipient_arm_code AS arm_code,
+           coalesce(e.arm_weight_ppm,e.shared_weight_ppm) AS weight_ppm,
+           coalesce(e.arm_allocated_minor,e.shared_allocated_minor) AS allocated_minor
+    FROM dayu_platform.model_cost_set_entries e
+    WHERE (e.tenant_id,e.cost_set_id,e.cost_set_version,e.cost_set_sha256,e.cost_set_state,
+           e.invocation_id,e.invocation_version,e.intent_sha256,e.cost_resolution_id,e.cost_resolution_version,e.cost_resolution_sha256,
+           e.cost_knowledge_cut_id,e.cost_knowledge_cut_version,e.cost_knowledge_cut_sha256,
+           e.cut_cost_knowledge_commit_ordinal,e.cut_cost_knowledge_manifest_root_sha256,e.cut_cost_knowledge_commit_sha256)
+        =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',
+          :invocation_id,:invocation_version,:intent_sha256,:cost_resolution_id,:cost_resolution_version,:cost_resolution_sha256,
+          :cost_knowledge_cut_id,:cost_knowledge_cut_version,:cost_knowledge_cut_sha256,
+          :cost_knowledge_commit_ordinal,:cost_knowledge_manifest_root_sha256,:cost_knowledge_commit_sha256)
+    ORDER BY e.entry_ordinal
 """)
 _HISTORICAL = text("""
     SELECT to_jsonb(s)::text,to_jsonb(u)::text,to_jsonb(r)::text
@@ -628,7 +679,63 @@ def _coinstall_and_replay_existing_v5(
         assert conn.execute(trace._NO_WRITES).one() == (2, 1)
 
 
-def _verify_native_conflict_history(conn: Connection, params: _Row, bill_item: _Row, disclosure: JsonValue) -> None:
+def _verify_estimate_conflict_cut(
+    conn: Connection, params: _Row, disclosure: dict[str, JsonValue], pending_cost: _Row, conflict_cost: _Row,
+) -> None:
+    """从原估算和 Q88 截点核对最终账单、费用集、逐臂结果及简报。"""
+    source = dict(conn.execute(_ESTIMATE_LINEAGE, pending_cost).mappings().one())
+    estimate_keys = {**params, **pending_cost, **source}
+    assert complete._decimal_estimate(conn.engine, estimate_keys, complete._P09_COMPLETE_COUNTS) == Decimal(4)
+    estimate = complete._check_estimate(
+        conn.engine, estimate_keys, source, pending_cost, complete._P09_COMPLETE_COUNTS, Decimal(4),
+    )
+    assert all(conflict_cost[key] is None for key in ("estimate_id", "estimate_version", "estimate_sha256"))
+    assert isinstance(raw_conflict := conflict_cost["resolution_bytes"], bytes)
+    conflict_evidence: JsonValue = loads(raw_conflict)
+    assert isinstance(conflict_evidence, dict) and conflict_evidence["configured_estimate_sha256"] == estimate["estimate_sha256"]
+    assert isinstance(bill_rows := disclosure["billing"], list)
+    bill, = bill_rows
+    assert isinstance(bill, dict)
+    assert (bill["effective_minor"], bill["terminal_reservation_charged_minor"], bill["resolution_delta_minor"]) == (4, 4, 0)
+    assert all(bill[key] is None for key in ("configured_estimate_id", "configured_estimate_version", "configured_estimate_sha256"))
+
+    cut_pointer = dict(conn.execute(text("""
+        SELECT cost_knowledge_cut_id,cost_knowledge_cut_version,cost_knowledge_cut_sha256
+        FROM dayu_platform.model_cost_sets
+        WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,state,row_version)
+            =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',1)
+    """), params).mappings().one())
+    cut_identity = {**params, **cut_pointer}
+    cut = conn.execute(cost_population._PERSISTED_CUT, cut_identity).mappings().one()
+    assert all(cut[key] == conflict_cost[key] for key in cost_population._COMMIT)
+    assert cut["cost_cutoff_at"] == params["cost_cutoff_at"]
+    latest = conn.execute(cost_population._LATEST_RESOLUTION, {
+        **conflict_cost, "cut_ordinal": cut["cost_knowledge_commit_ordinal"],
+    }).mappings().one()
+    assert all(latest[key] == conflict_cost[key] for key in (*cost_population._RESOLUTION, *cost_population._COMMIT))
+    preimage, amounts = cost_population._read_cost_population_at_cut(conn, cut_identity)
+    assert amounts == ((conflict_cost["invocation_id"], Decimal(4)),)
+    assert isinstance(cost_set := disclosure["cost_set"], dict)
+    assert cost_set["invocation_population_root_sha256"] == sha256(preimage).hexdigest()
+    allocations = [dict(row) for row in conn.execute(_ALLOCATION_DISCLOSURE, {**cut_identity, **conflict_cost}).mappings()]
+    assert len(allocations) == cost_set["entry_count"] and bill["allocations"] == allocations
+
+    assert isinstance(outcomes_view := disclosure["outcomes"], dict)
+    assert isinstance(portfolios := outcomes_view["portfolio_outcomes"], list)
+    published = {row["arm_code"]: row for row in portfolios if isinstance(row, dict)}
+    allocated = conn.execute(_ARM_MODEL_COST, params).mappings().all()
+    assert len(allocated) == len(published) == 3 and set(published) == {"Q0", "A1", "A2"}
+    assert sum(row["allocated_minor"] for row in allocated) == 4
+    assert any(row["allocated_minor"] == 0 for row in allocated)
+    for row in allocated:
+        body = published[row["arm_code"]]
+        assert body["outcome_sha256"] == row["outcome_sha256"]
+        assert body["model_cost_minor"] == row["model_cost_minor"] == row["allocated_minor"]
+
+
+def _verify_native_conflict_history(
+    conn: Connection, params: _Row, bill_item: _Row, disclosure: JsonValue, *, estimated: bool,
+) -> None:
     """读取原请求回执、先前账单与新费用版本，核对零调整和已封存费用。"""
     scope = {**params, **bill_item}
     pending_bill, conflict_bill = conn.execute(_Q51_CONFLICT_CHAIN, scope).mappings().all()
@@ -650,16 +757,19 @@ def _verify_native_conflict_history(conn: Connection, params: _Row, bill_item: _
         assert bill["provider_operation_id"] == bill["q32_operation_id"]
         assert isinstance(bill["provider_operation_id"], str) and bill["provider_operation_id"]
 
-    pending_cost, conflict_cost = conn.execute(_Q52_CONFLICT_CHAIN, scope).mappings().all()
-    assert (pending_cost["cost_resolution_version"], pending_cost["source_kind"]) == (1, "RESERVATION_TERMINAL")
+    pending_cost, conflict_cost = (dict(row) for row in conn.execute(_Q52_CONFLICT_CHAIN, scope).mappings())
+    basis, amount = ("ESTIMATE", 4) if estimated else ("MAX", 100)
+    assert (pending_cost["cost_resolution_version"], pending_cost["source_kind"]) == (
+        1, "CONFIGURED_ESTIMATE" if estimated else "RESERVATION_TERMINAL",
+    )
     assert (conflict_cost["cost_resolution_version"], conflict_cost["source_kind"]) == (2, "BILLING_SOURCE")
     assert pending_cost["cost_resolution_id"] == conflict_cost["cost_resolution_id"]
     for bill, cost in ((pending_bill, pending_cost), (conflict_bill, conflict_cost)):
         assert cost["billing_source_generation"] == bill["bill_match_generation"]
         assert cost["billing_source_status"] == cost["billing_status"] == bill["billing_status"]
-        assert cost["effective_cost_basis"] == "MAX"
+        assert cost["effective_cost_basis"] == basis
         assert (cost["terminal_reservation_charged_minor"], cost["effective_charge_minor"], cost["adjustment_minor"]) == (
-            100, 100, 0,
+            amount, amount, 0,
         )
         for field in ("id", "version", "sha256"):
             assert cost[f"billing_source_{field}"] == bill[f"match_{field}"]
@@ -685,11 +795,11 @@ def _verify_native_conflict_history(conn: Connection, params: _Row, bill_item: _
         WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,state,row_version)
             =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',1)
     """), params).one()
-    assert retained_cost == (cost_set["entry_count"], cost_set["entry_manifest_root_sha256"], 100)
-    assert cost_set["total_effective_minor"] == 100
+    assert retained_cost == (cost_set["entry_count"], cost_set["entry_manifest_root_sha256"], amount)
+    assert cost_set["total_effective_minor"] == amount
     allocated = conn.execute(text("""
         SELECT count(*),sum(coalesce(arm_allocated_minor,shared_allocated_minor)),
-               bool_and(effective_minor=100 AND effective_cost_basis='MAX'
+               bool_and(effective_minor=:amount AND effective_cost_basis=:basis
                         AND billing_status='CONFLICT' AND resolution_delta_minor=0)
         FROM dayu_platform.model_cost_set_entries
         WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,cost_set_state,
@@ -699,13 +809,15 @@ def _verify_native_conflict_history(conn: Connection, params: _Row, bill_item: _
               :bs_invocation_id,:bs_invocation_version,:bs_invocation_intent_sha256,
               :bs_cost_resolution_id,:bs_cost_resolution_version,:bs_cost_resolution_sha256,
               :cost_knowledge_commit_ordinal,:cost_knowledge_manifest_root_sha256,:cost_knowledge_commit_sha256)
-    """), {**scope, **conflict_cost}).one()
-    assert allocated == (cost_set["entry_count"], 100, True)
+    """), {**scope, **conflict_cost, "amount": amount, "basis": basis}).one()
+    assert allocated == (cost_set["entry_count"], amount, True)
+    if estimated:
+        _verify_estimate_conflict_cut(conn, params, disclosure, pending_cost, conflict_cost)
 
 
 def _verify_billing_pause(
     admin: Engine, app: Engine, system: Engine, params: _Row, bill_item: _Row, failed_item: _Row,
-    result: _Row, review: _Row, monkeypatch: pytest.MonkeyPatch, *, billing_mode: str, conflict: bool,
+    result: _Row, review: _Row, monkeypatch: pytest.MonkeyPatch, *, billing_mode: str, conflict: bool, estimated: bool,
 ) -> None:
     """核对账单第一命中、Q72 完整父键、发布和应用回执恢复。"""
     predicate = "BILLING_CONFLICT" if conflict else "BILLING_ACTUAL_ALWAYS"
@@ -763,7 +875,7 @@ def _verify_billing_pause(
         original = conn.execute(_Q51, {**params, **bill_item}).one()
         assert original == (source_kind, status, bill["request_receipt_sha256"], bill["bill_match_sha256"])
         if conflict:
-            _verify_native_conflict_history(conn, params, bill_item, disclosure)
+            _verify_native_conflict_history(conn, params, bill_item, disclosure, estimated=estimated)
         matched, = conn.execute(_V5_TRACE, params).all()
         assert matched[:6] == (0, "PAUSE_SAFETY_OR_INTEGRITY", True, written["matched_trace_sha256"],
                                "BILLING_STATUS", bill_item["input_item_sha256"])
@@ -781,16 +893,17 @@ def _verify_billing_pause(
     _verify_app_ack(admin, app, params, written, actor, monkeypatch)
 
 
-@pytest.mark.parametrize(("release", "billing_mode", "conflict"), [
-    pytest.param(True, _V5_BILLING_MODE, False, id="recovery-reviewed"),
-    pytest.param(False, _V5_BILLING_MODE, False, id="recovery-unreviewed"),
-    pytest.param(True, _V6_BILLING_MODE, False, id="billing-pause-reviewed"),
-    pytest.param(True, _V5_BILLING_MODE, True, id="billing-conflict-reviewed"),
-    pytest.param(True, _V6_BILLING_MODE, True, id="billing-conflict-priority"),
+@pytest.mark.parametrize(("release", "billing_mode", "conflict", "estimated"), [
+    pytest.param(True, _V5_BILLING_MODE, False, False, id="recovery-reviewed"),
+    pytest.param(False, _V5_BILLING_MODE, False, False, id="recovery-unreviewed"),
+    pytest.param(True, _V6_BILLING_MODE, False, False, id="billing-pause-reviewed"),
+    pytest.param(True, _V5_BILLING_MODE, True, False, id="billing-conflict-reviewed"),
+    pytest.param(True, _V5_BILLING_MODE, True, True, id="billing-conflict-estimate-reviewed"),
+    pytest.param(True, _V6_BILLING_MODE, True, False, id="billing-conflict-priority"),
 ])
 def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, release: bool, billing_mode: str,
-    conflict: bool,
+    conflict: bool, estimated: bool,
 ) -> None:
     """从原生委托到期走到独立 SYSTEM 封存、受审发布和应用确认。"""
     admin, app = shadow_v6_candidate_pg
@@ -799,7 +912,16 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=30))
     prepare_assessment = eligible.peer.seed_retained_peer_reject
-    if conflict:
+    if estimated:
+        prepare_assessment = partial(
+            eligible.peer.seed_retained_peer_reject,
+            build_outcome=lambda arc, invocation, raw: complete._complete_outcome(
+                invocation, arc, complete._P09_COMPLETE_COUNTS, raw=raw,
+            ),
+            prepare_sent_cost=complete._prepare_p09_complete,
+            revise_sent_cost=complete._settle_p09_complete,
+        )
+    elif conflict:
         if billing_mode == _V5_BILLING_MODE:
             prepare_assessment = partial(
                 eligible.peer.seed_retained_peer_reject,
@@ -939,7 +1061,7 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
                 bill_item, = [row for row in rows if row["source_kind"] == "BILLING_STATUS"]
                 _verify_billing_pause(
                     admin, app, rr, params, bill_item, item, first_metrics, approval, monkeypatch,
-                    billing_mode=billing_mode, conflict=conflict,
+                    billing_mode=billing_mode, conflict=conflict, estimated=estimated,
                 )
             else:
                 published = _verify_recovery_publication(

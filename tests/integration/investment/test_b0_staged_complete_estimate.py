@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 
 from dayu.contracts import agent_execution as contracts
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from tests.integration.investment import p09_native_billing_conflict as observed
 from tests.integration.investment import test_b0_nonempty_cost_knowledge as native_cost
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -42,6 +43,7 @@ _SEALED_FUNCTIONS_PIN = "cd3c56fa52a1289d20b26a055b662d4d85f02ea509a8fa0b417dcf8
 _SEALED_INSTALL_PIN = "b673500e05640bd29f6cd82adece612097fcc375c69cff5a8ef9348547402ded"
 _Q25 = "model_pricing_snapshots"
 _Q33 = "configured_cost_estimates"
+_P09_COMPLETE_COUNTS = (200, 100, 20, 25, 15)
 _TOKEN_FIELDS = (
     "uncached_input_tokens", "cached_read_input_tokens", "cache_creation_input_tokens",
     "ordinary_output_tokens", "reasoning_tokens", "input_tokens", "output_tokens", "total_tokens",
@@ -100,7 +102,9 @@ def _install_estimate_lane(conn: Connection) -> None:
     late._install_candidate(conn, _WRITER_FILE, _WRITER_PIN)
 
 
-def _complete_outcome(keys: Row, arc: Row, counts: tuple[int, ...]) -> tuple[contracts.RunOutcomeEnvelopeV1, str]:
+def _complete_outcome(
+    keys: Row, arc: Row, counts: tuple[int, ...], *, raw: bytes | None = None,
+) -> tuple[contracts.RunOutcomeEnvelopeV1, str]:
     """生成携带同一 COMPLETE 累计用量的原 C1 RESPONSE 与 DONE。"""
     uncached, cached_read, cache_create, ordinary, reasoning = counts
     input_tokens, output_tokens = uncached + cached_read + cache_create, ordinary + reasoning
@@ -110,7 +114,8 @@ def _complete_outcome(keys: Row, arc: Row, counts: tuple[int, ...]) -> tuple[con
     )
     usage_hash = contracts.hash_usage_observation_v1(use)
     usage_bytes = contracts.encode_usage_observation_v1(use)
-    raw = canonical_json_bytes({"fixture": "synthetic complete estimate"})
+    if raw is None:
+        raw = canonical_json_bytes({"fixture": "synthetic complete estimate"})
     original, _ = writers._provider_outcome(arc, keys, raw, usage_kind=contracts.UsageKindV1.COMPLETE)
     history = contracts.parse_receipt_set_v1(original.lifecycle_receipt_set_canonical_bytes)
     receipts = []
@@ -125,6 +130,41 @@ def _complete_outcome(keys: Row, arc: Row, counts: tuple[int, ...]) -> tuple[con
         contracts.NativeDocumentV1("AgentAssessmentV1", 1, raw, sha256(raw).hexdigest()),
     )
     return envelope, usage_hash
+
+
+def _prepare_p09_complete(conn: Connection, unit: Row) -> Row:
+    """为同一事务内的 Q31 评估装入原生账单、估算和结算前驱。"""
+    invocation = writers._prepare_before_cost_writers(conn, unit)
+    _install_estimate_lane(conn)
+    return invocation
+
+
+def _settle_p09_complete(conn: Connection, unit: Row) -> Row:
+    """提交两代实际估算结算并在冲突之后精确读回原首代。"""
+    invocation, receipt = observed._sent_source(conn, unit)
+    keys = {**unit, **invocation, "tenant": invocation["tenant_id"]}
+    with (
+        system_login.staged_system_engine(conn.engine) as bill_writer,
+        system_login.staged_system_engine(conn.engine) as cost_writer,
+    ):
+        assert bill_writer.url.username != cost_writer.url.username
+        pending = writers._call(bill_writer, writers._O31, writers._bill_request(bill_writer, keys, receipt))
+        first_request = {
+            **keys, "bill_match_generation": pending["bill_match_generation"], "match_sha256": pending["match_sha256"],
+        }
+        first = writers._call(cost_writer, _ESTIMATE, first_request)
+        assert (first["cost_resolution_version"], first["effective_cost_basis"], first["billing_status"],
+                first["effective_charge_minor"], first["adjustment_minor"]) == (1, "ESTIMATE", "PENDING", 4, 0)
+        conflict = writers._call(bill_writer, writers._O31, writers._bill_request(bill_writer, keys, receipt, pending=pending))
+        successor_request = {
+            **keys, "bill_match_generation": conflict["bill_match_generation"], "match_sha256": conflict["match_sha256"],
+        }
+        successor = writers._call(cost_writer, _ESTIMATE, successor_request)
+        assert (successor["cost_resolution_version"], successor["effective_cost_basis"], successor["billing_status"],
+                successor["effective_charge_minor"], successor["adjustment_minor"]) == (2, "ESTIMATE", "CONFLICT", 4, 0)
+        assert all(successor[f"prior_{name}"] == first[name] for name in native_cost._RESOLUTION)
+        assert writers._call(cost_writer, _ESTIMATE, first_request) == first
+    return successor
 
 
 def _prepare_complete(
