@@ -1,6 +1,9 @@
 """验证 SELL 成交规划的原生资金拒绝和已准入型行组件。"""
 
 from base64 import b64encode
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -332,21 +335,20 @@ def test_original_funding_refusal_rolls_back_protected_sell_admission(
     assert resources._snapshot(admin, opened) == before
 
 
-_PROJECT = text("""
-    SELECT to_jsonb(dayu_shadow_execution._project_sell_fill_candidate_v1(
-        e,o,ARRAY(SELECT v FROM dayu_platform.shadow_order_events v
+_COMPONENT_SOURCE = """
+    SELECT e AS admission_effect,o AS order_before,p AS portfolio,c AS cash,l AS lot,policy,
+        ARRAY(SELECT v FROM dayu_platform.shadow_order_events v
                   WHERE (v.tenant_id,v.order_id,v.order_version,v.order_sha256)
-                      =(o.tenant_id,o.order_id,o.order_version,o.order_sha256) ORDER BY v.event_ordinal),
-        p,c,l,
+                      =(o.tenant_id,o.order_id,o.order_version,o.order_sha256) ORDER BY v.event_ordinal) AS order_events,
         ARRAY(SELECT m FROM dayu_platform.shadow_admission_reservation_memberships m
               WHERE (m.tenant_id,m.admission_id,m.reservation_manifest_root_sha256)
-                  =(a.tenant_id,a.admission_id,a.reservation_manifest_root_sha256) ORDER BY m.membership_ordinal),
+                  =(a.tenant_id,a.admission_id,a.reservation_manifest_root_sha256) ORDER BY m.membership_ordinal) AS members,
         ARRAY(SELECT r FROM dayu_platform.shadow_admission_reservation_memberships m
               JOIN dayu_platform.shadow_reservations r USING (tenant_id,reservation_id)
               WHERE (m.tenant_id,m.admission_id,m.reservation_manifest_root_sha256)
-                  =(a.tenant_id,a.admission_id,a.reservation_manifest_root_sha256) ORDER BY m.membership_ordinal),
-        policy,CAST(:operation AS char(64)),:pre_e,CAST(market.quote->>'price_minor' AS numeric),
-        market.market_event_snapshot_sha256,CAST(:config_hash AS char(64)),pg_catalog.clock_timestamp()))
+                  =(a.tenant_id,a.admission_id,a.reservation_manifest_root_sha256) ORDER BY m.membership_ordinal) AS reservations,
+        CAST(market.quote->>'price_minor' AS numeric) AS price,
+        market.market_event_snapshot_sha256,pg_catalog.clock_timestamp() AS occurred_at
     FROM dayu_platform.execution_effect_bundles e
     JOIN dayu_platform.shadow_admission_receipts a
         USING (tenant_id,execution_effect_bundle_id,effect_bundle_version,effect_bundle_sha256)
@@ -371,18 +373,40 @@ _PROJECT = text("""
         =(:tenant_id,:execution_effect_bundle_id,:effect_bundle_version,:effect_bundle_sha256)
       AND (c.cash_account_id,l.lot_id,l.security_id)=(:cash_account_id,:lot_id,e.security_id)
       AND market.quote_raw_bytes IS NOT NULL
-""")
+"""
+_PROJECT_CALL = """dayu_shadow_execution._project_sell_fill_candidate_v1(
+    s.admission_effect,s.order_before,s.order_events,s.portfolio,s.cash,s.lot,s.members,s.reservations,
+    s.policy,CAST(:operation AS char(64)),:pre_e,s.price,s.market_event_snapshot_sha256,
+    CAST(:config_hash AS char(64)),s.occurred_at)"""
+_PROJECT = text(f"SELECT to_jsonb({_PROJECT_CALL}) FROM ({_COMPONENT_SOURCE}) s")
 
 
-@pytest.mark.parametrize("fixed_minor", (0, 3), ids=("zero-fee", "positive-fee"))
-def test_sell_fill_components_use_retained_original_admission(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, fixed_minor: int,
-) -> None:
-    """从实际 BUY/O15 和原应用 SELL 准入计算已保留型行的只读成交组件。"""
-    admin, app = shadow_v6_candidate_pg
+@dataclass(frozen=True)
+class _RetainedComponent:
+    """保留实际准入后的组件调用键和原生资源快照。"""
+
+    conn: Connection
+    params: Row
+    cash: Row
+    lot: Row
+    config_sha: str
+    expected_fee: int
+    pre_e: bytes
+
+
+@contextmanager
+def _retained_sell_fill_component(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, fixed_minor: int,
+    *, additional_sql: tuple[tuple[str, str], ...] = (), replay_before_component: bool = False,
+) -> Iterator[_RetainedComponent]:
+    """运行原 BUY/O15/SELL 准入，并确认借出的 owner 事务没有物化成交。"""
     monkeypatch.setattr(buy.settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(buy, "_seed_cut_source", partial(resources._seed_sell_policy, fixed_minor))
     profile = _install(admin)
+    if additional_sql:
+        with admin.begin() as conn:
+            for filename, pin in additional_sql:
+                staged._install_candidate(conn, filename, pin)
     obligation, original = buy._fill_buy(admin, app, monkeypatch)
     buy._settle_buy(admin, app, obligation, original)
     tenant = original["tenant"]
@@ -412,6 +436,8 @@ def test_sell_fill_components_use_retained_original_admission(
     admitted = execute_claimed_shadow_request(store, scope, claim)
     assert not admitted.replayed
     assert [ref["economic_commit_ordinal"] for ref in loads(admitted.document.canonical_bytes)["effects"]] == [5]
+    if replay_before_component:
+        assert execute_claimed_shadow_request(store, scope, claim).document == admitted.document
     before = resources._snapshot(admin, obligation)
     with admin.begin() as conn:
         v6._tenant(conn, original)
@@ -427,11 +453,24 @@ def test_sell_fill_components_use_retained_original_admission(
             "2", "137", "274", str(expected_fee), "0",
         ])
         conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-        planned = conn.execute(_PROJECT, {
+        args: Row = {
             **params, **native, "cash_account_id": cash["cash_account_id"], "lot_id": lot["lot_id"],
             "operation": operation, "pre_e": pre_e, "config_hash": config_sha,
-        }).scalar_one()
-        assert isinstance(planned, dict)
-        _verify(planned, cash, lot, config_sha, expected_fee, expected_prior=5, expected_pre_e=pre_e)
+        }
+        yield _RetainedComponent(conn, args, cash, lot, config_sha, expected_fee, pre_e)
     assert resources._snapshot(admin, obligation) == before
-    assert execute_claimed_shadow_request(store, scope, claim).document == admitted.document
+    if not replay_before_component:
+        assert execute_claimed_shadow_request(store, scope, claim).document == admitted.document
+
+
+@pytest.mark.parametrize("fixed_minor", (0, 3), ids=("zero-fee", "positive-fee"))
+def test_sell_fill_components_use_retained_original_admission(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, fixed_minor: int,
+) -> None:
+    """从实际 BUY/O15 和原应用 SELL 准入计算已保留型行的只读成交组件。"""
+    admin, app = shadow_v6_candidate_pg
+    with _retained_sell_fill_component(admin, app, monkeypatch, fixed_minor) as source:
+        planned = source.conn.execute(_PROJECT, source.params).scalar_one()
+        assert isinstance(planned, dict)
+        _verify(planned, source.cash, source.lot, source.config_sha, source.expected_fee,
+                expected_prior=5, expected_pre_e=source.pre_e)
