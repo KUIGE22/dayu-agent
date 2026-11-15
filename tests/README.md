@@ -42,6 +42,7 @@
   - 依赖边界与架构守护测试
 - `tests/investment/`
   - 投资域架构守护、值对象严格测试与迁移单元契约
+  - `test_baseline_programme.py` 核对 R21 规范权重承诺、全部持仓的独立估值、待成交和未结算数量，以及原 R20 的现金和单批次卖出约束。覆盖计划外持仓缺估值、合格行缺参考价、零权重零参考价和整数溢出。
   - `tests/investment/test_architecture_boundaries.py` 同时守住三类边界：`dayu.investment` 按**相对路径分组**——pure 集合（根 `__init__.py` / `domain/**` / `config.py` / `composition.py`）不得导入任何上层包或 ORM/Web 框架（含 SQLAlchemy/psycopg/Alembic），infra 集合（`storage/**`）只允许 SQLAlchemy/psycopg/Alembic 与 pure domain，仍禁止 Web / Service / Host / Agent / CLI / Broker SDK，未知新增路径默认按 pure 规则拒绝；不得出现 `Any` / `object` / `cast` / `type: ignore` / `getattr` / `hasattr` 逃逸；所有模块/类/函数必须携带中文 docstring（测试文件自身同样遵守同类约束）
   - 值对象反例覆盖标识、主体/租户范围、金额、数量与 UTC 时间工具：空/空白/首尾空白标识在直接构造与 `make_*` 工厂下同样拒绝、`TenantScope` 禁止公开直接构造、`NaN` / `Infinity` / 负数、`float` / `bool` / `int` 输入、跨货币运算与 naive（含 `tzinfo` 非空但 `utcoffset` 为空）时间一律 fail closed
   - `tests/investment/test_platform_migrations.py` 是**无需数据库的 unit lane**：覆盖既有 ORM metadata、确定性 naming convention、列类型/nullable、`version > 0`、append-only 契约、FK `RESTRICT`、禁止生产代码 `metadata.create_all()`，并冻结 0006 migration-local canonical admission/fingerprint reproducer 与 domain 真源等值；同时负责 Item 8 extended workflow audit，锁定 exact-three pinned pulls、nine independent lanes / nine aggregate ignores 及 non-lane manifest
@@ -96,7 +97,7 @@
   - `test_b0_shadow_buy_digests.py` 从独立已提交事务读取 Q40/Q41/Q42、Q65、Q22 和 Q23，沿 Q22 精确父键检查 Q09，重算 C0 内容摘要、输入指纹和四个清单根。核对真实 C0 合成封存与拒绝预置摘要，并覆盖原生约束允许的裁决 lot size 偏离。
   - `test_b0_shadow_buy_fee_math.py` 在隔离 PG16.14 用原 Q09 费用投影与累计费例程核对非零合成费率、现金上限和费用单列成本。篡改费用域摘要时，原例程拒绝。
   - `test_b0_shadow_buy_market_reference.py` 在同一只读重复读快照中重算 C0 摘要，沿 Q12/Q05/Q03 读取 Q02，并对齐 Q04 截点和 Q14 窗口。调用原市场格式、回执和来源清单函数，核对唯一官方收盘报价、币种、Q23 价格及 Q09 累计费。来源父工件和签名为合成测试数据。
-  - `test_b0_o26_eligible_preproposal_sources.py` 在 Q22/Q23/Q65 均为空时，从同一 Q0 捕获原 Q74 开仓、Q19/Q20、Q09 权重与费用，以及获批 BUY/FILL 参考价。随后装入合成 Q22/Q23/Q65，验证 O16 读取仍相同而 O26 拒绝错误的 Q23 报价回显。覆盖三臂 Q13 清单根、原相位守卫、独立后端锁冲突、缺审批和开仓偏离。前后经济行和受保护 BUY 部署摘要保持一致。
+  - `test_b0_o26_eligible_preproposal_sources.py` 在 Q22/Q23/Q65 均为空时，从同一 Q0 捕获原 Q74 开仓、Q19/Q20、Q09 权重与费用，以及获批 BUY/FILL 参考价。用同一开仓与独立合成估值、参考价运行 R21/R20，核对 NAV、原始目标及现金约束后的可行目标。随后装入合成 Q22/Q23/Q65，验证 O16 读取仍相同而 O26 拒绝错误的 Q23 报价回显。覆盖三臂 Q13 清单根、原相位守卫、独立后端锁冲突、缺审批和开仓偏离。前后经济行和受保护 BUY 部署摘要保持一致。
   - `test_b0_shadow_buy_market_fee.py` 在同一只读重复读事务从已提交请求读取合成官方报价和 Q42 数量，再沿 Q12 父键调用原 Q09 的 R19 费用核。比较价格上限、累计费和现金上限，检查经济写入计数。
   - `test_b0_shadow_buy_claim_economic_inputs.py` 以真实 app 签发和原 JobStore 领取，核对私有 BUY 价格、原 R19 和资金预检。验证原 O44 创世及开仓链、合成现金和持仓的原生开仓分录、资金不足、费用摘要漂移及锁等待期间撤权。
   - `test_b0_shadow_buy_admission_intent.py` 以合成数据和真实 app 领取跨两个事务核对首笔 BUY 的预留意图、五个确定性 ID 和 15 项现金资源身份。用原 O44 规划器核对开仓前驱和意图摘要，用原 O14 重算交易与分录摘要。原 C0 构造器在各领取事务中重算六条来源的摘要，并拒绝预留金额相同但裁决身份漂移的合成行。

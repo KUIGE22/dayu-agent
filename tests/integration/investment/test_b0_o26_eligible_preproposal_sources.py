@@ -1,6 +1,7 @@
 """在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 from json import loads
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -8,9 +9,19 @@ from uuid import UUID, uuid4
 import pytest
 from psycopg.errors import ActiveSqlTransaction, CheckViolation, LockNotAvailable
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.baseline_programme import (
+    CapturedCashBalance,
+    CapturedPositionLot,
+    ProgrammeExecutionTerms,
+    ProgrammeUnit,
+    ValuationMark,
+    allocate_nav_weight_baseline_v1,
+)
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
@@ -322,6 +333,49 @@ def _stage_mixed_inputs(
     return units[1], units[2]
 
 
+def _verify_r21_opening_allocation(capture: RowMapping, security: UUID) -> None:
+    """将真实开仓和独立合成估值、参考价接入完整 R21/R20。
+
+    Args:
+        capture: O16 返回的已验证开仓、权重和费用。
+        security: 本组合的实际合成证券。
+    Returns:
+        无，核对 NAV、请求数量和现金约束后的可行数量。
+    Raises:
+        AssertionError: 开仓来源、权重规范化、费用或分配错配。
+    """
+    cash = capture["cash"]
+    account = UUID(cash["cash_account_id"])
+    currency = cash["currency"]
+    [lot] = capture["lots"]
+    assert UUID(lot["security_id"]) == security and lot["quantity"] == lot["settled_quantity"]
+    balances = (CapturedCashBalance(account, currency, cash["balance_minor"], cash["reserved_minor"]),)
+    lots = (CapturedPositionLot(
+        UUID(lot["lot_id"]), security, currency, date.fromisoformat(lot["acquired_market_date"]),
+        lot["settled_quantity"], 0, lot["reserved_quantity"],
+    ),)
+    fees = capture["fee_projection"]
+    assert (fees["buy_fees"], fees["sell_fees"], fees["slippage_ppm"]) == ([], [], 0)
+    schedule = FeeSchedule(currency, ())
+    # R21 选价来源尚待接入。这里分别提供合成估值和参考价，保留原 FILL 137 单独核验。
+    execution = ProgrammeExecutionTerms(ExecutionPrice(100, currency), int(capture["lot_size"]), schedule, schedule, 0)
+    eligibility = capture["unit"]["eligibility_result"]
+    assert eligibility == "ELIGIBLE"
+    units = (ProgrammeUnit(security, capture["target_weight_ppm"], eligibility, execution),)
+    normalized: list[JsonValue] = [{"security_id": str(security), "target_weight_ppm": 1_000_000}]
+    root = sha256(b"DAYU_BASELINE_TARGET_WEIGHT_PLAN_V1\0" + codec._canonical(normalized)).hexdigest()
+    result = allocate_nav_weight_baseline_v1(
+        units, balances, lots, (ValuationMark(security, ExecutionPrice(200, currency)),), (),
+        currency=currency, settlement_cash_account_id=account, expected_weight_plan_sha256=root,
+    )
+    assert result.nav_minor == 3000
+    [target] = result.targets
+    assert (target.economic_target_quantity, target.raw_settled_target_quantity) == (30, 30)
+    [line] = result.allocation.lines
+    assert (line.input.current_quantity, line.target_quantity, line.cash_ceiling_minor) == (10, 20, 1000)
+    assert result.allocation.remaining_cash[0].available_minor == 0
+
+
 def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -385,6 +439,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert capture["opening_commit"]["economic_commit_ordinal"] == 1
         assert capture["market_artifact"] == market.quote_source and capture["calendar_artifact"] == market.calendar
         assert capture["fill_reference_raw_bytes"] == b'{"fixture":"official-close"}'
+        _verify_r21_opening_allocation(capture, market.security_id)
         with pytest.raises(DBAPIError) as spliced, owner.begin_nested():
             owner.execute(_O16, {**keys, "portfolio_sha256": "f" * 64}).one()
         assert isinstance(spliced.value.orig, CheckViolation)
