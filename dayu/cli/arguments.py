@@ -7,6 +7,7 @@ research-template、platform 与 write selector 所需的最小静态字段边�
 from __future__ import annotations
 
 import argparse
+from enum import StrEnum
 from typing import Protocol
 
 
@@ -23,6 +24,13 @@ class PlatformDispatchArguments(Protocol):
     tenant_id: str
     worker_id: str | None
     scheduler_id: str | None
+
+
+class PlatformWorkerQueue(StrEnum):
+    """Worker 可显式选择的两条队列。"""
+
+    ORDINARY = "ordinary"
+    SHADOW_EXECUTION = "shadow-execution"
 
 
 class WriteDispatchArguments(Protocol):
@@ -57,6 +65,7 @@ class DayuCliArguments(argparse.Namespace):
     tenant_id: str
     worker_id: str | None
     scheduler_id: str | None
+    platform_worker_queue: PlatformWorkerQueue = PlatformWorkerQueue.ORDINARY
     research_template_action: str
     revalidate_write_model_configuration_manual_recovery_incident_dossier: bool
     inspect_write_model_configuration_manual_recovery_incident: bool

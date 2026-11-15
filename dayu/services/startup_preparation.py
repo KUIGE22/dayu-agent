@@ -94,6 +94,7 @@ from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from dayu.investment.storage.postgres_schedules import PostgresScheduleStore
 from dayu.investment.storage.postgres_sources import PostgresSourceSyncRepository
 from dayu.investment.storage.postgres_workspace_import import PostgresWorkspaceImportRepository
+from dayu.services._shadow_execution_worker import ShadowExecutionWorkerGateway
 from dayu.services.concurrency_lanes import SERVICE_DEFAULT_LANE_CONFIG
 from dayu.services.conversation_policy_reader import ConversationPolicyReader
 from dayu.services.fins_download_lane_gate import GovernorCnDownloadPdfGate
@@ -345,6 +346,7 @@ class PreparedHostRuntimeDependencies:
             disabled/development 与 production 显式 provider 时为空。
         schedule_service: auto-provider 直接装配的 concrete
             ``ScheduleService``；与 ``job_service`` 同为空或同为非空。
+        shadow_execution_gateway: 显式选择影子执行队列时装配的专用网关。
         _queue_admission: 本次启动唯一 queue admission owner。
         _owned_platform_lifecycle: 成功态 auto-created provider 的
             atexit 协调器（private wrapper）；``close()`` 委托它协调
@@ -364,6 +366,7 @@ class PreparedHostRuntimeDependencies:
     )
     job_service: JobService | None = None
     schedule_service: ScheduleService | None = None
+    shadow_execution_gateway: ShadowExecutionWorkerGateway | None = field(default=None, kw_only=True)
     _queue_admission: _PreparedQueueAdmission = field(
         default_factory=_not_required_queue_admission,
         repr=False,
@@ -970,6 +973,7 @@ class _HostRuntimePreparationRequest:
         runtime_label: startup recovery 的运行时标签。
         log_module: recovery 日志模块名。
         platform_provider: 可选平台组合提供者。
+        shadow_execution_worker: 是否装配专用影子执行网关。
     """
 
     workspace_root: Path
@@ -978,6 +982,7 @@ class _HostRuntimePreparationRequest:
     runtime_label: str
     log_module: str
     platform_provider: PlatformCompositionProviderProtocol | None
+    shadow_execution_worker: bool = False
 
 
 class _OwnedLifecycleRegistration:
@@ -1313,6 +1318,7 @@ def prepare_platform_queue_runtime_dependencies(
     execution_options: ExecutionOptions | None,
     runtime_label: str,
     log_module: str,
+    shadow_execution_worker: bool = False,
 ) -> PreparedPlatformQueueRuntime:
     """准备 Worker/Scheduler 共用的 durable platform queue runtime。
 
@@ -1326,6 +1332,7 @@ def prepare_platform_queue_runtime_dependencies(
         execution_options: Host runtime 的请求级执行选项。
         runtime_label: startup recovery 的运行时标签。
         log_module: recovery 日志模块名。
+        shadow_execution_worker: 是否为显式选择的专用 Worker 装配网关。
 
     Returns:
         直接持有 concrete Job/Schedule Service、typed admission/settings
@@ -1366,6 +1373,7 @@ def prepare_platform_queue_runtime_dependencies(
             runtime_label=runtime_label,
             log_module=log_module,
             platform_provider=None,
+            shadow_execution_worker=shadow_execution_worker,
         ),
     )
     job_service = existing_runtime.job_service
@@ -1451,6 +1459,13 @@ def _prepare_host_runtime_after_queue_admission(
             queue_admission,
             request.platform_provider,
         )
+        shadow_gateway = None
+        if request.shadow_execution_worker:
+            if platform_preparation is None:
+                raise PlatformCompositionError("影子执行队列缺少 PostgreSQL 装配")
+            with platform_preparation.engine.begin() as conn:
+                conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
+            shadow_gateway = ShadowExecutionWorkerGateway(platform_preparation.session_factory)
         platform_composition: PlatformComposition[PlatformServiceProtocol]
         if resolved_provider is not None:
             # 显式注入 / 平台禁用路径：composition 可在任何 Host 副作用前构建。
@@ -1556,6 +1571,7 @@ def _prepare_host_runtime_after_queue_admission(
             platform_composition=platform_composition,
             job_service=job_service,
             schedule_service=schedule_service,
+            shadow_execution_gateway=shadow_gateway,
             _queue_admission=queue_admission,
             _owned_platform_lifecycle=lifecycle_registration,
             _owned_s3_store=s3_store,

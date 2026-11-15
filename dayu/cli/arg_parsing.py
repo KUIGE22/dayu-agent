@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from typing import NoReturn
 from uuid import UUID
 
-from dayu.cli.arguments import DayuCliArguments
+from dayu.cli.arguments import DayuCliArguments, PlatformWorkerQueue
 from dayu.execution.cli_execution_options import add_execution_option_arguments
 from dayu.redaction import RedactingArgumentParser
 
@@ -1704,6 +1704,14 @@ def _register_platform_subcommands(
         type=_parse_safe_platform_label,
         default=None,
         help="安全 Worker 标签；缺省时生成 worker_<12hex>",
+    )
+    worker_parser.add_argument(
+        "--queue",
+        dest="platform_worker_queue",
+        type=PlatformWorkerQueue,
+        choices=tuple(PlatformWorkerQueue),
+        default=PlatformWorkerQueue.ORDINARY,
+        help="选择普通作业或专用影子执行队列",
     )
 
     scheduler_parser = platform_subparsers.add_parser(

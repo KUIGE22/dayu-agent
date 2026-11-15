@@ -361,6 +361,9 @@ dayu-cli platform scheduler \
 `--worker-id` / `--scheduler-id` 可省略，程序会生成不含 hostname 或 secret 的安全标签。
 `--base` / `--config` 与其它 CLI 命令一致。
 
+在已安装 v6 影子执行数据库入口的隔离环境，使用 `platform worker --queue shadow-execution --tenant-id <租户 UUID>`
+启动专用 Worker。省略 `--queue` 时领取普通作业。
+
 production 模式需在进程启动前设置：
 
 ```bash

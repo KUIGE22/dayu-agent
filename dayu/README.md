@@ -140,7 +140,7 @@ flowchart LR
 
 ```text
 CLI / process composition
-  -> JobService / ScheduleService
+  -> JobService / ShadowExecutionWorkerGateway / ScheduleService
   -> Host-local WorkerJobGatewayProtocol / SchedulerGatewayProtocol
   -> PlatformWorker / PlatformScheduler
 ```
@@ -149,6 +149,8 @@ Host 在 `dayu.host.worker` 与 `dayu.host.scheduler` 内声明自己需要的�
 port，不 import `dayu.services`、PostgreSQL store 或业务 handler。上层 startup composition 把结构上
 满足这些 port 的 `JobService` / `ScheduleService` 注入 Host loop；Service 也不需要继承或
 import Host 协议。这是 `Service -> Host` 的稳定装配边界，而不是新的分层。
+显式选择 `--queue shadow-execution` 时，startup 用同一受管 PostgreSQL session factory
+装配 `ShadowExecutionWorkerGateway` 并将其注入 Worker。
 
 PostgreSQL 保持 durable job/schedule truth；Redis adapter 只经上层注入的窄协议提供 wake-up
 hint，Host Worker 不 import concrete Redis adapter。Scheduler 只调用 Service-owned 的高层

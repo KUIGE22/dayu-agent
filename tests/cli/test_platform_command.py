@@ -10,13 +10,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 
 from dayu.cli.arg_parsing import parse_arguments
-from dayu.cli.arguments import DayuCliArguments
+from dayu.cli.arguments import DayuCliArguments, PlatformWorkerQueue
 from dayu.cli.commands import platform as platform_command
 from dayu.cli.commands.platform import run_platform_command
 from dayu.execution.options import ExecutionOptions
@@ -132,6 +133,7 @@ class _UnitPreparedRuntime:
         """
 
         self.job_service: WorkerJobGatewayProtocol = _FakeGateway(gate=ProcessIntakeGate())
+        self.existing_runtime = SimpleNamespace(shadow_execution_gateway=None)
         self.schedule_service: SchedulerGatewayProtocol = _RecordingSchedulerGateway()
         self.queue_admission = _UnitAdmission(kind)
         mode = (
@@ -537,6 +539,7 @@ def _prepare_worker_subprocess_runtime(
     execution_options: ExecutionOptions | None,
     runtime_label: str,
     log_module: str,
+    shadow_execution_worker: bool = False,
 ) -> _SubprocessWorkerPreparedRuntime:
     """替代外部 infra admission，只保留真实 CLI + Host loop。
 
@@ -546,6 +549,7 @@ def _prepare_worker_subprocess_runtime(
         execution_options: CLI 固定传入 ``None``。
         runtime_label: 最终 Worker process id。
         log_module: platform 安全日志模块。
+        shadow_execution_worker: 本信号夹具使用普通 Worker。
 
     Returns:
         subprocess 专属 prepared runtime。
@@ -555,7 +559,7 @@ def _prepare_worker_subprocess_runtime(
     """
 
     del workspace_root, config_root, execution_options, log_module
-    if runtime_label != WORKER_ID:
+    if runtime_label != WORKER_ID or shadow_execution_worker:
         raise ValueError("worker runtime label 漂移")
     cooperative = os.environ["DAYU_TEST_PLATFORM_HANDLER_MODE"] == "cooperative"
     return _SubprocessWorkerPreparedRuntime(cooperative=cooperative)
@@ -568,6 +572,7 @@ def _prepare_scheduler_subprocess_runtime(
     execution_options: ExecutionOptions | None,
     runtime_label: str,
     log_module: str,
+    shadow_execution_worker: bool = False,
 ) -> _SubprocessSchedulerPreparedRuntime:
     """替代外部 infra admission，只保留真实 CLI + Scheduler loop。
 
@@ -577,6 +582,7 @@ def _prepare_scheduler_subprocess_runtime(
         execution_options: CLI 固定传入 ``None``。
         runtime_label: 最终 Scheduler process id。
         log_module: platform 安全日志模块。
+        shadow_execution_worker: Scheduler 固定不装配专用 Worker。
 
     Returns:
         subprocess 专属 scheduler prepared runtime。
@@ -586,7 +592,7 @@ def _prepare_scheduler_subprocess_runtime(
     """
 
     del workspace_root, config_root, execution_options, log_module
-    if runtime_label != "scheduler-test":
+    if runtime_label != "scheduler-test" or shadow_execution_worker:
         raise ValueError("scheduler runtime label 漂移")
     return _SubprocessSchedulerPreparedRuntime()
 
@@ -861,6 +867,7 @@ def test_platform_parser_exposes_only_typed_worker_and_scheduler_actions(
     assert worker_args.tenant_id == _TENANT_ID
     assert worker_args.worker_id == WORKER_ID
     assert worker_args.scheduler_id is None
+    assert worker_args.platform_worker_queue is PlatformWorkerQueue.ORDINARY
 
     monkeypatch.setattr(
         sys,
@@ -879,6 +886,27 @@ def test_platform_parser_exposes_only_typed_worker_and_scheduler_actions(
     assert scheduler_args.platform_action == "scheduler"
     assert scheduler_args.scheduler_id == "scheduler-test"
     assert scheduler_args.worker_id is None
+
+
+@pytest.mark.unit
+def test_platform_worker_selects_explicit_shadow_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """经实际 parser 装配影子网关，入口或生命周期失配时抛断言。"""
+    monkeypatch.setattr(sys, "argv", [
+        "dayu-cli", "platform", "worker", "--tenant-id", _TENANT_ID, "--queue", "shadow-execution",
+    ])
+    args = parse_arguments()
+    assert args.platform_worker_queue is PlatformWorkerQueue.SHADOW_EXECUTION
+    prepared = _UnitPreparedRuntime()
+    gateway = _FakeGateway(gate=ProcessIntakeGate())
+    prepared.existing_runtime.shadow_execution_gateway = gateway
+    with (
+        patch("dayu.cli.commands.platform.prepare_platform_queue_runtime_dependencies", return_value=prepared) as prepare,
+        patch("dayu.cli.commands.platform.PlatformWorker", return_value=_UnitPlatformProcess()) as worker,
+    ):
+        assert run_platform_command(args) == 0
+    assert prepare.call_args.kwargs["shadow_execution_worker"] is True
+    assert worker.call_args.kwargs["gateway"] is gateway
+    assert prepared.close_calls == 1
 
 
 @pytest.mark.unit

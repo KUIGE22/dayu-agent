@@ -22,10 +22,11 @@ from types import FrameType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import UUID
 
+from dayu.cli.arguments import PlatformWorkerQueue
 from dayu.cli.dependency_setup import setup_loglevel
 from dayu.host.process_intake import ProcessIntakeGate
 from dayu.host.scheduler import PlatformScheduler
-from dayu.host.worker import PlatformWorker
+from dayu.host.worker import PlatformWorker, WorkerJobGatewayProtocol
 from dayu.investment.config import (
     PlatformDeploymentProfile,
     PlatformQueueAdmissionKind,
@@ -64,6 +65,7 @@ class _PlatformCommandArguments(Protocol):
     tenant_id: str
     worker_id: str | None
     scheduler_id: str | None
+    platform_worker_queue: PlatformWorkerQueue
     base: str
     config: str | None
 
@@ -113,6 +115,7 @@ class _PlatformInvocation:
         process_id: 显式安全标签或本地生成的无 hostname 标签。
         workspace_root: CLI workspace 路径。
         config_root: 可选 CLI config 路径。
+        worker_queue: Worker 的明确队列选择。
     """
 
     action: _PlatformAction
@@ -121,6 +124,7 @@ class _PlatformInvocation:
     process_id: str
     workspace_root: Path
     config_root: Path | None
+    worker_queue: PlatformWorkerQueue
 
 
 class _SynchronousSignalHandlerProtocol(Protocol):
@@ -340,14 +344,15 @@ def _resolve_invocation(args: _PlatformCommandArguments) -> _PlatformInvocation:
     except ValueError:
         raise ValueError("platform action 非法") from None
     tenant_id = _canonical_tenant_id(args.tenant_id)
+    queue = PlatformWorkerQueue(args.platform_worker_queue)
     if action is _PlatformAction.WORKER:
         if args.scheduler_id is not None:
             raise ValueError("worker action 不接受 scheduler id")
         process_id = args.worker_id or _generate_process_id(action)
         user_id = "platform-worker"
     else:
-        if args.worker_id is not None:
-            raise ValueError("scheduler action 不接受 worker id")
+        if args.worker_id is not None or queue is not PlatformWorkerQueue.ORDINARY:
+            raise ValueError("scheduler action 不接受 worker 参数")
         process_id = args.scheduler_id or _generate_process_id(action)
         user_id = "platform-scheduler"
     principal = Principal(
@@ -362,6 +367,7 @@ def _resolve_invocation(args: _PlatformCommandArguments) -> _PlatformInvocation:
         process_id=process_id,
         workspace_root=Path(args.base).expanduser(),
         config_root=config_root,
+        worker_queue=queue,
     )
 
 
@@ -447,8 +453,14 @@ def _build_process(
     """
 
     if invocation.action is _PlatformAction.WORKER:
+        gateway: WorkerJobGatewayProtocol = prepared.job_service
+        if invocation.worker_queue is PlatformWorkerQueue.SHADOW_EXECUTION:
+            shadow_gateway = prepared.existing_runtime.shadow_execution_gateway
+            if shadow_gateway is None:
+                raise ValueError("影子执行队列缺少专用网关")
+            gateway = shadow_gateway
         return PlatformWorker(
-            gateway=prepared.job_service,
+            gateway=gateway,
             scope=invocation.scope,
             worker_id=invocation.process_id,
             settings=prepared.queue_settings,
@@ -577,6 +589,7 @@ def run_platform_command(args: DayuCliArguments) -> int:
             execution_options=None,
             runtime_label=invocation.process_id,
             log_module=_MODULE,
+            shadow_execution_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_EXECUTION,
         )
     except Exception:
         print("platform 配置或启动准入失败", file=sys.stderr)

@@ -169,7 +169,7 @@ def test_public_v6_sell_commits_adjacent_admission_and_fill_then_recovers_ack(
     admin, app = shadow_v6_candidate_pg
     fixture = seed_fresh_sell_fill_fixture(
         admin, app, monkeypatch, profile=prior._install(admin), fixed_minor=fixed_minor, slippage_ppm=slippage_ppm,
-        install_after_buy=install_sell_fill_t0_protected, pre_admit=False,
+        install_after_buy=install_sell_fill_t0_protected, pre_admit=False, atomic_issue=True,
     )
     params = fixture.params
     assert (fixture.expected_fee_minor, fixture.fee_ceiling_minor) == ((8, 9) if fixed_minor else (0, 0))

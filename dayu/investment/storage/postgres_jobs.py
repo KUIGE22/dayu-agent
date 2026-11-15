@@ -28,8 +28,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Never, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
+from psycopg import Connection as PsycopgConnection
 from sqlalchemy import text
-from sqlalchemy.engine import Result, Row
+from sqlalchemy.engine import Engine, Result, Row
 from sqlalchemy.orm import Session, sessionmaker
 
 from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
@@ -686,11 +687,12 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
     # 基础事务与 event 基础设施
     # ------------------------------------------------------------------
 
-    def _session(self, scope: TenantScope) -> tuple[Session, TenantId]:
+    def _session(self, scope: TenantScope, *, require_owned_transaction: bool = False) -> tuple[Session, TenantId]:
         """开启租户隔离事务并验证租户根组织后移交会话。
 
         Args:
             scope: 租户范围。
+            require_owned_transaction: 拒绝调用方连接、已有会话事务或自动提交。签发等写入必须能提交根事务。
 
         Returns:
             ``(session, tenant_id)`` 二元组。
@@ -704,7 +706,20 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         session: Session | None = None
         try:
             session = self._session_factory()
+            if require_owned_transaction:
+                if session.in_transaction():
+                    # 已有事务不属于本次调用，异常清理也不能操作它。
+                    session = None
+                    raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
+                if not isinstance(session.get_bind(), Engine) or type(session).get_bind is not Session.get_bind:
+                    raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
             session.begin()
+            if require_owned_transaction:
+                driver = session.connection().connection.driver_connection
+                if not isinstance(driver, PsycopgConnection) or driver.autocommit:
+                    raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
+            if self._shadow_execution_only or require_owned_transaction:
+                session.connection().exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
             _set_tenant_local(session, tenant_id)
             root_result: Result[tuple[str]] = session.execute(
                 text(
@@ -733,6 +748,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 raise
             if cleanup_control_flow is not None:
                 raise cleanup_control_flow from None
+            if require_owned_transaction and isinstance(error, JobRepositoryFailureError):
+                raise error from None
             raise JobRepositoryFailureError() from None
 
     def _commit_and_close(self, session: Session) -> None:

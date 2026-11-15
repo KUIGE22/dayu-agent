@@ -20,6 +20,7 @@ from dayu.investment.domain.execution_math import (
 )
 from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
 from dayu.investment.domain.jobs import JobClaim
+from dayu.investment.storage._shadow_execution_issue import issue_shadow_execution_request
 from dayu.investment.storage._shadow_execution_runtime import execute_claimed_shadow_request
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
@@ -264,6 +265,7 @@ def seed_fresh_sell_fill_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
     profile: str, fixed_minor: int = 0, slippage_ppm: int = 0,
     install_after_buy: Callable[[Engine], str] | None = None, pre_admit: bool = True,
+    atomic_issue: bool = False,
 ) -> FreshSellFillFixture:
     """从合成前史生成真实 SELL 领取，可在发布前安装新配置或保留待准入状态。"""
     component = FeeComponent("commission", _NOTIONAL_RATE, _QUANTITY_RATE, fixed_minor, 0, None)
@@ -331,13 +333,26 @@ def seed_fresh_sell_fill_fixture(
     assert isinstance(producer, dict)
     document = {**source.config_doc, "producer": {**producer, "body_sha256": profile}}
     config_sha = preparation._publish(admin, tenant, profile, document, source.approvals, monkeypatch)
-    params, _ = v6._seed_request(admin, retained_proposal=risk)
-    with app.begin() as conn:
-        v6._tenant(conn, params)
-        assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
+    params, _ = v6._seed_request(admin, retained_proposal=risk, enqueue_job=not atomic_issue)
     worker = "synthetic-sell-fresh-source"
     scope = Principal(tenant_id=TenantId(str(tenant)), user_id=worker).to_scope()
     store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
+    if atomic_issue:
+        request, proposal, version, digest, bearer = (
+            params[key] for key in ("request", "proposal", "proposal_version", "proposal_sha", "bearer")
+        )
+        assert isinstance(request, UUID) and isinstance(proposal, UUID) and isinstance(version, int)
+        assert isinstance(digest, str) and isinstance(bearer, bytes)
+        issued = issue_shadow_execution_request(
+            store, scope, request_id=request, proposal_id=proposal, proposal_version=version,
+            proposal_sha256=digest, raw_bearer=bearer,
+        )
+        assert issued.request_id == request and not issued.replayed
+        params["job"] = issued.job.job_id
+    else:
+        with app.begin() as conn:
+            v6._tenant(conn, params)
+            assert conn.execute(v6._ISSUE, params).scalar_one() == params["request"]
     claim = store.claim(scope, worker)
     assert claim is not None and claim.job_id == params["job"]
     if pre_admit:

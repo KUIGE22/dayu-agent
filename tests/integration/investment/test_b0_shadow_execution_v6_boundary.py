@@ -176,8 +176,9 @@ def _seed_request(
     admin: Engine, *, request_proposal_sha: str | None = None,
     seal_fixture: Callable[[Connection, dict[str, SqlScalar]], str] | None = None,
     retained_proposal: dict[str, SqlScalar] | None = None,
+    enqueue_job: bool = True,
 ) -> tuple[dict[str, SqlScalar], UUID]:
-    """参数为管理引擎、可选请求 SHA 与夹具封存函数。返回合成调用参数和 grant ID，写入失败时抛异常。"""
+    """准备合成提案、授权和定义，可选择先建 Job；返回调用参数及授权 ID。"""
     if retained_proposal is None:
         portfolio, receipt = genesis._parents_and_genesis(admin)
         tenant = portfolio["tenant_id"]
@@ -225,6 +226,8 @@ def _seed_request(
             )
             VALUES (:definition, :tenant, :job_type, :schema, 1, 3, 1, 5, 30, 'active')
         """), {**params, "job_type": _DESCRIPTOR.job_type, "schema": _DESCRIPTOR.payload_schema_name})
+        if not enqueue_job:
+            return params, grant.role_permission
         version = params["proposal_version"]
         assert isinstance(version, int)
         payload = build_canonical_document(
