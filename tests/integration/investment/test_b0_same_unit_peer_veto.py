@@ -95,6 +95,7 @@ def seed_retained_peer_reject(
     build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = assessment._typed_outcome,
     prepare_sent_cost: Callable[[Connection, Row], Row] = billing.prepare_sent_cost_fixture,
     revise_sent_cost: Callable[[Connection, Row], Row] | None = None,
+    require_materializing_batch: bool = False,
 ) -> RetainedPeerAssessment:
     """真实 Job/ARC/O01 提交同一单元 REJECT，保留同一调用的合成已发送费用。
 
@@ -106,6 +107,7 @@ def seed_retained_peer_reject(
         build_outcome: 生成此原生 O01 调用的合成回执和用量摘要。
         prepare_sent_cost: 在评估事务中建立该调用的首份费用解析。
         revise_sent_cost: 首份解析提交后可选的独立费用后继。
+        require_materializing_batch: 校验原批次仍在初始物化，保持真实 O11 夹具的输入相位。
     Returns:
         持久 Q39、Q31、Q52 和实际解析字节。
     Raises:
@@ -114,7 +116,15 @@ def seed_retained_peer_reject(
     """
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, unit["tenant_id"])
-        phase._set_batch_phase(conn, unit, "FROZEN")
+        if require_materializing_batch:
+            batch = conn.execute(text(f"""
+                SELECT input_state,input_row_version,execution_state,execution_row_version,sealed_at
+                FROM dayu_platform.quant_decision_batches
+                WHERE {" AND ".join(f"{key}=:{key}" for key in phase._BATCH_KEY)}
+            """), unit).one()
+            assert batch == ("MATERIALIZING", 0, "OPEN", 0, None)
+        else:
+            phase._set_batch_phase(conn, unit, "FROZEN")
         portfolio = dict(conn.execute(genesis._READ_PORTFOLIO, scope).mappings().one())
         assessment._seed_source_item(conn, portfolio, unit)
         context, _ = assessment._read_assessment_context(conn, unit)
