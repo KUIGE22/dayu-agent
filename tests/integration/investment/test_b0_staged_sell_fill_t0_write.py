@@ -34,17 +34,19 @@ _PINS = (
     (fees._SQL, fees._PIN),
     (fees._Q48_SQL, fees._Q48_PIN),
     ("sell-fill-effect-manifest.sql", "edb1d34bbf9971186462a2f5e2c2c1b31359c6eb580a25f57c547c255b6459b1"),
-    ("sell-fill-t0-native-install.sql", "00039f13f4a85d4bd617624374f67654a4b9cf82ee3398447d6498edeedbdd5d"),
-    ("sell-fill-t0-write.sql", "2f6e51f7807efa41b96f19fcb4bfc20ef47431398d4cf9cc8525b50fd555ffa2"),
+    ("sell-fill-t0-positive-native.sql", "74d200d26d599a166390478cce7b912b710352d51f8b9d9e63c32deef405376f"),
+    ("sell-fill-t0-native-install.sql", "a421e5a3a8d532948351190075d2c4f1e03d9ed609608becc6a13469926c2452"),
+    ("sell-fill-t0-write.sql", "0c90fa34b090f87574ec16b5e92522ddb3aa7b0134fd1ac5410668e7008f087b"),
 )
 _Q18_ARCHIVE = "full88-P2a-C9-transition-authoring-20261024/q018-storage.sql"
 _Q18_PIN = "9af7426eeb58cdf53d024b8883350b9fe04b958c61dff471e3c4f2819d32863d"
 _Q18_BODY = "262c22a338bafd7f5c5e5b54effd47774a1a1ff36a45a3e1cb264b8ac2458273"
-_WRITE = "dayu_shadow_execution._write_sell_fill_t0_zero_v1"
+_WRITE = "dayu_shadow_execution._write_sell_fill_t0_v1"
 _BRIDGE = "dayu_shadow_execution._fixture_write_sell_fill_t0"
 _BRIDGE_ARGS = "(uuid,uuid,uuid,uuid,bigint,text,jsonb)"
 _REPLAY = "dayu_shadow_execution.sell_fill_t0_replay_v1"
 _WITNESS = "dayu_shadow_execution.sell_fill_t0_checkpoint_witnesses_v1"
+_FEE_WITNESS = "dayu_shadow_execution.sell_fill_positive_fee_witnesses_v1"
 _CALL = text(f"""
     SELECT {_BRIDGE}(:tenant,:request,:job,:attempt,CAST(:fence AS bigint),:lease_token,CAST(:candidate AS jsonb))
 """)
@@ -58,8 +60,16 @@ _HEAD_GUARD = """
     CREATE FUNCTION dayu_shadow_execution._fixture_assert_sell_t0_q15_cut()
     RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
     SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
-    DECLARE subjects text[]; distinct_clocks bigint;
+    DECLARE subjects text[]; distinct_clocks bigint; reservation_count integer;
     BEGIN
+        SELECT e.expected_reservation_delta_count INTO STRICT reservation_count
+        FROM dayu_platform.execution_effect_bundles e
+        WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,e.arm_id,e.arm_code,
+               e.portfolio_id,e.portfolio_version,e.portfolio_sha256,e.effect_kind,
+               e.economic_commit_ordinal,e.economic_manifest_root_sha256,e.economic_commit_sha256)
+            =(NEW.tenant_id,NEW.experiment_id,NEW.experiment_version,NEW.experiment_config_sha256,NEW.arm_id,NEW.arm_code,
+              NEW.portfolio_id,NEW.portfolio_version,NEW.portfolio_sha256,'FILL',
+              NEW.head_economic_commit_ordinal,NEW.head_economic_manifest_root_sha256,NEW.head_economic_commit_sha256);
         SELECT array_agg(r.subject_kind::text ORDER BY r.subject_kind::text COLLATE "C"),count(DISTINCT r.created_at)
         INTO subjects,distinct_clocks
         FROM dayu_platform.shadow_projection_receipts r
@@ -69,7 +79,8 @@ _HEAD_GUARD = """
             =(NEW.tenant_id,NEW.experiment_id,NEW.experiment_version,NEW.experiment_config_sha256,NEW.arm_id,NEW.arm_code,
               NEW.portfolio_id,NEW.portfolio_version,NEW.portfolio_sha256,
               NEW.head_economic_commit_ordinal,NEW.head_economic_manifest_root_sha256,NEW.head_economic_commit_sha256);
-        IF OLD.head_economic_commit_ordinal<>5 OR subjects IS DISTINCT FROM ARRAY['ECONOMIC_COMMIT','LOT','RESERVATION']
+        IF OLD.head_economic_commit_ordinal<>5 OR reservation_count NOT IN (1,2)
+            OR subjects IS DISTINCT FROM ARRAY['ECONOMIC_COMMIT','LOT']||array_fill('RESERVATION'::text,ARRAY[reservation_count])
             OR distinct_clocks<>1 THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SYNTHETIC_Q15_BEFORE_O44';
         END IF;
@@ -164,7 +175,7 @@ def _snapshot(admin: Engine, params: Row) -> dict[str, tuple[str, ...]]:
     """读取特定组合的经济数据和同租户不可变 T0 回执。"""
     rows = resources._snapshot(admin, params)
     with admin.connect() as conn:
-        for relation in (_REPLAY, _WITNESS):
+        for relation in (_REPLAY, _WITNESS, _FEE_WITNESS):
             rows[relation] = tuple(conn.execute(text(f"""
                 SELECT to_jsonb(r)::text FROM {relation} r WHERE r.tenant_id=:tenant ORDER BY 1
             """), params).scalars())
@@ -299,7 +310,7 @@ def test_staged_sell_fill_t0_writes_and_replays_after_native_commit_ack_loss(
     claim = store.heartbeat(scope, claim.lease).claim
     args.update(attempt=claim.attempt_id, fence=claim.lease.fence, lease_token=claim.lease.raw_token, candidate=dumps(candidate))
     before = _snapshot(admin, args)
-    v6._assert_rejected(app, _DIRECT, args, "42501", "permission denied for function _write_sell_fill_t0_zero_v1")
+    v6._assert_rejected(app, _DIRECT, args, "42501", "permission denied for function _write_sell_fill_t0_v1")
     v6._assert_rejected(app, _CALL, {**args, "lease_token": token_hex(32)}, "55000", "SHADOW_CLAIM_LOST")
     with app.begin() as conn:
         v6._tenant(conn, args)

@@ -24,7 +24,7 @@ pytestmark = pytest.mark.integration
 
 _BRIDGE = "dayu_shadow_execution._fixture_execute_fresh_sell_fill_v1"
 _SIGNATURE = "(uuid,uuid,uuid,uuid,bigint,text)"
-_EXECUTE = "dayu_shadow_execution._execute_locked_sell_fill_t0_zero_v1"
+_EXECUTE = "dayu_shadow_execution._execute_locked_sell_fill_t0_v1"
 _CALL = text(f"""
     SELECT {_BRIDGE}(:tenant,:request,:job,:attempt,CAST(:fence AS bigint),:lease_token)
 """)
@@ -72,7 +72,7 @@ def test_sell_fill_fresh_source_writes_and_replays_after_lost_ack(
     lease = fixture.store.heartbeat(fixture.scope, fixture.claim.lease).claim.lease
     params = {**params, "fence": lease.fence, "lease_token": lease.raw_token}
     v6._assert_rejected(
-        app, _DIRECT, params, "42501", "permission denied for function _execute_locked_sell_fill_t0_zero_v1",
+        app, _DIRECT, params, "42501", "permission denied for function _execute_locked_sell_fill_t0_v1",
     )
     v6._assert_rejected(app, _CALL, {**params, "lease_token": token_hex(32)}, "55000", "SHADOW_CLAIM_LOST")
     with admin.begin() as conn:

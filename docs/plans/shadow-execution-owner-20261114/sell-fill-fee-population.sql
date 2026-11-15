@@ -25,9 +25,14 @@ AS $body$
             'credit',dayu_platform.knowledge_numeric_json_v1(p.credit)::json) ORDER BY p.ordinality) AS rows
         FROM unnest(p_population.posting_rows) WITH ORDINALITY p
     )
-    SELECT dayu_platform._economic_hash_v1_internal('DAYU_SELL_FILL_POSITIVE_FEE_POPULATION_V1',
+    -- 原始清单字节独立参与哈希，避免规范编码器逐字符重写整份十六进制文本。
+    SELECT dayu_platform._economic_hash_v1_internal('DAYU_SELL_FILL_POSITIVE_FEE_POPULATION_V2',
         dayu_platform.encode_pg_retained_json_value_v1(
-            ((to_jsonb(p_population)-'population_sha256')||jsonb_build_object('posting_rows',n.rows))::json,1))
+            ((to_jsonb(p_population)-ARRAY['population_sha256','effect','posting_rows'])
+             ||jsonb_build_object('posting_rows',n.rows,'effect',
+                 (to_jsonb(p_population.effect)-'child_manifest_bytes')
+                 ||jsonb_build_object('child_manifest_bytes_sha256',
+                     encode(sha256((p_population.effect).child_manifest_bytes),'hex'))))::json,1))
     FROM native_postings n
 $body$;
 
@@ -190,7 +195,6 @@ DECLARE
     fee_row dayu_platform.shadow_fee_accruals;
     transactions dayu_platform.shadow_ledger_transactions[];
     postings dayu_platform.shadow_ledger_postings[];
-    manifest jsonb;
     invalid constant text:='SHADOW_SELL_FILL_FEE_PERSISTED_INVALID';
 BEGIN
     IF current_user<>'dayu_platform_function_owner' OR pg_my_temp_schema()<>0
@@ -223,16 +227,10 @@ BEGIN
     SELECT array_agg(p ORDER BY t.economic_transaction_ordinal,p.posting_ordinal) INTO postings
     FROM unnest(transactions) t JOIN dayu_platform.shadow_ledger_postings p
       USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint);
-    manifest:=dayu_platform.parse_pg_retained_canonical_document_v1(actual.child_manifest_bytes)::jsonb;
-    -- 写后只承认物理存在的原生人口。历史 Q44 可继续推进，原 Q45 仍唯一且不可变。
-    IF dayu_shadow_execution._sell_fill_fee_manifest_header_v1(actual,manifest) IS NOT TRUE
-       OR (actual,order_event,fill_row,fee_row,transactions,postings) IS DISTINCT FROM
+    -- 签发和原 G04 分别核验清单。写后将其完整字节及每一条已封存子行与物理行逐一比较。
+    IF (actual,order_event,fill_row,fee_row,transactions,postings) IS DISTINCT FROM
        (expected,p_population.order_event,p_population.fill_row,p_population.fee_row,
-           p_population.transaction_rows,p_population.posting_rows)
-       OR jsonb_build_object('ledger_transactions',manifest->'families'->'ledger_transactions',
-                             'ledger_postings',manifest->'families'->'ledger_postings') IS DISTINCT FROM
-          dayu_shadow_execution._sell_fill_fee_ledger_children_v1(
-            actual,transactions,postings,(manifest->'transaction_plan')::json) THEN
+           p_population.transaction_rows,p_population.posting_rows) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN

@@ -98,6 +98,13 @@ DECLARE
     actual_event dayu_platform.shadow_order_events;
     policy dayu_platform.quant_policy_snapshots;
     prefix dayu_platform.shadow_order_events[];
+    positive_population dayu_shadow_execution.sell_fill_fee_population_v1;
+    fee_accrual_tx dayu_platform.shadow_ledger_transactions;
+    fee_settlement_tx dayu_platform.shadow_ledger_transactions;
+    members dayu_platform.shadow_admission_reservation_memberships[];
+    member dayu_platform.shadow_admission_reservation_memberships;
+    reserved_posting dayu_platform.shadow_ledger_postings;
+    member_index integer;
     planned record;
     bound record;
     invalid constant text:='SHADOW_SELL_T0_EVIDENCE_INVALID';
@@ -106,9 +113,7 @@ BEGIN
     WHERE (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version)
           =(p_effect.tenant_id,p_effect.execution_effect_bundle_id,p_effect.effect_bundle_version);
     IF actual_effect IS DISTINCT FROM p_effect OR p_effect.effect_bundle_sha256 IS NULL
-       OR (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count,
-           p_effect.expected_reservation_delta_count,p_effect.expected_settlement_obligation_count)
-          IS DISTINCT FROM (2,4,1,0) THEN
+       OR p_effect.expected_settlement_obligation_count IS DISTINCT FROM 0 THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     SELECT e.* INTO STRICT admission FROM dayu_platform.execution_effect_bundles e
@@ -138,13 +143,77 @@ BEGIN
     SELECT p.* INTO STRICT planned FROM dayu_shadow_execution._plan_sell_fill_native_leaves_v1(
         p_order_before,prefix,policy,p_effect.effect_key_sha256,fill_row.price_minor,fill_row.market_snapshot_sha256,
         fill_row.simulation_policy_sha256,fill_row.occurred_at) p;
-    IF (planned.fee_row).incremental_fee_minor IS DISTINCT FROM 0::numeric THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    IF (planned.fee_row).incremental_fee_minor=0 THEN
+        IF (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count,
+            p_effect.expected_reservation_delta_count) IS DISTINCT FROM (2,4,1) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+    ELSE
+        IF ((planned.fee_row).incremental_fee_minor>0
+            AND (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count,
+                 p_effect.expected_reservation_delta_count)=(4,8,2)) IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        -- G04 needs the physical Q48 before O14 inserts Q19 and Q20. Only the
+        -- exact current-XID population can supply that pair before O14. The
+        -- population reader requires the complete native ledger on replay.
+        positive_population:=dayu_shadow_execution._read_sell_fill_positive_fee_population_v1(
+            actual_fee,fill_row,p_order_before,policy);
+        IF ROW(positive_population.effect,positive_population.fill_row,
+               positive_population.fee_row,positive_population.order_event) IS DISTINCT FROM
+            ROW(p_effect,fill_row,actual_fee,actual_event)
+           OR (pg_catalog.cardinality(positive_population.transaction_rows),
+               pg_catalog.cardinality(positive_population.posting_rows)) IS DISTINCT FROM (4,8) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        fee_accrual_tx:=positive_population.transaction_rows[3];
+        fee_settlement_tx:=positive_population.transaction_rows[4];
+
+        -- The original admission membership is immutable across a later
+        -- reversal of Q18. Its reserved resources must be the exact credits
+        -- of the FILL_POSITION_SELL and FEE_SETTLEMENT ledger pairs.
+        SELECT pg_catalog.array_agg(m ORDER BY m.membership_ordinal) INTO members
+        FROM dayu_platform.shadow_admission_reservation_memberships m
+        WHERE (m.tenant_id,m.admission_id)=(p_order_before.tenant_id,p_order_before.admission_id);
+        IF pg_catalog.cardinality(members) IS DISTINCT FROM 2 THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        FOR member_index IN 1..2 LOOP
+            member:=members[member_index];
+            reserved_posting:=positive_population.posting_rows[member_index*4];
+            IF (member.membership_ordinal=member_index-1
+                AND (member.admission_effect_key_sha256,member.reservation_manifest_root_sha256)
+                    =(admission.effect_key_sha256,p_order_before.admission_reservation_manifest_root_sha256)
+                AND member.member_sha256=dayu_shadow_execution._buy_admission_member_hash_v1(member)
+                AND reserved_posting.posting_ordinal=1 AND reserved_posting.debit=0
+                AND reserved_posting.credit=member.required_amount
+                AND (reserved_posting.reservation_id,reserved_posting.reservation_effect_key_sha256,
+                     reserved_posting.reservation_purpose,reserved_posting.reservation_resource_kind,
+                     reserved_posting.reservation_resource_identity_sha256,reserved_posting.reservation_creation_sha256)
+                    =(member.reservation_id,member.reservation_effect_key_sha256,member.reservation_purpose,
+                      member.reservation_resource_kind,member.reservation_resource_identity_sha256,
+                      member.reservation_creation_sha256)
+                AND CASE member_index WHEN 1 THEN
+                    (member.reservation_purpose,member.resource_kind,member.required_amount,
+                     reserved_posting.account_kind,reserved_posting.position_lot_id,
+                     reserved_posting.position_security_id,reserved_posting.position_lot_creation_sha256)
+                        =('SELL_QUANTITY','QUANTITY',fill_row.quantity,'POSITION_RESERVED',member.reservation_position_lot_id,
+                          member.reservation_position_security_id,member.reservation_position_lot_creation_sha256)
+                ELSE
+                    (member.reservation_purpose,member.resource_kind,member.required_amount,
+                     reserved_posting.account_kind,reserved_posting.cash_account_id,reserved_posting.cash_currency)
+                        =('SELL_FEE_CASH_CEILING','CASH',(planned.fee_row).incremental_fee_minor,
+                          'CASH_RESERVED',member.reservation_cash_account_id,member.reservation_cash_currency)
+                END) IS NOT TRUE THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        END LOOP;
     END IF;
     SELECT b.* INTO STRICT bound FROM dayu_shadow_execution._bind_sell_fill_native_leaves_v1(
         p_effect,p_order_before,planned.fill_row,planned.fee_row,planned.order_event,
-        NULL::dayu_platform.shadow_ledger_transactions,NULL::dayu_platform.shadow_ledger_transactions) b;
+        fee_accrual_tx,fee_settlement_tx) b;
     IF ROW(bound.fill_row,bound.fee_row,bound.order_event) IS DISTINCT FROM ROW(fill_row,actual_fee,actual_event)
+       OR ((planned.fee_row).incremental_fee_minor>0 AND bound.order_row IS DISTINCT FROM positive_population.order_row)
        OR EXISTS (SELECT 1 FROM dayu_platform.shadow_settlement_obligations o
            WHERE (o.tenant_id,o.created_effect_bundle_id,o.created_effect_bundle_version)
                  =(p_effect.tenant_id,p_effect.execution_effect_bundle_id,p_effect.effect_bundle_version)) THEN

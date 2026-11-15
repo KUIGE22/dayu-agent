@@ -1,4 +1,4 @@
--- 隔离共装候选。零费用首笔全量 SELL 复用原 O14、G04 和 O44。
+-- 隔离共装候选。首笔全量 SELL 复用原 O14、G04 和 O44。
 CREATE TABLE dayu_shadow_execution.sell_fill_t0_replay_v1 (
     tenant_id uuid NOT NULL,
     request_id uuid NOT NULL,
@@ -7,7 +7,7 @@ CREATE TABLE dayu_shadow_execution.sell_fill_t0_replay_v1 (
     operation_bytes bytea NOT NULL,
     economic_anchor dayu_platform.shadow_projection_receipts NOT NULL,
     lot_observation dayu_platform.shadow_projection_receipts NOT NULL,
-    reservation_observation dayu_platform.shadow_projection_receipts NOT NULL,
+    reservation_observations dayu_platform.shadow_projection_receipts[] NOT NULL,
     result dayu_shadow_execution.shadow_commit_result_v1 NOT NULL,
     PRIMARY KEY (tenant_id,request_id),
     FOREIGN KEY (tenant_id,request_id) REFERENCES
@@ -29,7 +29,7 @@ CREATE TRIGGER sell_fill_t0_replay_no_truncate BEFORE TRUNCATE ON dayu_shadow_ex
 ALTER TABLE dayu_shadow_execution.sell_fill_t0_replay_v1 ENABLE ALWAYS TRIGGER sell_fill_t0_replay_no_change;
 ALTER TABLE dayu_shadow_execution.sell_fill_t0_replay_v1 ENABLE ALWAYS TRIGGER sell_fill_t0_replay_no_truncate;
 
--- 由原 G04 核验实际全历史。两个账户分录均需原生哈希，不能靠回执摘要代替。
+-- 由原 G04 核验实际全历史，逐笔比对原生哈希。
 CREATE FUNCTION dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(
     p_effect dayu_platform.execution_effect_bundles
 ) RETURNS dayu_platform.shadow_ledger_transactions[]
@@ -41,15 +41,18 @@ DECLARE
     one_tx dayu_platform.shadow_ledger_transactions;
     postings dayu_platform.shadow_ledger_postings[];
     plan json;
-    roles constant text[]:=ARRAY['FILL_CASH_SELL','FILL_POSITION_SELL'];
+    roles constant text[]:=ARRAY['FILL_CASH_SELL','FILL_POSITION_SELL','FEE_ACCRUAL','FEE_SETTLEMENT'];
     invalid constant text:='SHADOW_SELL_FILL_T0_LEDGER_INVALID';
 BEGIN
     SELECT array_agg(t ORDER BY t.economic_transaction_ordinal) INTO transactions
     FROM dayu_platform.shadow_ledger_transactions t
     WHERE (t.tenant_id,t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256)
         =(p_effect.tenant_id,p_effect.execution_effect_bundle_id,p_effect.effect_bundle_version,p_effect.effect_bundle_sha256);
-    IF cardinality(transactions) IS DISTINCT FROM 2 OR
-       ARRAY(SELECT t.economic_transaction_ordinal FROM unnest(transactions) t) IS DISTINCT FROM ARRAY[0,1] THEN
+    IF (p_effect.expected_ledger_transaction_count,p_effect.expected_ledger_posting_count)
+           NOT IN ((2,4),(4,8))
+       OR cardinality(transactions) IS DISTINCT FROM p_effect.expected_ledger_transaction_count
+       OR ARRAY(SELECT t.economic_transaction_ordinal FROM unnest(transactions) t) IS DISTINCT FROM
+          ARRAY(SELECT generate_series(0,p_effect.expected_ledger_transaction_count-1)) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     FOREACH one_tx IN ARRAY transactions LOOP
@@ -72,7 +75,7 @@ $body$;
 
 
 -- 接收由私有锁后来源形成的候选。在任何写入前以同一真实领取、批准报价和原账本重建该候选。
-CREATE FUNCTION dayu_shadow_execution._write_sell_fill_t0_zero_v1(
+CREATE FUNCTION dayu_shadow_execution._write_sell_fill_t0_v1(
     p_tenant uuid,p_request uuid,p_job uuid,p_attempt uuid,p_fence bigint,
     p_candidate dayu_shadow_execution.sell_fill_candidate_plan_v1
 ) RETURNS dayu_shadow_execution.shadow_commit_result_v1
@@ -108,19 +111,25 @@ DECLARE
     before_reservation dayu_platform.shadow_reservations;
     after_reservation dayu_platform.shadow_reservations;
     read_reservation dayu_platform.shadow_reservations;
+    reservations dayu_platform.shadow_reservations[];
+    closed_reservations dayu_platform.shadow_reservations[]:=ARRAY[]::dayu_platform.shadow_reservations[];
     cash_population dayu_platform.shadow_cash_accounts[];
     lot_population dayu_platform.shadow_position_lots[];
     members dayu_platform.shadow_admission_reservation_memberships[];
+    admission_preimage jsonb;
+    cash_detail jsonb;
     order_events dayu_platform.shadow_order_events[];
     prior_lot dayu_platform.shadow_projection_receipts;
     draft dayu_shadow_execution.sell_fill_candidate_plan_v1;
     effect dayu_platform.execution_effect_bundles;
     fill_row dayu_platform.shadow_fills;
     fee_row dayu_platform.shadow_fee_accruals;
+    fee_population dayu_shadow_execution.sell_fill_fee_population_v1;
     order_event dayu_platform.shadow_order_events;
     anchor dayu_platform.shadow_projection_receipts;
     lot_observation dayu_platform.shadow_projection_receipts;
     reservation_observation dayu_platform.shadow_projection_receipts;
+    reservation_observations dayu_platform.shadow_projection_receipts[]:=ARRAY[]::dayu_platform.shadow_projection_receipts[];
     leaves record;
     operation_key character(64);
     stamp timestamptz;
@@ -133,6 +142,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
     END IF;
     PERFORM dayu_shadow_execution._assert_sell_fill_t0_native_v1();
+    PERFORM dayu_shadow_execution._assert_sell_fill_positive_native_v1();
     q:=dayu_shadow_execution._recheck_locked_execution_claim_v1(p_tenant,p_request,p_job,p_attempt,p_fence);
     config:=dayu_fill_control._resolve_fill_request_config_v1(p_tenant,p_request);
     SELECT t.* INTO replay FROM dayu_shadow_execution.sell_fill_t0_replay_v1 t
@@ -147,7 +157,7 @@ BEGIN
     END IF;
 
     stamp:=(p_candidate.fill_row).occurred_at;
-    IF (p_candidate.operation_bytes IS NOT NULL AND (p_candidate.fee_row).incremental_fee_minor=0
+    IF (p_candidate.operation_bytes IS NOT NULL AND (p_candidate.fee_row).incremental_fee_minor>=0
         AND (p_candidate.fill_row).fill_side='SELL' AND isfinite(stamp)
         AND stamp>=q.available_at AND stamp<q.deadline_at AND stamp<=clock_timestamp()) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -193,11 +203,20 @@ BEGIN
     SELECT array_agg(m ORDER BY m.membership_ordinal) INTO members
     FROM dayu_platform.shadow_admission_reservation_memberships m
     WHERE (m.tenant_id,m.admission_id)=(p_tenant,retained.admission_id);
-    IF cardinality(members) IS DISTINCT FROM 2 OR (members[2]).required_amount IS DISTINCT FROM 0::numeric THEN
+    IF cardinality(members) IS DISTINCT FROM 2
+       OR (members[2]).required_amount IS DISTINCT FROM (p_candidate.fee_row).incremental_fee_minor THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    SELECT r.* INTO STRICT before_reservation FROM dayu_platform.shadow_reservations r
-    WHERE (r.tenant_id,r.reservation_id)=(p_tenant,(members[1]).reservation_id) FOR UPDATE OF r;
+    SELECT array_agg(locked.row_data ORDER BY locked.member_ordinal) INTO reservations
+    FROM (
+        SELECT r AS row_data,m.membership_ordinal AS member_ordinal
+        FROM unnest(members) m JOIN dayu_platform.shadow_reservations r
+            ON (r.tenant_id,r.reservation_id)=(m.tenant_id,m.reservation_id)
+        ORDER BY r.reservation_id FOR UPDATE OF r
+    ) locked;
+    IF cardinality(reservations) IS DISTINCT FROM 1+((members[2]).required_amount>0)::integer THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
     SELECT o.* INTO STRICT before_order FROM dayu_platform.shadow_orders o
     WHERE (o.tenant_id,o.admission_id,o.admission_effect_key_sha256)
         =(p_tenant,retained.admission_id,origin.effect_key_sha256)
@@ -209,17 +228,24 @@ BEGIN
         =(p_tenant,origin.portfolio_id,origin.portfolio_version,'LOT',retained.lot_id,origin.effect_key_sha256);
     result:=dayu_shadow_execution._sell_admission_job_result_v1(q,origin,parent.transactions,false);
     PERFORM dayu_shadow_execution._validate_commit_v1(q,result);
+    admission_preimage:=convert_from(retained.pre_e_bytes,'UTF8')::jsonb;
+    cash_detail:=convert_from(origin.child_manifest_bytes,'UTF8')::jsonb->'families'->'cash_updated'->0->'detail';
     IF (result.result_sha256=admitted.result_sha256 AND origin IS NOT DISTINCT FROM parent.effect
         AND before_order IS NOT DISTINCT FROM parent.order_row AND before_portfolio.state='OPEN'
         AND (before_lot.row_version,before_lot.projection_sha256)
             =(prior_lot.observed_row_version,prior_lot.observed_projection_sha256)
         AND before_lot.projection_sha256=dayu_platform._economic_hash_v1_internal('DAYU_LOT_FULL_PROJECTION_V1',
             convert_to(dayu_platform._economic_q017_hash_json_v1_internal(before_lot),'UTF8'))
-        AND before_checkpoint.checkpoint_sha256=(convert_from(retained.pre_e_bytes,'UTF8')::jsonb->>2)::character(64)
-        AND (before_cash.cash_account_id,before_cash.row_version,before_cash.projection_sha256)
-            =((convert_from(retained.pre_e_bytes,'UTF8')::jsonb->4->>13)::uuid,
-              (convert_from(retained.pre_e_bytes,'UTF8')::jsonb->4->>14)::bigint,
-              (convert_from(retained.pre_e_bytes,'UTF8')::jsonb->4->>15)::character(64))
+        AND before_checkpoint.checkpoint_sha256=(admission_preimage->>2)::character(64)
+        AND before_cash.cash_account_id=(admission_preimage->4->>13)::uuid
+        AND CASE WHEN (members[2]).required_amount=0 THEN
+            (before_cash.row_version,before_cash.projection_sha256)
+                =((admission_preimage->4->>14)::bigint,(admission_preimage->4->>15)::character(64))
+        ELSE
+            (before_cash.row_version,before_cash.balance_minor,before_cash.reserved_minor,before_cash.last_effect_bundle_sha256)
+                =((cash_detail->>'after_version')::bigint,(cash_detail->>'after_balance_minor')::numeric,
+                  (cash_detail->>'after_reserved_minor')::numeric,origin.effect_bundle_sha256)
+        END
         AND before_cash.projection_sha256=CASE WHEN before_cash.last_effect_kind='FILL' THEN
             dayu_shadow_execution._buy_fill_cash_projection_sha256_v1(before_cash)
         ELSE dayu_fill_control._admission_q016_projection_v1(before_cash) END) IS NOT TRUE THEN
@@ -240,19 +266,31 @@ BEGIN
         dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
             origin.effect_key_sha256,before_order.order_id,before_order.order_version,before_order.order_sha256,'FILL',0),1));
     draft:=dayu_shadow_execution._project_sell_fill_candidate_v1(origin,before_order,order_events,before_portfolio,
-        before_cash,before_lot,members,ARRAY[before_reservation],policy,operation_key,p_candidate.operation_bytes,
+        before_cash,before_lot,members,reservations,policy,operation_key,p_candidate.operation_bytes,
         (market.quote->>'price_minor')::numeric,market.market_event_snapshot_sha256,config.config_hash,stamp);
     IF to_jsonb(draft) IS DISTINCT FROM to_jsonb(p_candidate) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     effect:=dayu_shadow_execution._seal_sell_fill_effect_v1(draft,origin,before_order,before_checkpoint,
-        cash_population,lot_population,members,ARRAY[before_reservation]);
-    SELECT l.* INTO STRICT leaves FROM dayu_shadow_execution._bind_sell_fill_native_leaves_v1(
-        effect,before_order,draft.fill_row,draft.fee_row,draft.order_event,NULL,NULL) l;
-    after_order:=leaves.order_row;
-    fill_row:=leaves.fill_row;
-    fee_row:=leaves.fee_row;
-    order_event:=leaves.order_event;
+        cash_population,lot_population,members,reservations);
+    IF (draft.fee_row).incremental_fee_minor>0 THEN
+        fee_population:=dayu_shadow_execution._prepare_sell_fill_fee_population_v1(
+            effect,draft,before_order,policy,members,reservations,before_cash,before_lot);
+        after_order:=fee_population.order_row;
+        fill_row:=fee_population.fill_row;
+        fee_row:=fee_population.fee_row;
+        order_event:=fee_population.order_event;
+        transactions:=fee_population.transaction_rows;
+    ELSE
+        SELECT l.* INTO STRICT leaves FROM dayu_shadow_execution._bind_sell_fill_native_leaves_v1(
+            effect,before_order,draft.fill_row,draft.fee_row,draft.order_event,NULL,NULL) l;
+        after_order:=leaves.order_row;
+        fill_row:=leaves.fill_row;
+        fee_row:=leaves.fee_row;
+        order_event:=leaves.order_event;
+        transactions:=ARRAY(SELECT jsonb_populate_record(t,jsonb_build_object('effect_effect_bundle_sha256',effect.effect_bundle_sha256))
+            FROM unnest(draft.transaction_rows) t ORDER BY t.economic_transaction_ordinal);
+    END IF;
 
     PERFORM dayu_shadow_execution._recheck_locked_execution_claim_v1(p_tenant,p_request,p_job,p_attempt,p_fence);
     anchor:=dayu_platform._append_shadow_projection_receipt_v1_internal(
@@ -261,6 +299,10 @@ BEGIN
     IF anchor IS DISTINCT FROM draft.economic_anchor THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     INSERT INTO dayu_platform.execution_effect_bundles SELECT (effect).*;
     INSERT INTO dayu_platform.shadow_fills SELECT (fill_row).*;
+    IF fee_row.incremental_fee_minor>0 THEN
+        PERFORM dayu_shadow_execution._register_sell_fill_positive_fee_v1(fee_population,policy);
+        SET CONSTRAINTS dayu_platform.fk_fee_accrual_lt,dayu_platform.fk_fee_settlement_lt DEFERRED;
+    END IF;
     INSERT INTO dayu_platform.shadow_fee_accruals SELECT (fee_row).*;
     UPDATE dayu_platform.shadow_orders o SET
         (state,filled_quantity,closed_at,row_version,projection_sha256,last_decision_batch_id,last_decision_batch_version,
@@ -322,42 +364,62 @@ BEGIN
     WHERE (l.tenant_id,l.lot_id)=(p_tenant,before_lot.lot_id) AND l IS NOT DISTINCT FROM before_lot
     RETURNING l.* INTO STRICT read_lot;
 
-    after_reservation:=draft.reservations_after[1];
-    after_reservation.last_effect_bundle_sha256:=effect.effect_bundle_sha256;
-    after_reservation.projection_sha256:=dayu_platform._economic_hash_v1_internal('DAYU_FILL_RESERVATION_FULL_PROJECTION_V1',
-        convert_to(dayu_platform._economic_q018_hash_json_v1_internal(after_reservation),'UTF8'));
-    UPDATE dayu_platform.shadow_reservations r SET
-        (filled_amount,released_amount,remaining_amount,state,closed_at,row_version,projection_sha256,last_decision_batch_id,
-         last_decision_batch_version,last_decision_batch_sha256,last_unit_id,last_unit_version,last_unit_sha256,last_candidate_id,
-         last_security_id,last_execution_window_id,last_effect_kind,last_effect_ordinal,last_effect_bundle_id,
-         last_effect_bundle_version,last_effect_bundle_sha256)
-        =(after_reservation.filled_amount,after_reservation.released_amount,after_reservation.remaining_amount,after_reservation.state,
-          after_reservation.closed_at,after_reservation.row_version,after_reservation.projection_sha256,
-          after_reservation.last_decision_batch_id,after_reservation.last_decision_batch_version,after_reservation.last_decision_batch_sha256,
-          after_reservation.last_unit_id,after_reservation.last_unit_version,after_reservation.last_unit_sha256,
-          after_reservation.last_candidate_id,after_reservation.last_security_id,after_reservation.last_execution_window_id,
-          after_reservation.last_effect_kind,after_reservation.last_effect_ordinal,after_reservation.last_effect_bundle_id,
-          after_reservation.last_effect_bundle_version,after_reservation.last_effect_bundle_sha256)
-    WHERE (r.tenant_id,r.reservation_id)=(p_tenant,before_reservation.reservation_id) AND r IS NOT DISTINCT FROM before_reservation
-    RETURNING r.* INTO STRICT read_reservation;
-    IF (read_cash,read_lot,read_reservation) IS DISTINCT FROM (after_cash,after_lot,after_reservation) THEN
+    IF (read_cash,read_lot) IS DISTINCT FROM (after_cash,after_lot) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
+    FOREACH after_reservation IN ARRAY draft.reservations_after LOOP
+        SELECT r.* INTO STRICT before_reservation FROM unnest(reservations) r
+        WHERE r.reservation_id=after_reservation.reservation_id;
+        after_reservation.last_effect_bundle_sha256:=effect.effect_bundle_sha256;
+        after_reservation.projection_sha256:=dayu_platform._economic_hash_v1_internal('DAYU_FILL_RESERVATION_FULL_PROJECTION_V1',
+            convert_to(dayu_platform._economic_q018_hash_json_v1_internal(after_reservation),'UTF8'));
+        UPDATE dayu_platform.shadow_reservations r SET
+            (filled_amount,released_amount,remaining_amount,state,closed_at,row_version,projection_sha256,last_decision_batch_id,
+             last_decision_batch_version,last_decision_batch_sha256,last_unit_id,last_unit_version,last_unit_sha256,last_candidate_id,
+             last_security_id,last_execution_window_id,last_effect_kind,last_effect_ordinal,last_effect_bundle_id,
+             last_effect_bundle_version,last_effect_bundle_sha256)
+            =(after_reservation.filled_amount,after_reservation.released_amount,after_reservation.remaining_amount,after_reservation.state,
+              after_reservation.closed_at,after_reservation.row_version,after_reservation.projection_sha256,
+              after_reservation.last_decision_batch_id,after_reservation.last_decision_batch_version,after_reservation.last_decision_batch_sha256,
+              after_reservation.last_unit_id,after_reservation.last_unit_version,after_reservation.last_unit_sha256,
+              after_reservation.last_candidate_id,after_reservation.last_security_id,after_reservation.last_execution_window_id,
+              after_reservation.last_effect_kind,after_reservation.last_effect_ordinal,after_reservation.last_effect_bundle_id,
+              after_reservation.last_effect_bundle_version,after_reservation.last_effect_bundle_sha256)
+        WHERE (r.tenant_id,r.reservation_id)=(p_tenant,before_reservation.reservation_id) AND r IS NOT DISTINCT FROM before_reservation
+        RETURNING r.* INTO STRICT read_reservation;
+        IF read_reservation IS DISTINCT FROM after_reservation THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        closed_reservations:=array_append(closed_reservations,read_reservation);
+    END LOOP;
+
     lot_observation:=dayu_platform._append_shadow_projection_receipt_v1_internal(
         p_tenant,origin.portfolio_id,origin.portfolio_version,'LOT',after_lot.lot_id,
         operation_key,'FILL',draft.operation_bytes,stamp);
-    reservation_observation:=dayu_platform._append_shadow_projection_receipt_v1_internal(
-        p_tenant,origin.portfolio_id,origin.portfolio_version,'RESERVATION',after_reservation.reservation_id,
-        operation_key,'FILL',draft.operation_bytes,stamp);
-    IF (lot_observation.observed_row_version,lot_observation.observed_projection_sha256,
-        reservation_observation.observed_row_version,reservation_observation.observed_projection_sha256) IS DISTINCT FROM
-       (after_lot.row_version,after_lot.projection_sha256,after_reservation.row_version,after_reservation.projection_sha256) THEN
+    IF (lot_observation.observed_row_version,lot_observation.observed_projection_sha256)
+       IS DISTINCT FROM (after_lot.row_version,after_lot.projection_sha256) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    transactions:=ARRAY(SELECT jsonb_populate_record(t,jsonb_build_object('effect_effect_bundle_sha256',effect.effect_bundle_sha256))
-        FROM unnest(draft.transaction_rows) t ORDER BY t.economic_transaction_ordinal);
-    IF dayu_platform._post_ledger_transaction_v1_internal(transactions,draft.posting_rows) IS DISTINCT FROM transactions
-       OR dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(effect) IS DISTINCT FROM transactions THEN
+
+    FOREACH after_reservation IN ARRAY closed_reservations LOOP
+        reservation_observation:=dayu_platform._append_shadow_projection_receipt_v1_internal(
+            p_tenant,origin.portfolio_id,origin.portfolio_version,'RESERVATION',after_reservation.reservation_id,
+            operation_key,'FILL',draft.operation_bytes,stamp);
+        IF (reservation_observation.observed_row_version,reservation_observation.observed_projection_sha256)
+           IS DISTINCT FROM (after_reservation.row_version,after_reservation.projection_sha256) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        reservation_observations:=array_append(reservation_observations,reservation_observation);
+    END LOOP;
+
+    IF dayu_platform._post_ledger_transaction_v1_internal(transactions,draft.posting_rows) IS DISTINCT FROM transactions THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF fee_row.incremental_fee_minor>0 THEN
+        PERFORM dayu_shadow_execution._assert_sell_fill_fee_population_persisted_v1(fee_population);
+        SET CONSTRAINTS dayu_platform.fk_fee_accrual_lt,dayu_platform.fk_fee_settlement_lt IMMEDIATE;
+    END IF;
+    IF dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(effect) IS DISTINCT FROM transactions THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     result:=dayu_shadow_execution._sell_admission_job_result_v1(q,effect,transactions,false);
@@ -377,7 +439,7 @@ BEGIN
     IF read_portfolio IS DISTINCT FROM after_portfolio THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     INSERT INTO dayu_shadow_execution.sell_fill_t0_replay_v1 VALUES (
         p_tenant,p_request,q.request_record_sha256,config.config_hash,draft.operation_bytes,
-        anchor,lot_observation,reservation_observation,result);
+        anchor,lot_observation,reservation_observations,result);
     RETURN result;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -412,7 +474,17 @@ BEGIN
             'DAYU_EFFECT_BUNDLE_SOURCE_V1',convert_to(dayu_platform._economic_q066_hash_json_v1_internal(effect),'UTF8')) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    FOREACH observation IN ARRAY ARRAY[p_retained.economic_anchor,p_retained.lot_observation,p_retained.reservation_observation] LOOP
+    IF (p_retained.economic_anchor).subject_kind IS DISTINCT FROM 'ECONOMIC_COMMIT'
+       OR (p_retained.lot_observation).subject_kind IS DISTINCT FROM 'LOT'
+       OR cardinality(p_retained.reservation_observations) IS DISTINCT FROM effect.expected_reservation_delta_count
+       OR EXISTS (SELECT 1 FROM unnest(p_retained.reservation_observations) r WHERE r.subject_kind IS DISTINCT FROM 'RESERVATION')
+       OR ARRAY(SELECT r.reservation_id FROM unnest(p_retained.reservation_observations) r) IS DISTINCT FROM
+          ARRAY(SELECT (r.value->'identity'->>'reservation_id')::uuid
+              FROM jsonb_array_elements(convert_from(effect.child_manifest_bytes,'UTF8')::jsonb->'families'->'reservation_deltas')
+              WITH ORDINALITY r(value,ordinal) ORDER BY r.ordinal) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    FOREACH observation IN ARRAY ARRAY[p_retained.economic_anchor,p_retained.lot_observation]||p_retained.reservation_observations LOOP
         -- 历史回读先要求回执存在，避免把缺失历史当成首次写入。
         SELECT r.* INTO STRICT observed FROM dayu_platform.shadow_projection_receipts r
         WHERE (r.tenant_id,r.projection_receipt_id,r.projection_receipt_version,r.projection_receipt_sha256,
@@ -441,7 +513,7 @@ END;
 $body$;
 
 -- 生产候选入口只从已经认证的原调用链进入，首次读取仍要求完整新窗口来源。
-CREATE FUNCTION dayu_shadow_execution._execute_locked_sell_fill_t0_zero_v1(
+CREATE FUNCTION dayu_shadow_execution._execute_locked_sell_fill_t0_v1(
     p_tenant uuid,p_request uuid,p_job uuid,p_attempt uuid,p_fence bigint
 ) RETURNS dayu_shadow_execution.shadow_commit_result_v1
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
@@ -455,7 +527,7 @@ BEGIN
                    WHERE (r.tenant_id,r.request_id)=(p_tenant,p_request)) THEN
         candidate:=dayu_shadow_execution._plan_sell_fill_candidate_v1(p_tenant,p_request,p_job,p_attempt,p_fence);
     END IF;
-    RETURN dayu_shadow_execution._write_sell_fill_t0_zero_v1(
+    RETURN dayu_shadow_execution._write_sell_fill_t0_v1(
         p_tenant,p_request,p_job,p_attempt,p_fence,candidate);
 END;
 $body$;
@@ -464,13 +536,13 @@ ALTER FUNCTION dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platfor
     OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_shadow_execution._read_sell_fill_t0_commit_v1(dayu_shadow_execution.shadow_execution_requests,
     dayu_shadow_execution.sell_fill_t0_replay_v1,character) OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_shadow_execution._write_sell_fill_t0_zero_v1(uuid,uuid,uuid,uuid,bigint,
+ALTER FUNCTION dayu_shadow_execution._write_sell_fill_t0_v1(uuid,uuid,uuid,uuid,bigint,
     dayu_shadow_execution.sell_fill_candidate_plan_v1) OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_shadow_execution._execute_locked_sell_fill_t0_zero_v1(uuid,uuid,uuid,uuid,bigint)
+ALTER FUNCTION dayu_shadow_execution._execute_locked_sell_fill_t0_v1(uuid,uuid,uuid,uuid,bigint)
     OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platform.execution_effect_bundles),
     dayu_shadow_execution._read_sell_fill_t0_commit_v1(dayu_shadow_execution.shadow_execution_requests,
         dayu_shadow_execution.sell_fill_t0_replay_v1,character),
-    dayu_shadow_execution._write_sell_fill_t0_zero_v1(uuid,uuid,uuid,uuid,bigint,dayu_shadow_execution.sell_fill_candidate_plan_v1),
-    dayu_shadow_execution._execute_locked_sell_fill_t0_zero_v1(uuid,uuid,uuid,uuid,bigint)
+    dayu_shadow_execution._write_sell_fill_t0_v1(uuid,uuid,uuid,uuid,bigint,dayu_shadow_execution.sell_fill_candidate_plan_v1),
+    dayu_shadow_execution._execute_locked_sell_fill_t0_v1(uuid,uuid,uuid,uuid,bigint)
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_shadow_fill_publisher;

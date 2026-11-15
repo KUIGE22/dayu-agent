@@ -1,6 +1,7 @@
 """从实际 SELL 准入核对正费用草案及持久人口校验。"""
 
 from decimal import Decimal
+from hashlib import sha256
 from json import dumps
 from re import fullmatch
 
@@ -19,9 +20,9 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 
 _SQL = "sell-fill-fee-population.sql"
-_PIN = "bb7cf0191c9e1390f468dc3c6d7b114f40161c368d38c2c7b08600a755264ef2"
+_PIN = "e34c32e2badb81a9d82f6d6fb29af4eae10299f4d941eaca5c81b44e2cd698c5"
 _Q48_SQL = "sell-fill-t0-checkpoint.sql"
-_Q48_PIN = "54ab83ac3877700c238d696406cafc7bd1501c69fccf72af25a55bb8d953d8f0"
+_Q48_PIN = "4ce32e5cd42f471b29b74a1061e552e11b38d3ac8e5acc65969ae865d3fe4f93"
 _Q18_SQL = "sell-fill-reservation-close.sql"
 _Q18_PIN = "8f10d014b43e39e63a5b8a5a5d190866edda19ae77f8ac6a1b49648dbf997ce5"
 _INVALID = "SHADOW_SELL_FILL_FEE_PLAN_INVALID"
@@ -213,8 +214,13 @@ def _verify_rows(
         digest_rows.append({**post, "debit": str(int(debit)), "credit": str(int(credit))})
     digest_body = {key: value for key, value in population.items() if key != "population_sha256"}
     digest_body["posting_rows"] = digest_rows
+    manifest = effect["child_manifest_bytes"]
+    assert isinstance(manifest, str) and manifest.startswith("\\x")
+    effect_digest = {key: value for key, value in effect.items() if key != "child_manifest_bytes"}
+    effect_digest["child_manifest_bytes_sha256"] = sha256(bytes.fromhex(manifest[2:])).hexdigest()
+    digest_body["effect"] = effect_digest
     assert population_sha == codec._domain_hash(
-        "DAYU_SELL_FILL_POSITIVE_FEE_POPULATION_V1", codec._canonical(digest_body),
+        "DAYU_SELL_FILL_POSITIVE_FEE_POPULATION_V2", codec._canonical(digest_body),
     )
 
 
@@ -266,3 +272,12 @@ def test_staged_positive_sell_fill_binds_fee_population_and_refuses_absent_rows(
         assert (release["transaction_kind"], release["transaction_amount_minor"]) == ("RELEASE", 1)
         source.conn.exec_driver_sql("SET LOCAL bytea_output='escape'")
         assert source.conn.execute(_READ_POPULATION_HASH, exact_population).scalar_one() == population["population_sha256"]
+        effect = population["effect"]
+        assert isinstance(effect, dict)
+        manifest = effect["child_manifest_bytes"]
+        assert isinstance(manifest, str)
+        changed_effect = {**effect, "child_manifest_bytes": manifest + "20"}
+        changed_population = dumps({**population, "effect": changed_effect})
+        assert source.conn.execute(_READ_POPULATION_HASH, {"population": changed_population}).scalar_one() != (
+            population["population_sha256"]
+        )
