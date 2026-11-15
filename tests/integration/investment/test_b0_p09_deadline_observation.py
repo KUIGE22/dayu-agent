@@ -1,12 +1,15 @@
-"""验收封存的待结算截点、原生到期失败及新版 O42 对真实失败的观察。"""
+"""验收真实到期失败、原截点保留、恢复简报发布和应用人工确认。"""
 
+from base64 import b64decode, b64encode
 from datetime import datetime, timedelta
+from hashlib import sha256
 from json import loads
 from time import sleep
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.investment.domain.evidence import JsonValue
@@ -18,18 +21,26 @@ from tests.integration.investment import test_b0_brief_pending_checkpoint_observ
 from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_eligible_outcome_publication as eligible
+from tests.integration.investment import test_b0_human_brief_bounded_pause as bounded
+from tests.integration.investment import test_b0_human_brief_eligible_pause as publication
+from tests.integration.investment import test_b0_human_brief_external_gate as gate
 from tests.integration.investment import test_b0_human_brief_incident_genesis as incident
 from tests.integration.investment import test_b0_human_brief_input_seal as brief
 from tests.integration.investment import test_b0_human_brief_open_settlement as opened
 from tests.integration.investment import test_b0_human_brief_outcome_items as outcomes
+from tests.integration.investment import test_b0_human_brief_pause_trace as trace
 from tests.integration.investment import test_b0_human_brief_policy as policy
+from tests.integration.investment import test_b0_human_brief_threshold_pause as threshold
+from tests.integration.investment import test_b0_human_review_same_cut as human
 from tests.integration.investment import test_b0_o15_deadline_commit as deadline_commit
 from tests.integration.investment import test_b0_o15_deadline_proof as deadline_proof
 from tests.integration.investment import test_b0_o15_deadline_witness as witness
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_p09_brief_input_seal as p09
 from tests.integration.investment import test_b0_p09_brief_recovery_metrics as metrics
+from tests.integration.investment import test_b0_p09_human_brief_publication as incident_pub
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_settlement_job_recovery as recovery
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
@@ -51,6 +62,52 @@ _DEADLINE_OBSERVATION_PINS = (
     ("p09-o42-deadline-dispatch.sql", "52168bbf384289032f7a0c3881e9c3223566f633b0abe80259ec3e3f04b0cf38"),
     ("staged-o28-deadline-delegation-replay.sql", "247695538ec2baaceb72a5fc5c6e43cc57ee1716488284e295b9ce7f117a953e"),
 )
+_V5_REVIEW_PIN = "4892085726e0903164d84cf092a8485803a6bd0bc012a289d11313f67801ddc5"
+_V5_BUILDER_PIN = "5de8a819df0f770c1bd8342c5a6aaf9b07ebcddea5064b717d154760004af1b8"
+_V5_PUBLISH_PIN = "28b05e5ca6ad8ccef1aa4b72bb02d38d4c54515ae2a1d2ea991b4843c00936ec"
+_V5_REVIEW_TABLE = "staged_p09_recovery_registry_reviews_v5"
+_V5_BILLING_MODE = "REQUIRE_ACTUAL_FOR_PROMOTION"
+_V5_RECOVERY_LIMITS = {
+    "minimum_matured_observation_count": 1,
+    "minimum_success_ppm": 1_000_000,
+    "recovery_slo_us": 5_000_000,
+}
+_V5_REVIEW = text(f"""
+    INSERT INTO dayu_platform.{_V5_REVIEW_TABLE} (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,profile_version,policy_bytes_sha256,
+        registry_sha256,gate_review_id,review_id,review_sha256)
+    VALUES (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,5,:policy_bytes_sha256,
+        :registry_sha256,:gate_review_id,:review_id,:review_sha256)
+""")
+_V5_ENTRY = "persist_p09_recovery_brief_v5"
+_INPUT_KEY = ":tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64))"
+_V5_PUBLISH = text(f"SELECT b.* FROM dayu_platform.{_V5_ENTRY}({_INPUT_KEY}) b")
+_V5_TRACE = text(f"""
+    SELECT t.precedence_ordinal,t.condition_code,t.matched,t.trace_sha256,i.source_kind,i.input_item_sha256,
+           t.observed_value_bytes,t.threshold_value_bytes
+    FROM dayu_platform.human_decision_brief_precedence_traces t
+    JOIN dayu_platform.human_decision_brief_input_items i
+      ON (t.tenant_id,t.brief_input_id,t.brief_input_version,t.brief_input_sha256,
+          t.input_item_ordinal,t.input_item_sha256)
+       = (i.tenant_id,i.brief_input_id,i.brief_input_version,i.brief_input_sha256,
+          i.input_item_ordinal,i.input_item_sha256)
+    WHERE (t.tenant_id,t.brief_input_id,t.brief_input_version,t.brief_input_sha256)=({_INPUT_KEY})
+    ORDER BY t.precedence_ordinal
+""")
+_V5_ORPHAN = text(f"""
+    INSERT INTO dayu_platform.human_decision_brief_precedence_traces
+    SELECT t.* FROM dayu_platform.human_decision_brief_inputs b
+    CROSS JOIN LATERAL dayu_platform._build_p09_recovery_brief_v5(b,CAST(:planned_at AS timestamptz)) planned
+    CROSS JOIN LATERAL unnest(planned.traces) t
+    WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version,b.brief_input_sha256)=({_INPUT_KEY})
+      AND t.precedence_ordinal=1
+""")
+_V5_MATCHED_ONLY_BRIEF = text(f"""
+    INSERT INTO dayu_platform.human_decision_briefs
+    SELECT (planned.brief).* FROM dayu_platform.human_decision_brief_inputs b
+    CROSS JOIN LATERAL dayu_platform._build_p09_recovery_brief_v5(b,CAST(:planned_at AS timestamptz)) planned
+    WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version,b.brief_input_sha256)=({_INPUT_KEY})
+""")
 _HISTORICAL = text("""
     SELECT to_jsonb(s)::text,to_jsonb(u)::text,to_jsonb(r)::text
     FROM dayu_platform.common_outcome_snapshots s
@@ -132,6 +189,91 @@ def _install_pending_outcome(
     conn.exec_driver_sql(codec._pinned(final._UNIT_OUTCOME_SOURCE, final._UNIT_OUTCOME_PIN).decode(),
                          execution_options=archive._NO_PARAMETERS)
     return peers
+
+
+def _install_publisher_predecessors(conn: Connection) -> None:
+    """复用原待审核简报、既有发布守卫和受限应用读写入口。"""
+    for source, pin in (
+        (gate._SOURCE, gate._PIN),
+        (trace._PATH / "human-brief-pause-trace.sql", trace._PIN),
+        (bounded._SOURCE, bounded._PIN),
+    ):
+        conn.exec_driver_sql(codec._pinned(source, pin).decode(),
+                             execution_options=archive._NO_PARAMETERS)
+    bounded._install_eligible_successor(conn)
+    threshold._install(conn)
+    p09.install_p09_brief_input_fixture(conn)
+    metrics.install_p09_brief_recovery_metrics_fixture(conn)
+    for source, pin in (
+        (incident_pub._SOURCE, incident_pub._PIN),
+        (bounded._ACK_SOURCE, bounded._ACK_PIN),
+        (publication._READ_SOURCE, publication._READ_PIN),
+        (p09._SOURCE / "p09-human-brief-recovery-review.sql", _V5_REVIEW_PIN),
+    ):
+        conn.exec_driver_sql(codec._pinned(source, pin).decode(),
+                             execution_options=archive._NO_PARAMETERS)
+
+
+def _prepare_recovery_policy(conn: Connection, unit: _Row) -> _Row:
+    """在审批前把明确的合成恢复阈值写入原 Q09 规范封套。"""
+    prepared = gate._prepare_policy(conn, unit)
+    assert isinstance(previous := prepared["policy_bytes"], bytes)
+    full_policy: JsonValue = loads(previous)
+    assert isinstance(full_policy, dict) and isinstance(envelope := full_policy["brief_policy"], dict)
+    assert isinstance(encoded := envelope["canonical_bytes_base64"], str)
+    brief_policy: JsonValue = loads(b64decode(encoded, validate=True))
+    assert isinstance(brief_policy, dict) and isinstance(limits := brief_policy["recovery"], dict)
+    limits.update(_V5_RECOVERY_LIMITS)
+    body = codec._canonical(brief_policy)
+    policy_sha = sha256(body).hexdigest()
+    envelope.update(byte_length=len(body), canonical_bytes_base64=b64encode(body).decode(), raw_sha256=policy_sha)
+    full_policy["brief_policy_sha256"] = policy_sha
+    full_policy["billing_limitation_mode"] = _V5_BILLING_MODE
+    wire = codec._canonical(full_policy)
+    assert conn.execute(text("""
+        UPDATE dayu_platform.quant_policy_snapshots
+        SET policy_bytes=:wire,brief_policy_sha256=:policy_sha,billing_limitation_mode=:billing_mode
+        WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+            =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+          AND policy_bytes=:previous
+    """), {**prepared, "wire": wire, "policy_sha": policy_sha, "previous": previous,
+            "billing_mode": _V5_BILLING_MODE}).rowcount == 1
+    return {**prepared, "policy_bytes": wire, "policy_bytes_sha256": sha256(wire).hexdigest(),
+            "brief_policy_sha256": policy_sha, "billing_limitation_mode": _V5_BILLING_MODE}
+
+
+def _approve_recovery_registry(
+    admin: Engine, unit: _Row, monkeypatch: pytest.MonkeyPatch, *, release: bool,
+) -> _Row:
+    """用不同受限登录在 Q53 截点前审核账本门槛和固定发布范围。"""
+    with admin.begin() as conn:
+        v6._tenant(conn, unit)
+        source = dict(conn.execute(policy._POLICY, unit).mappings().one())
+        manifest: JsonValue = conn.exec_driver_sql("SELECT dayu_platform._p09_recovery_registry_manifest_v5()").scalar_one()
+    wire = source["policy_bytes"]
+    assert isinstance(wire, bytes)
+    assert isinstance(manifest, dict) and manifest["global_registry_ready"] is False
+    ledger = {**source, **unit, "policy_bytes_sha256": sha256(wire).hexdigest(),
+              "profile_code": gate._PROFILE, "gate_code": gate._GATE, "review_id": uuid4(),
+              "review_sha256": sha256(b"synthetic deadline ledger-gate review").hexdigest()}
+    registry = {**ledger, "gate_review_id": ledger["review_id"], "review_id": uuid4(),
+                "review_sha256": sha256(b"synthetic deadline recovery publication review").hexdigest(),
+                "registry_sha256": codec._domain_hash("DAYU_P09_RECOVERY_REGISTRY_V5", codec._canonical(manifest))}
+    with gate._reviewer(admin) as reviewer:
+        with reviewer.begin() as conn:
+            v6._tenant(conn, ledger)
+            assert conn.execute(gate._INSERT, ledger).rowcount == 1
+        v6._assert_rejected(reviewer, _V5_REVIEW, registry, "42501", f"permission denied for table {_V5_REVIEW_TABLE}")
+    if release:
+        with monkeypatch.context() as patch:
+            patch.setattr(gate, "_ROLE", incident_pub._REVIEWER)
+            with gate._reviewer(admin) as reviewer:
+                v6._assert_rejected(reviewer, _V5_REVIEW, {**registry, "registry_sha256": "f" * 64},
+                                    "23514", "P09_RECOVERY_REVIEW_INVALID")
+                with reviewer.begin() as conn:
+                    v6._tenant(conn, registry)
+                    assert conn.execute(_V5_REVIEW, registry).rowcount == 1
+    return registry
 
 
 def _publish_pending_outcome(
@@ -223,11 +365,12 @@ def _assert_recovery_metrics(result: _Row, terminal: _Row, item: _Row, due: date
     payload: JsonValue = loads(raw)
     assert isinstance(payload, dict) and payload["complete_obligation_count"] == 1
     assert isinstance(retained_policy := payload["policy"], dict) and isinstance(limits := retained_policy["limits"], dict)
+    assert all(limits[name] == value for name, value in _V5_RECOVERY_LIMITS.items())
     assert isinstance(min_matured := limits["minimum_matured_observation_count"], int)
     assert isinstance(min_rate := limits["minimum_success_ppm"], int)
     assert result["minimum_matured_met"] is (1 >= min_matured)
     assert result["minimum_success_rate_met"] is (0 >= min_rate)
-    assert result["recovery_slo_met"] is (1 >= min_matured and 0 >= min_rate)
+    assert result["recovery_slo_met"] is False
     assert isinstance(members := payload["members"], list)
     member, = members
     assert isinstance(member, dict) and member["event_count"] == 3
@@ -243,13 +386,115 @@ def _assert_recovery_metrics(result: _Row, terminal: _Row, item: _Row, due: date
             member_metrics["overdue"], member_metrics["successful"]) == (True, True, True, True, False)
 
 
-def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+def _verify_recovery_publication(
+    admin: Engine, app: Engine, system: Engine, params: _Row, item: _Row, result: _Row, review: _Row,
+    monkeypatch: pytest.MonkeyPatch, *, release: bool,
 ) -> None:
-    """用不同 SYSTEM 会话提交原生委托到期和新版观察，核对重放没有改写旧截点。"""
+    """验证原 Q69 双行、Q60 发布回执与应用真实确认。"""
+    v6._assert_rejected(app, _V5_PUBLISH, params, "42501", f"permission denied for function {_V5_ENTRY}")
+    if not release:
+        v6._assert_rejected(system, _V5_PUBLISH, params, "55000", "P09_BRIEF_RECOVERY_PROFILE_UNAVAILABLE")
+        with admin.begin() as conn:
+            v6._tenant(conn, params)
+            assert conn.execute(trace._NO_WRITES).one() == (0, 0)
+        return
+    v6._assert_rejected(system, _V5_PUBLISH, {**params, "brief_input_sha256": "f" * 64},
+                        "23514", "BOUNDED_BRIEF_PAIR_INVALID")
+    for include_brief in (False, True):
+        with admin.execution_options(isolation_level="REPEATABLE READ").connect() as conn:
+            transaction = conn.begin()
+            v6._tenant(conn, params)
+            conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+            stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            attempt = {**params, "planned_at": stamp}
+            assert conn.execute(_V5_ORPHAN, attempt).rowcount == 1
+            if include_brief:
+                assert conn.execute(_V5_MATCHED_ONLY_BRIEF, attempt).rowcount == 1
+            with pytest.raises(DBAPIError) as orphan:
+                transaction.commit()
+        o44._assert_rejection(orphan.value, "23514", "BOUNDED_BRIEF_PAIR_INVALID")
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        assert conn.execute(trace._NO_WRITES).one() == (0, 0)
+    written = publication._commit_replay(system, _V5_PUBLISH, params, monkeypatch)
+    assert (written["algorithm_version"], written["verdict"], written["review_status"]) == (
+        5, "CONTINUE_SHADOW", "REVIEW_REQUIRED",
+    )
+    assert tuple(written[name] for name in ("executable", "live_activation_allowed", "writes_broker")) == (False, False, False)
+    raw = written["brief_bytes"]
+    assert isinstance(raw, bytes)
+    body: JsonValue = loads(raw)
+    assert isinstance(body, dict) and codec._canonical(body) == raw
+    assert body["global_registry_ready"] is False and body["registry_sha256"] == review["registry_sha256"]
+    assert body["scope"] == "P09_RECOVERY_CONTINUE_OPEN_OR_SAMPLE_V5"
+    assert isinstance(disclosure := body["eligible_evidence"], dict)
+    assert disclosure["billing_limitation_mode"] == params["billing_limitation_mode"] == _V5_BILLING_MODE
+    assert isinstance(billing := disclosure["billing"], list)
+    bill, = billing
+    assert isinstance(bill, dict) and bill["billing_status"] == "UNAVAILABLE"
+    assert bill["billing_limitation"] == "ACTUAL_MATCHED_BILL_NOT_AVAILABLE_AT_CUT"
+    assert isinstance(cost := disclosure["cost_set"], dict)
+    assert body["p09_recovery_evidence_sha256"] == result["evidence_sha256"]
+    assert codec._canonical(body["p09_recovery_evidence"]) == result["evidence_bytes"]
+    assert isinstance(failed := body["failed_open_continuation"], dict)
+    assert failed["continuation_subtype"] == item["continuation_subtype"] == "FAILED_CLOSED_OBLIGATION"
+    assert failed["economic_state"] == item["oc_economic_state"] == "FAILED_CLOSED"
+    assert failed["obligation_id"] == str(item["oc_obligation_id"])
+    assert failed["job_run_id"] == str(item["oc_job_run_id"])
+    assert failed["event_ordinal"] == item["oc_obligation_event_ordinal"]
+    assert failed["event_sha256"] == item["oc_obligation_event_sha256"]
+    assert failed["request_receipt_sha256"] == item["oc_job_request_receipt_sha256"]
+    assert failed["checkpoint_observation_receipt_sha256"] == item["oc_checkpoint_observation_receipt_sha256"]
+    assert failed["overdue"] is True and failed["age_us"] == item["oc_age_us"]
+    assert isinstance(tenant := params["tenant_id"], UUID)
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        retained_cost = conn.execute(text("""
+            SELECT expected_entry_count,entry_manifest_root_sha256,total_effective_cost_minor
+            FROM dayu_platform.model_cost_sets
+            WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,state,row_version)
+                =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',1)
+        """), params).one()
+        assert isinstance(cost["entry_count"], int) and cost["entry_count"] > 0
+        assert retained_cost == (cost["entry_count"], cost["entry_manifest_root_sha256"], cost["total_effective_minor"])
+        pause, matched = conn.execute(_V5_TRACE, params).all()
+        assert pause[:3] == (0, "PAUSE_SAFETY_OR_INTEGRITY", False)
+        assert matched[:3] == (1, "CONTINUE_OPEN_OR_SAMPLE", True)
+        assert pause[4] == "POLICY_SNAPSHOT"
+        assert matched[3:6] == (written["matched_trace_sha256"], "OPEN_CONTINUATION", item["input_item_sha256"])
+        for row, matched_condition in ((pause, False), (matched, True)):
+            assert isinstance(observed_bytes := row[6], bytes) and isinstance(threshold_bytes := row[7], bytes)
+            observed: JsonValue = loads(observed_bytes)
+            condition: JsonValue = loads(threshold_bytes)
+            assert isinstance(observed, dict) and codec._canonical(observed) == observed_bytes
+            assert isinstance(condition, dict) and codec._canonical(condition) == threshold_bytes
+            assert observed["condition_value"] is matched_condition and condition["required_condition_value"] is True
+            if matched_condition:
+                assert observed["primary_predicate"] == {"kind": "SYSTEM_RULE", "code": "OPEN_CONTINUATION_OVERDUE"}
+                assert observed["primary_observed"] == {"kind": "BOOLEAN", "value": True}
+                assert condition["primary_threshold"] == {"kind": "BOOLEAN", "value": False}
+            else:
+                assert observed["primary_predicate"] is None
+                assert observed["primary_observed"] == {"kind": "BOOLEAN", "value": False}
+                assert condition["primary_threshold"] == {"kind": "BOOLEAN", "value": True}
+        assert written["matched_precedence_ordinal"] == 1
+        actor, _ = human._review_actor(conn, tenant)
+    v6._assert_rejected(app, publication._READ, {**params, **actor, "brief_input_sha256": "f" * 64},
+                        "23514", "PUBLISHED_BRIEF_READ_TARGET_INVALID")
+    v6._assert_rejected(app, bounded._HUMAN_ACK, {**written, **actor, "brief_sha256": "f" * 64},
+                        "23514", "PUBLISHED_BRIEF_ACK_TARGET_INVALID")
+    threshold._verify_application_adapter(admin, app, written, actor, monkeypatch)
+
+
+@pytest.mark.parametrize("release", [True, False], ids=["recovery-reviewed", "recovery-unreviewed"])
+def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, release: bool,
+) -> None:
+    """从原生委托到期走到独立 SYSTEM 封存、受审发布和应用确认。"""
     admin, app = shadow_v6_candidate_pg
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=18))
-    monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=20))
+    monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=30))
     unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(admin, app, monkeypatch)
     delegation.recovery.install_staged_o15_recovery_fixture(admin)
     assert isinstance(tenant := unit["tenant_id"], UUID) and isinstance(obligation := unit["obligation_id"], UUID)
@@ -265,6 +510,7 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
     with admin.begin() as conn:
         v6._tenant(conn, deadline_keys)
         peers = _install_pending_outcome(conn, sources)
+        _install_publisher_predecessors(conn)
 
     with confirmation.staged_system_engine(admin) as writer:
         with writer.begin() as conn:
@@ -278,8 +524,11 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
         with admin.begin() as conn:
             v6._tenant(conn, deadline_keys)
             population = eligible._freeze_population(conn, unit)
-            keys = eligible._draft(conn, unit, assessment.resolution, population, monkeypatch,
-                                   policy.prepare_brief_policy_fixture)
+            end = eligible._prepare_evaluation_window(conn, unit, _prepare_recovery_policy, lead_seconds=12)
+        approval = _approve_recovery_registry(admin, deadline_keys, monkeypatch, release=release)
+        with admin.begin() as conn:
+            v6._tenant(conn, deadline_keys)
+            keys = eligible._draft(conn, unit, assessment.resolution, population, monkeypatch, None, prepared_end=end)
             incident.seed_brief_incident_genesis_fixture(conn, keys)
         common, retained = _publish_pending_outcome(admin, writer, keys, delegated, peers)
         assert isinstance(start := common["return_observation_start_at"], datetime)
@@ -295,11 +544,15 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
         with admin.begin() as conn:
             v6._tenant(conn, keys)
             install_staged_settlement_deadline_commit_fixture(conn)
-            p09.install_p09_brief_input_fixture(conn)
             for name, pin in _DEADLINE_OBSERVATION_PINS:
                 conn.exec_driver_sql(codec._pinned(p09._SOURCE / name, pin).decode(),
                                      execution_options=archive._NO_PARAMETERS)
-            metrics.install_p09_brief_recovery_metrics_fixture(conn)
+            for name, pin in (
+                ("p09-human-brief-recovery-builder.sql", _V5_BUILDER_PIN),
+                ("p09-human-brief-recovery-publish.sql", _V5_PUBLISH_PIN),
+            ):
+                conn.exec_driver_sql(codec._pinned(p09._SOURCE / name, pin).decode(),
+                                     execution_options=archive._NO_PARAMETERS)
         p09._approve_capacity(admin, keys, settlement_events=3)
         assert isinstance(writer_login := writer.url.username, str)
         approve_staged_settlement_deadline_fixture(admin, tenant, writer_login)
@@ -355,6 +608,8 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
                 v6._tenant(conn, keys)
                 assert dict(conn.execute(p09._SEAL, keys).mappings().one()) == sealed
             assert opened._read_p09_metrics(admin, {**keys, **sealed}) == first_metrics
+            _verify_recovery_publication(admin, app, rr, {**keys, **sealed}, item, first_metrics, approval,
+                                         monkeypatch, release=release)
 
     assert _historical_snapshot(admin, keys) == old_outcome
     assert deadline_proof._source_snapshot(admin, deadline_keys) == closed
