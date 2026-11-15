@@ -1,4 +1,4 @@
--- O34 的持仓估值候选。仅支持同本位币、期初和首笔 BUY 的零费用账本。
+-- O34 同本位币估值，接受原开仓、BUY/T1 和受保护 SELL 的完整账本。
 -- 首次保留 O33 同事务的 Q16/Q17/Q18，重放重算已保留数据和不可变前缀。
 DO $install$
 BEGIN
@@ -69,6 +69,11 @@ DECLARE
     tx dayu_platform.shadow_ledger_transactions%ROWTYPE;
     txs dayu_platform.shadow_ledger_transactions[];
     postings dayu_platform.shadow_ledger_postings[];
+    sell_effect dayu_platform.execution_effect_bundles%ROWTYPE;
+    verified_sell_effects dayu_platform.execution_effect_bundles[]:=ARRAY[]::dayu_platform.execution_effect_bundles[];
+    sell_transactions dayu_platform.shadow_ledger_transactions[];
+    sell_postings dayu_platform.shadow_ledger_postings[];
+    sell_role boolean;
     role_name text;
     op text;
     invalid constant text:='OUTCOME_HELD_VALUATION_LEDGER_INVALID';
@@ -103,11 +108,34 @@ BEGIN
             WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind)
                 =('RESERVE','ADMISSION','CASH_RESERVED','CASH_AVAILABLE') THEN 'RESERVE_CASH'
             WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
+                  (postings[1]).reservation_purpose)
+                =('RESERVE','ADMISSION','POSITION_RESERVED','POSITION_AVAILABLE','SELL_QUANTITY')
+                THEN 'RESERVE_QUANTITY'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
                   (postings[1]).system_account_code)=('FILL_CASH','FILL','SYSTEM_EQUITY','CASH_RESERVED','TRADE_CLEARING')
                 THEN 'FILL_CASH_BUY'
             WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
                   (postings[2]).system_account_code)=('FILL_POSITION','FILL','POSITION_AVAILABLE','SYSTEM_EQUITY','TRADE_CLEARING')
                 THEN 'FILL_POSITION_BUY'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
+                  (postings[2]).system_account_code)=('FILL_CASH','FILL','CASH_AVAILABLE','SYSTEM_EQUITY','TRADE_CLEARING')
+                THEN 'FILL_CASH_SELL'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
+                  (postings[1]).system_account_code,(postings[2]).reservation_purpose)
+                =('FILL_POSITION','FILL','SYSTEM_EQUITY','POSITION_RESERVED','TRADE_CLEARING','SELL_QUANTITY')
+                THEN 'FILL_POSITION_SELL'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[1]).system_account_code,
+                  (postings[2]).account_kind,(postings[2]).system_account_code)
+                =('FEE_ACCRUAL','FILL','SYSTEM_FEE','FEE_EXPENSE','SYSTEM_EQUITY','FEE_PAYABLE')
+                THEN 'FEE_ACCRUAL'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[1]).system_account_code,
+                  (postings[2]).account_kind,(postings[2]).reservation_purpose)
+                =('FEE_SETTLEMENT','FILL','SYSTEM_EQUITY','FEE_PAYABLE','CASH_RESERVED','SELL_FEE_CASH_CEILING')
+                THEN 'FEE_SETTLEMENT'
+            WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind,
+                  (postings[2]).reservation_purpose)
+                =('RELEASE','FILL','CASH_AVAILABLE','CASH_RESERVED','SELL_FEE_CASH_CEILING')
+                THEN 'RELEASE_CASH'
             WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind)
                 =('T1_CREATE','FILL','SETTLEMENT_OBLIGATION','POSITION_AVAILABLE') THEN 'T1_CREATE'
             WHEN (tx.transaction_kind,op,(postings[1]).account_kind,(postings[2]).account_kind)
@@ -115,9 +143,83 @@ BEGIN
         END;
         IF role_name IS NULL THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
         PERFORM dayu_platform._ledger_native_assert_hashes_v1_internal(tx,op,role_name,postings);
+        -- 形状和哈希只认证当前分录。新增的 SELL 须复验实际 Q66 的完整 G04 群组一次。
+        sell_role:=role_name IN ('RESERVE_QUANTITY','FILL_CASH_SELL','FILL_POSITION_SELL',
+                                 'FEE_ACCRUAL','FEE_SETTLEMENT','RELEASE_CASH')
+            OR (role_name='RESERVE_CASH' AND (postings[1]).reservation_purpose='SELL_FEE_CASH_CEILING');
+        IF sell_role AND (sell_effect.execution_effect_bundle_id,sell_effect.effect_bundle_version,
+                         sell_effect.effect_bundle_sha256)
+            IS DISTINCT FROM (tx.effect_effect_bundle_id,tx.effect_effect_bundle_version,tx.effect_effect_bundle_sha256) THEN
+            SELECT e.* INTO STRICT sell_effect FROM dayu_platform.execution_effect_bundles e
+            WHERE (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256,
+                   e.economic_commit_ordinal,e.economic_manifest_root_sha256,e.economic_commit_sha256,
+                   e.effect_kind,e.created_at)
+                =(tx.tenant_id,tx.effect_effect_bundle_id,tx.effect_effect_bundle_version,tx.effect_effect_bundle_sha256,
+                  tx.economic_commit_ordinal,tx.economic_manifest_root_sha256,tx.economic_commit_sha256,op,tx.created_at);
+            IF sell_effect.child_manifest_root_sha256 IS DISTINCT FROM dayu_platform._economic_hash_v1_internal(
+                    'DAYU_EFFECT_CHILD_MANIFEST_V2',sell_effect.child_manifest_bytes) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            IF op='FILL' THEN
+                IF to_regprocedure('dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platform.execution_effect_bundles)')
+                   IS NULL THEN
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+                END IF;
+                sell_transactions:=dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(sell_effect);
+            ELSE
+                SELECT array_agg(t ORDER BY t.economic_transaction_ordinal) INTO sell_transactions
+                FROM unnest(txs) t
+                WHERE (t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256)
+                    =(sell_effect.execution_effect_bundle_id,sell_effect.effect_bundle_version,sell_effect.effect_bundle_sha256);
+                SELECT array_agg(p ORDER BY t.economic_transaction_ordinal,p.posting_ordinal) INTO sell_postings
+                FROM unnest(sell_transactions) t
+                JOIN dayu_platform.shadow_ledger_postings p
+                    USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint);
+                IF cardinality(sell_transactions) IS DISTINCT FROM sell_effect.expected_ledger_transaction_count
+                   OR cardinality(sell_postings) IS DISTINCT FROM sell_effect.expected_ledger_posting_count
+                   OR dayu_platform._ledger_effect_plan_v2(sell_effect.tenant_id,sell_effect.execution_effect_bundle_id,
+                       sell_effect.effect_bundle_version)::jsonb IS DISTINCT FROM
+                       (convert_from(sell_effect.child_manifest_bytes,'UTF8')::jsonb->'transaction_plan') THEN
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+                END IF;
+                PERFORM dayu_platform._ledger_native_effect_operation_v1_internal(sell_effect.tenant_id,
+                    sell_effect.execution_effect_bundle_id,sell_effect.effect_bundle_version,sell_transactions,sell_postings);
+            END IF;
+            verified_sell_effects:=array_append(verified_sell_effects,sell_effect);
+        END IF;
+        IF sell_role THEN
+            IF tx IS DISTINCT FROM sell_transactions[tx.economic_transaction_ordinal+1] THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            IF op='ADMISSION' THEN
+                PERFORM dayu_platform._ledger_original_relations_v2(tx.tenant_id,tx.ledger_transaction_id,tx.transaction_version);
+            END IF;
+        END IF;
         RETURN NEXT postings[1];
         RETURN NEXT postings[2];
     END LOOP;
+
+    -- 从原成交和准入父行反查 SELL。即使效果声称零分录，也不能跳过这轮核验。
+    IF EXISTS (
+        SELECT 1 FROM dayu_platform.execution_effect_bundles e
+        WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,e.arm_id,e.arm_code,
+               e.portfolio_id,e.portfolio_version,e.portfolio_sha256)
+            =(p_cut.tenant_id,p_cut.experiment_id,p_cut.experiment_version,p_cut.experiment_config_sha256,
+              p_cut.arm_id,p_cut.arm_code,p_cut.portfolio_id,p_cut.portfolio_version,p_cut.portfolio_sha256)
+          AND e.economic_commit_ordinal<=p_cut.economic_commit_ordinal
+          AND (EXISTS (SELECT 1 FROM dayu_platform.shadow_admission_receipts a
+                   WHERE (a.tenant_id,a.execution_effect_bundle_id,a.effect_bundle_version,a.effect_bundle_sha256)
+                       =(e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+                     AND a.side='SELL')
+               OR EXISTS (SELECT 1 FROM dayu_platform.shadow_fills f
+                   WHERE (f.tenant_id,f.execution_effect_bundle_id,f.effect_bundle_version,f.effect_bundle_sha256)
+                       =(e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+                     AND f.fill_side='SELL'))
+          AND NOT EXISTS (SELECT 1 FROM unnest(verified_sell_effects) v
+              WHERE (v.execution_effect_bundle_id,v.effect_bundle_version,v.effect_bundle_sha256)
+                  =(e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256))) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
     RETURN;
 END;
 $body$;
@@ -147,8 +249,10 @@ DECLARE
     cash_amount numeric;
     held_cash numeric;
     position_amount numeric;
+    held_position numeric;
+    sold_position numeric;
     pending_amount numeric;
-    reservation_amount numeric;
+    reservation_totals record;
     replay boolean;
     invalid constant text:='OUTCOME_HELD_VALUATION_SOURCE_INVALID';
 BEGIN
@@ -248,25 +352,48 @@ BEGIN
        OR cash_amount<0 OR held_cash<0 OR held_cash>cash_amount THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    SELECT coalesce(sum(r.remaining_amount),0) INTO reservation_amount
-    FROM jsonb_populate_recordset(NULL::dayu_platform.shadow_reservations,evidence.reservation_rows) r;
-    IF reservation_amount IS DISTINCT FROM held_cash OR EXISTS (
-        SELECT 1 FROM unnest(postings) p WHERE p.account_kind='CASH_RESERVED'
+    IF EXISTS (
+        SELECT 1 FROM unnest(postings) p WHERE p.account_kind IN ('CASH_RESERVED','POSITION_RESERVED')
           AND NOT EXISTS (
               SELECT 1 FROM jsonb_populate_recordset(NULL::dayu_platform.shadow_reservations,evidence.reservation_rows) r
-              WHERE (p.reservation_id,p.reservation_creation_sha256)
-                =(r.reservation_id,r.reservation_creation_sha256))) THEN
+              WHERE (p.reservation_id,p.reservation_creation_sha256,p.reservation_purpose,
+                     p.reservation_resource_kind,p.reservation_resource_identity_sha256)
+                  =(r.reservation_id,r.reservation_creation_sha256,r.reservation_purpose,
+                    r.resource_kind,r.resource_identity_sha256)
+                AND CASE p.account_kind
+                    WHEN 'CASH_RESERVED' THEN (p.cash_account_id,p.cash_currency)=(r.cash_account_id,r.cash_currency)
+                    WHEN 'POSITION_RESERVED' THEN (p.position_lot_id,p.position_security_id,p.position_lot_creation_sha256)
+                        =(r.position_lot_id,r.position_security_id,r.position_lot_creation_sha256)
+                END)) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     FOR reservation IN SELECT r.* FROM
         jsonb_populate_recordset(NULL::dayu_platform.shadow_reservations,evidence.reservation_rows) r
     LOOP
-        SELECT coalesce(sum(p.debit-p.credit),0) INTO reservation_amount FROM unnest(postings) p
-        WHERE p.account_kind='CASH_RESERVED' AND (p.reservation_id,p.reservation_creation_sha256)
-            =(reservation.reservation_id,reservation.reservation_creation_sha256);
-        IF (reservation.resource_kind,reservation.reservation_purpose,reservation.cash_account_id,reservation.cash_currency,
-            reservation.remaining_amount)
-           IS DISTINCT FROM ('CASH','BUY_CASH_CEILING',cash.cash_account_id,base_currency,reservation_amount) THEN
+        IF (CASE reservation.resource_kind
+            WHEN 'CASH' THEN reservation.reservation_purpose IN ('BUY_CASH_CEILING','SELL_FEE_CASH_CEILING')
+                AND (reservation.cash_account_id,reservation.cash_currency)=(cash.cash_account_id,base_currency)
+            WHEN 'QUANTITY' THEN reservation.reservation_purpose='SELL_QUANTITY'
+                AND EXISTS (SELECT 1 FROM
+                    jsonb_populate_recordset(NULL::dayu_platform.shadow_position_lots,evidence.lot_rows) l
+                    WHERE (l.lot_id,l.security_id,l.lot_creation_sha256)
+                        =(reservation.position_lot_id,reservation.position_security_id,reservation.position_lot_creation_sha256))
+            END) IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        SELECT sum(p.debit) AS initial_amount,
+               coalesce(sum(p.credit) FILTER (WHERE t.transaction_kind<>'RELEASE'),0) AS filled_amount,
+               coalesce(sum(p.credit) FILTER (WHERE t.transaction_kind='RELEASE'),0) AS released_amount,
+               sum(p.debit-p.credit) AS remaining_amount
+        INTO reservation_totals FROM unnest(postings) p
+        JOIN dayu_platform.shadow_ledger_transactions t
+            USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+        WHERE p.account_kind IN ('CASH_RESERVED','POSITION_RESERVED')
+          AND (p.reservation_id,p.reservation_creation_sha256)
+              =(reservation.reservation_id,reservation.reservation_creation_sha256);
+        IF (reservation.initial_amount,reservation.filled_amount,reservation.released_amount,reservation.remaining_amount)
+           IS DISTINCT FROM (reservation_totals.initial_amount,reservation_totals.filled_amount,
+                             reservation_totals.released_amount,reservation_totals.remaining_amount) THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
     END LOOP;
@@ -294,8 +421,11 @@ BEGIN
     END IF;
     evidence.terminal_marks:=marks;
     FOR lot IN SELECT l.* FROM jsonb_populate_recordset(NULL::dayu_platform.shadow_position_lots,evidence.lot_rows) l LOOP
-        SELECT coalesce(sum(p.debit-p.credit),0) INTO position_amount FROM unnest(postings) p
-        WHERE p.account_kind='POSITION_AVAILABLE' AND
+        SELECT coalesce(sum(p.debit-p.credit),0),
+               coalesce(sum(p.debit-p.credit) FILTER (WHERE p.account_kind='POSITION_RESERVED'),0),
+               coalesce(sum(p.credit) FILTER (WHERE p.account_kind='POSITION_RESERVED'),0)
+        INTO position_amount,held_position,sold_position FROM unnest(postings) p
+        WHERE p.account_kind IN ('POSITION_AVAILABLE','POSITION_RESERVED') AND
             (p.position_lot_id,p.position_security_id,p.position_lot_creation_sha256)
              =(lot.lot_id,lot.security_id,lot.lot_creation_sha256);
         SELECT coalesce(sum(p.debit-p.credit),0) INTO pending_amount FROM unnest(postings) p
@@ -303,11 +433,11 @@ BEGIN
             (p.obligation_lot_id,p.obligation_security_id,p.obligation_lot_creation_sha256)
              =(lot.lot_id,lot.security_id,lot.lot_creation_sha256);
         IF (lot.currency,lot.reserved_quantity,lot.settled_quantity,lot.quantity)
-           IS DISTINCT FROM (base_currency,0,position_amount,position_amount+pending_amount)
-           OR lot.quantity<=0 OR pending_amount<0 OR position_amount<0 THEN
+           IS DISTINCT FROM (base_currency,held_position,position_amount,position_amount+pending_amount+sold_position)
+           OR lot.quantity<=0 OR pending_amount<0 OR held_position<0 OR position_amount<held_position THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
-        SELECT total + lot.quantity*m.price_minor INTO STRICT total
+        SELECT total + (position_amount+pending_amount)*m.price_minor INTO STRICT total
         FROM jsonb_to_recordset(marks) m(security_id uuid,currency character(3),price_minor numeric)
         WHERE m.security_id=lot.security_id AND m.currency=base_currency
           AND m.price_minor>=0 AND m.price_minor=trunc(m.price_minor);

@@ -14,6 +14,8 @@ DECLARE
     reserve_credit dayu_platform.shadow_ledger_postings%ROWTYPE;
     reserve_amount numeric;
     position_debit dayu_platform.shadow_ledger_postings%ROWTYPE;
+    sell_effect dayu_platform.execution_effect_bundles%ROWTYPE;
+    sell_transactions dayu_platform.shadow_ledger_transactions[];
     commitment character(64):=dayu_platform._outcome_cut_hash_v1('DAYU_OUTCOME_HELD_FILL_EMPTY_V1','[]'::jsonb);
     invalid constant text:='HELD_PORTFOLIO_OUTCOME_FILL_INVALID';
 BEGIN
@@ -22,7 +24,7 @@ BEGIN
     FOR effect IN
         SELECT e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256,
                e.economic_commit_ordinal,e.economic_manifest_root_sha256,e.economic_commit_sha256,
-               e.created_at,e.expected_fill_count
+               e.created_at,e.expected_fill_count,e.effect_ordinal
         FROM dayu_platform.execution_effect_bundles e
         WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,e.arm_id,e.arm_code,
                e.portfolio_id,e.portfolio_version,e.portfolio_sha256)
@@ -46,7 +48,8 @@ BEGIN
         WHERE (t.tenant_id,t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256)
             =(effect.tenant_id,effect.execution_effect_bundle_id,effect.effect_bundle_version,effect.effect_bundle_sha256)
           AND t.transaction_kind='FILL_POSITION';
-        IF fill.fill_side<>'BUY' OR fill.fill_ordinal IS DISTINCT FROM fill.bundle_effect_ordinal
+        -- Q46 的订单成交序号独立于 Q66 效果序号，各自沿原父键核验。
+        IF fill.fill_side NOT IN ('BUY','SELL') OR fill.bundle_effect_ordinal IS DISTINCT FROM effect.effect_ordinal
            OR fill.occurred_at IS DISTINCT FROM effect.created_at
            OR ROW(cash_tx.economic_commit_ordinal,cash_tx.economic_manifest_root_sha256,cash_tx.economic_commit_sha256,
                   cash_tx.security_id,cash_tx.created_at,cash_tx.transaction_amount_minor)
@@ -59,50 +62,66 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         PERFORM dayu_platform._ledger_assert_fill_source_v2(fill);
-        SELECT p.* INTO STRICT reserve_credit FROM dayu_platform.shadow_ledger_postings p
-        WHERE (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint,p.posting_ordinal)
-            =(cash_tx.tenant_id,cash_tx.ledger_transaction_id,cash_tx.transaction_version,cash_tx.transaction_fingerprint,1)
-          AND p.account_kind='CASH_RESERVED';
-        -- RESERVE 只验证原占用资源，不加入毛成交额。
-        SELECT t.transaction_amount_minor INTO STRICT reserve_amount
-        FROM dayu_platform.shadow_ledger_transactions t
-        JOIN dayu_platform.shadow_ledger_postings p
-          ON (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint)
-            =(t.tenant_id,t.ledger_transaction_id,t.transaction_version,t.transaction_fingerprint)
-        WHERE (t.tenant_id,t.experiment_id,t.experiment_version,t.experiment_config_sha256,t.arm_id,t.arm_code,
-               t.portfolio_id,t.portfolio_version,t.portfolio_sha256)
-            =(p_cut.tenant_id,p_cut.experiment_id,p_cut.experiment_version,p_cut.experiment_config_sha256,p_cut.arm_id,
-              p_cut.arm_code,p_cut.portfolio_id,p_cut.portfolio_version,p_cut.portfolio_sha256)
-          AND t.economic_commit_ordinal<effect.economic_commit_ordinal
-          AND t.transaction_kind='RESERVE' AND t.effect_effect_kind='ADMISSION'
-          AND p.posting_ordinal=0 AND p.account_kind='CASH_RESERVED'
-          AND (p.reservation_id,p.reservation_creation_sha256,p.reservation_effect_key_sha256,
-               p.reservation_resource_identity_sha256,p.cash_account_id,p.cash_currency,p.security_id)
-            =(reserve_credit.reservation_id,reserve_credit.reservation_creation_sha256,reserve_credit.reservation_effect_key_sha256,
-              reserve_credit.reservation_resource_identity_sha256,reserve_credit.cash_account_id,reserve_credit.cash_currency,
-              fill.security_id);
-        SELECT p.* INTO STRICT position_debit FROM dayu_platform.shadow_ledger_postings p
-        WHERE (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint,p.posting_ordinal)
-            =(position_tx.tenant_id,position_tx.ledger_transaction_id,position_tx.transaction_version,
-              position_tx.transaction_fingerprint,0)
-          AND p.account_kind='POSITION_AVAILABLE';
-        -- T1_CREATE 的物理 FK 固定同一个 Q46。它的数量/lot 必须与该笔数量交易对齐。
-        PERFORM 1 FROM dayu_platform.shadow_ledger_transactions t
-        JOIN dayu_platform.shadow_ledger_postings p
-          ON (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint)
-            =(t.tenant_id,t.ledger_transaction_id,t.transaction_version,t.transaction_fingerprint)
-        WHERE (t.tenant_id,t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256,
-               t.economic_commit_ordinal,t.economic_manifest_root_sha256,t.economic_commit_sha256)
-            =(effect.tenant_id,effect.execution_effect_bundle_id,effect.effect_bundle_version,effect.effect_bundle_sha256,
-              effect.economic_commit_ordinal,effect.economic_manifest_root_sha256,effect.economic_commit_sha256)
-          AND t.transaction_kind='T1_CREATE' AND t.transaction_amount_minor=fill.quantity
-          AND p.posting_ordinal=0 AND p.account_kind='SETTLEMENT_OBLIGATION'
-          AND (p.obligation_fill_id,p.obligation_fill_ordinal,p.obligation_fill_sha256,
-               p.obligation_lot_id,p.obligation_security_id,p.obligation_lot_creation_sha256)
-            =(fill.fill_id,fill.fill_ordinal,fill.fill_sha256,position_debit.position_lot_id,
-              position_debit.position_security_id,position_debit.position_lot_creation_sha256);
-        IF NOT FOUND OR reserve_amount<fill.notional_minor THEN
-            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        IF fill.fill_side='BUY' THEN
+            SELECT p.* INTO STRICT reserve_credit FROM dayu_platform.shadow_ledger_postings p
+            WHERE (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint,p.posting_ordinal)
+                =(cash_tx.tenant_id,cash_tx.ledger_transaction_id,cash_tx.transaction_version,cash_tx.transaction_fingerprint,1)
+              AND p.account_kind='CASH_RESERVED';
+            -- RESERVE 只验证原占用资源，不加入毛成交额。
+            SELECT t.transaction_amount_minor INTO STRICT reserve_amount
+            FROM dayu_platform.shadow_ledger_transactions t
+            JOIN dayu_platform.shadow_ledger_postings p
+              ON (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint)
+                =(t.tenant_id,t.ledger_transaction_id,t.transaction_version,t.transaction_fingerprint)
+            WHERE (t.tenant_id,t.experiment_id,t.experiment_version,t.experiment_config_sha256,t.arm_id,t.arm_code,
+                   t.portfolio_id,t.portfolio_version,t.portfolio_sha256)
+                =(p_cut.tenant_id,p_cut.experiment_id,p_cut.experiment_version,p_cut.experiment_config_sha256,p_cut.arm_id,
+                  p_cut.arm_code,p_cut.portfolio_id,p_cut.portfolio_version,p_cut.portfolio_sha256)
+              AND t.economic_commit_ordinal<effect.economic_commit_ordinal
+              AND t.transaction_kind='RESERVE' AND t.effect_effect_kind='ADMISSION'
+              AND p.posting_ordinal=0 AND p.account_kind='CASH_RESERVED'
+              AND (p.reservation_id,p.reservation_creation_sha256,p.reservation_effect_key_sha256,
+                   p.reservation_resource_identity_sha256,p.cash_account_id,p.cash_currency,p.security_id)
+                =(reserve_credit.reservation_id,reserve_credit.reservation_creation_sha256,reserve_credit.reservation_effect_key_sha256,
+                  reserve_credit.reservation_resource_identity_sha256,reserve_credit.cash_account_id,reserve_credit.cash_currency,
+                  fill.security_id);
+            SELECT p.* INTO STRICT position_debit FROM dayu_platform.shadow_ledger_postings p
+            WHERE (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint,p.posting_ordinal)
+                =(position_tx.tenant_id,position_tx.ledger_transaction_id,position_tx.transaction_version,
+                  position_tx.transaction_fingerprint,0)
+              AND p.account_kind='POSITION_AVAILABLE';
+            -- T1_CREATE 的物理 FK 固定同一个 Q46。它的数量/lot 必须与该笔数量交易对齐。
+            PERFORM 1 FROM dayu_platform.shadow_ledger_transactions t
+            JOIN dayu_platform.shadow_ledger_postings p
+              ON (p.tenant_id,p.ledger_transaction_id,p.transaction_version,p.transaction_fingerprint)
+                =(t.tenant_id,t.ledger_transaction_id,t.transaction_version,t.transaction_fingerprint)
+            WHERE (t.tenant_id,t.effect_effect_bundle_id,t.effect_effect_bundle_version,t.effect_effect_bundle_sha256,
+                   t.economic_commit_ordinal,t.economic_manifest_root_sha256,t.economic_commit_sha256)
+                =(effect.tenant_id,effect.execution_effect_bundle_id,effect.effect_bundle_version,effect.effect_bundle_sha256,
+                  effect.economic_commit_ordinal,effect.economic_manifest_root_sha256,effect.economic_commit_sha256)
+              AND t.transaction_kind='T1_CREATE' AND t.transaction_amount_minor=fill.quantity
+              AND p.posting_ordinal=0 AND p.account_kind='SETTLEMENT_OBLIGATION'
+              AND (p.obligation_fill_id,p.obligation_fill_ordinal,p.obligation_fill_sha256,
+                   p.obligation_lot_id,p.obligation_security_id,p.obligation_lot_creation_sha256)
+                =(fill.fill_id,fill.fill_ordinal,fill.fill_sha256,position_debit.position_lot_id,
+                  position_debit.position_security_id,position_debit.position_lot_creation_sha256);
+            IF NOT FOUND OR reserve_amount<fill.notional_minor THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        ELSE
+            -- SELL 的完整原生 G04 计划固定数量预留、两笔成交和同一个效果的费用或剩余释放。
+            IF to_regprocedure('dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platform.execution_effect_bundles)')
+                   IS NULL THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            SELECT e.* INTO STRICT sell_effect FROM dayu_platform.execution_effect_bundles e
+            WHERE (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+                =(effect.tenant_id,effect.execution_effect_bundle_id,effect.effect_bundle_version,effect.effect_bundle_sha256)
+              AND e.expected_settlement_obligation_count=0;
+            sell_transactions:=dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(sell_effect);
+            IF (sell_transactions[1],sell_transactions[2]) IS DISTINCT FROM (cash_tx,position_tx) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
         END IF;
         gross_minor:=gross_minor+fill.notional_minor;
         fill_count:=fill_count+1;
@@ -175,6 +194,8 @@ DECLARE
     max_drop_num numeric:=0;
     max_drop_den numeric:=1;
     fills record;
+    fee_minor numeric;
+    invalid_fee boolean;
     index_count bigint:=0;
     last_tx_at timestamptz;
     invalid_times boolean;
@@ -280,6 +301,20 @@ BEGIN
       AND t.economic_commit_ordinal<=cut.economic_commit_ordinal;
     SELECT * INTO STRICT fills FROM dayu_platform._held_portfolio_fill_population_v1(cut,opening_at);
 
+    -- 完整 SELL FILL 的费用应付在同一经济提交内清零，每个估值点仍使用实际现金。
+    SELECT coalesce(sum(f.expense),0),coalesce(bool_or(f.payable<>0),false) INTO fee_minor,invalid_fee
+    FROM (
+        SELECT coalesce(sum(p.debit-p.credit) FILTER (WHERE p.account_kind='SYSTEM_FEE'),0) AS expense,
+               coalesce(sum(p.credit-p.debit) FILTER (WHERE p.account_kind='SYSTEM_EQUITY'),0) AS payable
+        FROM unnest(postings) p
+        JOIN unnest(ledger_transactions) t USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
+        WHERE (p.account_kind,p.system_account_code) IN (('SYSTEM_FEE','FEE_EXPENSE'),('SYSTEM_EQUITY','FEE_PAYABLE'))
+        GROUP BY t.economic_commit_ordinal
+    ) f;
+    IF invalid_fee OR fee_minor NOT BETWEEN 0 AND max_minor OR fee_minor<>trunc(fee_minor) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+
     -- 同一批准网格涵盖期初基准和期末。同一交易提交的双腿共用原时钟。
     SELECT jsonb_agg(dayu_platform._outcome_projection_json_v1(to_jsonb(m))
                      ORDER BY m.mark_at,m.security_id) INTO marks
@@ -339,7 +374,7 @@ BEGIN
                    sum(p.debit-p.credit) AS quantity
             FROM unnest(postings) p
             JOIN unnest(ledger_transactions) t USING (tenant_id,ledger_transaction_id,transaction_version,transaction_fingerprint)
-            WHERE p.account_kind IN ('POSITION_AVAILABLE','SETTLEMENT_OBLIGATION')
+            WHERE p.account_kind IN ('POSITION_AVAILABLE','POSITION_RESERVED','SETTLEMENT_OBLIGATION')
               AND t.economic_commit_ordinal<=point_prefix.economic_commit_ordinal
             GROUP BY 1
         ) q LEFT JOIN jsonb_to_recordset(marks) m(security_id uuid,mark_at timestamptz,
@@ -383,7 +418,7 @@ BEGIN
         'cost_set_state','SEALED','source_cost_set_expected_invocation_count',cost.invocation_count,
         'source_cost_set_invocation_population_manifest_root_sha256',cost.invocation_root,
         'algorithm_version',2,'return_ppm',economic.raw_return,'drawdown_ppm',economic.drawdown,'turnover_ppm',economic.turnover,
-        'exposure_ppm',economic.exposure,'fee_minor',0,'model_cost_minor',cost.amount_minor,
+        'exposure_ppm',economic.exposure,'fee_minor',fee_minor,'model_cost_minor',cost.amount_minor,
         'arm_cost_allocation_state',cost.allocation_state,'arm_cost_entry_count',cost.entry_count,
         'arm_cost_entry_manifest_root_sha256',cost.entry_root,'effective_cost_basis',cost.cost_basis,
         'billing_status',cost.bill_state,'created_at',NULL));
@@ -433,7 +468,7 @@ ALTER FUNCTION dayu_platform._held_portfolio_fill_population_v1(dayu_platform.co
 REVOKE ALL ON FUNCTION dayu_platform._held_portfolio_fill_population_v1(dayu_platform.common_outcome_ledger_cuts,timestamptz)
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT SELECT ON dayu_platform.shadow_fills TO dayu_platform_function_owner;
-GRANT SELECT (created_at,expected_fill_count,effect_kind) ON dayu_platform.execution_effect_bundles TO dayu_platform_function_owner;
+GRANT SELECT (created_at,expected_fill_count,effect_kind,effect_ordinal) ON dayu_platform.execution_effect_bundles TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._held_portfolio_interior_authority_v1(dayu_platform.shadow_projection_receipts[],timestamptz)
     OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION

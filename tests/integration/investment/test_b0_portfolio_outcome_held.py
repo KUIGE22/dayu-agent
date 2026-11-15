@@ -41,7 +41,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _PATH = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
-_PIN = "b8da855571da65c4e156b963ba0adda00e3055f2f95cfbfa045a01804ae5b063"
+_PIN = "8e9ca398a52905bb07c86b1e64bc6f3b54ef23aec5290e6e7054d4dca5930ee8"
 _VERIFY_SOURCE = "common-outcome-portfolio-verification.sql"
 _VERIFY_PIN = "55044cc2cd83e9c1bdc54166d889bcc921f597adaf544118f7d8df5e670b7b52"
 _VERIFY = text("""

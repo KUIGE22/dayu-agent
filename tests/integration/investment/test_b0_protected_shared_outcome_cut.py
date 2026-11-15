@@ -2,17 +2,34 @@
 
 from datetime import datetime, timedelta
 from json import loads
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
+from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.portfolio_performance import (
+    ArmCode,
+    FeeDirection,
+    PortfolioMetricArmV1,
+    PortfolioMetricFeeExpenseContributionV1,
+    PortfolioMetricFillContributionV1,
+    PortfolioMetricInputsV1,
+    PortfolioMetricLimitsV1,
+    PortfolioMetricValuedPointV1,
+    compute_portfolio_metrics_v1,
+)
 from dayu.investment.storage._shadow_execution_runtime import complete_shadow_execution_job, execute_claimed_shadow_request
 from tests.integration.investment import test_b0_common_outcome_cut as native
+from tests.integration.investment import test_b0_common_outcome_final as final
+from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
+from tests.integration.investment import test_b0_common_outcome_mark_grid as grid
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as single
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay_runtime as o44
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
+from tests.integration.investment import test_b0_portfolio_outcome_held as held_outcome
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell
@@ -20,6 +37,10 @@ from tests.integration.investment import test_b0_three_arm_outcome_persistence a
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.protected_shared_cut_arms_fixture import seed_protected_shared_cut_arms
 from tests.integration.investment.protected_shared_cut_cost_fixture import seal_protected_shared_cut_cost
+from tests.integration.investment.protected_shared_cut_market_fixture import (
+    bind_protected_shared_cut_market,
+    protected_shared_cut_return_window_seconds,
+)
 from tests.integration.investment.protected_shared_cut_population_fixture import freeze_protected_shared_cut_population
 from tests.integration.investment.sell_fill_fresh_source_fixture import seed_fresh_sell_fill_fixture
 from tests.integration.investment.sell_fill_t0_protected_install_fixture import install_sell_fill_t0_protected
@@ -30,7 +51,19 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 _ARMS = ("Q0", "A1", "A2")
 _HEADS = (6, 1, 1)
-_TAILS = ((4, "RELEASE"), (1, "OPENING"), (1, "OPENING"))
+_MARK_PRICE = 137
+_OPENING_CASH = 1000
+_OPENING_QUANTITY = 10
+_FILL_QUANTITY = 2
+_TRADE_NOTIONAL = 274
+_SURPLUS_FEE = 8
+_SURPLUS_CEILING = 9
+_METRIC_LIMITS = PortfolioMetricLimitsV1(
+    max_valuation_points=3,
+    max_fill_contributions=2,
+    max_fee_expense_contributions=1,
+    max_cost_contributions=2,
+)
 _SCOPE = " AND ".join(f"r.{column}=:{column}" for column in genesis._IDENTITY)
 _STORED = text("""
     SELECT to_jsonb(c)::text
@@ -137,7 +170,7 @@ def _make_draft(conn: Connection, experiment: Row, population: Row, cost: Row) -
 
 
 def _assert_portfolio_cut(conn: Connection, cut: Row, portfolio: Row, ordinal: int,
-                          tail_transaction: tuple[int, str]) -> None:
+                          tail_transaction: tuple[int, str], transaction_count: int) -> None:
     """逐一比对原组合范围、Q74 头、Q19 尾项、账本前缀和投影根，差异时报错。"""
     assert all(cut[key] == portfolio[key] for key in genesis._IDENTITY)
     assert tuple(cut[key.removeprefix("head_")] for key in genesis._HEAD) == tuple(
@@ -157,7 +190,7 @@ def _assert_portfolio_cut(conn: Connection, cut: Row, portfolio: Row, ordinal: i
         transaction_frames.append([loads(raw, parse_int=str, parse_float=str), [
             loads(posting, parse_int=str, parse_float=str) for posting in postings
         ]])
-    assert len(transaction_frames) == (14 if ordinal == _HEADS[0] else 2)
+    assert len(transaction_frames) == transaction_count
     assert cut["ledger_root_sha256"] == codec._domain_hash(
         "DAYU_OUTCOME_LEDGER_PREFIX_V1", codec._canonical(transaction_frames),
     )
@@ -171,7 +204,7 @@ def _assert_portfolio_cut(conn: Connection, cut: Row, portfolio: Row, ordinal: i
         assert cut[column] == codec._domain_hash(domain, codec._canonical(projection))
 
 
-def _assert_accounting(conn: Connection, cut: Row, *, cash_expected: int, trade: bool) -> None:
+def _assert_accounting(conn: Connection, cut: Row, *, trade: bool, sell_fee: int) -> None:
     """以原 Q20 按账户、批次和预留全键核算余额，含结清后的零余额实分录。"""
     balances = {(kind, tuple(identity)): (amounts, count)
                 for kind, identity, amounts, count in conn.execute(_ACCOUNTING, cut)}
@@ -189,11 +222,17 @@ def _assert_accounting(conn: Connection, cut: Row, *, cash_expected: int, trade:
                initial_amount,filled_amount,released_amount,remaining_amount
         FROM dayu_platform.shadow_reservations r WHERE {_SCOPE} ORDER BY initial_amount
     """), cut).all()
-    assert (balance, reserved) == (cash_expected, 0)
+    assert (balance, reserved) == (_OPENING_CASH - sell_fee if trade else _OPENING_CASH, 0)
     assert [row[1:] for row in lots] == (
         [("OPENING", 10, 10, 0), ("EXECUTION", 2, 0, 0)] if trade else [("OPENING", 10, 10, 0)]
     )
-    assert [row[1:] for row in reservations] == ([(2, 2, 0, 0), (9, 8, 1, 0), (274, 274, 0, 0)] if trade else [])
+    expected_reservations: list[tuple[int, int, int, int]] = []
+    if trade:
+        expected_reservations.append((_FILL_QUANTITY, _FILL_QUANTITY, 0, 0))
+        if sell_fee:
+            expected_reservations.append((_SURPLUS_CEILING, sell_fee, _SURPLUS_CEILING - sell_fee, 0))
+        expected_reservations.append((_TRADE_NOTIONAL, _TRADE_NOTIONAL, 0, 0))
+    assert [row[1:] for row in reservations] == expected_reservations
 
     amounts, count = balances.pop(("CASH", tuple(cash_identity)))
     assert amounts == [balance, reserved] and count >= 1
@@ -208,19 +247,103 @@ def _assert_accounting(conn: Connection, cut: Row, *, cash_expected: int, trade:
     assert amounts == [0] and not balances
 
 
+def _capture_valuations_and_outcomes(conn: Connection, cuts: list[Row]) -> tuple[list[Row], list[Row]]:
+    """参数为当前同截面 RR 事务和三臂 Q85，按 owner 边界写入或重放 Q54/Q55，数据库失败时传播。"""
+    conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+    valuations = [held_value._capture(conn, cut) for cut in cuts]
+    outcomes = [dict(conn.execute(held_outcome._CALL, cut).mappings().one()) for cut in cuts]
+    conn.exec_driver_sql("RESET ROLE")
+    return valuations, outcomes
+
+
+def _assert_unavailable_sell_proof_rejected(conn: Connection, cut: Row) -> None:
+    """在隔离保存点隐藏原 SELL 核验器，确认 Q54 拒绝写入且不留下估值。"""
+    with pytest.raises(DBAPIError) as missing, conn.begin_nested():
+        conn.exec_driver_sql("""
+            ALTER FUNCTION dayu_shadow_execution._verify_sell_fill_t0_ledger_v1(dayu_platform.execution_effect_bundles)
+            RENAME TO _test_unavailable_sell_fill_t0_ledger
+        """)
+        conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        held_value._capture(conn, cut)
+    o44._assert_rejection(missing.value, "23514", "OUTCOME_HELD_VALUATION_LEDGER_INVALID")
+    assert not conn.execute(held_value._Q54, cut).all()
+
+
+def _assert_metric_rows(
+    conn: Connection, keys: Row, cuts: list[Row], valuations: list[Row], outcomes: list[Row], *, sell_fee: int,
+) -> None:
+    """参数为 Q53/Q85/Q54/Q55 原始行，以独立纯核核对持仓、费用、收益和风险，不符时抛断言。"""
+    arms: list[PortfolioMetricArmV1] = []
+    for cut in cuts:
+        arm_id, arm_code = cut["arm_id"], cut["arm_code"]
+        assert isinstance(arm_id, UUID) and isinstance(arm_code, str)
+        arms.append(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)))
+    assert [arm.arm_code.value for arm in arms] == list(_ARMS)
+    opening_mark = _OPENING_QUANTITY * _MARK_PRICE
+    for arm, cut, valuation, outcome in zip(arms, cuts, valuations, outcomes, strict=True):
+        traded = arm.arm_code is ArmCode.Q0
+        trade_fee = sell_fee if traded else 0
+        final_cash = _OPENING_CASH - trade_fee
+        held_value._assert_values(valuation, cut, final_cash, opening_mark)
+        assert outcome["portfolio_snapshot_sha256"] == valuation["portfolio_snapshot_sha256"]
+        assert valuation["ledger_cut_sha256"] == cut["ledger_cut_sha256"]
+        assert all(outcome[key] == keys[key] for key in ledger._BOUNDARY)
+
+        # 内点在 BUY FILL 与 O15 之间，未结算的两股只计一次；卖出后只剩原始十股。
+        points = (
+            PortfolioMetricValuedPointV1(0, _OPENING_CASH, opening_mark, 0, 0),
+            PortfolioMetricValuedPointV1(
+                1, _OPENING_CASH - _TRADE_NOTIONAL if traded else _OPENING_CASH,
+                (_OPENING_QUANTITY + _FILL_QUANTITY) * _MARK_PRICE if traded else opening_mark, 0, 0,
+            ),
+            PortfolioMetricValuedPointV1(2, final_cash, opening_mark, 0, 0),
+        )
+        fills = tuple(PortfolioMetricFillContributionV1(i, _TRADE_NOTIONAL) for i in range(2)) if traded else ()
+        fees = (PortfolioMetricFeeExpenseContributionV1(0, FeeDirection.DEBIT, trade_fee),) if trade_fee else ()
+        cost, contributions = three._read_arm_cost(conn, keys, cut)
+        expected = compute_portfolio_metrics_v1(
+            PortfolioMetricInputsV1(arm, tuple(arms), points, fills, fees, contributions), limits=_METRIC_LIMITS,
+        )
+        assert (outcome["return_ppm"], outcome["drawdown_ppm"], outcome["turnover_ppm"], outcome["exposure_ppm"],
+                outcome["fee_minor"], outcome["model_cost_minor"]) == (
+            expected.return_ppm, expected.drawdown_ppm, expected.turnover_ppm, expected.exposure_ppm,
+            expected.fee_minor, expected.model_cost_minor,
+        )
+        assert (expected.fee_minor, expected.model_cost_minor) == (trade_fee, 0)
+        if traded:
+            assert expected.turnover_ppm > 0
+        if trade_fee:
+            assert expected.return_ppm < 0 and expected.drawdown_ppm > 0
+        else:
+            assert expected.return_ppm == expected.drawdown_ppm == 0
+        for key in (
+            "source_cost_set_expected_invocation_count", "source_cost_set_invocation_population_manifest_root_sha256",
+            "arm_cost_allocation_state", "arm_cost_entry_count", "effective_cost_basis", "billing_status",
+        ):
+            assert outcome[key] == cost[key]
+
+
+@pytest.mark.parametrize(
+    ("fixed_minor", "slippage_ppm", "sell_fee", "q0_tail", "q0_transaction_count"),
+    ((0, 0, 0, (1, "FILL_POSITION"), 10), (2, 100_000, _SURPLUS_FEE, (4, "RELEASE"), 14)),
+    ids=("zero-fee", "fee-surplus"),
+)
 def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    fixed_minor: int, slippage_ppm: int, sell_fee: int, q0_tail: tuple[int, str], q0_transaction_count: int,
 ) -> None:
-    """原 SYSTEM 入口提交三臂 exact cut，客户端失去确认后独立连接读取同一身份。"""
+    """原 SYSTEM 建立三臂 Q85，Q54/Q55 同事务提交，丢失确认后独立读回。"""
     admin, app = shadow_v6_candidate_pg
     fixture = seed_fresh_sell_fill_fixture(
-        admin, app, monkeypatch, profile=sell._install(admin), fixed_minor=2, slippage_ppm=100_000,
+        admin, app, monkeypatch, profile=sell._install(admin), fixed_minor=fixed_minor, slippage_ppm=slippage_ppm,
         install_after_buy=install_sell_fill_t0_protected, pre_admit=False, atomic_issue=True,
+        return_window_seconds=protected_shared_cut_return_window_seconds,
     )
     result = execute_claimed_shadow_request(fixture.store, fixture.scope, fixture.claim)
     assert not result.replayed
     effects = loads(result.document.canonical_bytes)["effects"]
     assert [row["economic_commit_ordinal"] for row in effects] == [5, 6]
+    assert fixture.expected_fee_minor == sell_fee
     assert complete_shadow_execution_job(fixture.store, fixture.scope, fixture.claim, result).result == result.document
     with admin.begin() as conn:
         portfolios = seed_protected_shared_cut_arms(conn, fixture.risk)
@@ -230,13 +353,22 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
         admin, app, buy=fixture.prior_obligation, sell=fixture.risk, monkeypatch=monkeypatch,
     )
     with admin.begin() as conn:
+        final._install_final(conn)
+        grid.install_outcome_mark_grid_fixture(conn)
+        held_value.install_held_valuation_fixture(conn)
+        held_outcome.install_held_portfolio_outcome_fixture(conn)
         keys = _make_draft(conn, {key: fixture.risk[key] for key in three._EXPERIMENT}, population, cost)
+        bind_protected_shared_cut_market(conn, keys, portfolios[0], monkeypatch)
 
     v6._assert_rejected(app, native._CUT, keys, "42501",
                         "permission denied for function seal_common_outcome_snapshot_v1")
+    first_values: list[Row] = []
+    first_outcomes: list[Row] = []
     with system.staged_system_engine(admin) as executor:
-        rr = executor.execution_options(isolation_level="REPEATABLE READ")
-        real_commit = executor.dialect.do_commit
+        login = executor.url.username
+        assert login is not None and login.isidentifier()
+        rr = admin.execution_options(isolation_level="REPEATABLE READ")
+        real_commit = rr.dialect.do_commit
         first: list[Row] = []
         xid: int | None = None
         first_pid: int | None = None
@@ -250,14 +382,27 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
                     raise OSError(native._ACK)
 
             with monkeypatch.context() as patch:
-                patch.setattr(executor.dialect, "do_commit", commit_then_lose_ack)
+                patch.setattr(rr.dialect, "do_commit", commit_then_lose_ack)
                 with pytest.raises(OSError, match=native._ACK), writer.begin():
                     v6._tenant(writer, keys)
                     first_pid = writer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+                    # 仍由真实独立 SYSTEM 身份调用原公开入口，然后在同一物理事务核验 owner 写入。
+                    writer.exec_driver_sql(f'SET LOCAL SESSION AUTHORIZATION "{login}"')
                     first.extend(native.conn_rows(writer, keys))
+                    writer.exec_driver_sql("RESET SESSION AUTHORIZATION")
                     xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text::bigint").scalar_one()
                     assert [row["arm_code"] for row in first] == list(_ARMS)
                     assert {row["cut_transaction_snapshot_xid"] for row in first} == {xid}
+                    _assert_unavailable_sell_proof_rejected(writer, first[0])
+                    valuations, outcomes = _capture_valuations_and_outcomes(writer, first)
+                    first_values.extend(valuations)
+                    first_outcomes.extend(outcomes)
+                    with admin.connect() as observer:
+                        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+                        v6._tenant(observer, keys)
+                        assert observer.execute(native._CUT_COUNT, keys).scalar_one() == 0
+                        assert not observer.execute(held_value._Q54, keys).all()
+                        assert not observer.execute(held_outcome._ROWS, keys).all()
             writer.invalidate()
         assert first and type(xid) is int and type(first_pid) is int
 
@@ -270,22 +415,35 @@ def test_o33_seals_fixture_buy_o15_protected_sell_and_opening_controls(
         assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != first_pid
         stored = [loads(row) for row in reader.execute(_STORED, keys).scalars()]
         assert len(stored) == 3
-        for row, cut, portfolio, ordinal, tail in zip(stored, first, portfolios, _HEADS, _TAILS, strict=True):
+        tails = (q0_tail, (1, "OPENING"), (1, "OPENING"))
+        transaction_counts = (q0_transaction_count, 2, 2)
+        for row, cut, portfolio, ordinal, tail, count in zip(
+            stored, first, portfolios, _HEADS, tails, transaction_counts, strict=True,
+        ):
             assert row["ledger_cut_sha256"] == cut["ledger_cut_sha256"]
             assert row["cut_transaction_snapshot_xid"] == xid
             assert cut["cut_observed_at"] == cut["created_at"] == sealed_at
             assert all(cut[key] == keys[key] for key in ledger._BOUNDARY)
             cut_sha = row.pop("ledger_cut_sha256")
             assert cut_sha == codec._domain_hash("DAYU_OUTCOME_ARM_LEDGER_CUT_V1", codec._canonical(row))
-            _assert_portfolio_cut(reader, cut, portfolio, ordinal, tail)
-            _assert_accounting(reader, cut, cash_expected=992 if ordinal == _HEADS[0] else 1000,
-                               trade=ordinal == _HEADS[0])
+            _assert_portfolio_cut(reader, cut, portfolio, ordinal, tail, count)
+            _assert_accounting(reader, cut, trade=ordinal == _HEADS[0], sell_fee=sell_fee)
         assert ordered_root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
             [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in first
         ]))
+        assert {row["arm_code"]: dict(row) for row in reader.execute(held_value._Q54, keys).mappings()} == {
+            row["arm_code"]: row for row in first_values
+        }
+        assert [dict(row) for row in reader.execute(held_outcome._ROWS, keys).mappings()] == first_outcomes
+        _assert_metric_rows(reader, keys, first, first_values, first_outcomes, sell_fee=sell_fee)
 
     with system.staged_system_engine(admin) as observer:
         with observer.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, keys)
             assert conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != first_pid
             assert native.conn_rows(conn, keys) == first
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
+        v6._tenant(reader, keys)
+        assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != first_pid
+        assert _capture_valuations_and_outcomes(reader, first) == (first_values, first_outcomes)

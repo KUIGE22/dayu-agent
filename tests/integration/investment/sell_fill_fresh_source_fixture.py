@@ -1,7 +1,7 @@
 """先固定 SELL 来源，再由原账本和 O15 形成可卖合成批次。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from json import dumps, loads
 from uuid import UUID, uuid4
@@ -26,6 +26,7 @@ from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import o15_admission_history as old_admission
 from tests.integration.investment import o15_fill_history as old_fill
+from tests.integration.investment import test_b0_common_forward_missing as outcome_policy
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o15_replay_runtime as o15
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -265,7 +266,7 @@ def seed_fresh_sell_fill_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
     profile: str, fixed_minor: int = 0, slippage_ppm: int = 0,
     install_after_buy: Callable[[Engine], str] | None = None, pre_admit: bool = True,
-    atomic_issue: bool = False,
+    atomic_issue: bool = False, return_window_seconds: Callable[[Connection], int] | None = None,
 ) -> FreshSellFillFixture:
     """从合成前史生成真实 SELL 领取，可在发布前安装新配置或保留待准入状态。"""
     component = FeeComponent("commission", _NOTIONAL_RATE, _QUANTITY_RATE, fixed_minor, 0, None)
@@ -281,13 +282,19 @@ def seed_fresh_sell_fill_fixture(
         """构造最终策略再走原夹具首次插入，原封存行无需随后改写。"""
         assert isinstance(tenant, UUID)
         source = _make_sources(conn, tenant, security, window, fixed_minor, slippage_ppm)
-        build_source.append(source)
 
         def insert_policy_row(connection: Connection, table: str, row: Row) -> None:
             """将完整 R19 投影交给原夹具唯一的 Q09 INSERT。"""
             assert table == phase._POLICY and row["state"] == "SEALED"
-            insert_phase(connection, table, {**row, "policy_bytes": source.policy_bytes,
-                                             "fee_tax_slippage_sha256": source.fee_sha256})
+            retained = source
+            if return_window_seconds is not None:
+                row = {**row, "return_window_seconds": return_window_seconds(connection)}
+                policy_document = loads(source.policy_bytes)
+                policy_document.update({name: row[name] for name in outcome_policy._POLICY_NAMES})
+                retained = replace(source, policy_bytes=codec._canonical(policy_document))
+            insert_phase(connection, table, {**row, "policy_bytes": retained.policy_bytes,
+                                             "fee_tax_slippage_sha256": retained.fee_sha256})
+            build_source.append(retained)
 
         with monkeypatch.context() as patch:
             patch.setattr(phase, "_insert", insert_policy_row)

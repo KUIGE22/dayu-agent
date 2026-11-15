@@ -29,7 +29,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-held-valuation.sql"
-_PIN = "4bd340f8c9540ad36f38844133db6eb4646c2c55a7f433046029ed8f95fd7a20"
+_PIN = "4c6d39a084b21729e9a0e71f05bc2d80ae08392addfdcd61e18d062fb88c1f99"
 _ENTRY = "_generate_held_lot_shadow_portfolio_snapshot_v1"
 _CAPTURE = text(f"""
     SELECT q.* FROM dayu_platform.{_ENTRY}(
