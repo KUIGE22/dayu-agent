@@ -18,6 +18,7 @@ from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from tests.integration.investment import p09_native_billing_conflict as billing_conflict
 from tests.integration.investment import test_b0_brief_pending_checkpoint_observation as pending
 from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_common_outcome_final as final
@@ -138,6 +139,40 @@ _Q51 = text("""
            b.invocation_id,b.invocation_version,b.intent_sha256,b.bill_match_generation,b.match_id,b.match_version,b.match_sha256)
         =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:bs_invocation_id,:bs_invocation_version,
           :bs_invocation_intent_sha256,:bs_bill_match_generation,:bs_match_id,:bs_match_version,:bs_match_sha256)
+""")
+_Q51_CONFLICT_CHAIN = text("""
+    SELECT b.*,b.xmin::text AS writer_xid,q.provider_operation_identity_state AS q32_operation_state,
+           q.provider_operation_id AS q32_operation_id
+    FROM dayu_platform.provider_bill_matches b
+    JOIN dayu_platform.model_provider_request_receipts q
+      ON (q.tenant_id,q.invocation_id,q.invocation_version,q.intent_sha256,q.request_ordinal,q.lifecycle_ordinal,
+          q.host_lifecycle_state,q.provider_operation_identity_sha256,q.receipt_sha256)
+       = (b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,b.request_ordinal,b.request_lifecycle_ordinal,
+          b.request_lifecycle_state,b.provider_operation_identity_sha256,b.request_receipt_sha256)
+    WHERE (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+           b.invocation_id,b.invocation_version,b.intent_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :bs_invocation_id,:bs_invocation_version,:bs_invocation_intent_sha256)
+    ORDER BY b.bill_match_generation
+""")
+_Q52_CONFLICT_CHAIN = text("""
+    SELECT r.*,r.xmin::text AS writer_xid,k.prior_cost_knowledge_commit_ordinal,k.prior_cost_knowledge_manifest_root_sha256,
+           k.prior_cost_knowledge_commit_sha256
+    FROM dayu_platform.model_invocation_cost_resolutions r
+    JOIN dayu_platform.cost_resolution_knowledge_commits k
+      ON (k.tenant_id,k.experiment_id,k.experiment_version,k.experiment_config_sha256,
+          k.invocation_id,k.invocation_version,k.invocation_intent_sha256,
+          k.cost_resolution_id,k.cost_resolution_version,k.cost_resolution_sha256,
+          k.cost_knowledge_commit_ordinal,k.cost_knowledge_manifest_root_sha256,k.cost_knowledge_commit_sha256)
+       = (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+          r.invocation_id,r.invocation_version,r.intent_sha256,
+          r.cost_resolution_id,r.cost_resolution_version,r.cost_resolution_sha256,
+          r.cost_knowledge_commit_ordinal,r.cost_knowledge_manifest_root_sha256,r.cost_knowledge_commit_sha256)
+    WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+           r.invocation_id,r.invocation_version,r.intent_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :bs_invocation_id,:bs_invocation_version,:bs_invocation_intent_sha256)
+    ORDER BY r.cost_resolution_version
 """)
 _HISTORICAL = text("""
     SELECT to_jsonb(s)::text,to_jsonb(u)::text,to_jsonb(r)::text
@@ -591,11 +626,89 @@ def _coinstall_and_replay_existing_v5(
         assert conn.execute(trace._NO_WRITES).one() == (2, 1)
 
 
+def _verify_native_conflict_history(conn: Connection, params: _Row, bill_item: _Row, disclosure: JsonValue) -> None:
+    """读取原请求回执、先前账单与新费用版本，核对零调整和已封存费用。"""
+    scope = {**params, **bill_item}
+    pending_bill, conflict_bill = conn.execute(_Q51_CONFLICT_CHAIN, scope).mappings().all()
+    assert (pending_bill["bill_match_generation"], pending_bill["source_kind"], pending_bill["billing_status"]) == (
+        1, "PENDING_RECEIPT", "PENDING",
+    )
+    assert (conflict_bill["bill_match_generation"], conflict_bill["source_kind"], conflict_bill["billing_status"]) == (
+        2, "CONFLICT_RECEIPT", "CONFLICT",
+    )
+    assert conflict_bill["prior_billing_status"] == "PENDING"
+    for field in ("id", "version", "sha256"):
+        assert conflict_bill[f"prior_match_{field}"] == pending_bill[f"match_{field}"]
+        assert conflict_bill[f"match_{field}"] == bill_item[f"bs_match_{field}"]
+    assert pending_bill["request_receipt_sha256"] == conflict_bill["request_receipt_sha256"]
+    assert pending_bill["writer_xid"] != conflict_bill["writer_xid"]
+    assert pending_bill["provider_operation_identity_sha256"] == conflict_bill["provider_operation_identity_sha256"]
+    for bill in (pending_bill, conflict_bill):
+        assert bill["provider_operation_identity_state"] == bill["q32_operation_state"] == "OBSERVED"
+        assert bill["provider_operation_id"] == bill["q32_operation_id"]
+        assert isinstance(bill["provider_operation_id"], str) and bill["provider_operation_id"]
+
+    pending_cost, conflict_cost = conn.execute(_Q52_CONFLICT_CHAIN, scope).mappings().all()
+    assert (pending_cost["cost_resolution_version"], pending_cost["source_kind"]) == (1, "RESERVATION_TERMINAL")
+    assert (conflict_cost["cost_resolution_version"], conflict_cost["source_kind"]) == (2, "BILLING_SOURCE")
+    assert pending_cost["cost_resolution_id"] == conflict_cost["cost_resolution_id"]
+    for bill, cost in ((pending_bill, pending_cost), (conflict_bill, conflict_cost)):
+        assert cost["billing_source_generation"] == bill["bill_match_generation"]
+        assert cost["billing_source_status"] == cost["billing_status"] == bill["billing_status"]
+        assert cost["effective_cost_basis"] == "MAX"
+        assert (cost["terminal_reservation_charged_minor"], cost["effective_charge_minor"], cost["adjustment_minor"]) == (
+            100, 100, 0,
+        )
+        for field in ("id", "version", "sha256"):
+            assert cost[f"billing_source_{field}"] == bill[f"match_{field}"]
+    for field in ("id", "version", "sha256"):
+        assert conflict_cost[f"prior_cost_resolution_{field}"] == pending_cost[f"cost_resolution_{field}"]
+        assert conflict_cost[f"cost_resolution_{field}"] == bill_item[f"bs_cost_resolution_{field}"]
+    assert conflict_cost["prior_effective_charge_minor"] == pending_cost["effective_charge_minor"]
+    assert pending_cost["writer_xid"] != conflict_cost["writer_xid"]
+    assert isinstance(cutoff := params["cost_cutoff_at"], datetime)
+    assert isinstance(pending_at := pending_cost["created_at"], datetime)
+    assert isinstance(conflict_at := conflict_cost["created_at"], datetime)
+    assert pending_at < conflict_at <= cutoff
+    assert isinstance(prior_commit := pending_cost["cost_knowledge_commit_ordinal"], int)
+    assert conflict_cost["prior_cost_knowledge_commit_ordinal"] == prior_commit
+    assert conflict_cost["cost_knowledge_commit_ordinal"] == prior_commit + 1
+    assert conflict_cost["prior_cost_knowledge_manifest_root_sha256"] == pending_cost["cost_knowledge_manifest_root_sha256"]
+    assert conflict_cost["prior_cost_knowledge_commit_sha256"] == pending_cost["cost_knowledge_commit_sha256"]
+
+    assert isinstance(disclosure, dict) and isinstance(cost_set := disclosure["cost_set"], dict)
+    retained_cost = conn.execute(text("""
+        SELECT expected_entry_count,entry_manifest_root_sha256,total_effective_cost_minor
+        FROM dayu_platform.model_cost_sets
+        WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,state,row_version)
+            =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',1)
+    """), params).one()
+    assert retained_cost == (cost_set["entry_count"], cost_set["entry_manifest_root_sha256"], 100)
+    assert cost_set["total_effective_minor"] == 100
+    allocated = conn.execute(text("""
+        SELECT count(*),sum(coalesce(arm_allocated_minor,shared_allocated_minor)),
+               bool_and(effective_minor=100 AND effective_cost_basis='MAX'
+                        AND billing_status='CONFLICT' AND resolution_delta_minor=0)
+        FROM dayu_platform.model_cost_set_entries
+        WHERE (tenant_id,cost_set_id,cost_set_version,cost_set_sha256,cost_set_state,
+               invocation_id,invocation_version,intent_sha256,cost_resolution_id,cost_resolution_version,cost_resolution_sha256,
+               cost_knowledge_commit_ordinal,cost_knowledge_manifest_root_sha256,cost_knowledge_commit_sha256)
+            =(:tenant_id,:cost_set_id,:cost_set_version,:cost_set_sha256,'SEALED',
+              :bs_invocation_id,:bs_invocation_version,:bs_invocation_intent_sha256,
+              :bs_cost_resolution_id,:bs_cost_resolution_version,:bs_cost_resolution_sha256,
+              :cost_knowledge_commit_ordinal,:cost_knowledge_manifest_root_sha256,:cost_knowledge_commit_sha256)
+    """), {**scope, **conflict_cost}).one()
+    assert allocated == (cost_set["entry_count"], 100, True)
+
+
 def _verify_billing_pause(
     admin: Engine, app: Engine, system: Engine, params: _Row, bill_item: _Row, failed_item: _Row,
-    result: _Row, review: _Row, monkeypatch: pytest.MonkeyPatch,
+    result: _Row, review: _Row, monkeypatch: pytest.MonkeyPatch, *, billing_mode: str, conflict: bool,
 ) -> None:
-    """核对严格账单第一命中、Q72 完整父键、发布和应用回执恢复。"""
+    """核对账单第一命中、Q72 完整父键、发布和应用回执恢复。"""
+    predicate = "BILLING_CONFLICT" if conflict else "BILLING_ACTUAL_ALWAYS"
+    status = "CONFLICT" if conflict else "UNAVAILABLE"
+    source_kind = "CONFLICT_RECEIPT" if conflict else "NO_BILL_CAPABILITY"
     v6._assert_rejected(app, _V6_PUBLISH, params, "42501", f"permission denied for function {_V6_ENTRY}")
     v6._assert_rejected(system, _V5_PUBLISH, params, "55000", "P09_BRIEF_RECOVERY_PROFILE_UNAVAILABLE")
     v6._assert_rejected(system, _V6_PUBLISH, {**params, "brief_input_sha256": "f" * 64},
@@ -628,9 +741,9 @@ def _verify_billing_pause(
     assert failed["economic_state"] == "FAILED_CLOSED" and failed["overdue"] is True
     assert failed["event_sha256"] == failed_item["oc_obligation_event_sha256"]
     assert isinstance(primary := body["primary_billing_pause"], dict)
-    assert primary["predicate"] == "BILLING_ACTUAL_ALWAYS" and primary["billing_status"] == "UNAVAILABLE"
+    assert primary["predicate"] == predicate and primary["billing_status"] == status
     assert primary["effective_basis"] == bill_item["bs_effective_cost_basis"]
-    assert primary["billing_limitation_mode"] == params["billing_limitation_mode"] == _V6_BILLING_MODE
+    assert primary["billing_limitation_mode"] == params["billing_limitation_mode"] == billing_mode
     assert primary["source"] == {
         "input_item_ordinal": bill_item["input_item_ordinal"],
         "source_kind": "BILLING_STATUS",
@@ -639,14 +752,16 @@ def _verify_billing_pause(
     }
     assert isinstance(disclosure := body["eligible_evidence"], dict) and isinstance(bills := disclosure["billing"], list)
     bill, = bills
-    assert isinstance(bill, dict) and bill == primary["retained_bill"] and bill["billing_status"] == "UNAVAILABLE"
+    assert isinstance(bill, dict) and bill == primary["retained_bill"] and bill["billing_status"] == status
     assert bill["cost_resolution_sha256"] == bill_item["bs_cost_resolution_sha256"]
     assert bill["billing_limitation"] == "ACTUAL_MATCHED_BILL_NOT_AVAILABLE_AT_CUT"
     assert isinstance(tenant := params["tenant_id"], UUID)
     with admin.begin() as conn:
         v6._tenant(conn, params)
         original = conn.execute(_Q51, {**params, **bill_item}).one()
-        assert original == ("NO_BILL_CAPABILITY", "UNAVAILABLE", bill["request_receipt_sha256"], bill["bill_match_sha256"])
+        assert original == (source_kind, status, bill["request_receipt_sha256"], bill["bill_match_sha256"])
+        if conflict:
+            _verify_native_conflict_history(conn, params, bill_item, disclosure)
         matched, = conn.execute(_V5_TRACE, params).all()
         assert matched[:6] == (0, "PAUSE_SAFETY_OR_INTEGRITY", True, written["matched_trace_sha256"],
                                "BILLING_STATUS", bill_item["input_item_sha256"])
@@ -656,29 +771,42 @@ def _verify_billing_pause(
         assert isinstance(observed, dict) and codec._canonical(observed) == observed_bytes
         assert isinstance(required, dict) and codec._canonical(required) == threshold_bytes
         assert observed["condition_value"] is True and required["required_condition_value"] is True
-        assert observed["primary_predicate"] == {"kind": "SYSTEM_RULE", "code": "BILLING_ACTUAL_ALWAYS"}
-        assert observed["primary_observed"] == {"kind": "BOOLEAN", "value": False}
-        assert required["primary_threshold"] == {"kind": "BOOLEAN", "value": True}
+        assert observed["primary_predicate"] == {"kind": "SYSTEM_RULE", "code": predicate}
+        assert observed["primary_observed"] == {"kind": "BOOLEAN", "value": conflict}
+        assert required["primary_threshold"] == {"kind": "BOOLEAN", "value": not conflict}
         assert conn.execute(trace._NO_WRITES).one() == (1, 1)
         actor, _ = human._review_actor(conn, tenant)
     _verify_app_ack(admin, app, params, written, actor, monkeypatch)
 
 
-@pytest.mark.parametrize(("release", "billing_mode"), [
-    pytest.param(True, _V5_BILLING_MODE, id="recovery-reviewed"),
-    pytest.param(False, _V5_BILLING_MODE, id="recovery-unreviewed"),
-    pytest.param(True, _V6_BILLING_MODE, id="billing-pause-reviewed"),
+@pytest.mark.parametrize(("release", "billing_mode", "conflict"), [
+    pytest.param(True, _V5_BILLING_MODE, False, id="recovery-reviewed"),
+    pytest.param(False, _V5_BILLING_MODE, False, id="recovery-unreviewed"),
+    pytest.param(True, _V6_BILLING_MODE, False, id="billing-pause-reviewed"),
+    pytest.param(True, _V5_BILLING_MODE, True, id="billing-conflict-reviewed"),
+    pytest.param(True, _V6_BILLING_MODE, True, id="billing-conflict-priority"),
 ])
 def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, release: bool, billing_mode: str,
+    conflict: bool,
 ) -> None:
     """从原生委托到期走到独立 SYSTEM 封存、受审发布和应用确认。"""
     admin, app = shadow_v6_candidate_pg
-    strict_billing = billing_mode == _V6_BILLING_MODE
-    upgrade_after_v5 = release and not strict_billing
+    billing_pause = conflict or billing_mode == _V6_BILLING_MODE
+    upgrade_after_v5 = release and not billing_pause
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=30))
-    unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(admin, app, monkeypatch)
+    prepare_assessment = eligible.peer.seed_retained_peer_reject
+    if conflict:
+        prepare_assessment = partial(
+            eligible.peer.seed_retained_peer_reject,
+            build_outcome=billing_conflict.build_observed_conflict_outcome,
+            prepare_sent_cost=billing_conflict.prepare_pending_sent_cost_fixture,
+            revise_sent_cost=billing_conflict.prepare_conflicted_sent_cost_fixture,
+        )
+    unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(
+        admin, app, monkeypatch, prepare_assessment=prepare_assessment,
+    )
     delegation.recovery.install_staged_o15_recovery_fixture(admin)
     assert isinstance(tenant := unit["tenant_id"], UUID) and isinstance(obligation := unit["obligation_id"], UUID)
     assert isinstance(identity := unit["continuation_request_identity_sha256"], str)
@@ -710,7 +838,7 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
             prepare = partial(_prepare_recovery_policy, billing_mode=billing_mode)
             end = eligible._prepare_evaluation_window(conn, unit, prepare, lead_seconds=12)
         approval = _approve_recovery_registry(admin, deadline_keys, monkeypatch, release=release)
-        if strict_billing:
+        if billing_pause:
             approval = _approve_billing_pause_registry(admin, approval, monkeypatch)
         with admin.begin() as conn:
             v6._tenant(conn, deadline_keys)
@@ -797,9 +925,12 @@ def test_p09_observes_native_deadline_after_same_unit_pending_outcome(
                 assert dict(conn.execute(p09._SEAL, keys).mappings().one()) == sealed
             assert opened._read_p09_metrics(admin, {**keys, **sealed}) == first_metrics
             params = {**keys, **sealed}
-            if strict_billing:
+            if billing_pause:
                 bill_item, = [row for row in rows if row["source_kind"] == "BILLING_STATUS"]
-                _verify_billing_pause(admin, app, rr, params, bill_item, item, first_metrics, approval, monkeypatch)
+                _verify_billing_pause(
+                    admin, app, rr, params, bill_item, item, first_metrics, approval, monkeypatch,
+                    billing_mode=billing_mode, conflict=conflict,
+                )
             else:
                 published = _verify_recovery_publication(
                     admin, app, rr, params, item, first_metrics, approval, monkeypatch, release=release,

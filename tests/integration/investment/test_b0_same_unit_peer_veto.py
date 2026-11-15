@@ -1,5 +1,6 @@
 """在公开 Q0 BUY 的同一实际单元验证 A1/A2 评估和零增量父链。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -11,6 +12,7 @@ from psycopg.errors import ForeignKeyViolation
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import IntegrityError
 
+from dayu.contracts.agent_execution import RunOutcomeEnvelopeV1
 from dayu.investment.domain.agent_assessment import AssessmentDecisionV1, parse_agent_assessment_v1
 from dayu.investment.domain.baseline_allocation import (
     AllocationLine,
@@ -84,7 +86,16 @@ class RetainedPeerProposal:
     before: dict[str, str]
 
 
-def seed_retained_peer_reject(admin: Engine, app: Engine, unit: Row, scope: Row) -> RetainedPeerAssessment:
+def seed_retained_peer_reject(
+    admin: Engine,
+    app: Engine,
+    unit: Row,
+    scope: Row,
+    *,
+    build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = assessment._typed_outcome,
+    prepare_sent_cost: Callable[[Connection, Row], Row] = billing.prepare_sent_cost_fixture,
+    revise_sent_cost: Callable[[Connection, Row], Row] | None = None,
+) -> RetainedPeerAssessment:
     """真实 Job/ARC/O01 提交同一单元 REJECT，保留同一调用的合成已发送费用。
 
     Args:
@@ -92,6 +103,9 @@ def seed_retained_peer_reject(admin: Engine, app: Engine, unit: Row, scope: Row)
         app: B1/O01 和结算权限已并存的受限应用引擎。
         unit: 正式成交所属原 Q12 全键。
         scope: 原 Q0 组合全键。
+        build_outcome: 生成此原生 O01 调用的合成回执和用量摘要。
+        prepare_sent_cost: 在评估事务中建立该调用的首份费用解析。
+        revise_sent_cost: 首份解析提交后可选的独立费用后继。
     Returns:
         持久 Q39、Q31、Q52 和实际解析字节。
     Raises:
@@ -122,7 +136,7 @@ def seed_retained_peer_reject(admin: Engine, app: Engine, unit: Row, scope: Row)
     payload = loads(assessment._fixture_raw(context, AssessmentDecisionV1.CAUTION))
     payload["decision"] = AssessmentDecisionV1.REJECT.value
     raw = assessment._canonical(payload)
-    envelope, usage = assessment._typed_outcome(arc, invocation, raw)
+    envelope, usage = build_outcome(arc, invocation, raw)
     generic = commit_generic_fixture(app, arc, envelope=envelope)
     assert generic["host_outcome"] == "RESULT_COMMITTED" and generic["envelope_sha256"] == envelope.envelope_sha256
     with admin.begin() as conn:
@@ -136,9 +150,14 @@ def seed_retained_peer_reject(admin: Engine, app: Engine, unit: Row, scope: Row)
         evidence = assessment._insert_evidence(conn, invocation, result, raw, parsed, now)
         model = assessment._insert_assessment(conn, evidence, item, parsed, now)
         binding = assessment._bind_both_arms(conn, evidence, model, arms, now)
-        resolution = billing.prepare_sent_cost_fixture(conn, unit)
+        resolution = prepare_sent_cost(conn, unit)
         assert resolution["invocation_id"] == binding["invocation_id"] == invocation["invocation_id"]
-        return RetainedPeerAssessment(binding, result, resolution, raw)
+    if revise_sent_cost is not None:
+        with admin.begin() as conn:
+            phase.snapshots._set_tenant(conn, unit["tenant_id"])
+            resolution = revise_sent_cost(conn, unit)
+            assert resolution["invocation_id"] == invocation["invocation_id"]
+    return RetainedPeerAssessment(binding, result, resolution, raw)
 
 
 def _peer_opening(conn: Connection, q0: Row, mark: int) -> tuple[Row, ...]:
@@ -333,12 +352,14 @@ def _verify_peer(
 
 def prepare_peer_no_effect(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch,
+    *,
+    prepare_assessment: Callable[[Engine, Engine, Row, Row], RetainedPeerAssessment] = seed_retained_peer_reject,
 ) -> tuple[Row, Row, RetainedPeerAssessment, tuple[RetainedPeerProposal, ...]]:
     """准备已完成公开 BUY 的同一 Q12 和两条跨臂验证的 C0 零增量来源，异常向上传递。"""
     same_cut._install_lanes(admin)
     q0, claim = same_cut._fill_buy(admin, app, monkeypatch)
     three._seed_peer_portfolios(admin, q0)
-    prepared = seed_retained_peer_reject(admin, app, q0, q0)
+    prepared = prepare_assessment(admin, app, q0, q0)
     execution: list[tuple[Row, Row, c0.FixtureRow, c0.FixtureRow, dict[str, str]]] = []
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, q0["tenant_id"])

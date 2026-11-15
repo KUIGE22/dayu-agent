@@ -165,7 +165,7 @@
   - `test_b0_o15_deadline_proof.py` 用真实模拟 BUY 和原 Q77 验证初代未领取结算。数据库行锁跨过原截止时间后才取样，并核对原队列到期记录、分派策略漂移拒绝和观测前后持久行一致。
   - `test_b0_o15_deadline_witness.py` 从同一持锁事务的原生到期源生成 Q21 后像、Q75 普通字段与 O02 失败见证预览。独立复算规范字节、摘要和 UUID，覆盖队列记录到期前后及 Q02、账本、知识链和 Job 未写入。
   - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
-  - `test_b0_p09_deadline_observation.py` 从合成 BUY、原 Q77 确认和真实委托生成早期 Q76/Q56。提交到期失败后恢复委托 ACK，并由另一 SYSTEM 登录封存 Q68/Q72。测试覆盖 V5 的两条 Q69 与 `CONTINUE_SHADOW`，以及强制实际账单缺失时 V6 的序号 0 暂停和 `PAUSE_AND_INVESTIGATE`。核对审批、孤立证据回滚、两类提交 ACK 恢复、早期经济截点，以及共装后的既有 V5 简报与人工回执重放。
+  - `test_b0_p09_deadline_observation.py` 从合成 BUY、原 Q77 确认和真实委托生成早期 Q76/Q56。提交到期失败后恢复委托 ACK，并由另一 SYSTEM 登录封存 Q68/Q72。测试覆盖 V5 继续影子评估，以及实际账单缺失或合成账单冲突时 V6 的序号 0 暂停。冲突夹具用两次事务写入受原 Q51/Q52/Q86/Q87 守卫保护的 `PENDING → CONFLICT` 历史，核对原单笔费用和两项账单条件的首因。发布、人工确认及共装后的既有 V5 简报均可重放。
   - `test_b0_p09_human_brief_publication.py` 用合成 BUY、O15 和 Q84/O45 验证事故暂停简报。账本恢复精确回放后，Q69/Q60 原子发布同一封存截点的收益、风险、费用和 P09 恢复证据，覆盖独立审核、应用读回及两次提交 ACK 丢失恢复。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。
   - `test_b0_human_brief_incident_items.py` 从合成 Q80/Q81 追加验证历史截点、原始摘要链、并发冲突和拒绝异常来源。

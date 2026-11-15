@@ -120,9 +120,24 @@ def _terminalize_fixture(conn: Connection, invocation: Row, *, sent: bool = Fals
 
 
 def _append_resolution_fixture(
-    conn: Connection, invocation: Row, resolution_id: UUID, *, billing: Row | None = None, corrupt: bool = False,
+    conn: Connection, invocation: Row, resolution_id: UUID, *, billing: Row | None = None,
+    prior_resolution: Row | None = None, corrupt: bool = False,
 ) -> Row:
-    """以夹具提供的标识和载荷按冻结编解码器追加 Q52/Q86 并切换 Q87。"""
+    """为合成调用追加原生 Q52/Q86，并切换 Q87。
+
+    Args:
+        conn: 隔离数据库事务。
+        invocation: 绑定预算和研究调用的原生父行。
+        resolution_id: 固定费用结算标识。
+        billing: 已通过原 Q51 守卫的合成账单。
+        prior_resolution: 已留存的 MAX/PENDING 费用结算，仅用于转入 CONFLICT。
+        corrupt: 是否注入用来验证延迟守卫的摘要错误。
+    Returns:
+        用冻结编解码器生成的 Q52 和 Q86 锚点。
+    Raises:
+        AssertionError: 所给夹具不符合初次结算或待定转冲突的边界。
+        DBAPIError: 原生约束、旧头比较或延迟守卫拒绝。
+    """
     head, prior = conn.execute(_LOCKED_PARENT, invocation).one()
     authority = dict(conn.execute(text(f"""
         SELECT {population._qualified('h', tuple(f'head_{key}' for key in _COMMIT))}
@@ -136,18 +151,35 @@ def _append_resolution_fixture(
         **{key: invocation[key] for key in (*_EXPERIMENT, *_INVOCATION, *_BUDGET)},
         "cost_resolution_id": resolution_id, "cost_resolution_version": 1,
         "effective_cost_basis": "NO_SEND" if billing is None else "MAX",
-        "billing_status": "MATCHED" if billing is None else "UNAVAILABLE", "source_kind": "RESERVATION_TERMINAL",
+        "billing_status": "MATCHED" if billing is None else billing["billing_status"],
+        "source_kind": "RESERVATION_TERMINAL",
         "terminal_reservation_charged_minor": charge, "effective_charge_minor": charge, "adjustment_minor": 0,
         "resolution_bytes": "\\x" + b"synthetic.budget.terminal".hex(), "created_at": stamp,
         "cost_knowledge_commit_ordinal": prior_ordinal + 1,
     }
     if billing is not None:
-        assert billing["billing_status"] == "UNAVAILABLE"
         event.update({
             "billing_source_id": billing["match_id"], "billing_source_version": billing["match_version"],
             "billing_source_sha256": billing["match_sha256"], "billing_source_generation": billing["bill_match_generation"],
             "billing_source_status": billing["billing_status"],
         })
+    if prior_resolution is None:
+        assert billing is None or billing["billing_status"] in ("PENDING", "UNAVAILABLE")
+    else:
+        assert billing is not None and billing["billing_status"] == "CONFLICT"
+        assert (prior_resolution["cost_resolution_id"], prior_resolution["effective_cost_basis"],
+                prior_resolution["billing_status"], prior_resolution["effective_charge_minor"],
+                prior_resolution["terminal_reservation_charged_minor"], prior_resolution["adjustment_minor"]) == (
+                    resolution_id, "MAX", "PENDING", charge, charge, 0,
+        )
+        assert all(prior_resolution[key] == invocation[key] for key in (*_EXPERIMENT, *_INVOCATION, *_BUDGET))
+        prior_version = prior_resolution["cost_resolution_version"]
+        assert isinstance(prior_version, int) and billing["bill_match_generation"] == prior_version + 1
+        event.update(cost_resolution_version=prior_version + 1, source_kind="BILLING_SOURCE",
+                     prior_cost_resolution_id=resolution_id, prior_cost_resolution_version=prior_version,
+                     prior_cost_resolution_sha256=prior_resolution["cost_resolution_sha256"],
+                     prior_effective_charge_minor=prior_resolution["effective_charge_minor"],
+                     resolution_bytes="\\x" + b"synthetic.billing.conflict".hex())
     event.update(conn.execute(_PROJECTION, {"row": dumps(event, default=str), "head": head, "prior": prior}).mappings().one())
     event["invocation_intent_sha256"] = event["intent_sha256"]
     if corrupt:
