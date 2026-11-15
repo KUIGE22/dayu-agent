@@ -15,6 +15,7 @@ from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
 _AGGREGATE = "investment.execution-policy-input"
 _WEIGHTS = "investment.strategy-weight-source"
@@ -34,11 +35,13 @@ _IDENTITY = (
     "state", "producer_receipt_schema_name", "producer_receipt_schema_version", "producer_receipt_sha256",
 )
 _SQL_IDENTITY = ", ".join(_IDENTITY)
+_Q02_COLUMNS = (*_IDENTITY, "media_type", "content_mode", "inline_bytes", "resource_reference_bytes",
+                "producer_receipt_bytes", "row_version", "created_at", "sealed_at")
+_ARTIFACT_BYTES = ("inline_bytes", "producer_receipt_bytes")
+_APPROVAL_JSON = frozenset(("aggregate_identity", "direct_sources", "policy_sources", "unit_instrument_sources"))
 _INSERT = text(f"""
-    INSERT INTO dayu_platform.quant_artifacts ({_SQL_IDENTITY},media_type,content_mode,
-        inline_bytes,producer_receipt_bytes,row_version,created_at,sealed_at)
-    VALUES ({", ".join(f":{key}" for key in _IDENTITY)},'application/json','INLINE',
-        :raw,:receipt,2,:stamp,:stamp)
+    INSERT INTO dayu_platform.quant_artifacts ({", ".join(_Q02_COLUMNS)})
+    VALUES ({", ".join(f":{key}" for key in _Q02_COLUMNS)})
 """)
 _READ_COMPONENT = text(f"""
     SELECT inline_bytes,producer_receipt_bytes FROM dayu_platform.quant_artifacts
@@ -58,11 +61,12 @@ class O08PolicyArtifacts:
     direct_sources: tuple[dict[str, JsonValue], ...]
     unit_instrument_sources: tuple[dict[str, JsonValue], ...]
     security_id: UUID
+    planned_rows: tuple[Row, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class _Artifact:
-    """已持久化工件的本征键和实际内容。"""
+    """工件的本征键和内容。"""
 
     identity: dict[str, JsonValue]
     raw: bytes
@@ -70,6 +74,13 @@ class _Artifact:
     def review_entry(self) -> dict[str, JsonValue]:
         """返回只包含完整身份和实际原字节摘要的独立审查项。"""
         return {"source": self.identity, "inline_bytes_sha256": sha256(self.raw).hexdigest()}
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedArtifact(_Artifact):
+    """完整工件计划，用同样的原生列供直接测试写入或独立发布。"""
+
+    row: Row
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,26 +132,30 @@ def _source_set(
     )}
 
 
-def _insert_artifact(
-    conn: Connection, scope: _Scope, schema: str, artifact_id: UUID, content_sha: str, raw: bytes,
+def _plan_artifact(
+    scope: _Scope, schema: str, artifact_id: UUID, content_sha: str, raw: bytes,
     receipt_schema: str, receipt: bytes,
-) -> _Artifact:
-    """把合成样本作为真实物理 Q02 写入，原约束拒绝时向外传播。"""
-    identity: dict[str, JsonValue] = {
-        "tenant_id": str(scope.tenant_id), "artifact_id": str(artifact_id), "artifact_version": 1,
-        "artifact_content_sha256": content_sha, **_schema(schema), "state": "SEALED",
+) -> _PlannedArtifact:
+    """构造含原生二进制和时钟类型的完整 Q02 后像。"""
+    row: Row = {
+        "tenant_id": scope.tenant_id, "artifact_id": artifact_id, "artifact_version": 1,
+        "artifact_content_sha256": content_sha, "schema_name": schema, "schema_version": 1, "state": "SEALED",
         "producer_receipt_schema_name": receipt_schema, "producer_receipt_schema_version": 1,
         "producer_receipt_sha256": sha256(receipt).hexdigest(),
+        "media_type": "application/json", "content_mode": "INLINE", "inline_bytes": raw, "resource_reference_bytes": None,
+        "producer_receipt_bytes": receipt, "row_version": 2, "created_at": scope.stamp, "sealed_at": scope.stamp,
     }
-    assert conn.execute(_INSERT, {
-        **identity, "tenant_id": scope.tenant_id, "artifact_id": artifact_id,
-        "raw": raw, "receipt": receipt, "stamp": scope.stamp,
-    }).rowcount == 1
-    return _Artifact(identity, raw)
+    assert tuple(row) == _Q02_COLUMNS
+    identity: dict[str, JsonValue] = {
+        **_schema(schema), "tenant_id": str(scope.tenant_id), "artifact_id": str(artifact_id), "artifact_version": 1,
+        "artifact_content_sha256": content_sha, "state": "SEALED", "producer_receipt_schema_name": receipt_schema,
+        "producer_receipt_schema_version": 1, "producer_receipt_sha256": sha256(receipt).hexdigest(),
+    }
+    return _PlannedArtifact(identity, raw, row)
 
 
-def _seed_direct_leaf(conn: Connection, scope: _Scope, schema: str, document: JsonValue) -> _Artifact:
-    """保存合成日历、时区或证券映射及独立审批所需的精确发行回执。"""
+def _plan_direct_leaf(scope: _Scope, schema: str, document: JsonValue) -> _PlannedArtifact:
+    """构造合成日历、时区或证券映射及同范围的发行回执。"""
     artifact_id, raw = uuid4(), codec._canonical(document)
     content_sha = sha256(raw).hexdigest()
     receipt = codec._canonical({
@@ -148,13 +163,13 @@ def _seed_direct_leaf(conn: Connection, scope: _Scope, schema: str, document: Js
         "artifact_version": 1, "artifact_content_sha256": content_sha, "producer_id": str(scope.producer_id),
         "policy_scope_sha256": scope.scope_sha, "authentication": "INTERNAL_PRODUCER",
     })
-    return _insert_artifact(conn, scope, schema, artifact_id, content_sha, raw, _DIRECT_RECEIPT, receipt)
+    return _plan_artifact(scope, schema, artifact_id, content_sha, raw, _DIRECT_RECEIPT, receipt)
 
 
-def _seed_native_artifact(
-    conn: Connection, scope: _Scope, schema: str, document: dict[str, JsonValue], roster: list[JsonValue],
-) -> _Artifact:
-    """使用原本征、内容域和回执结构保存可复核的合成业务工件。"""
+def _plan_native_artifact(
+    scope: _Scope, schema: str, document: dict[str, JsonValue], roster: list[JsonValue],
+) -> _PlannedArtifact:
+    """使用原本征、内容域和回执结构构造合成业务工件。"""
     header = document["header"]
     assert isinstance(header, dict) and isinstance(profile := header["profile"], dict)
     artifact_id = uuid4()
@@ -174,7 +189,7 @@ def _seed_native_artifact(
                            "execution_schema_name": "investment.staged-o08-policy-source-execution",
                            "execution_schema_version": 1, "execution_bytes_base64": b64encode(scope.execution).decode()},
     })
-    return _insert_artifact(conn, scope, schema, artifact_id, content_sha, codec._canonical(document), _NATIVE_RECEIPT, receipt)
+    return _plan_artifact(scope, schema, artifact_id, content_sha, codec._canonical(document), _NATIVE_RECEIPT, receipt)
 
 
 def _read_genesis(
@@ -202,11 +217,11 @@ def _read_genesis(
     return tuple(artifacts)
 
 
-def _seed_weight_source(
-    conn: Connection, scope: _Scope, security: UUID, strategy: JsonValue, declared_at: str,
+def _plan_weight_source(
+    scope: _Scope, security: UUID, strategy: JsonValue, declared_at: str,
     *, strategy_fault: Literal["root", "security"] | None,
-) -> tuple[_Artifact, str]:
-    """保存一项具体 W01 权重及原六字段声明，空独立证据集合也以原字段路径编码。"""
+) -> tuple[_PlannedArtifact, str]:
+    """构造一项具体 W01 权重及原六字段声明，空独立证据集合也以原字段路径编码。"""
     assert strategy == "NAV_DECLARED_WEIGHT_PENDING_AWARE_V1"
     weighted_security = uuid4() if strategy_fault == "security" else security
     assert (weighted_security != security) == (strategy_fault == "security")
@@ -230,14 +245,14 @@ def _seed_weight_source(
         "strategy_weight_plan": weights, "target_weight_plan_root_sha256": weight_root,
         "sources": _source_set(scope.tenant_id, _WEIGHTS, []),
     }
-    return _seed_native_artifact(conn, scope, _WEIGHTS, payload, []), weight_root
+    return _plan_native_artifact(scope, _WEIGHTS, payload, []), weight_root
 
 
-def _seed_unit(
-    conn: Connection, scope: _Scope, security: UUID, mapping_id: UUID, knowledge: dict[str, JsonValue],
+def _plan_unit(
+    scope: _Scope, security: UUID, mapping_id: UUID, knowledge: dict[str, JsonValue],
     currency: JsonValue, weights: _Artifact, instrument: _Artifact, calendar: _Artifact, timezone_material: _Artifact,
-) -> _Artifact:
-    """保存与聚合同一知识窗、币种和具体证券映射的一项原生单位政策。"""
+) -> _PlannedArtifact:
+    """构造与聚合同一知识窗、币种和具体证券映射的一项原生单位政策。"""
     roster: list[JsonValue] = [
         {**parent.identity, "ordinal": i, "role": role}
         for i, (role, parent) in enumerate((
@@ -260,15 +275,15 @@ def _seed_unit(
         }],
         "sources": _source_set(scope.tenant_id, _UNIT, roster),
     }
-    return _seed_native_artifact(conn, scope, _UNIT, payload, roster)
+    return _plan_native_artifact(scope, _UNIT, payload, roster)
 
 
-def seed_o08_policy_artifacts(
+def plan_o08_policy_artifacts(
     conn: Connection, policy_bytes: bytes, genesis_refs: Sequence[Mapping[str, JsonValue]], *,
     tenant_id: UUID, policy_snapshot_id: UUID, policy_snapshot_version: int = 1, security_id: UUID | None = None,
     strategy_fault: Literal["root", "security"] | None = None,
 ) -> O08PolicyArtifacts:
-    """以真实 Genesis8 Q02 和原 full34 策略构造完整聚合工件。
+    """只读核对真实 Genesis8 Q02，并用原 full34 策略构造六项完整待发布后像。
 
     Args:
         conn: 独占合成数据库事务，独立 Genesis8 已发布并提交。
@@ -280,10 +295,10 @@ def seed_o08_policy_artifacts(
         security_id: 可选的实际证券标识，默认生成一个合成标识。
         strategy_fault: 可选负例，改变两处共同声明的权重根或让实际权重指向另一证券。
     Returns:
-        已写入的聚合和直接工件证据，以及独立 reviewer 的参数。
+        六项待发布完整 Q02、有序来源，以及独立审核所需的参数。
     Raises:
-        AssertionError: 策略、原发布引用、完整知识窗或物理写入不符合夹具边界。
-        SQLAlchemyError: 原生物理约束或父键拒绝写入。
+        AssertionError: 策略、原发布引用或完整知识窗不符合夹具边界。
+        SQLAlchemyError: 原生来源不可读取。
     """
     phase.snapshots._set_tenant(conn, tenant_id)
     genesis = _read_genesis(conn, tenant_id, genesis_refs)
@@ -298,25 +313,25 @@ def seed_o08_policy_artifacts(
         sha256(b"synthetic reviewed O08 producer profile").hexdigest(),
         sha256(b"synthetic reviewed O08 producer configuration").hexdigest(), stamp.astimezone(timezone.utc),
     )
-    calendar = _seed_direct_leaf(conn, scope, _CALENDAR, {
+    calendar = _plan_direct_leaf(scope, _CALENDAR, {
         "schema": "investment.shadow-market-calendar.v1", "timezone": "UTC", "days": [
             {"market_date": day.date().isoformat(),
              "open_pg_us": codec._epoch_microseconds(day.replace(hour=0, minute=0, second=0, microsecond=0))}
             for day in (calendar_date, calendar_date + timedelta(days=1))
         ],
     })
-    timezone_material = _seed_direct_leaf(conn, scope, _TIMEZONE, {"timezone_name": "UTC"})
+    timezone_material = _plan_direct_leaf(scope, _TIMEZONE, {"timezone_name": "UTC"})
     security = uuid4() if security_id is None else security_id
     mapping_id = uuid4()
-    instrument = _seed_direct_leaf(conn, scope, _INSTRUMENT, {
+    instrument = _plan_direct_leaf(scope, _INSTRUMENT, {
         **_schema(_INSTRUMENT), "mapping_id": str(mapping_id), "mapping_version": 1,
         "records": [{"ordinal": 0, "security_id": str(security)}],
     })
     knowledge.update(calendar=calendar.identity, timezone_name="UTC", timezone_material=timezone_material.identity)
-    weights, weight_root = _seed_weight_source(
-        conn, scope, security, document["strategy_profile"], as_of, strategy_fault=strategy_fault,
+    weights, weight_root = _plan_weight_source(
+        scope, security, document["strategy_profile"], as_of, strategy_fault=strategy_fault,
     )
-    unit = _seed_unit(conn, scope, security, mapping_id, knowledge, document["currency_unit"],
+    unit = _plan_unit(scope, security, mapping_id, knowledge, document["currency_unit"],
                       weights, instrument, calendar, timezone_material)
     direct = (weights, unit, calendar, timezone_material)
     roles = (*_DIRECT_ROLES, *("POLICY_SOURCE",) * len(genesis))
@@ -338,7 +353,7 @@ def seed_o08_policy_artifacts(
         assert isinstance(envelope, dict) and isinstance(raw_sha := envelope["raw_sha256"], str)
         document[f"{key}_sha256"] = raw_sha
 
-    aggregate = _seed_native_artifact(conn, scope, _AGGREGATE, document, roster)
+    aggregate = _plan_native_artifact(scope, _AGGREGATE, document, roster)
     approval: Row = {
         "tenant_id": tenant_id, "policy_snapshot_id": policy_snapshot_id, "policy_snapshot_version": policy_snapshot_version,
         "aggregate_identity": codec._canonical(aggregate.identity).decode(), "aggregate_raw_sha256": sha256(aggregate.raw).hexdigest(),
@@ -349,5 +364,63 @@ def seed_o08_policy_artifacts(
         "unit_instrument_sources": codec._canonical([instrument.review_entry()]).decode(),
         "review_id": uuid4(), "review_sha256": sha256(b"synthetic independent O08 source review").hexdigest(),
     }
+    planned_rows = tuple(item.row for item in (calendar, timezone_material, instrument, weights, unit, aggregate))
     return O08PolicyArtifacts(aggregate.identity, aggregate.raw, approval, tuple(item.identity for item in direct),
-                              (instrument.identity,), security)
+                              (instrument.identity,), security, planned_rows)
+
+
+def seed_o08_policy_artifacts(
+    conn: Connection, policy_bytes: bytes, genesis_refs: Sequence[Mapping[str, JsonValue]], *,
+    tenant_id: UUID, policy_snapshot_id: UUID, policy_snapshot_version: int = 1, security_id: UUID | None = None,
+    strategy_fault: Literal["root", "security"] | None = None,
+) -> O08PolicyArtifacts:
+    """按依赖顺序直接写入原合成 Q02 夹具，原生数据库拒绝时传播异常。"""
+    artifacts = plan_o08_policy_artifacts(
+        conn, policy_bytes, genesis_refs, tenant_id=tenant_id, policy_snapshot_id=policy_snapshot_id,
+        policy_snapshot_version=policy_snapshot_version, security_id=security_id, strategy_fault=strategy_fault,
+    )
+    for row in artifacts.planned_rows:
+        assert conn.execute(_INSERT, row).rowcount == 1
+    return artifacts
+
+
+def _intake_json_value(value: SqlScalar) -> JsonValue:
+    """将本夹具使用的原生标量编码成可由 PG 结构读取的 JSON 值。"""
+    if isinstance(value, bytes):
+        return "\\x" + value.hex()
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="microseconds")
+    if isinstance(value, UUID):
+        return str(value)
+    assert value is None or isinstance(value, (str, int))
+    return value
+
+
+def o02_intake_parameters(artifacts: O08PolicyArtifacts, intake_id: UUID) -> Row:
+    """编码独立审批和六项原生计划，并在 Python 重算缩略委托摘要。"""
+    approval: dict[str, JsonValue] = {}
+    for name, value in artifacts.approval.items():
+        if name in _APPROVAL_JSON:
+            assert isinstance(value, str)
+            approval[name] = loads(value)
+        else:
+            approval[name] = _intake_json_value(value)
+    tenant = artifacts.approval["tenant_id"]
+    assert isinstance(tenant, UUID)
+    rows: list[JsonValue] = []
+    compact: list[JsonValue] = []
+    for row in artifacts.planned_rows:
+        encoded = {name: _intake_json_value(value) for name, value in row.items()}
+        rows.append(encoded)
+        member = {name: value for name, value in encoded.items() if name not in _ARTIFACT_BYTES}
+        for name in _ARTIFACT_BYTES:
+            raw = row[name]
+            assert isinstance(raw, bytes)
+            member[f"{name}_sha256"] = sha256(raw).hexdigest()
+        compact.append(member)
+    digest = codec._domain_hash(
+        "DAYU_STAGED_O02_O08_INTAKE_V1",
+        codec._canonical([str(tenant), str(intake_id), approval, compact]),
+    )
+    return {"tenant_id": tenant, "intake_id": intake_id, "approval": codec._canonical(approval).decode(),
+            "artifacts": codec._canonical(rows).decode(), "intake_sha256": digest}
