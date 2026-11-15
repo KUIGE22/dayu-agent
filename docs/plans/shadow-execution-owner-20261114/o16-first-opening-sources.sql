@@ -19,6 +19,7 @@ CREATE FUNCTION dayu_platform._read_o16_first_opening_sources_v1(
     weight_artifact json,
     weight_document json,
     target_weight_ppm integer,
+    normalized_weight_plan_sha256 character,
     fee_projection jsonb,
     market_artifact json,
     market_event_snapshot_sha256 character,
@@ -107,6 +108,10 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     target_weight_ppm:=(weight_entry->>'target_weight_ppm')::integer;
+    -- 保留 Q09 原权重承诺，同时从经审核的 W01 行派生 R21 的规范 UUID 清单。
+    normalized_weight_plan_sha256:=dayu_platform._economic_hash_v1_internal(
+        'DAYU_BASELINE_TARGET_WEIGHT_PLAN_V1',dayu_platform.encode_pg_retained_json_value_v1(
+            json_build_array(json_build_object('security_id',p_security,'target_weight_ppm',target_weight_ppm)),1));
     fee_projection:=dayu_platform.fee_policy_projection_json_v1(policy)::jsonb;
 
     SELECT * INTO STRICT approved_market FROM dayu_shadow_execution._read_shadow_q0_approved_market_v1(

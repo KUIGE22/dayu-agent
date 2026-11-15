@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg.errors import ActiveSqlTransaction, CheckViolation, LockNotAvailable
+from psycopg.errors import ActiveSqlTransaction, CheckViolation, InsufficientPrivilege, LockNotAvailable
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
@@ -49,6 +49,7 @@ from tests.integration.investment.o08_native_buy_policy_parents import (
     attach_native_buy_policy_parents,
     plan_native_buy_population,
 )
+from tests.integration.investment.o16_r21_mark_fixture import R21MarkFixture, approve_r21_mark, stage_r21_market_mark
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
@@ -64,14 +65,21 @@ _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "0cb2b31fad0ef1419ce5878724111a0f7b1b5057bff525fd8f45b1f8886fa3cf"),
+    ("o16-first-opening-sources.sql", "1d3932c98448ebf8a272f6971920ddc4ac2f39538a140f33751fece1ff649669"),
+    ("o16-r21-valuation-source.sql", "af7b6ed8f79d204c1397195537a932da8042fdb08a53caa8f9b2edb3ea8e25db"),
 )
+_R21_MARK = text("""
+    SELECT * FROM dayu_platform._read_o16_r21_valuation_marks_v1(
+        :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64))
+    )
+""")
 _O16 = text("""
     SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.slot) AS slot,to_jsonb(c.portfolio) AS portfolio,
            to_jsonb(c.opening_commit) AS opening_commit,to_jsonb(c.cash) AS cash,to_jsonb(c.lots) AS lots,
            to_jsonb(c.transactions) AS transactions,to_jsonb(c.postings) AS postings,c.opening_at,
            to_jsonb(c.policy)-'policy_bytes' AS policy,c.policy_artifact,c.weight_artifact,c.weight_document,
-           c.target_weight_ppm,c.fee_projection,c.market_artifact,c.market_event_snapshot_sha256,
+           c.target_weight_ppm,c.normalized_weight_plan_sha256,c.fee_projection,c.market_artifact,
+           c.market_event_snapshot_sha256,
            c.fill_reference_quote,c.fill_reference_raw_bytes,c.fill_reference_price_minor,c.lot_size,
            c.fill_reference_config_hash,c.fill_reference_knowledge_cutoff_at,c.calendar_artifact,c.unit_policy_artifact
     FROM dayu_platform._read_o16_first_opening_sources_v1(
@@ -126,6 +134,12 @@ _BASELINE_RELS = (
     "dayu_platform.baseline_allocation_batches", "dayu_platform.baseline_allocation_lines",
     "dayu_platform.treatment_lines",
 )
+_MARK_RELS = ("dayu_platform.quant_valuation_snapshots", "dayu_platform.staged_r21_mark_approvals_v1")
+_DRIFT_MARK_VALUES = text("""
+    UPDATE dayu_platform.quant_valuation_snapshots SET values_bytes=decode('7b7d','hex')
+    WHERE (tenant_id,valuation_snapshot_id,valuation_snapshot_version,valuation_snapshot_sha256)
+        =(:tenant_id,:valuation_snapshot_id,:valuation_snapshot_version,:valuation_snapshot_sha256)
+""")
 _O08_ARTIFACT = text("""
     SELECT aggregate_content_sha256,aggregate_receipt_sha256
     FROM dayu_o08_policy_source.seal_receipts_v1
@@ -179,14 +193,14 @@ _INPUT_LOCKS = (
 
 def _stage_preproposal(
     admin: Engine, patch: pytest.MonkeyPatch,
-) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan]:
+) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
     Args:
         admin: 独占合成数据库的管理引擎。
         patch: 临时控制市场审批的夹具。
     Returns:
-        Q0 及直接父键、原行情、Q13 首次写入前声明的单元和槽清单。
+        Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
         AssertionError: 时点、完整父键、资格或前置状态失配。
         DBAPIError: 持久化或源安装触发数据库拒绝。
@@ -196,6 +210,9 @@ def _stage_preproposal(
     with admin.begin() as conn:
         install_genesis8_for_protected_buy(conn)
         o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
+        snapshot_sql, snapshot_sha = phase.snapshots._SQL_FILES[-1]
+        conn.exec_driver_sql(_pinned(phase.snapshots._FIXTURE / snapshot_sql, snapshot_sha).decode(),
+                             execution_options=_NO_PARAMETERS)
         phase_source, phase_sha = phase._SQL_FILES[-1]
         conn.exec_driver_sql(_pinned(phase_source, phase_sha).decode(), execution_options=_NO_PARAMETERS)
         conn.exec_driver_sql(_pinned(batch_guard._SOURCE, batch_guard._SOURCE_SHA256).decode(),
@@ -213,6 +230,7 @@ def _stage_preproposal(
                  due.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1))
     policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch)
     market = prepare_native_buy_market(admin, policy)
+    mark = stage_r21_market_mark(admin, market)
     plan = plan_native_buy_population()
     arms: tuple[Row, ...] = tuple({
         **phase._arm({}), "arm_code": code, "cost_allocation_weight_ppm": 1_000_000 if code == "Q0" else 0,
@@ -221,6 +239,7 @@ def _stage_preproposal(
     assert isinstance(q0_arm_id := q0_arm["arm_id"], UUID)
     experiment, unit = attach_native_buy_policy_parents(
         admin, policy, security, market_quote=market.quote, population=plan, planned_arms=arms,
+        valuation_selection=mark.values,
     )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
@@ -239,7 +258,8 @@ def _stage_preproposal(
         opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(opening_time, datetime) and stamp <= opening_time
         seed_opening_for_portfolio(conn, portfolio, balance=1000, opening_time=opening_time)
-        keys = {**lineage, **pkeys, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
+        valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
+        keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
     approve = approvals._approve
 
@@ -251,7 +271,7 @@ def _stage_preproposal(
     with patch.context() as scoped:
         scoped.setattr(approvals, "_approve", approve_non_quote)
         _activate_buy_config(admin, tenant, market, _settlement_deadline_us(policy), scoped)
-    return keys, market, plan
+    return keys, market, plan, mark
 
 
 def _install_sources(conn: Connection) -> None:
@@ -333,11 +353,12 @@ def _stage_mixed_inputs(
     return units[1], units[2]
 
 
-def _verify_r21_opening_allocation(capture: RowMapping, security: UUID) -> None:
-    """将真实开仓和独立合成估值、参考价接入完整 R21/R20。
+def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, security: UUID) -> None:
+    """将真实开仓、Q06 验证估值及合成参考价接入完整 R21/R20。
 
     Args:
         capture: O16 返回的已验证开仓、权重和费用。
+        mark: 从独立 Q06 和原 Q02 报价验证后读取的估值。
         security: 本组合的实际合成证券。
     Returns:
         无，核对 NAV、请求数量和现金约束后的可行数量。
@@ -357,16 +378,20 @@ def _verify_r21_opening_allocation(capture: RowMapping, security: UUID) -> None:
     fees = capture["fee_projection"]
     assert (fees["buy_fees"], fees["sell_fees"], fees["slippage_ppm"]) == ([], [], 0)
     schedule = FeeSchedule(currency, ())
-    # R21 选价来源尚待接入。这里分别提供合成估值和参考价，保留原 FILL 137 单独核验。
+    # R21 上一交易时段参考价仍由夹具提供，原 FILL 137 单独核验。
     execution = ProgrammeExecutionTerms(ExecutionPrice(100, currency), int(capture["lot_size"]), schedule, schedule, 0)
     eligibility = capture["unit"]["eligibility_result"]
     assert eligibility == "ELIGIBLE"
     units = (ProgrammeUnit(security, capture["target_weight_ppm"], eligibility, execution),)
     normalized: list[JsonValue] = [{"security_id": str(security), "target_weight_ppm": 1_000_000}]
     root = sha256(b"DAYU_BASELINE_TARGET_WEIGHT_PLAN_V1\0" + codec._canonical(normalized)).hexdigest()
+    assert capture["normalized_weight_plan_sha256"] == root
+    assert mark["security_id"] == security and mark["mark_currency"] == currency
+    valuations = (ValuationMark(security, ExecutionPrice(int(mark["mark_price_minor"]), currency)),)
     result = allocate_nav_weight_baseline_v1(
-        units, balances, lots, (ValuationMark(security, ExecutionPrice(200, currency)),), (),
-        currency=currency, settlement_cash_account_id=account, expected_weight_plan_sha256=root,
+        units, balances, lots, valuations, (),
+        currency=currency, settlement_cash_account_id=account,
+        expected_weight_plan_sha256=capture["normalized_weight_plan_sha256"],
     )
     assert result.nav_minor == 3000
     [target] = result.targets
@@ -381,7 +406,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
 ) -> None:
     """经隔离管理及应用引擎验证完整输入、开仓和批准报价，失配时抛断言或数据库异常。"""
     admin, app = shadow_v6_candidate_pg
-    keys, market, plan = _stage_preproposal(admin, monkeypatch)
+    keys, market, plan, mark_source = _stage_preproposal(admin, monkeypatch)
     tenant = keys["tenant_id"]
     assert isinstance(tenant, UUID)
     with admin.begin() as conn:
@@ -392,6 +417,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert isinstance(active, str)
         assert not any(_read_economic_rows(conn, tenant, _BASELINE_RELS).values())
     v6._assert_rejected(app, _O16, keys, "42501", "permission denied for function _read_o16_first_opening_sources_v1")
+    v6._assert_rejected(app, _R21_MARK, keys, "42501", "permission denied for function _read_o16_r21_valuation_marks_v1")
     for endpoint, suffix in ((_OPENING, "opening"), (_POPULATION, "population")):
         v6._assert_rejected(app, endpoint, keys, "42501", f"permission denied for function _read_o26_eligible_{suffix}_v1")
 
@@ -420,6 +446,29 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         v6._tenant(reviewer, keys)
         approvals._approve(reviewer, tenant, active, market.quote_source)
 
+    # 审核记录 append-only，错误和缺失两个见证均须在基线首写之前拒绝。
+    with pytest.raises(DBAPIError) as app_approval, app.begin() as outsider:
+        v6._tenant(outsider, keys)
+        approve_r21_mark(outsider, keys, mark_source)
+    assert isinstance(app_approval.value.orig, InsufficientPrivilege)
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as fixture:
+        v6._tenant(fixture, keys)
+        for wrong_roster in (False, True):
+            with pytest.raises(DBAPIError) as denied_mark, fixture.begin_nested():
+                if wrong_roster:
+                    approve_r21_mark(fixture, keys, mark_source, drift=True)
+                fixture.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                fixture.execute(_R21_MARK, keys).one()
+            assert isinstance(bad_mark := denied_mark.value.orig, CheckViolation)
+            assert bad_mark.diag.message_primary == "O16_R21_VALUATION_SOURCE_INVALID"
+        approve_r21_mark(fixture, keys, mark_source)
+        before_marks = _read_economic_rows(fixture, tenant, _MARK_RELS)
+        with pytest.raises(DBAPIError) as immutable_mark, fixture.begin_nested():
+            fixture.execute(_DRIFT_MARK_VALUES, keys)
+        assert isinstance(blocked_mark := immutable_mark.value.orig, CheckViolation)
+        assert blocked_mark.diag.message_primary == "QUANT_STORAGE_PROFILE_VIOLATION"
+
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
         v6._tenant(owner, keys)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -439,7 +488,11 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert capture["opening_commit"]["economic_commit_ordinal"] == 1
         assert capture["market_artifact"] == market.quote_source and capture["calendar_artifact"] == market.calendar
         assert capture["fill_reference_raw_bytes"] == b'{"fixture":"official-close"}'
-        _verify_r21_opening_allocation(capture, market.security_id)
+        mark = owner.execute(_R21_MARK, keys).mappings().one()
+        assert mark["raw_bytes"] == mark_source.raw and mark["market_artifact"] == mark_source.identity
+        assert mark["market_artifact"] != capture["market_artifact"]
+        assert mark["valuation_snapshot_sha256"] == keys["valuation_snapshot_sha256"]
+        _verify_r21_opening_allocation(capture, mark, market.security_id)
         with pytest.raises(DBAPIError) as spliced, owner.begin_nested():
             owner.execute(_O16, {**keys, "portfolio_sha256": "f" * 64}).one()
         assert isinstance(spliced.value.orig, CheckViolation)
@@ -475,6 +528,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         opening = owner.execute(_OPENING, keys).mappings().one()
         quote = owner.execute(_MARKET, keys).mappings().one()
         assert owner.execute(_O16, keys).mappings().one() == capture
+        assert owner.execute(_R21_MARK, keys).mappings().one() == mark
         assert quote["quote"] == capture["fill_reference_quote"]
         assert population["experiment"]["state"] == "RUNNING"
         assert population["batch"]["input_state"] == "INPUT_COMPLETE" and population["batch"]["execution_state"] == "OPEN"
@@ -552,6 +606,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert observer.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
         assert _read_economic_rows(observer, tenant, _ECONOMIC) == before
         assert _read_economic_rows(observer, tenant, _INPUTS) == before_inputs
+        assert _read_economic_rows(observer, tenant, _MARK_RELS) == before_marks
         assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
 
     with admin.begin() as writer:

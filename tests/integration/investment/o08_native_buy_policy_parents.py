@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from json import loads
 from uuid import UUID, uuid4
 
@@ -48,6 +49,14 @@ _ADVANCE = text("""
     UPDATE dayu_platform.quant_experiments SET state=:new_state,row_version=row_version+1
     WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,state,row_version)
         =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:old_state,:old_version)
+    RETURNING *
+""")
+_SEAL_VALUATION = text("""
+    UPDATE dayu_platform.quant_valuation_snapshots v
+    SET state='SEALED',row_version=1,sealed_at=:sealed_at,valuation_snapshot_sha256=:new_sha256
+    WHERE (v.tenant_id,v.valuation_snapshot_id,v.valuation_snapshot_version,v.valuation_snapshot_sha256)
+        =(:tenant_id,:valuation_snapshot_id,:valuation_snapshot_version,:valuation_snapshot_sha256)
+      AND v.state='DRAFT' AND v.row_version=0
     RETURNING *
 """)
 _POLICY_FKS = text("""
@@ -239,6 +248,7 @@ def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
     *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
     assessment_funding: Row | None = None, retained_evidence: Row | None = None,
+    valuation_selection: bytes | None = None,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -254,6 +264,7 @@ def _seed_unit(
         population: 可选的单一 Q12 和三个执行槽的预声明摘要。
         assessment_funding: 首次物化时应封存进 Q07 的期初资金工件。
         retained_evidence: 已提交的原生证据包完整键。
+        valuation_selection: 如有，使用原 Q06 守卫封存的合成估值选择字节。
     Returns:
         新插入的 Q12 MATERIALIZED 整行。
     Raises:
@@ -270,7 +281,10 @@ def _seed_unit(
                 sealed.update(quote_knowledge)
         if "currency" in sealed:
             sealed["currency"] = currency
-        snapshots._insert(conn, table.name, sealed)
+        if table.key_prefix == "valuation_snapshot" and valuation_selection is not None:
+            sealed = _seal_valuation_selection(conn, sealed, valuation_selection, stamp)
+        else:
+            snapshots._insert(conn, table.name, sealed)
         snapshot_keys.update((key, value) for key, value in sealed.items() if key.startswith(_SNAPSHOT_PREFIXES))
     batch = {**{key: experiment[key] for key in phase._EXPERIMENT_KEY}, **snapshots._ids("decision_batch")}
     unit_ids = snapshots._ids("unit")
@@ -317,6 +331,28 @@ def _seed_unit(
     return dict(conn.execute(_UNIT_READ, unit).mappings().one())
 
 
+def _seal_valuation_selection(conn: Connection, snapshot: Row, values: bytes, stamp: datetime) -> Row:
+    """参数为连接、Q06、合成选择字节和时点。经原守卫封存并返回整行，失配时抛异常。"""
+    method = "REVIEWED_R21_MARK_V1"
+    draft = {**snapshot, "valuation_method": method, "values_bytes": values,
+             "state": "DRAFT", "row_version": 0, "sealed_at": None}
+    scope = []
+    for key in (
+        "tenant_id", "valuation_snapshot_id", "valuation_snapshot_version",
+        "input_snapshot_id", "input_snapshot_version", "input_snapshot_sha256",
+        "market_event_snapshot_id", "market_event_snapshot_version", "market_event_snapshot_sha256",
+    ):
+        item = draft[key]
+        assert isinstance(item, (UUID, str, int))
+        scope.append(str(item) if isinstance(item, UUID) else item)
+    assert isinstance(currency := draft["currency"], str)
+    digest = codec._domain_hash("DAYU_STAGED_Q06_R21_MARK_V1", codec._canonical([
+        *scope, method, currency, sha256(values).hexdigest(),
+    ]))
+    snapshots._insert(conn, "quant_valuation_snapshots", draft)
+    return dict(conn.execute(_SEAL_VALUATION, {**draft, "new_sha256": digest, "sealed_at": stamp}).mappings().one())
+
+
 def _quote_knowledge(policy: Row, quote: Row) -> Row:
     """参数为已封存策略与实际报价。返回首批快照截点，报价与策略知识窗失配时抛断言。"""
     assert quote["schema_name"] == "investment.market-price-input"
@@ -336,7 +372,7 @@ def _quote_knowledge(policy: Row, quote: Row) -> Row:
 def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
     population: NativeBuyPopulationPlan | None = None, assessment_funding: Row | None = None,
-    retained_evidence: Row | None = None, planned_arms: tuple[Row, ...] = (),
+    retained_evidence: Row | None = None, planned_arms: tuple[Row, ...] = (), valuation_selection: bytes | None = None,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -349,6 +385,7 @@ def attach_native_buy_policy_parents(
         assessment_funding: 可选已提交 Q02 资金工件，在 Q12 首次绑定前封存同一证据包。
         retained_evidence: 可选实际 Q07 完整键，用于 Q12 首次物化。
         planned_arms: 可选原 Q11 草稿期登记成员，先于 Q10 准入。
+        valuation_selection: 可选合成 Q06 原生封存字节。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -383,7 +420,7 @@ def attach_native_buy_policy_parents(
             assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
                               quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding,
-                              retained_evidence=retained_evidence)
+                              retained_evidence=retained_evidence, valuation_selection=valuation_selection)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid
