@@ -49,7 +49,14 @@ from tests.integration.investment.o08_native_buy_policy_parents import (
     attach_native_buy_policy_parents,
     plan_native_buy_population,
 )
-from tests.integration.investment.o16_r21_mark_fixture import R21MarkFixture, approve_r21_mark, stage_r21_market_mark
+from tests.integration.investment.o16_r21_mark_fixture import (
+    R21MarkFixture,
+    R21ReferenceFixture,
+    approve_r21_mark,
+    approve_r21_prior_close,
+    stage_r21_market_mark,
+    stage_r21_prior_close,
+)
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
@@ -65,13 +72,30 @@ _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "1d3932c98448ebf8a272f6971920ddc4ac2f39538a140f33751fece1ff649669"),
-    ("o16-r21-valuation-source.sql", "af7b6ed8f79d204c1397195537a932da8042fdb08a53caa8f9b2edb3ea8e25db"),
+    ("o16-first-opening-sources.sql", "2edc7e573aea32385aa46978adadd7a84498dc0796af5421337c60f2861ae3f6"),
+    ("o16-r21-valuation-source.sql", "62c16bc5770fb1b40d2b6d4de1a2e8c012051d9663afb4390cda0068dae058aa"),
+    ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
 )
 _R21_MARK = text("""
     SELECT * FROM dayu_platform._read_o16_r21_valuation_marks_v1(
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64))
     )
+""")
+_R21_REFERENCE = text("""
+    SELECT * FROM dayu_platform._read_o16_r21_prior_close_v1(
+        :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id
+    )
+""")
+_O16_CONTEXT = text("""
+    SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.cash) AS cash,to_jsonb(c.lots) AS lots,
+           to_jsonb(c.opening_commit) AS opening_commit,c.fee_projection,c.lot_size,
+           c.target_weight_ppm,c.normalized_weight_plan_sha256
+    FROM dayu_platform._read_o16_first_opening_context_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),
+        :unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:candidate_id,:security_id,
+        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
+    ) c
 """)
 _O16 = text("""
     SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.slot) AS slot,to_jsonb(c.portfolio) AS portfolio,
@@ -192,13 +216,14 @@ _INPUT_LOCKS = (
 
 
 def _stage_preproposal(
-    admin: Engine, patch: pytest.MonkeyPatch,
-) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture]:
+    admin: Engine, patch: pytest.MonkeyPatch, *, forward_reference: bool = False,
+) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
     Args:
         admin: 独占合成数据库的管理引擎。
         patch: 临时控制市场审批的夹具。
+        forward_reference: 使用独立向前执行窗口和 Q03 前一收盘，省略成交配置。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -228,9 +253,14 @@ def _stage_preproposal(
     due = now + timedelta(minutes=2)
     cutoff = min(now.replace(microsecond=0) - timedelta(seconds=1),
                  due.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1))
-    policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch)
+    if forward_reference:
+        if (due + timedelta(seconds=3)).date() != due.date():
+            due = due.replace(hour=0, minute=0, second=10, microsecond=0) + timedelta(days=1)
+        cutoff = due.replace(hour=16, minute=0, second=1, microsecond=0) - timedelta(days=1)
+    policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch, forward_reference=forward_reference)
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
+    reference = stage_r21_prior_close(admin, market) if forward_reference else None
     plan = plan_native_buy_population()
     arms: tuple[Row, ...] = tuple({
         **phase._arm({}), "arm_code": code, "cost_allocation_weight_ppm": 1_000_000 if code == "Q0" else 0,
@@ -240,6 +270,7 @@ def _stage_preproposal(
     experiment, unit = attach_native_buy_policy_parents(
         admin, policy, security, market_quote=market.quote, population=plan, planned_arms=arms,
         valuation_selection=mark.values,
+        reference_selection=None if reference is None else (reference.artifact, reference.manifest),
     )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
@@ -268,10 +299,11 @@ def _stage_preproposal(
         if source["artifact_id"] != market.quote_source["artifact_id"]:
             approve(conn, scoped_tenant, config, source)
 
-    with patch.context() as scoped:
-        scoped.setattr(approvals, "_approve", approve_non_quote)
-        _activate_buy_config(admin, tenant, market, _settlement_deadline_us(policy), scoped)
-    return keys, market, plan, mark
+    if reference is None:
+        with patch.context() as scoped:
+            scoped.setattr(approvals, "_approve", approve_non_quote)
+            _activate_buy_config(admin, tenant, market, _settlement_deadline_us(policy), scoped)
+    return keys, market, plan, mark, reference
 
 
 def _install_sources(conn: Connection) -> None:
@@ -353,13 +385,14 @@ def _stage_mixed_inputs(
     return units[1], units[2]
 
 
-def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, security: UUID) -> None:
-    """将真实开仓、Q06 验证估值及合成参考价接入完整 R21/R20。
+def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, security: UUID, reference_minor: int) -> None:
+    """将真实开仓、Q06 验证估值及参考价接入完整 R21/R20。
 
     Args:
         capture: O16 返回的已验证开仓、权重和费用。
         mark: 从独立 Q06 和原 Q02 报价验证后读取的估值。
         security: 本组合的实际合成证券。
+        reference_minor: 同一组合的整数参考价。
     Returns:
         无，核对 NAV、请求数量和现金约束后的可行数量。
     Raises:
@@ -378,8 +411,9 @@ def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, securi
     fees = capture["fee_projection"]
     assert (fees["buy_fees"], fees["sell_fees"], fees["slippage_ppm"]) == ([], [], 0)
     schedule = FeeSchedule(currency, ())
-    # R21 上一交易时段参考价仍由夹具提供，原 FILL 137 单独核验。
-    execution = ProgrammeExecutionTerms(ExecutionPrice(100, currency), int(capture["lot_size"]), schedule, schedule, 0)
+    execution = ProgrammeExecutionTerms(
+        ExecutionPrice(reference_minor, currency), int(capture["lot_size"]), schedule, schedule, 0,
+    )
     eligibility = capture["unit"]["eligibility_result"]
     assert eligibility == "ELIGIBLE"
     units = (ProgrammeUnit(security, capture["target_weight_ppm"], eligibility, execution),)
@@ -406,7 +440,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
 ) -> None:
     """经隔离管理及应用引擎验证完整输入、开仓和批准报价，失配时抛断言或数据库异常。"""
     admin, app = shadow_v6_candidate_pg
-    keys, market, plan, mark_source = _stage_preproposal(admin, monkeypatch)
+    keys, market, plan, mark_source, _ = _stage_preproposal(admin, monkeypatch)
     tenant = keys["tenant_id"]
     assert isinstance(tenant, UUID)
     with admin.begin() as conn:
@@ -492,7 +526,7 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert mark["raw_bytes"] == mark_source.raw and mark["market_artifact"] == mark_source.identity
         assert mark["market_artifact"] != capture["market_artifact"]
         assert mark["valuation_snapshot_sha256"] == keys["valuation_snapshot_sha256"]
-        _verify_r21_opening_allocation(capture, mark, market.security_id)
+        _verify_r21_opening_allocation(capture, mark, market.security_id, 100)
         with pytest.raises(DBAPIError) as spliced, owner.begin_nested():
             owner.execute(_O16, {**keys, "portfolio_sha256": "f" * 64}).one()
         assert isinstance(spliced.value.orig, CheckViolation)
@@ -627,3 +661,63 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
                 owner.execute(_POPULATION, rejected).one()
             assert isinstance(source_error := denied.value.orig, CheckViolation)
             assert source_error.diag.message_primary == "O26_ELIGIBLE_POPULATION_SOURCE_INVALID"
+
+
+def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在合成独占库从已审核 Q03、Q06 和原账本直接计算 R21。身份漂移时应拒绝。"""
+    admin, app = shadow_v6_candidate_pg
+    keys, market, _, mark_source, reference_source = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    assert reference_source is not None and isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as writer:
+        _install_sources(writer)
+        v6._tenant(writer, keys)
+        o11._complete_inputs(writer, keys)
+        approve_r21_mark(writer, keys, mark_source)
+        assert writer.execute(_ACTIVE, keys).scalar_one_or_none() is None
+        assert not any(_read_economic_rows(writer, tenant, _BASELINE_RELS).values())
+
+    v6._assert_rejected(app, _R21_REFERENCE, keys, "42501", "permission denied for function _read_o16_r21_prior_close_v1")
+    for bad_approval in (False, True):
+        with pytest.raises(DBAPIError) as rejected, admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+            v6._tenant(owner, keys)
+            if bad_approval:
+                approve_r21_prior_close(owner, keys, reference_source, drift=True)
+            owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            owner.execute(_R21_REFERENCE, keys).one()
+        assert isinstance(bad_reference := rejected.value.orig, CheckViolation)
+        assert bad_reference.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+
+    immutable = _ECONOMIC + _MARK_RELS + (
+        "dayu_platform.quant_data_snapshots", "dayu_platform.staged_r21_reference_approvals_v1",
+    )
+    with admin.begin() as reviewer:
+        v6._tenant(reviewer, keys)
+        approve_r21_prior_close(reviewer, keys, reference_source)
+        before = _read_economic_rows(reviewer, tenant, immutable)
+
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        # 原 C13 和 Q15 锁在同一事务内保护两个独立已审核来源的计算。
+        capture = owner.execute(_O16_CONTEXT, keys).mappings().one()
+        reference = owner.execute(_R21_REFERENCE, keys).mappings().one()
+        mark = owner.execute(_R21_MARK, keys).mappings().one()
+        assert reference["security_id"] == market.security_id and reference["reference_currency"] == "USD"
+        assert (reference["calendar_session_ordinal"], reference["reference_at"]) == (0, reference_source.close_at)
+        assert reference["reference_at"] < market.cutoff_at
+        assert reference["session_schedule_artifact"] == reference_source.schedule
+        assert reference["market_artifact"] != mark["market_artifact"]
+        assert reference["reference_price_minor"] == 100 and reference["raw_bytes"] == reference_source.raw
+        assert capture["opening_commit"]["economic_commit_ordinal"] == 1
+        _verify_r21_opening_allocation(capture, mark, market.security_id, int(reference["reference_price_minor"]))
+        with pytest.raises(DBAPIError) as wrong_slot, owner.begin_nested():
+            owner.execute(_R21_REFERENCE, {**keys, "decision_slot_id": uuid4()}).one()
+        assert isinstance(wrong_slot.value.orig, CheckViolation)
+
+    with admin.begin() as verifier:
+        assert _read_economic_rows(verifier, tenant, immutable) == before
+        assert not any(_read_economic_rows(verifier, tenant, _BASELINE_RELS).values())
+        assert verifier.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
+        assert verifier.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA

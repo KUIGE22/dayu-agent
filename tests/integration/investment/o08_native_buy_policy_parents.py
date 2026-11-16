@@ -59,6 +59,14 @@ _SEAL_VALUATION = text("""
       AND v.state='DRAFT' AND v.row_version=0
     RETURNING *
 """)
+_SEAL_DATA = text("""
+    UPDATE dayu_platform.quant_data_snapshots d
+    SET state='SEALED',row_version=1,sealed_at=:sealed_at
+    WHERE (d.tenant_id,d.data_snapshot_id,d.data_snapshot_version,d.data_snapshot_sha256)
+        =(:tenant_id,:data_snapshot_id,:data_snapshot_version,:data_snapshot_sha256)
+      AND d.state='DRAFT' AND d.row_version=0
+    RETURNING *
+""")
 _POLICY_FKS = text("""
     SELECT c.conname::text,c.confmatchtype::text,c.convalidated,c.condeferrable,
            ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(attnum,ordinal)
@@ -248,7 +256,7 @@ def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
     *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
     assessment_funding: Row | None = None, retained_evidence: Row | None = None,
-    valuation_selection: bytes | None = None,
+    valuation_selection: bytes | None = None, reference_selection: tuple[Row, bytes] | None = None,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -265,6 +273,7 @@ def _seed_unit(
         assessment_funding: 首次物化时应封存进 Q07 的期初资金工件。
         retained_evidence: 已提交的原生证据包完整键。
         valuation_selection: 如有，使用原 Q06 守卫封存的合成估值选择字节。
+        reference_selection: 如有，使用 Q03 原守卫封存独立收盘工件和选择字节。
     Returns:
         新插入的 Q12 MATERIALIZED 整行。
     Raises:
@@ -283,6 +292,11 @@ def _seed_unit(
             sealed["currency"] = currency
         if table.key_prefix == "valuation_snapshot" and valuation_selection is not None:
             sealed = _seal_valuation_selection(conn, sealed, valuation_selection, stamp)
+        elif table.key_prefix == "data_snapshot" and reference_selection is not None:
+            reference, manifest = reference_selection
+            sealed.update({key: reference[key] for key in _ARTIFACT_KEY[1:]}, manifest_bytes=manifest)
+            snapshots._insert(conn, table.name, {**sealed, "state": "DRAFT", "row_version": 0, "sealed_at": None})
+            sealed = dict(conn.execute(_SEAL_DATA, sealed).mappings().one())
         else:
             snapshots._insert(conn, table.name, sealed)
         snapshot_keys.update((key, value) for key, value in sealed.items() if key.startswith(_SNAPSHOT_PREFIXES))
@@ -373,6 +387,7 @@ def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
     population: NativeBuyPopulationPlan | None = None, assessment_funding: Row | None = None,
     retained_evidence: Row | None = None, planned_arms: tuple[Row, ...] = (), valuation_selection: bytes | None = None,
+    reference_selection: tuple[Row, bytes] | None = None,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -386,6 +401,7 @@ def attach_native_buy_policy_parents(
         retained_evidence: 可选实际 Q07 完整键，用于 Q12 首次物化。
         planned_arms: 可选原 Q11 草稿期登记成员，先于 Q10 准入。
         valuation_selection: 可选合成 Q06 原生封存字节。
+        reference_selection: 可选 Q03 独立参考工件和已封存选择字节。
     Returns:
         持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
     Raises:
@@ -420,7 +436,8 @@ def attach_native_buy_policy_parents(
             assert isinstance(source_sealed_at := source["sealed_at"], datetime) and source_sealed_at <= stamp
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
                               quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding,
-                              retained_evidence=retained_evidence, valuation_selection=valuation_selection)
+                              retained_evidence=retained_evidence, valuation_selection=valuation_selection,
+                              reference_selection=reference_selection)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid

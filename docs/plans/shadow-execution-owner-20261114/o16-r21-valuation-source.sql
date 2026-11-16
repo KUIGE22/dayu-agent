@@ -1,3 +1,80 @@
+-- 共享已审阅的 Q02 原始市场记录及精确来源闭包；审核范围由外层读取器绑定。
+CREATE FUNCTION dayu_platform._read_o16_reviewed_market_document_v1(
+    p_tenant uuid,p_artifact json,p_market_bytes_sha character,p_roster_sha character,p_snapshot_at timestamptz
+) RETURNS TABLE (document json,receipt json)
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    market record;
+    roster json[];
+    observed_roster jsonb;
+    invalid constant text:='O16_R21_MARKET_ARTIFACT_INVALID';
+BEGIN
+    IF current_user<>'dayu_platform_function_owner' OR p_tenant IS NULL
+       OR p_tenant::text IS DISTINCT FROM current_setting('app.tenant_id',true) OR pg_my_temp_schema()<>0 THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    PERFORM dayu_platform._rr_t_sealedartifactidentityv1_f2d51428(p_artifact);
+    SELECT a.inline_bytes,a.producer_receipt_bytes,a.sealed_at,a.media_type,a.content_mode INTO STRICT market
+    FROM dayu_platform.quant_artifacts a
+    WHERE (a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256,a.schema_name,a.schema_version,
+           a.producer_receipt_schema_name,a.producer_receipt_schema_version,a.producer_receipt_sha256)
+        =(p_tenant,(p_artifact->>'artifact_id')::uuid,(p_artifact->>'artifact_version')::bigint,
+          p_artifact->>'artifact_content_sha256','investment.market-price-input',1,
+          p_artifact->>'producer_receipt_schema_name',(p_artifact->>'producer_receipt_schema_version')::integer,
+          p_artifact->>'producer_receipt_sha256')
+      AND (p_artifact->>'tenant_id',p_artifact->>'schema_name',p_artifact->>'schema_version')
+        =(p_tenant::text,'investment.market-price-input','1')
+      AND a.content_mode='INLINE' AND a.media_type='application/json' AND a.state='SEALED'
+      AND a.sealed_at<=p_snapshot_at;
+    document:=dayu_platform.parse_pg_retained_canonical_document_v1(market.inline_bytes);
+    receipt:=dayu_platform.check_pg_retained_original_receipt_v1(json_build_object(
+        'source',p_artifact,'producer_receipt_bytes_hex',encode(market.producer_receipt_bytes,'hex'),
+        'media_type',market.media_type,'content_mode',market.content_mode));
+    roster:=dayu_platform.sources_pg_retained_market_price_input_v1(document,p_artifact,receipt);
+    IF encode(sha256(market.inline_bytes),'hex') IS DISTINCT FROM p_market_bytes_sha::text
+       OR dayu_platform.hash_pg_retained_candidate_business_content_v1(p_artifact,document,'INLINE',NULL,roster)
+          IS DISTINCT FROM p_artifact->>'artifact_content_sha256'
+       OR dayu_platform.encode_pg_retained_json_value_v1(to_json(roster),1) IS DISTINCT FROM
+            dayu_platform.encode_pg_retained_json_value_v1(receipt->'source_refs',1)
+       OR (document->'coverage'->>'complete_record_count')::bigint IS DISTINCT FROM
+            json_array_length(document->'coverage'->'records')::bigint
+       OR document->'coverage'->>'complete_records_root_sha256' IS DISTINCT FROM
+            dayu_platform._economic_hash_v1_internal('DAYU_STAGED_Q06_R21_COVERAGE_RECORDS_V1',
+                dayu_platform.encode_pg_retained_json_value_v1(document->'coverage'->'records',1))::text
+       OR ((receipt->>'issued_at')::timestamptz<=market.sealed_at) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT jsonb_agg(jsonb_build_array(parent.identity,encode(sha256(a.inline_bytes),'hex')) ORDER BY parent.ordinal)
+    INTO observed_roster
+    FROM unnest(roster) WITH ORDINALITY parent(identity,ordinal)
+    JOIN dayu_platform.quant_artifacts a ON (
+        a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256,a.schema_name,a.schema_version,
+        a.producer_receipt_schema_name,a.producer_receipt_schema_version,a.producer_receipt_sha256
+    )=(p_tenant,(parent.identity->>'artifact_id')::uuid,(parent.identity->>'artifact_version')::bigint,
+       parent.identity->>'artifact_content_sha256',parent.identity->>'schema_name',
+       (parent.identity->>'schema_version')::integer,parent.identity->>'producer_receipt_schema_name',
+       (parent.identity->>'producer_receipt_schema_version')::integer,parent.identity->>'producer_receipt_sha256')
+    WHERE parent.identity->>'tenant_id'=p_tenant::text AND a.state='SEALED' AND a.content_mode='INLINE'
+      AND a.inline_bytes IS NOT NULL AND encode(sha256(a.producer_receipt_bytes),'hex')=a.producer_receipt_sha256::text
+      AND a.sealed_at<=market.sealed_at;
+    IF jsonb_array_length(observed_roster) IS DISTINCT FROM cardinality(roster)
+       OR dayu_platform._economic_hash_v1_internal(
+          'DAYU_STAGED_Q06_R21_SOURCE_ROSTER_V1',dayu_platform.encode_pg_retained_json_value_v1(observed_roster::json,1))
+          IS DISTINCT FROM p_roster_sha THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._read_o16_reviewed_market_document_v1(uuid,json,character,character,timestamptz)
+    OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._read_o16_reviewed_market_document_v1(uuid,json,character,character,timestamptz)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 -- 独立审核的 Q06 估值选价。Q02 原始记录、Q05/Q03 截点和选择清单均须匹配。
 CREATE TABLE dayu_platform.staged_r21_mark_approvals_v1 (
     tenant_id uuid NOT NULL,
@@ -47,11 +124,8 @@ AS $body$
 DECLARE
     selected record;
     manifest json;
-    market record;
     document json;
     receipt json;
-    roster json[];
-    observed_roster jsonb;
     calendar_document json;
     calendar_day json;
     policy_document json;
@@ -120,60 +194,15 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     market_artifact:=manifest->'market_artifact';
-    PERFORM dayu_platform._rr_t_sealedartifactidentityv1_f2d51428(market_artifact);
-    SELECT a.inline_bytes,a.producer_receipt_bytes,a.sealed_at,a.media_type,a.content_mode INTO STRICT market
-    FROM dayu_platform.quant_artifacts a
-    WHERE (a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256,a.schema_name,a.schema_version,
-           a.producer_receipt_schema_name,a.producer_receipt_schema_version,a.producer_receipt_sha256)
-        =(p_tenant,(market_artifact->>'artifact_id')::uuid,(market_artifact->>'artifact_version')::bigint,
-          market_artifact->>'artifact_content_sha256','investment.market-price-input',1,
-          market_artifact->>'producer_receipt_schema_name',(market_artifact->>'producer_receipt_schema_version')::integer,
-          market_artifact->>'producer_receipt_sha256')
-      AND (market_artifact->>'tenant_id',market_artifact->>'schema_name',market_artifact->>'schema_version')
-        =(p_tenant::text,'investment.market-price-input','1')
-      AND a.content_mode='INLINE' AND a.media_type='application/json' AND a.state='SEALED'
-      AND a.sealed_at<=selected.sealed_at;
-    document:=dayu_platform.parse_pg_retained_canonical_document_v1(market.inline_bytes);
-    receipt:=dayu_platform.check_pg_retained_original_receipt_v1(json_build_object(
-        'source',market_artifact,'producer_receipt_bytes_hex',encode(market.producer_receipt_bytes,'hex'),
-        'media_type',market.media_type,'content_mode',market.content_mode));
-    roster:=dayu_platform.sources_pg_retained_market_price_input_v1(document,market_artifact,receipt);
+    SELECT source.document,source.receipt INTO STRICT document,receipt
+    FROM dayu_platform._read_o16_reviewed_market_document_v1(
+        p_tenant,market_artifact,selected.market_bytes_sha256,selected.source_roster_sha256,selected.sealed_at) source;
     policy_document:=dayu_platform.parse_pg_retained_canonical_document_v1(selected.policy_bytes);
-    IF encode(sha256(market.inline_bytes),'hex') IS DISTINCT FROM selected.market_bytes_sha256::text
-       OR dayu_platform.hash_pg_retained_candidate_business_content_v1(market_artifact,document,'INLINE',NULL,roster)
-          IS DISTINCT FROM market_artifact->>'artifact_content_sha256'
-       OR dayu_platform.encode_pg_retained_json_value_v1(to_json(roster),1) IS DISTINCT FROM
-            dayu_platform.encode_pg_retained_json_value_v1(receipt->'source_refs',1)
-       OR document->'knowledge'->>'timezone_name' IS DISTINCT FROM selected.timezone_name
+    IF document->'knowledge'->>'timezone_name' IS DISTINCT FROM selected.timezone_name
        OR document->'knowledge'->'calendar'->>'artifact_content_sha256' IS DISTINCT FROM selected.calendar_snapshot_sha256::text
        OR (document->'knowledge'->>'as_of_at')::timestamptz IS DISTINCT FROM selected.as_of_at
        OR (document->'knowledge'->>'cutoff_at')::timestamptz IS DISTINCT FROM selected.cutoff_at
-       OR (document->'knowledge')::jsonb IS DISTINCT FROM (policy_document->'knowledge')::jsonb
-       OR (document->'coverage'->>'complete_record_count')::bigint IS DISTINCT FROM
-            json_array_length(document->'coverage'->'records')::bigint
-       OR document->'coverage'->>'complete_records_root_sha256' IS DISTINCT FROM
-            dayu_platform._economic_hash_v1_internal('DAYU_STAGED_Q06_R21_COVERAGE_RECORDS_V1',
-                dayu_platform.encode_pg_retained_json_value_v1(document->'coverage'->'records',1))::text
-       OR ((receipt->>'issued_at')::timestamptz<=market.sealed_at) IS NOT TRUE THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
-    END IF;
-    SELECT jsonb_agg(jsonb_build_array(parent.identity,encode(sha256(a.inline_bytes),'hex')) ORDER BY parent.ordinal)
-    INTO observed_roster
-    FROM unnest(roster) WITH ORDINALITY parent(identity,ordinal)
-    JOIN dayu_platform.quant_artifacts a ON (
-        a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256,a.schema_name,a.schema_version,
-        a.producer_receipt_schema_name,a.producer_receipt_schema_version,a.producer_receipt_sha256
-    )=(p_tenant,(parent.identity->>'artifact_id')::uuid,(parent.identity->>'artifact_version')::bigint,
-       parent.identity->>'artifact_content_sha256',parent.identity->>'schema_name',
-       (parent.identity->>'schema_version')::integer,parent.identity->>'producer_receipt_schema_name',
-       (parent.identity->>'producer_receipt_schema_version')::integer,parent.identity->>'producer_receipt_sha256')
-    WHERE parent.identity->>'tenant_id'=p_tenant::text AND a.state='SEALED' AND a.content_mode='INLINE'
-      AND a.inline_bytes IS NOT NULL AND encode(sha256(a.producer_receipt_bytes),'hex')=a.producer_receipt_sha256::text
-      AND a.sealed_at<=market.sealed_at;
-    IF jsonb_array_length(observed_roster) IS DISTINCT FROM cardinality(roster)
-       OR dayu_platform._economic_hash_v1_internal(
-          'DAYU_STAGED_Q06_R21_SOURCE_ROSTER_V1',dayu_platform.encode_pg_retained_json_value_v1(observed_roster::json,1))
-          IS DISTINCT FROM selected.source_roster_sha256 THEN
+       OR (document->'knowledge')::jsonb IS DISTINCT FROM (policy_document->'knowledge')::jsonb THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     SELECT dayu_platform.parse_pg_retained_canonical_document_v1(a.inline_bytes) INTO STRICT calendar_document
@@ -244,6 +273,9 @@ BEGIN
         RETURN NEXT;
     END LOOP;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+WHEN check_violation THEN
+    IF SQLERRM<>'O16_R21_MARKET_ARTIFACT_INVALID' THEN RAISE; END IF;
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 END;
 $body$;

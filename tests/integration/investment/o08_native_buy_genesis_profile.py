@@ -136,7 +136,8 @@ def buy_policy_bytes(
 ) -> bytes:
     """把同一八源类型投射为完整 34 键骨架；实际工件引用留给 O02 计划绑定。"""
     cutoff = as_of_at if cutoff_at is None else cutoff_at
-    assert window_start <= as_of_at <= cutoff < window_end
+    assert window_start < window_end
+    assert window_start <= as_of_at <= cutoff < window_end or cutoff == as_of_at <= window_start
     vectors = loads(archive._archived_sql(f"{full34._VECTORS}/vectors.json", full34._VECTOR_SHA))
     document: JsonValue = loads(b64decode(vectors["policy_bytes_base64"], validate=True))
     assert isinstance(document, dict) and len(document) == 34
