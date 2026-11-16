@@ -295,6 +295,7 @@ def _settlement_deadline_us(policy: Row) -> int:
 def _activate_buy_config(
     admin: Engine, tenant: UUID, market: NativeBuyMarket, deadline_us: int, monkeypatch: pytest.MonkeyPatch,
     *, producer_body_sha256: str = buy._COMBINED_BODY_SHA,
+    expected: tuple[int, int, int] | tuple[None, None, None] = (None, None, None),
 ) -> None:
     """通过既有发布角色提交已审核同窗配置，来源审核保留完整 Q02 身份。"""
     config, binding = sources.config, sources.binding
@@ -308,14 +309,14 @@ def _activate_buy_config(
         with binding._publisher_engine(admin) as (publisher, login):
             with admin.begin() as conn:
                 phase.snapshots._set_tenant(conn, tenant)
-                release = binding._release(conn, tenant, login, document, version=1)
+                release = binding._release(conn, tenant, login, document, version=(expected[1] or 0)+1)
                 assert isinstance(config_sha := release["config_hash"], str)
                 for identity in market.approvals:
                     sources._approve(conn, tenant, config_sha, identity)
             with publisher.begin() as conn:
                 binding._scope_publisher(conn, release)
                 conn.execute(binding._PUBLISH, release).one()
-                conn.execute(binding._ACTIVATE, binding._activate_params(release, expected=(None, None, None))).one()
+                conn.execute(binding._ACTIVATE, binding._activate_params(release, expected=expected)).one()
 
 
 def _read_economic_rows(

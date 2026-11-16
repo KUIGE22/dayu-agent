@@ -94,7 +94,7 @@ def install_native_buy_settlement(admin: Engine) -> None:
 
 def settle_native_policy_buy(
     admin: Engine, app: Engine, pending: Row, monkeypatch: pytest.MonkeyPatch,
-    *, p09_terminal_clock: bool = False,
+    *, p09_terminal_clock: bool = False, sibling_sell: bool = False,
 ) -> ShadowSettlementReadback:
     """以真实 Q21 到期 Job 结算并恢复一次实际提交确认丢失。
 
@@ -104,6 +104,7 @@ def settle_native_policy_buy(
         pending: 已提交 BUY FILL 生成的真实初代 Q21 整行。
         monkeypatch: 只用于丢弃首个经济事务提交确认。
         p09_terminal_clock: 读回时启用原 P09 终态验证器要求的 owner 和同租户范围。
+        sibling_sell: 同组合的另一个证券已在到期前完成 SELL，须保留该笔原准入及成交。
     Returns:
         由原持久 Q21、Q75、Q78、Q74 和 T1_RELEASE 账本验证的结算结果。
     Raises:
@@ -117,10 +118,12 @@ def settle_native_policy_buy(
     assert isinstance(tenant, UUID) and isinstance(obligation, UUID) and isinstance(identity, str)
     assert isinstance(due, datetime) and isinstance(deadline, datetime) and due < deadline
     keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation}
+    prior_effects = ["ADMISSION", "FILL"] * (2 if sibling_sell else 1)
+    settlement_ordinal = 6 if sibling_sell else 4
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
         assert conn.execute(chain._CHAIN, keys).one() == (
-            "PENDING", "PENDING_T1", None, ["CREATED"], ["ADMISSION", "FILL"], 0,
+            "PENDING", "PENDING_T1", None, ["CREATED"], prior_effects, 0,
         )
         assert conn.execute(chain._CHECKPOINT, pending).one() == ("FILLED_SETTLEMENT_PENDING", None, None, None, None, None)
 
@@ -142,7 +145,7 @@ def settle_native_policy_buy(
     assert enqueue_settlement_job(generic, scope, obligation, identity) == queued
     with admin.connect() as conn:
         assert conn.execute(chain._CHAIN, keys).one() == (
-            "CONFIRMED", "PENDING_T1", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED"], ["ADMISSION", "FILL"], 1,
+            "CONFIRMED", "PENDING_T1", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED"], prior_effects, 1,
         )
     remaining = (due - chain._clock(admin)).total_seconds()
     assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
@@ -171,7 +174,7 @@ def settle_native_policy_buy(
                 observer.exec_driver_sql("SET TRANSACTION READ ONLY")
                 assert observer.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one() != backends[0]
                 assert observer.execute(_JOB_STATE, keys).scalar_one() == "leased"
-                o15._assert_committed_settlement(observer, pending)
+                o15._assert_committed_settlement(observer, pending, expected_ordinal=settlement_ordinal)
                 committed = _read_economic_rows(observer, tenant, _ECONOMIC_TABLES)
             driver.close()
             raise OperationalError("synthetic O08 BUY O15 COMMIT acknowledgement loss")
@@ -192,7 +195,7 @@ def settle_native_policy_buy(
         assert observer.execute(chain._CHECKPOINT, pending).one() == ("SETTLED", None, None, None, None, None)
         assert observer.execute(chain._CHAIN, keys).one() == (
             "CONFIRMED", "SETTLED", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED", "DUE", "SETTLED"],
-            ["ADMISSION", "FILL", "SETTLEMENT"], 1,
+            [*prior_effects, "SETTLEMENT"], 1,
         )
         if p09_terminal_clock:
             v6._tenant(observer, keys)
@@ -201,7 +204,7 @@ def settle_native_policy_buy(
         if p09_terminal_clock:
             observer.exec_driver_sql("RESET ROLE")
         assert (retained.portfolio_id, retained.unit_id) == (pending["portfolio_id"], pending["unit_id"])
-        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", 4, 4)
+        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", settlement_ordinal, 4)
         assert retained.quantity == pending["quantity"] and due <= retained.settled_at < deadline
         result = loads(receipt.result.canonical_bytes)
         assert result["economic_commit_sha256"] == retained.economic_commit_sha256

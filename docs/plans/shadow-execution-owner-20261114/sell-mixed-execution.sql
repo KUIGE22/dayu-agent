@@ -35,6 +35,10 @@ DECLARE
     capture record;
     picked json;
     ref json;
+    captured_head jsonb;
+    opening_ordinal bigint;
+    opening dayu_platform.shadow_projection_receipts;
+    opening_portfolio dayu_platform.shadow_portfolios:=p_portfolio;
     invalid constant text:='SHADOW_MIXED_SELL_OPENING_STALE';
 BEGIN
     SELECT b.* INTO STRICT baseline FROM dayu_platform.baseline_allocation_batches b
@@ -49,11 +53,54 @@ BEGIN
         baseline.tenant_id,(ref->>'artifact_id')::uuid,(ref->>'artifact_version')::bigint,
         (ref->>'artifact_content_sha256')::character(64),'investment.own-economic-capture');
     picked:=input_artifact.document->'units'->p_risk.baseline_line_ordinal->'selected_sell_lot';
+    captured_head:=capture.document->'economic_head';
     IF capture.identity::jsonb IS DISTINCT FROM ref::jsonb
-       OR (capture.document->'economic_head')::jsonb IS DISTINCT FROM
-            dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(p_portfolio))::jsonb
        OR picked->>'kind' IS DISTINCT FROM 'SELECTED' THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF captured_head IS DISTINCT FROM dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(p_portfolio))::jsonb THEN
+        SELECT (c.value->'value'->>'value')::bigint INTO STRICT opening_ordinal
+        FROM jsonb_array_elements(captured_head->'columns') c
+        WHERE c.value->>'column_name'='head_economic_commit_ordinal';
+        SELECT (c.value->'value'->>'value')::bigint INTO STRICT opening_portfolio.row_version
+        FROM jsonb_array_elements(captured_head->'columns') c
+        WHERE c.value->>'column_name'='row_version';
+        IF (opening_ordinal>=1 AND opening_ordinal<p_portfolio.head_economic_commit_ordinal
+            AND opening_portfolio.row_version>=0 AND opening_portfolio.row_version<p_portfolio.row_version) IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+
+        -- 调用点已锁 Q15。按完整前驱三元组回溯，原 O44 在写入前再校验完整链。
+        WITH RECURSIVE scoped AS NOT MATERIALIZED (
+            SELECT r AS receipt FROM dayu_platform.shadow_projection_receipts r
+            WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,r.arm_id,r.arm_code,
+                   r.portfolio_id,r.portfolio_version,r.portfolio_sha256)
+                =(p_portfolio.tenant_id,p_portfolio.experiment_id,p_portfolio.experiment_version,
+                  p_portfolio.experiment_config_sha256,p_portfolio.arm_id,p_portfolio.arm_code,
+                  p_portfolio.portfolio_id,p_portfolio.portfolio_version,p_portfolio.portfolio_sha256)
+              AND r.subject_kind='ECONOMIC_COMMIT'
+              AND (r.economic_commit_ordinal,r.economic_manifest_root_sha256,r.economic_commit_sha256)
+                 =(r.authority_commit_ordinal,r.authority_manifest_root_sha256,r.authority_commit_sha256)
+        ), chain AS (
+            SELECT s.receipt AS r FROM scoped s
+            WHERE ((s.receipt).authority_commit_ordinal,(s.receipt).authority_manifest_root_sha256,(s.receipt).authority_commit_sha256)
+                =(p_portfolio.head_economic_commit_ordinal,p_portfolio.head_economic_manifest_root_sha256,
+                  p_portfolio.head_economic_commit_sha256)
+            UNION ALL
+            SELECT p.receipt FROM chain c JOIN scoped p
+              ON ((p.receipt).authority_commit_ordinal,(p.receipt).authority_manifest_root_sha256,(p.receipt).authority_commit_sha256)
+                =((c.r).prior_commit_ordinal,(c.r).prior_manifest_root_sha256,(c.r).prior_commit_sha256)
+            WHERE (c.r).authority_commit_ordinal>opening_ordinal
+              AND (p.receipt).authority_commit_ordinal=(c.r).authority_commit_ordinal-1
+        )
+        SELECT (c.r).* INTO STRICT opening FROM chain c WHERE (c.r).authority_commit_ordinal=opening_ordinal
+          AND (c.r).economic_operation_kind='OPENING';
+        opening_portfolio.head_economic_commit_ordinal:=opening.authority_commit_ordinal;
+        opening_portfolio.head_economic_manifest_root_sha256:=opening.authority_manifest_root_sha256;
+        opening_portfolio.head_economic_commit_sha256:=opening.authority_commit_sha256;
+        IF captured_head IS DISTINCT FROM dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(opening_portfolio))::jsonb THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
     END IF;
     lot_document:=picked->'lot';
     receipt_document:=picked->'projection_receipt';
