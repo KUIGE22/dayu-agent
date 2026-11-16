@@ -167,35 +167,52 @@ REVOKE ALL ON FUNCTION dayu_platform._read_staged_o16_unit_sources_v1(dayu_platf
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 
--- 单元已有估值但前收盘确实缺失时，保留原 Q03–Q08 证据以供无交易分支使用。
-CREATE FUNCTION dayu_platform._read_o16_reference_absence_evidence_v1(
-    p_tenant uuid,p_unit uuid,p_unit_version bigint,p_unit_sha character
-) RETURNS TABLE (reference_observation json,mark_selection json,input_snapshot_sources json,
-    unit_source_evidence json,unit_population json)
+-- 以原 Q12 和指定的同臂 Q14 解开本单元市场证据。缺价单元只走已证明的缺失分支。
+CREATE FUNCTION dayu_platform._read_o16_unit_market_evidence_v1(
+    p_unit dayu_platform.quant_experiment_units,p_slot uuid
+) RETURNS TABLE (reference_observation json,mark_selection json,reference_selection json,knowledge json,
+    mark_price_minor numeric,reference_price_minor numeric,historical_instrument json,
+    market_sources json[],session_schedule_artifact json,
+    input_snapshot_sources json,unit_source_evidence json,unit_population json)
 LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
 DECLARE
-    unit dayu_platform.quant_experiment_units%ROWTYPE;
     ref record;
     mark record;
     evidence record;
-    invalid constant text:='O16_REFERENCE_ABSENCE_EVIDENCE_INVALID';
+    invalid constant text:='O16_UNIT_MARKET_EVIDENCE_INVALID';
 BEGIN
-    SELECT * INTO STRICT ref FROM dayu_platform._read_o16_r21_prior_close_v1(p_tenant,p_unit,p_unit_version,p_unit_sha,NULL);
-    SELECT * INTO STRICT mark FROM dayu_platform._read_o16_r21_valuation_marks_v1(p_tenant,p_unit,p_unit_version,p_unit_sha);
-    IF ref.reference_observation->>'kind' IS DISTINCT FROM 'MISSING'
-       OR mark.security_id IS DISTINCT FROM ref.security_id
-       OR mark.market_knowledge::jsonb IS DISTINCT FROM ref.market_knowledge::jsonb THEN
+    SELECT * INTO STRICT ref FROM dayu_platform._read_o16_r21_prior_close_v1(
+        p_unit.tenant_id,p_unit.unit_id,p_unit.unit_version,p_unit.unit_sha256,p_slot);
+    SELECT * INTO STRICT mark FROM dayu_platform._read_o16_r21_valuation_marks_v1(
+        p_unit.tenant_id,p_unit.unit_id,p_unit.unit_version,p_unit.unit_sha256);
+    historical_instrument:=mark.selected_quote->'instrument';
+    IF mark.security_id IS DISTINCT FROM p_unit.security_id OR ref.security_id IS DISTINCT FROM p_unit.security_id
+       OR mark.market_knowledge::jsonb IS DISTINCT FROM ref.market_knowledge::jsonb
+       OR (p_slot IS NOT NULL AND (ref.selected_quote->'instrument')::jsonb IS DISTINCT FROM historical_instrument::jsonb)
+       OR ref.reference_observation->>'kind' IS DISTINCT FROM (CASE WHEN p_slot IS NULL THEN 'MISSING' ELSE 'VALUE' END) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    SELECT u.* INTO STRICT unit FROM dayu_platform.quant_experiment_units u
-    WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha);
-    SELECT * INTO STRICT evidence FROM dayu_platform._read_staged_o16_unit_sources_v1(unit,
+    SELECT * INTO STRICT evidence FROM dayu_platform._read_staged_o16_unit_sources_v1(p_unit,
         ref.market_artifact,ref.data_snapshot_sha256,mark.market_artifact,mark.valuation_snapshot_sha256,ref.market_knowledge);
     reference_observation:=ref.reference_observation;
     mark_selection:=json_build_object('source',mark.market_artifact,'record_ordinal',mark.quote_ordinal,
-        'purpose','MARK','security_id',unit.security_id);
+        'purpose','MARK','security_id',p_unit.security_id);
     PERFORM dayu_platform._rr_t_quoteselectionv1_56413326(mark_selection);
+    IF p_slot IS NOT NULL THEN
+        reference_selection:=json_build_object('source',ref.market_artifact,'record_ordinal',ref.selected_quote->'ordinal',
+            'purpose','OFFICIAL_UNADJUSTED_CLOSE','security_id',p_unit.security_id);
+        PERFORM dayu_platform._rr_t_quoteselectionv1_56413326(reference_selection);
+    END IF;
+    knowledge:=ref.market_knowledge;
+    mark_price_minor:=mark.mark_price_minor;
+    reference_price_minor:=ref.reference_price_minor;
+    market_sources:=ARRAY[
+        dayu_platform.binding_pg_retained_source_v1(mark.market_artifact,'MARKET_PRICE',0),
+        dayu_platform.binding_pg_retained_source_v1(ref.market_artifact,'MARKET_PRICE',1)]
+        ||ARRAY(SELECT value FROM json_array_elements(mark.market_source_refs) WITH ORDINALITY s ORDER BY s.ordinality)
+        ||ARRAY(SELECT value FROM json_array_elements(ref.market_source_refs) WITH ORDINALITY s ORDER BY s.ordinality);
+    session_schedule_artifact:=ref.session_schedule_artifact;
     input_snapshot_sources:=evidence.input_snapshot_sources;
     unit_source_evidence:=evidence.unit_source_evidence;
     unit_population:=evidence.unit_population;
@@ -204,7 +221,109 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 END;
 $body$;
+ALTER FUNCTION dayu_platform._read_o16_unit_market_evidence_v1(dayu_platform.quant_experiment_units,uuid)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._read_o16_unit_market_evidence_v1(dayu_platform.quant_experiment_units,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+-- 保留单元缺失证明入口。原资格和 Q03–Q08 校验共用市场证据读取器。
+CREATE FUNCTION dayu_platform._read_o16_reference_absence_evidence_v1(
+    p_tenant uuid,p_unit uuid,p_unit_version bigint,p_unit_sha character
+) RETURNS TABLE (reference_observation json,mark_selection json,input_snapshot_sources json,
+    unit_source_evidence json,unit_population json)
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    unit dayu_platform.quant_experiment_units%ROWTYPE;
+BEGIN
+    IF current_user<>'dayu_platform_function_owner' OR p_tenant IS NULL
+       OR current_setting('app.tenant_id',true) IS DISTINCT FROM p_tenant::text
+       OR current_setting('session_replication_role') IS DISTINCT FROM 'origin' OR pg_my_temp_schema()<>0 THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    IF current_setting('transaction_isolation')<>'repeatable read' THEN
+        RAISE EXCEPTION USING ERRCODE='25001',MESSAGE='O16_R21_REFERENCE_REQUIRES_REPEATABLE_READ';
+    END IF;
+    SELECT u.* INTO STRICT unit FROM dayu_platform.quant_experiment_units u
+    WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha);
+    RETURN QUERY SELECT e.reference_observation,e.mark_selection,e.input_snapshot_sources,e.unit_source_evidence,e.unit_population
+    FROM dayu_platform._read_o16_unit_market_evidence_v1(unit,NULL) e;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_REFERENCE_ABSENCE_EVIDENCE_INVALID';
+END;
+$body$;
 ALTER FUNCTION dayu_platform._read_o16_reference_absence_evidence_v1(uuid,uuid,bigint,character)
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._read_o16_reference_absence_evidence_v1(uuid,uuid,bigint,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+-- 保留 C13 顺序，逐证券绑定已封存 W01/QP。封装完整后一次返回本臂证据。
+CREATE FUNCTION dayu_platform._read_o16_cohort_market_evidence_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,p_arm text
+) RETURNS TABLE (units json,knowledge json,input_snapshot_sources json,market_sources json)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    cohort record;
+    member dayu_platform.quant_experiment_units%ROWTYPE;
+    slot_id uuid;
+    unit_policy json;
+    weight json;
+    e record;
+    members json[]:=ARRAY[]::json[];
+    snapshot_roster json[]:=ARRAY[]::json[];
+    market_roster json[]:=ARRAY[]::json[];
+    invalid constant text:='O16_COHORT_MARKET_EVIDENCE_INVALID';
+BEGIN
+    SELECT * INTO STRICT cohort FROM dayu_platform._read_o16_baseline_cohort_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha);
+    IF (p_arm IN ('Q0','A1','A2')) IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    FOREACH member IN ARRAY cohort.members LOOP
+        slot_id:=NULL;
+        IF member.eligibility_result='ELIGIBLE' THEN
+            SELECT s.decision_slot_id INTO STRICT slot_id FROM unnest(cohort.slots) s
+            WHERE (s.unit_id,s.unit_version,s.unit_sha256,s.arm_code)
+                =(member.unit_id,member.unit_version,member.unit_sha256,p_arm);
+        END IF;
+        SELECT u.value,w.value INTO STRICT unit_policy,weight
+        FROM json_array_elements(cohort.unit_policy_document->'unit_policies') u
+        JOIN json_array_elements(cohort.weight_document->'strategy_weight_plan') w
+          ON (w.value->>'security_id')::uuid=(u.value->>'security_id')::uuid
+        WHERE (u.value->>'security_id')::uuid=member.security_id;
+        SELECT * INTO STRICT e FROM dayu_platform._read_o16_unit_market_evidence_v1(member,slot_id);
+        IF e.historical_instrument::jsonb IS DISTINCT FROM (unit_policy->'historical_instrument')::jsonb
+           OR (knowledge IS NOT NULL AND e.knowledge::jsonb IS DISTINCT FROM knowledge::jsonb) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        knowledge:=e.knowledge;
+        members:=array_append(members,json_build_object('ordinal',member.unit_ordinal,
+            'unit',dayu_platform._encode_o16_opening_physical_row_v1(12,to_json(member)),
+            'slot_id',slot_id,'declared_weight',weight,'lot_size',unit_policy->'lot_size',
+            'historical_instrument',unit_policy->'historical_instrument','execution_instrument',unit_policy->'execution_instrument',
+            'mark',e.mark_selection,'mark_price_minor',e.mark_price_minor,'reference',CASE WHEN slot_id IS NULL
+                THEN json_build_object('kind','NONE') ELSE json_build_object('kind','VALUE','value',e.reference_selection) END,
+            'reference_price_minor',e.reference_price_minor,'reference_observation',e.reference_observation,
+            'source_evidence',e.unit_source_evidence,'source_population',e.unit_population));
+        snapshot_roster:=snapshot_roster||ARRAY(
+            SELECT value FROM json_array_elements(e.input_snapshot_sources->'sources') WITH ORDINALITY s ORDER BY s.ordinality);
+        market_roster:=market_roster||e.market_sources||ARRAY[
+            dayu_platform.binding_pg_retained_source_v1(unit_policy->'execution_instrument'->'source','INSTRUMENT',0),
+            dayu_platform.binding_pg_retained_source_v1(e.session_schedule_artifact,'CALENDAR',0)];
+    END LOOP;
+    units:=to_json(members);
+    input_snapshot_sources:=dayu_platform._staged_o16_baseline_source_set_v1(p_tenant,
+        ARRAY[json_build_object('kind','FIELD','name','input_snapshot_sources')],
+        dayu_platform.firstunique_pg_retained_roster_v1(snapshot_roster));
+    market_sources:=dayu_platform._staged_o16_baseline_source_set_v1(p_tenant,
+        ARRAY[json_build_object('kind','FIELD','name','market_sources')],
+        dayu_platform.firstunique_pg_retained_roster_v1(market_roster));
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._read_o16_cohort_market_evidence_v1(uuid,uuid,bigint,character,uuid,bigint,character,text)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._read_o16_cohort_market_evidence_v1(uuid,uuid,bigint,character,uuid,bigint,character,text)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;

@@ -92,8 +92,8 @@ _PINS = (
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
-    ("o16-baseline-capture-market-context.sql", "195f11d8b0fe8d46c9e9ddfe949cfcf792d1cf935bcae400164d11f6854b3d08"),
-    ("o16-baseline-unit-sources.sql", "17d4043132ce3b61eb9cc3faf312a7ccd3f31303d1fa6c381265f37c862a83d4"),
+    ("o16-baseline-capture-market-context.sql", "fe46949e3fe155891cfd907b9341461145047aa092caa9f33a1f43e17a7abd03"),
+    ("o16-baseline-unit-sources.sql", "0601c5ea2c2f58bb7695b3de0d238f6b555c66b9aba1b5f457af0c6a3cd22518"),
     ("o16-baseline-input-document.sql", "45534b3bd56679dc575a4f198ff98d71424a230ab4b2d361810e3026140cd42c"),
     ("o16-baseline-materialization.sql", "fac71c217d4589b5b078ad39ee04b95960e413df80fb75eb643f11c65edcaaf1"),
 )
@@ -224,6 +224,12 @@ _MARKET = text("""
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id,
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
+    )
+""")
+_O16_COHORT_MARKET = text("""
+    SELECT * FROM dayu_platform._read_o16_cohort_market_evidence_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),:arm
     )
 """)
 _O16_COHORT = text("""
@@ -472,7 +478,7 @@ def _install_sources(conn: Connection) -> None:
 def _stage_mixed_inputs(
     conn: Connection, source: Row, complete: Row, *, wrong_root: str | None = None,
     securities: tuple[UUID, UUID, UUID] | None = None, all_ineligible: bool = False,
-    ineligible_reason: str = "MARK_QUOTE_MISSING",
+    ineligible_reason: str = "MARK_QUOTE_MISSING", source_keys_by_security: dict[UUID, Row] | None = None,
 ) -> tuple[Row, Row]:
     """在真实守卫下生出三个有原资格的合成单元。
 
@@ -484,6 +490,7 @@ def _stage_mixed_inputs(
         securities: 原 W01 中的实际合成证券，省略时独立生成。
         all_ineligible: 将三个成员全部按原入口转到不合格状态。
         ineligible_reason: 写入合成原资格决议的不合格原因。
+        source_keys_by_security: 各证券独立首写的实际 Q03–Q08 父键。
     Returns:
         新批次后两个单元的原生全键。
     Raises:
@@ -504,8 +511,9 @@ def _stage_mixed_inputs(
         unit_keys = phase.snapshots._ids("unit")
         security = uuid4() if securities is None else securities[ordinal]
         _seed_security(conn, security, "USD")
+        evidence_keys = {} if source_keys_by_security is None else source_keys_by_security[security]
         unit: Row = {
-            **source_unit, **identity, **unit_keys, "unit_ordinal": ordinal, "security_id": security,
+            **source_unit, **evidence_keys, **identity, **unit_keys, "unit_ordinal": ordinal, "security_id": security,
             "candidate_id": uuid4(), "unit_state": "MATERIALIZED", "row_version": 0,
             "last_transition_source_kind": "INITIAL_MATERIALIZATION",
             "transition_source_manifest_sha256": phase._named_digest(f"mixed-unit-{ordinal}"),
@@ -520,7 +528,7 @@ def _stage_mixed_inputs(
                 digest = phase._named_digest(f"mixed-{unit_sha}-{arm}")
                 slots.append({
                     **source_slots[arm], **{key: unit[key] for key in phase._UNIT_KEY},
-                    "decision_slot_id": uuid4(), "slot_sha256": digest,
+                    "decision_slot_id": uuid4(), "slot_sha256": digest, "created_at": unit["created_at"],
                 })
                 slot_manifest.append([arm, digest])
     batch = {
@@ -906,6 +914,118 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
             assert failure.diag.message_primary == expected
     with admin.begin() as observer:
         assert _read_economic_rows(observer, tenant, relations) == before
+
+
+def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """经隔离原生快照验证完整混合批与每臂执行槽。父链、覆盖或顺序失配时抛异常。"""
+    admin, app = shadow_v6_candidate_pg
+    securities = UUID(int=1), UUID(int=2), UUID(int=3)
+    semantic_order = securities[1], securities[0], securities[2]
+    weights = tuple(zip(securities, (500_000, 300_000, 0), strict=True))
+    keys, first_market, _, first_mark, first_ref = _stage_preproposal(
+        admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
+    )
+    assert first_ref is not None
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as reader:
+        v6._tenant(reader, keys)
+        policy = dict(reader.execute(text("""
+            SELECT * FROM dayu_platform.quant_policy_snapshots
+            WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+                = (:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+        """), keys).mappings().one())
+    quotes = {securities[0]: (first_market, first_mark, first_ref)}
+    for security in securities[1:]:
+        market = prepare_native_buy_market(admin, policy, security_id=security)
+        quotes[security] = (
+            market, stage_r21_market_mark(admin, market),
+            stage_r21_prior_close(admin, market, price_minor=400, absent=security==securities[-1]),
+        )
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        template = o11._complete_inputs(installer, keys)
+        parent_keys: dict[UUID, Row] = {}
+        for security, (market, mark, ref) in quotes.items():
+            stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            parent_keys[security] = {
+                **policy_parents._seed_unit_evidence_parents(
+                    installer, market.quote, tenant, security, "USD", stamp,
+                    quote_knowledge=policy_parents._quote_knowledge(policy, market.quote),
+                    assessment_funding=None, retained_evidence=None, valuation_selection=mark.values,
+                    reference_selection=(ref.artifact, ref.manifest),
+                ),
+                "created_at": stamp,
+            }
+        batch, absent = _stage_mixed_inputs(
+            installer, keys, template, securities=semantic_order, source_keys_by_security=parent_keys,
+            ineligible_reason="REFERENCE_QUOTE_MISSING",
+        )
+        scope = {**batch, "tenant": tenant, "arm": "Q0"}
+        enrolled: dict[UUID, Row] = {}
+        for security, (_, mark, ref) in quotes.items():
+            unit = dict(installer.execute(text("""
+                SELECT * FROM dayu_platform.quant_experiment_units
+                WHERE (tenant_id,decision_batch_id,decision_batch_version,decision_batch_sha256,security_id)
+                    = (:tenant_id,:decision_batch_id,:decision_batch_version,:decision_batch_sha256,:security)
+            """), {**scope, "security": security}).mappings().one())
+            enrolled[security] = unit
+            approve_r21_mark(installer, unit, mark)
+            if security != securities[-1]:
+                approve_r21_prior_close(installer, unit, ref)
+        crossed, _ = _stage_mixed_inputs(
+            installer, keys, template, securities=semantic_order,
+            source_keys_by_security={**parent_keys, securities[2]: parent_keys[securities[0]]},
+            ineligible_reason="REFERENCE_QUOTE_MISSING",
+        )
+        before = _read_economic_rows(installer, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS)
+    v6._assert_rejected(app, _O16_COHORT_MARKET, scope, "42501",
+                        "permission denied for function _read_o16_cohort_market_evidence_v1")
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as owner:
+        v6._tenant(owner, scope)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as unreviewed, owner.begin_nested():
+            owner.execute(_O16_COHORT_MARKET, scope).one()
+        assert isinstance(failure := unreviewed.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+    with admin.begin() as reviewer:
+        v6._tenant(reviewer, scope)
+        approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
+    with rr.begin() as owner:
+        v6._tenant(owner, scope)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        q0, a1, a2 = [owner.execute(_O16_COHORT_MARKET, {**scope, "arm": arm}).mappings().one() for arm in o11._ARMS]
+        assert owner.execute(_O16_COHORT_MARKET, scope).mappings().one() == q0
+        assert [unit["ordinal"] for unit in q0["units"]] == [0, 1, 2]
+        assert [unit["reference_price_minor"] for unit in q0["units"]] == [400, 100, None]
+        assert q0["input_snapshot_sources"]["declared_count"] == 9
+        assert q0["market_sources"] == a1["market_sources"] == a2["market_sources"]
+        assert q0["input_snapshot_sources"] == a1["input_snapshot_sources"] == a2["input_snapshot_sources"]
+        for expected, left, middle, right in zip(semantic_order, q0["units"], a1["units"], a2["units"], strict=True):
+            assert _physical_column(left["unit"], "unit_id") == str(enrolled[expected]["unit_id"])
+            assert left["lot_size"] == 2 and left["mark"]["source"] == quotes[expected][1].identity
+            assert left["source_population"]["evidence_bundle"][0] == str(enrolled[expected]["evidence_bundle_id"])
+            if expected==securities[-1]:
+                assert left == middle == right
+                assert left["slot_id"] is None and left["reference"] == {"kind": "NONE"}
+                assert left["reference_observation"]["kind"] == "MISSING"
+                assert _physical_column(left["unit"], "unit_id") == str(absent["unit_id"])
+            else:
+                slots = {slot["arm_code"]: slot for slot in owner.execute(_READ_SLOTS, enrolled[expected]).mappings()}
+                assert left["slot_id"] == str(slots["Q0"]["decision_slot_id"])
+                assert middle["slot_id"] == str(slots["A1"]["decision_slot_id"])
+                assert right["slot_id"] == str(slots["A2"]["decision_slot_id"])
+                assert left["reference"]["kind"] == "VALUE"
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_O16_COHORT_MARKET, {**crossed, "arm": "Q0"}).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+    with admin.begin() as verifier:
+        assert _read_economic_rows(verifier, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS) == before
 
 
 def _o16_oracle_fields(row: dict[str, JsonValue], columns: list[dict[str, str]]) -> list[JsonValue]:

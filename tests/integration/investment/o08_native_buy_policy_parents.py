@@ -253,33 +253,12 @@ def _seed_experiment(
     return running
 
 
-def _seed_unit(
-    conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
-    *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
-    assessment_funding: Row | None = None, retained_evidence: Row | None = None,
-    valuation_selection: bytes | None = None, reference_selection: tuple[Row, bytes] | None = None,
+def _seed_unit_evidence_parents(
+    conn: Connection, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
+    *, quote_knowledge: Row | None, assessment_funding: Row | None, retained_evidence: Row | None,
+    valuation_selection: bytes | None, reference_selection: tuple[Row, bytes] | None,
 ) -> Row:
-    """经原物理父键插入合成 Q12 首行。
-
-    Args:
-        conn: 首次父链写入事务。
-        experiment: 已进入 RUNNING 的 Q10。
-        artifact: 已封存的真实 Q02。
-        tenant: 对应的合成租户。
-        security_id: 合成单位使用的证券标识。
-        currency: 策略确定的估值币种。
-        stamp: 已封存策略之后的数据库时钟。
-        quote_knowledge: 首次写入 Q03/Q04 的实际报价和日历截点。
-        population: 可选的单一 Q12 和三个执行槽的预声明摘要。
-        assessment_funding: 首次物化时应封存进 Q07 的期初资金工件。
-        retained_evidence: 已提交的原生证据包完整键。
-        valuation_selection: 如有，使用原 Q06 守卫封存的合成估值选择字节。
-        reference_selection: 如有，使用 Q03 原守卫封存独立收盘工件和选择字节。
-    Returns:
-        新插入的 Q12 MATERIALIZED 整行。
-    Raises:
-        AssertionError: 快照父链或原物理外键失配。
-    """
+    """按合成证券和原工件键物化 Q03–Q08，返回完整父键。原守卫拒绝时传播异常。"""
     assert isinstance(artifact_id := artifact["artifact_id"], UUID)
     snapshot_keys: Row = {}
     source_keys: dict[str, list[JsonValue]] = {}
@@ -326,22 +305,6 @@ def _seed_unit(
             source_keys[prefix] = [str(sealed[f"{prefix}_id"]), version, str(sealed[f"{prefix}_sha256"])]
             physical_keys.update({f"{prefix}_{tail}": sealed[f"{prefix}_{tail}"] for tail in ("id", "version", "sha256")})
         snapshot_keys.update((key, value) for key, value in sealed.items() if key.startswith(_SNAPSHOT_PREFIXES))
-    batch = {**{key: experiment[key] for key in phase._EXPERIMENT_KEY}, **snapshots._ids("decision_batch")}
-    unit_ids = snapshots._ids("unit")
-    unit_root = phase._named_digest("unit-manifest")
-    slot_root = phase._named_digest("slot-manifest")
-    if population is not None:
-        unit_ids["unit_sha256"] = population.unit_sha256
-        unit_root, slot_root = population.manifest_roots()
-    phase._insert(conn, phase._BATCHES, {
-        **batch, "expected_unit_count": 1, "eligible_unit_count": 1, "ineligible_unit_count": 0,
-        "expected_slot_count": 3, "unit_manifest_root_sha256": unit_root,
-        "slot_manifest_root_sha256": slot_root, "batch_cutoff_at": stamp,
-        "input_state": "MATERIALIZING", "execution_state": "OPEN", "ineligible_finalization_state": "DRAFT",
-        "ineligible_expected_treatment_count": 0, "ineligible_expected_proposal_line_count": 0,
-        "input_row_version": 0, "execution_row_version": 0, "ineligible_finalization_row_version": 0,
-        "created_at": stamp,
-    })
     if retained_evidence is not None:
         assert assessment_funding is None and retained_evidence["tenant_id"] == tenant
         assert set(retained_evidence) == {
@@ -358,8 +321,59 @@ def _seed_unit(
         })
     else:
         evidence = seal_native_buy_evidence_fixture(conn, tenant, assessment_funding, stamp)
+    return {**snapshot_keys, **evidence}
+
+
+def _seed_unit(
+    conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
+    *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
+    assessment_funding: Row | None = None, retained_evidence: Row | None = None,
+    valuation_selection: bytes | None = None, reference_selection: tuple[Row, bytes] | None = None,
+) -> Row:
+    """经原物理父键插入合成 Q12 首行。
+
+    Args:
+        conn: 首次父链写入事务。
+        experiment: 已进入 RUNNING 的 Q10。
+        artifact: 已封存的真实 Q02。
+        tenant: 对应的合成租户。
+        security_id: 合成单位使用的证券标识。
+        currency: 策略确定的估值币种。
+        stamp: 已封存策略之后的数据库时钟。
+        quote_knowledge: 首次写入 Q03/Q04 的实际报价和日历截点。
+        population: 可选的单一 Q12 和三个执行槽的预声明摘要。
+        assessment_funding: 首次物化时应封存进 Q07 的期初资金工件。
+        retained_evidence: 已提交的原生证据包完整键。
+        valuation_selection: 如有，使用原 Q06 守卫封存的合成估值选择字节。
+        reference_selection: 如有，使用 Q03 原守卫封存独立收盘工件和选择字节。
+    Returns:
+        新插入的 Q12 MATERIALIZED 整行。
+    Raises:
+        AssertionError: 快照父链或原物理外键失配。
+    """
+    source_keys = _seed_unit_evidence_parents(
+        conn, artifact, tenant, security_id, currency, stamp, quote_knowledge=quote_knowledge,
+        assessment_funding=assessment_funding, retained_evidence=retained_evidence,
+        valuation_selection=valuation_selection, reference_selection=reference_selection,
+    )
+    batch = {**{key: experiment[key] for key in phase._EXPERIMENT_KEY}, **snapshots._ids("decision_batch")}
+    unit_ids = snapshots._ids("unit")
+    unit_root = phase._named_digest("unit-manifest")
+    slot_root = phase._named_digest("slot-manifest")
+    if population is not None:
+        unit_ids["unit_sha256"] = population.unit_sha256
+        unit_root, slot_root = population.manifest_roots()
+    phase._insert(conn, phase._BATCHES, {
+        **batch, "expected_unit_count": 1, "eligible_unit_count": 1, "ineligible_unit_count": 0,
+        "expected_slot_count": 3, "unit_manifest_root_sha256": unit_root,
+        "slot_manifest_root_sha256": slot_root, "batch_cutoff_at": stamp,
+        "input_state": "MATERIALIZING", "execution_state": "OPEN", "ineligible_finalization_state": "DRAFT",
+        "ineligible_expected_treatment_count": 0, "ineligible_expected_proposal_line_count": 0,
+        "input_row_version": 0, "execution_row_version": 0, "ineligible_finalization_row_version": 0,
+        "created_at": stamp,
+    })
     unit: Row = {
-        **batch, **unit_ids, **snapshot_keys, **evidence,
+        **batch, **unit_ids, **source_keys,
         **{key: experiment[key] for key in _POLICY_KEY},
         "candidate_id": uuid4(), "security_id": security_id, "unit_ordinal": 0, "horizon_id": _HORIZON,
         "unit_state": "MATERIALIZED", "last_transition_source_kind": "INITIAL_MATERIALIZATION",

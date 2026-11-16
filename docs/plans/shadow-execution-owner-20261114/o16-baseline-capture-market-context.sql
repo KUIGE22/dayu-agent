@@ -107,10 +107,8 @@ DECLARE
     retained json;
     scope_row dayu_platform.baseline_allocation_batches%ROWTYPE;
     ids record;
-    mark record;
-    ref record;
+    evidence record;
     settlement record;
-    population record;
     sources json[];
     direct_roster json[];
     programme_path json[]:=ARRAY[json_build_object('kind','FIELD','name','programme'),
@@ -145,20 +143,15 @@ BEGIN
         'baseline_allocation_batch_id',ids.baseline_id,'baseline_version',1);
     PERFORM dayu_platform._rr_t_baselinescopev1_7f26c0f2(baseline_scope);
     unit_row:=dayu_platform._encode_o16_opening_physical_row_v1(12,to_json(ctx.unit));
-    SELECT * INTO STRICT mark FROM dayu_platform._read_o16_r21_valuation_marks_v1(p_tenant,p_unit,p_unit_version,p_unit_sha);
-    SELECT * INTO STRICT ref FROM dayu_platform._read_o16_r21_prior_close_v1(
-        p_tenant,p_unit,p_unit_version,p_unit_sha,(ctx.slot).decision_slot_id);
+    SELECT * INTO STRICT evidence FROM dayu_platform._read_o16_unit_market_evidence_v1(ctx.unit,(ctx.slot).decision_slot_id);
     SELECT * INTO STRICT settlement FROM dayu_platform._resolve_o16_r21_opening_settlement_v1(
         p_tenant,p_unit,p_unit_version,p_unit_sha,(ctx.slot).decision_slot_id,p_portfolio,p_portfolio_version,p_portfolio_sha);
     funding:=retained->'funding';
     opening:=retained->'opening';
-    knowledge:=ref.market_knowledge;
+    knowledge:=evidence.knowledge;
     historical_instrument:=ctx.unit_policy_context->'historical_instrument';
     execution_instrument:=ctx.unit_policy_context->'execution_instrument';
-    IF mark.security_id IS DISTINCT FROM p_security OR ref.security_id IS DISTINCT FROM p_security
-       OR mark.market_knowledge::jsonb IS DISTINCT FROM knowledge::jsonb
-       OR (ref.selected_quote->'instrument')::jsonb IS DISTINCT FROM historical_instrument::jsonb
-       OR (mark.selected_quote->'instrument')::jsonb IS DISTINCT FROM historical_instrument::jsonb
+    IF evidence.historical_instrument::jsonb IS DISTINCT FROM historical_instrument::jsonb
        OR settlement.funding_artifact::jsonb IS DISTINCT FROM funding::jsonb
        OR settlement.opening_artifact::jsonb IS DISTINCT FROM opening::jsonb
        OR settlement.settlement_cash_account_id IS DISTINCT FROM (ctx.cash).cash_account_id THEN
@@ -167,12 +160,8 @@ BEGIN
     PERFORM dayu_platform._rr_t_knowledgewindowv1_a9ed219d(knowledge);
     PERFORM dayu_platform._rr_t_instrumentselectionv1_46ccea60(historical_instrument);
     PERFORM dayu_platform._rr_t_instrumentselectionv1_46ccea60(execution_instrument);
-    mark_selection:=json_build_object('source',mark.market_artifact,'record_ordinal',mark.quote_ordinal,
-        'purpose','MARK','security_id',p_security);
-    reference_selection:=json_build_object('source',ref.market_artifact,'record_ordinal',ref.selected_quote->'ordinal',
-        'purpose','OFFICIAL_UNADJUSTED_CLOSE','security_id',p_security);
-    PERFORM dayu_platform._rr_t_quoteselectionv1_56413326(mark_selection);
-    PERFORM dayu_platform._rr_t_quoteselectionv1_56413326(reference_selection);
+    mark_selection:=evidence.mark_selection;
+    reference_selection:=evidence.reference_selection;
     settlement_account:=json_build_object('opening',opening,'funding_cash_ordinal',settlement.funding_ordinal,
         'cash_account',retained->'cash_accounts'->'rows'->0);
     PERFORM dayu_platform._rr_t_accountselectionv1_2de9c9b7(settlement_account);
@@ -180,16 +169,16 @@ BEGIN
     strategy_weights:=ctx.weight_artifact;
     first_capture_at:=captured.created_at;
     -- 首开仓无未结算持仓。按确认过的 Q16 余额、全部 Q17 数量及已审 Q06 估值计算。
-    SELECT (ctx.cash).balance_minor + coalesce(sum(l.quantity*mark.mark_price_minor),0),
+    SELECT (ctx.cash).balance_minor + coalesce(sum(l.quantity*evidence.mark_price_minor),0),
            coalesce(sum(l.settled_quantity),0)
       INTO derived_nav_minor,current_settled_quantity FROM unnest(ctx.lots) l;
     PERFORM dayu_platform._rr_t_i38nonnegative_2d32fd02(to_json(derived_nav_minor));
     PERFORM dayu_platform._rr_t_i38nonnegative_2d32fd02(to_json(current_settled_quantity));
-    IF ctx.target_weight_ppm<>0 AND ref.reference_price_minor=0 THEN
+    IF ctx.target_weight_ppm<>0 AND evidence.reference_price_minor=0 THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_BASELINE_REFERENCE_UNAVAILABLE';
     END IF;
     economic_target_quantity:=CASE WHEN ctx.target_weight_ppm=0 THEN 0
-        ELSE div(derived_nav_minor*ctx.target_weight_ppm,1000000*ref.reference_price_minor) END;
+        ELSE div(derived_nav_minor*ctx.target_weight_ppm,1000000*evidence.reference_price_minor) END;
     PERFORM dayu_platform._rr_t_i38nonnegative_2d32fd02(to_json(economic_target_quantity));
     raw_settled_target_quantity:=economic_target_quantity;
     selected_sell_lot:=CASE WHEN raw_settled_target_quantity<current_settled_quantity THEN
@@ -208,26 +197,20 @@ BEGIN
         dayu_platform._staged_o16_baseline_source_set_v1(p_tenant,programme_path,sources)::jsonb,false)::json;
     PERFORM dayu_platform._rr_t_strategyprogrammev1_5910048c(programme);
     -- 按市场工件、两份原审核回执的来源顺序和执行策略的独立映射生成本阶段市场清单。
-    direct_roster:=ARRAY[
-        dayu_platform.binding_pg_retained_source_v1(mark.market_artifact,'MARKET_PRICE',0),
-        dayu_platform.binding_pg_retained_source_v1(ref.market_artifact,'MARKET_PRICE',1)]
-        ||ARRAY(SELECT value FROM json_array_elements(mark.market_source_refs) WITH ORDINALITY s ORDER BY s.ordinality)
-        ||ARRAY(SELECT value FROM json_array_elements(ref.market_source_refs) WITH ORDINALITY s ORDER BY s.ordinality)
+    direct_roster:=evidence.market_sources
         ||ARRAY[dayu_platform.binding_pg_retained_source_v1(execution_instrument->'source','INSTRUMENT',0),
-                dayu_platform.binding_pg_retained_source_v1(ref.session_schedule_artifact,'CALENDAR',0)];
+                dayu_platform.binding_pg_retained_source_v1(evidence.session_schedule_artifact,'CALENDAR',0)];
     sources:=dayu_platform.firstunique_pg_retained_roster_v1(direct_roster);
     market_sources:=dayu_platform._staged_o16_baseline_source_set_v1(p_tenant,
         ARRAY[json_build_object('kind','FIELD','name','market_sources')],sources);
-    SELECT * INTO STRICT population FROM dayu_platform._read_staged_o16_unit_sources_v1(ctx.unit,
-        ref.market_artifact,ref.data_snapshot_sha256,mark.market_artifact,mark.valuation_snapshot_sha256,knowledge);
-    input_snapshot_sources:=population.input_snapshot_sources;
-    unit_source_evidence:=population.unit_source_evidence;
-    unit_population:=population.unit_population;
+    input_snapshot_sources:=evidence.input_snapshot_sources;
+    unit_source_evidence:=evidence.unit_source_evidence;
+    unit_population:=evidence.unit_population;
     native_policy:=ctx.policy;
     native_unit:=ctx.unit;
     native_portfolio:=ctx.portfolio;
     lot_size:=ctx.lot_size;
-    reference_price_minor:=ref.reference_price_minor;
+    reference_price_minor:=evidence.reference_price_minor;
     available_cash_minor:=(ctx.cash).balance_minor-(ctx.cash).reserved_minor;
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN

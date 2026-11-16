@@ -73,12 +73,13 @@ def _market_document(
     return document, roster, calendar_digest
 
 
-def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
+def prepare_native_buy_market(admin: Engine, policy: Row, *, security_id: UUID | None = None) -> NativeBuyMarket:
     """按提交 Q09 的真实知识窗、证券映射和日历提交独立合成 Q02 报价及可交易性。
 
     Args:
         admin: 已安装原物理约束的隔离管理引擎。
         policy: 原 O08 公开入口提交的精确 Q09 整行。
+        security_id: 使用原 QP 中的指定证券。省略时使用首项。
     Returns:
         用于首写 Q03/Q04 和原应用执行的完整持久来源。
     Raises:
@@ -98,7 +99,10 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
         assert isinstance(manifest, dict) and isinstance(knowledge := manifest["knowledge"], dict)
         assert knowledge == document["knowledge"] and knowledge["timezone_name"] == "UTC"
         assert isinstance(units := manifest["unit_policies"], list) and units
-        assert isinstance(unit := units[0], dict) and isinstance(size := unit["lot_size"], int) and size > 0
+        unit = units[0]
+        if security_id is not None:
+            [unit] = [item for item in units if isinstance(item, dict) and item["security_id"] == str(security_id)]
+        assert isinstance(unit, dict) and isinstance(size := unit["lot_size"], int) and size > 0
         assert isinstance(raw_security := unit["security_id"], str)
         security = UUID(raw_security)
         assert isinstance(mapping := unit["execution_instrument"], dict)
