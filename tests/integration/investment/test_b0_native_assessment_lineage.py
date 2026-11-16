@@ -179,6 +179,13 @@ def _fixture_raw(context: AssessmentExpectedContext, decision: AssessmentDecisio
         "claim_target": "RISK_FLAG:VALUATION_RISK",
     })
     payload["decision"] = decision.value
+    if decision is AssessmentDecisionV1.ABSTAIN:
+        payload["confidence_ppm"] = 0
+        claims = payload["claims"]
+        assert isinstance(claims, list) and len(claims) == 1
+        claim = claims[0]
+        assert isinstance(claim, dict)
+        claim.update(kind="UNCERTAINTY", display_text="合成证据不足以支持判断")
     if decision in (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT):
         claims = payload["claims"]
         assert isinstance(claims, list)
@@ -248,7 +255,8 @@ def _insert_evidence(
         "evidence_sha256": _digest(f"evidence:{parsed.parse_replay_sha256}:{result['result_sha256']}"),
         "validator_version": 1, "execution_contract_sha256": _digest("fixture-contract"),
         "prompt_schema_sha256": _digest("fixture-prompt-schema"), "model_pricing_budget_sha256": _digest("fixture-budget"),
-        "raw_result_sha256": sha256(raw).hexdigest(), "evidence_state": "VALIDATED",
+        "raw_result_sha256": sha256(raw).hexdigest(),
+        "evidence_state": "ABSTAINED" if parsed.assessment.decision is AssessmentDecisionV1.ABSTAIN else "VALIDATED",
         "consumption_disposition": result["consumption_disposition"], "created_at": now, "failure_code": None,
     }
     for field, constraint in (("result_sha256", "fk_evidence_invocation_result"), ("unit_sha256", "fk_evidence_invocation_scope")):

@@ -1087,10 +1087,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1241,7 +1241,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1254,20 +1254,21 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             None if crossed is None else {**crossed, "tenant": tenant},
             shared_opening=protected_mode,
         )
-        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+        if mode in ("eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
                 research.install_fixture_research_routines(installer)
+            first_decision = AssessmentDecisionV1.ABSTAIN if mode == "fallback-proposal" else AssessmentDecisionV1.CAUTION
             treatments = [
                 _verify_o29_on_published_o16(
                     admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
                     shared_opening=protected_mode,
                 )
-                for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
+                for security, decision in zip(semantic_order[:2], (first_decision, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+            if mode in ("proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
                     execution_config=(
@@ -1425,7 +1426,7 @@ def _verify_mixed_research_cost(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
     execution_config: tuple[NativeBuyMarket, int] | None,
     sibling_sell_market: NativeBuyMarket | None = None,
 ) -> None:
@@ -1540,7 +1541,9 @@ def _verify_mixed_o26_o27(
         assert final["state"] == final["finalization_state"] == "SEALED" and final["receipt_id"] is not None
         with admin.begin() as reader:
             durable = _read_economic_rows(reader, tenant, proposal_relations)
-            constructs = _verify_mixed_c0_proposals(reader, args, ranges, final["receipt_id"])
+            constructs = _verify_mixed_c0_proposals(
+                reader, args, ranges, final["receipt_id"], first_unit_falls_back=mode == "fallback-proposal",
+            )
         with rr.begin() as retry:
             v6._tenant(retry, scope)
             assert retry.connection.driver_connection is not backend
@@ -2787,6 +2790,7 @@ def _verify_o27_snapshot_drift(admin: Engine, proposal: Row) -> None:
 
 def _verify_mixed_c0_proposals(
     reader: Connection, args: list[Row], ranges: list[list[Row]], receipt: c0.FixtureValue,
+    *, first_unit_falls_back: bool,
 ) -> dict[str, ProposalConstructionV1]:
     """用独立 C0 构造器核对实际三臂提案，并复算不合格行集合摘要。失配时抛异常。"""
     ineligible_lines: list[Row] = []
@@ -2832,7 +2836,14 @@ def _verify_mixed_c0_proposals(
         assert [entry.sha256 for entry in result.ordered_lines] == [line["line_sha256"] for line in lines]
         assert (result.input_fingerprint.sha256,result.manifests.units.sha256,result.manifests.securities.sha256,
                 result.manifests.baseline_treatment.sha256,result.manifests.lines.sha256) == tuple(header[name] for name in c0._ROOTS)
-        assert [line["line_disposition"] for line in lines] == ["ACTIONABLE", "ACTIONABLE", "INELIGIBLE"]
+        fallback = first_unit_falls_back and arm in ("A1", "A2")
+        assert header["fallback_count"] == int(fallback)
+        assert [line["line_disposition"] for line in lines] == [
+            "FALLBACK" if fallback else "ACTIONABLE", "ACTIONABLE", "INELIGIBLE",
+        ]
+        if fallback:
+            assert lines[0]["proposed_target_quantity"] == lines[0]["baseline_target_quantity"]
+            assert lines[0]["treatment_reason"] == "FALLBACK"
         ineligible_lines.append(lines[-1])
     batch = reader.execute(text("""
         SELECT * FROM dayu_platform.quant_decision_batches WHERE (tenant_id,decision_batch_id,decision_batch_version)
@@ -2996,7 +3007,13 @@ def _verify_o29_on_published_o16(
             assert row["assessment_execution_evidence_id"] == binding["assessment_execution_evidence_id"]
             assert row["primary_invocation_id"] == binding["invocation_id"]
             assert row[f"{arm.lower()}_binding_sha256"] == binding["binding_sha256"]
-        if decision is AssessmentDecisionV1.CAUTION:
+        if decision is AssessmentDecisionV1.ABSTAIN:
+            assert (source["current_quantity"], source["baseline_target_quantity"]) == (0, 2)
+            expected_target = source["baseline_target_quantity"]
+            expected_reason = "BASELINE" if arm == "Q0" else "FALLBACK"
+            assert row["fallback_marker"] == (None if arm == "Q0" else "ABSTAINED")
+            assert row["closed_reason"] is None
+        elif decision is AssessmentDecisionV1.CAUTION:
             assert (row["current_quantity"], row["baseline_target_quantity"]) == (0, 2)
             expected_target = (cap // 1_000_000) * 2 if arm == "A2" else 2
             expected_reason = "CAP" if arm == "A2" else "BASELINE"

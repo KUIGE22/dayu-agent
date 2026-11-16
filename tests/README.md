@@ -143,6 +143,7 @@
   - `test_b0_staged_sell_fill_positive_source.py` 用封存 Q09 分别验证 SELL 正费用耗尽现金预留和释放余款的原 O14 过账。测试核对 Q47、Q48、Q18 及其 Q74 回执，覆盖无见证时拒绝释放、Q15 CAS 前整笔回滚及真实 COMMIT 确认丢失后的重放。
   - `test_b0_staged_sell_admission_fill_t0_protected.py` 用原六参入口在同一事务执行 SELL 准入和 T0 成交，核对零费用和费用余款、原执行时限、整笔回滚、提交确认丢失和 Job 完成回执。
   - `test_g02_funding_approval_binds_exact_native_bytes_and_experiment` 用独立数据库登录对合成 G02 资金绑定实验、策略、完整来源身份、生产者凭据和原始字节。验证应用及跨租户拒绝、错误摘要、真实提交确认丢失后的新连接读回，以及同内容的另一工件拒绝。
+  - `test_b0_o26_eligible_preproposal_sources.py[fallback-proposal]` 从合成 O01 弃权结果和原生 Q23 基线生成 A1/A2 的 `FALLBACK` 处理与提案行。核对基准目标数量、封存计数和独立 C0 摘要，并验证 O29 与 O26 实际提交响应丢失后的跨连接重放。
   - `test_b0_o26_eligible_preproposal_sources.py[settled-buy]` 接续同一笔混合 Q0 BUY 的原 Q21。核对 Q77 确认、开盘前拒绝领取、原 O15 在 Q15 CAS 前写 O44 回执，以及实际结算提交确认丢失后恢复原 Job。终态由 Q21、Q74、Q78 和 T1_RELEASE 账本独立读回。
   - `test_b0_o26_eligible_preproposal_sources.py[assessed-buy]` 选择混合提案中已评估的 A1 BUY，经原公开入口提交准入和成交，并用原 Q21 接续 O15。分别丢弃两次实际提交确认，通过独立连接恢复原结果和完成回执。结算后验证 Q48 的 `USABLE`、证据身份及行摘要与封存 Q65 和原编码一致。
   - `test_b0_o26_eligible_preproposal_sources.py[costed-buy]` 用同一混合批两份 O01/Q31 研究输入和合成 Q52/Q86 最大扣费证据，验证两次原 O23 分摊提交在确认丢失后恢复，Q87 头为 2，随后原 Q0 BUY 经 O15 完成结算和原 Job 恢复。
