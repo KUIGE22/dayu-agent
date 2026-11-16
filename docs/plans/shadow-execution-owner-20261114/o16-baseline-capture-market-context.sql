@@ -30,7 +30,9 @@ CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     mark_selection json,reference_selection json,historical_instrument json,execution_instrument json,
     market_sources json,derived_nav_minor numeric,first_capture_at timestamptz,programme json,currency_unit json,
     declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric,
-    input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json)
+    input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json,
+    native_policy dayu_platform.quant_policy_snapshots,native_unit dayu_platform.quant_experiment_units,
+    lot_size numeric,reference_price_minor numeric,available_cash_minor numeric)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
 DECLARE
@@ -152,6 +154,11 @@ BEGIN
     input_snapshot_sources:=population.input_snapshot_sources;
     unit_source_evidence:=population.unit_source_evidence;
     unit_population:=population.unit_population;
+    native_policy:=ctx.policy;
+    native_unit:=ctx.unit;
+    lot_size:=ctx.lot_size;
+    reference_price_minor:=ref.reference_price_minor;
+    available_cash_minor:=(ctx.cash).balance_minor-(ctx.cash).reserved_minor;
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_BASELINE_CAPTURE_MARKET_INVALID';

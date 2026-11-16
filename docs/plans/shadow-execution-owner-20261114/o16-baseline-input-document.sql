@@ -4,7 +4,9 @@ CREATE FUNCTION dayu_platform._build_staged_o16_baseline_input_v1(
     p_batch uuid,p_batch_version bigint,p_batch_sha character,
     p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
     p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,p_expected_bytes bytea DEFAULT NULL
-) RETURNS TABLE (input_artifact_id uuid,document json,canonical_bytes bytea,input_fingerprint character)
+) RETURNS TABLE (input_artifact_id uuid,document json,canonical_bytes bytea,input_fingerprint character,
+    native_policy dayu_platform.quant_policy_snapshots,native_unit dayu_platform.quant_experiment_units,
+    lot_size numeric,reference_price_minor numeric,available_cash_minor numeric)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
 DECLARE
@@ -111,6 +113,11 @@ BEGIN
         convert_to('[]','UTF8')||decode('00','hex')||dayu_platform.encode_pg_retained_json_value_v1(
             json_build_object('logical_input',logical_input,'storage',json_build_object('kind','INLINE')),1));
     input_artifact_id:=ctx.input_artifact_id;
+    native_policy:=ctx.native_policy;
+    native_unit:=ctx.native_unit;
+    lot_size:=ctx.lot_size;
+    reference_price_minor:=ctx.reference_price_minor;
+    available_cash_minor:=ctx.available_cash_minor;
     RETURN NEXT;
 END;
 $body$;
