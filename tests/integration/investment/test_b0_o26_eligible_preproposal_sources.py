@@ -33,12 +33,13 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
-from dayu.investment.domain.identifiers import Principal, TenantId
-from dayu.investment.domain.jobs import JobRepositoryFailureError, JobStateConflictError
+from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
+from dayu.investment.domain.jobs import AttemptReceiptOutcome, JobClaim, JobRepositoryFailureError, JobStateConflictError
 from dayu.investment.domain.native_proposal_constructor import (
     PopulationLineInputV1, ProposalConstructionV1, construct_proposal_v1, construct_risk_content_v1, construct_treatment_content_v1,
 )
 from dayu.investment.storage._shadow_execution_issue import ShadowExecutionMember, issue_shadow_execution_request
+from dayu.investment.storage._shadow_execution_runtime import complete_shadow_execution_job, execute_claimed_shadow_request
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
@@ -130,6 +131,12 @@ _FUNDING_AUTH_MISSING = (
     "independent_fixed_producer_caller_config_context_authorization_bytes_unbound"
 )
 _G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
+_G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0b702cb0ed3f4f40161c31c5a8005e367f9215adf5b280654c78862fdf2de419")
+_APPROVE_G02 = text("""
+    SELECT dayu_g02_funding.approve_funding_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:policy_snapshot_sha256,
+        :funding_artifact_id,:funding_artifact_version,:funding_artifact_content_sha256,:raw_sha,:receipt_sha,:review)
+""")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -1000,14 +1007,15 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
     all_portfolios = mode != "plan"
+    sell_mode = mode in ("member-sell", "authorized-sell")
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
     weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
@@ -1021,8 +1029,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     keys, first_market, _, first_mark, first_ref = _stage_preproposal(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
-        prior_close_minor=137 if mode=="member-sell" else 100,
-        protected_execution_inputs=mode=="member-sell",
+        prior_close_minor=137 if sell_mode else 100,
+        protected_execution_inputs=sell_mode,
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -1084,7 +1092,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
         portfolios = {"Q0": keys}
-        funding = read_typed_funding_identity(installer, keys) if mode=="member-sell" else None
+        funding = read_typed_funding_identity(installer, keys) if sell_mode else None
         for arm, quantity in (("A1", 4), ("A2", 8)) if all_portfolios else (("A1", 0),):
             peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if all_portfolios else (outside,)
             if funding is not None:
@@ -1142,7 +1150,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1152,9 +1160,9 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             ]
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
-            shared_opening=mode=="member-sell",
+            shared_opening=sell_mode,
         )
-        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-sell"):
+        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1162,15 +1170,15 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             treatments = [
                 _verify_o29_on_published_o16(
                     admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
-                    shared_opening=mode=="member-sell",
+                    shared_opening=sell_mode,
                 )
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk", "member-request", "member-sell"):
+            if mode in ("proposal", "risk", "member-request", "member-sell", "authorized-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
-                    sell_config=(first_market, _settlement_deadline_us(policy)) if mode=="member-sell" else None,
+                    sell_config=(first_market, _settlement_deadline_us(policy)) if sell_mode else None,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1263,7 +1271,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-sell"],
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-sell", "authorized-sell"],
     sell_config: tuple[NativeBuyMarket, int] | None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
@@ -1400,16 +1408,16 @@ def _verify_mixed_o26_o27(
         _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
-    elif mode=="member-sell":
+    elif mode in ("member-sell", "authorized-sell"):
         assert sell_config is not None
-        _verify_mixed_sell_funding_refusal(admin, app, monkeypatch, tenant, drafts[0], sell_config)
+        _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], sell_config, authorized=mode=="authorized-sell")
 
 
-def _verify_mixed_sell_funding_refusal(
+def _verify_mixed_sell(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
-    configuration: tuple[NativeBuyMarket, int],
+    configuration: tuple[NativeBuyMarket, int], *, authorized: bool,
 ) -> None:
-    """从实际混合 Q42 进入原 SELL 准入，核对原资金拒绝和事务回滚。"""
+    """从实际混合 Q42 执行原 SELL，核对资金拒绝回滚或授权后的成交。"""
     with admin.begin() as installer:
         sell_admission._install(installer)
         for name, digest in sell_fill._PINS:
@@ -1418,8 +1426,21 @@ def _verify_mixed_sell_funding_refusal(
     with admin.begin() as installer:
         for name, digest in (_O27_SQL, _MEMBER_REQUEST_SQL, _MIXED_SELL_SQL):
             installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        if authorized:
+            for name, digest in (_G02_AUTH_SQL, _G02_BRIDGE_SQL):
+                installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
         profile = installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()").scalar_one()
         assert isinstance(profile, str)
+    if authorized:
+        v6._assert_rejected(app, text("""
+            UPDATE dayu_platform.unit_arm_continuation_checkpoints SET last_effect_kind='FILL'
+            WHERE tenant_id=:tenant
+        """), {"tenant": tenant}, "42501", "permission denied for table unit_arm_continuation_checkpoints")
+        v6._assert_rejected(app, text("""
+            UPDATE dayu_platform.shadow_position_lots SET settled_quantity=0 WHERE tenant_id=:tenant
+        """), {"tenant": tenant}, "42501", "permission denied for table shadow_position_lots")
+        _verify_native_string_encoding(admin)
+        _authorize_mixed_opening(admin, monkeypatch, proposal)
     with system.staged_system_engine(admin) as executor:
         with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
             v6._tenant(writer, proposal)
@@ -1454,6 +1475,9 @@ def _verify_mixed_sell_funding_refusal(
     with admin.begin() as reader:
         before = _read_economic_rows(reader, tenant, native_rows)
         assert not before["dayu_platform.execution_effect_bundles"]
+    if authorized:
+        _verify_mixed_sell_ack(admin, app, monkeypatch, store, scope, claim, params, risk, native_rows)
+        return
     for _ in range(2):
         with pytest.raises(DBAPIError) as denied, app.begin() as writer:
             v6._tenant(writer, params)
@@ -1465,6 +1489,137 @@ def _verify_mixed_sell_funding_refusal(
         assert "_commit_locked_sell_admission_v1" in (failure.diag.context or "")
         with admin.begin() as reader:
             assert _read_economic_rows(reader, tenant, native_rows)==before
+
+
+def _verify_native_string_encoding(admin: Engine) -> None:
+    """在独立数据库连接逐字节核对新旧 G02 字符串编码和拒绝行为。"""
+    with admin.connect() as reader:
+        with reader.begin():
+            frozen = reader.exec_driver_sql("""
+                SELECT source FROM dayu_shadow_execution.sell_t0_legacy_source_v1
+                WHERE signature='dayu_platform.quote_pg_retained_canonical_string_v1(text)'
+            """).scalar_one()
+            assert isinstance(frozen, str)
+            reader.exec_driver_sql(f"""
+                CREATE FUNCTION pg_temp.original_quote(p_value text) RETURNS text LANGUAGE plpgsql
+                SET search_path=pg_catalog,dayu_platform AS $oracle${frozen}$oracle$;
+            """, execution_options=_NO_PARAMETERS)
+            comparison = reader.exec_driver_sql("""
+                WITH sample(value) AS (
+                    SELECT chr(n) FROM generate_series(1,127) n
+                    UNION ALL VALUES (''),('ASCII \u4e2d\u6587'),('caf\u00e9'),('emoji \U0001f642'),(repeat('a',4096))
+                )
+                SELECT count(*),bool_and(dayu_platform.quote_pg_retained_canonical_string_v1(value)=pg_temp.original_quote(value))
+                FROM sample
+            """).one()
+            assert comparison==(132,True)
+            for function in ("pg_temp.original_quote", "dayu_platform.quote_pg_retained_canonical_string_v1"):
+                for invalid in (None, "e\u0301"):
+                    with pytest.raises(DBAPIError) as blocked, reader.begin_nested():
+                        reader.execute(text(f"SELECT {function}(:value)"), {"value": invalid}).one()
+                    v6.runtime._assert_rejection(blocked.value, "23514", "PG_RETAINED_RESOURCE_CLOSURE_INVALID")
+        reader.invalidate()
+
+
+def _authorize_mixed_opening(admin: Engine, monkeypatch: pytest.MonkeyPatch, proposal: Row) -> None:
+    """批准同一合成资金并以原开仓计划读取三臂独立资源。"""
+    with admin.begin() as reader:
+        v6._tenant(reader, proposal)
+        portfolios = [dict(row) for row in reader.execute(text("""
+            SELECT p.*,e.policy_snapshot_sha256 FROM dayu_platform.shadow_portfolios p
+            JOIN dayu_platform.quant_experiments e USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+            WHERE (p.tenant_id,p.experiment_id,p.experiment_version,p.experiment_config_sha256)
+                =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+            ORDER BY array_position(ARRAY['Q0','A1','A2'],p.arm_code::text)
+        """), proposal).mappings()]
+        assert [p["arm_code"] for p in portfolios]==["Q0","A1","A2"]
+        raw, _ = read_typed_opening_manifests(reader, portfolios[0])
+        funding = read_typed_funding_identity(reader, portfolios[0])
+    params = {**portfolios[0], "tenant": proposal["tenant"], "review": uuid4(), "raw_sha": sha256(raw).hexdigest(),
+              "receipt_sha": cast(str, funding["producer_receipt_sha256"])}
+    with monkeypatch.context() as fixture:
+        fixture.setattr(reviewers, "_ROLE", "dayu_g02_funding_reviewer")
+        with reviewers._reviewer(admin) as reviewer, reviewer.begin() as writer:
+            v6._tenant(writer, params)
+            assert len(writer.execute(_APPROVE_G02, params).scalar_one())==64
+    with admin.begin() as reader:
+        v6._tenant(reader, proposal)
+        resource_ids: set[str] = set()
+        for portfolio in portfolios:
+            plan = reader.execute(text("""
+                SELECT dayu_platform._ledger_opening_plan_v2(:tenant_id,:portfolio_id,:portfolio_version)
+            """), portfolio).scalar_one()
+            assert [r["role"] for r in plan]==["OPENING_CASH","OPENING_POSITION","OPENING_POSITION"]
+            for item in plan:
+                assert item["source_identity"]["funding"]==funding
+                resource_ids.add(item["resource_id"])
+        assert len(resource_ids)==9
+
+
+def _verify_mixed_sell_ack(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, store: PostgresJobStore, scope: TenantScope,
+    claim: JobClaim, params: Row, risk: RowMapping, native_rows: tuple[str, ...],
+) -> None:
+    """调用原公开入口落地 SELL 后丢确认，核对原经济行和完成回执。"""
+    with sell_admission._lose_ack(app, monkeypatch) as commits:
+        with pytest.raises(DBAPIError, match="synthetic protected SELL commit acknowledgement loss"):
+            with app.begin() as writer:
+                v6._tenant(writer, params)
+                writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
+                writer.execute(v6._EXECUTE, params).one()
+    assert len(commits)==1
+    assert isinstance(tenant := params["tenant"], UUID)
+    with admin.begin() as reader:
+        durable = _read_economic_rows(reader, tenant, native_rows)
+        assert len(durable["dayu_platform.execution_effect_bundles"]) == 2
+    with app.begin() as reader:
+        assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()!=commits[0]
+    result = execute_claimed_shadow_request(store, scope, claim)
+    assert result.replayed
+    payload = loads(result.document.canonical_bytes)
+    assert [e["economic_commit_ordinal"] for e in payload["effects"]]==[2,3]
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, native_rows)==durable
+        effects = reader.execute(text("""
+            SELECT effect_kind,unit_id,risk_verdict_id,verdict_sha256,economic_commit_ordinal
+            FROM dayu_platform.execution_effect_bundles WHERE tenant_id=:tenant ORDER BY economic_commit_ordinal
+        """), params).all()
+        assert effects == [(kind,risk["unit_id"],risk["risk_verdict_id"],risk["verdict_sha256"],ordinal)
+                           for kind,ordinal in (("ADMISSION",2),("FILL",3))]
+        assert reader.execute(text("""
+            SELECT side,state,ordered_quantity,filled_quantity FROM dayu_platform.shadow_orders WHERE tenant_id=:tenant
+        """), params).one()==("SELL","FILLED",10,10)
+        assert reader.execute(text("""
+            SELECT incremental_fee_minor FROM dayu_platform.shadow_fee_accruals WHERE tenant_id=:tenant
+        """), params).scalar_one()==207
+        assert reader.execute(text("""
+            SELECT balance_minor,reserved_minor FROM dayu_platform.shadow_cash_accounts
+            WHERE (tenant_id,arm_code)=(:tenant,'Q0')
+        """), params).one()==(2163,0)
+        assert reader.execute(text("""
+            SELECT economic_commit_ordinal,prior_commit_ordinal FROM dayu_platform.shadow_projection_receipts
+            WHERE tenant_id=:tenant AND subject_kind='ECONOMIC_COMMIT' AND economic_commit_ordinal>=2
+            ORDER BY economic_commit_ordinal
+        """), params).all()==[(2,1),(3,2)]
+        assert reader.execute(text("""
+            SELECT c.state,c.row_version,c.last_effect_kind,c.last_effect_bundle_sha256=e.effect_bundle_sha256
+            FROM dayu_platform.unit_arm_continuation_checkpoints c
+            JOIN dayu_platform.execution_effect_bundles e
+              ON (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version)
+                =(c.tenant_id,c.last_effect_bundle_id,c.last_effect_bundle_version)
+            WHERE c.tenant_id=:tenant AND c.arm_code='Q0' AND e.effect_kind='FILL'
+        """), params).one()==("SETTLED",3,"FILL",True)
+        transactions = reader.execute(text("""
+            SELECT transaction_fingerprint FROM dayu_platform.shadow_ledger_transactions
+            WHERE tenant_id=:tenant AND economic_commit_ordinal>=2
+            ORDER BY economic_commit_ordinal,economic_transaction_ordinal
+        """), params).scalars()
+        assert list(transactions)==[t["transaction_fingerprint"] for t in payload["transactions"]]
+    assert execute_claimed_shadow_request(store, scope, claim)==result
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, native_rows)==durable
+    receipt = complete_shadow_execution_job(store, scope, claim, result)
+    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
 
 
 def _verify_mixed_member_request(
@@ -1602,11 +1757,6 @@ def test_g02_funding_approval_binds_exact_native_bytes_and_experiment(
         admin, monkeypatch, forward_reference=True, opening_lots=(lot,), observe_opening_lot=True,
     )
     assert isinstance(tenant := keys["tenant_id"], UUID)
-    approve = text("""
-        SELECT dayu_g02_funding.approve_funding_v1(
-            :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:policy_snapshot_sha256,
-            :funding_artifact_id,:funding_artifact_version,:funding_artifact_content_sha256,:raw_sha,:receipt_sha,:review)
-    """)
     read = text("""
         SELECT * FROM dayu_platform._read_authorized_g02_funding_v1(
             :tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256)
@@ -1637,7 +1787,7 @@ def test_g02_funding_approval_binds_exact_native_bytes_and_experiment(
         original = _read_economic_rows(installer, tenant, (*_INPUTS, *_ECONOMIC, "dayu_platform.quant_artifacts"))
     assert isinstance(receipt_sha := funding["producer_receipt_sha256"], str)
     params = {**keys, "raw_sha": sha256(raw).hexdigest(), "receipt_sha": receipt_sha, "review": uuid4()}
-    v6._assert_rejected(app, approve, params, "42501", "permission denied for schema dayu_g02_funding")
+    v6._assert_rejected(app, _APPROVE_G02, params, "42501", "permission denied for schema dayu_g02_funding")
     v6._assert_rejected(app, read, keys, "42501", "permission denied for function _read_authorized_g02_funding_v1")
     with admin.begin() as owner:
         v6._tenant(owner, keys)
@@ -1648,9 +1798,9 @@ def test_g02_funding_approval_binds_exact_native_bytes_and_experiment(
     with monkeypatch.context() as fixture:
         fixture.setattr(reviewers, "_ROLE", "dayu_g02_funding_reviewer")
         with reviewers._reviewer(admin) as reviewer:
-            v6._assert_rejected(reviewer, approve, {**params, "tenant_id": uuid4()}, "42501", "G02_FUNDING_AUTHORIZATION_DENIED")
+            v6._assert_rejected(reviewer, _APPROVE_G02, {**params, "tenant_id": uuid4()}, "42501", "G02_FUNDING_AUTHORIZATION_DENIED")
             for field in ("raw_sha", "receipt_sha", "policy_snapshot_sha256"):
-                v6._assert_rejected(reviewer, approve, {**params, field: "f"*64}, "23514", "G02_FUNDING_APPROVAL_INVALID")
+                v6._assert_rejected(reviewer, _APPROVE_G02, {**params, field: "f"*64}, "23514", "G02_FUNDING_APPROVAL_INVALID")
             accepted: str | None = None
             ack = "synthetic G02 funding approval acknowledgement loss"
             original_commit = reviewer.dialect.do_commit
@@ -1667,14 +1817,14 @@ def test_g02_funding_approval_binds_exact_native_bytes_and_experiment(
                     lost_ack.setattr(reviewer.dialect, "do_commit", lose_ack)
                     with pytest.raises(OSError, match=ack), writer.begin():
                         v6._tenant(writer, params)
-                        accepted = writer.execute(approve, params).scalar_one()
+                        accepted = writer.execute(_APPROVE_G02, params).scalar_one()
                 writer.invalidate()
             assert isinstance(accepted, str) and len(accepted)==64
             with reviewer.begin() as retry:
                 v6._tenant(retry, params)
                 assert retry.connection.driver_connection is not backend
-                assert retry.execute(approve, params).scalar_one()==accepted
-            v6._assert_rejected(reviewer, approve, {**params, "review": uuid4()}, "23505", "G02_FUNDING_APPROVAL_CONFLICT")
+                assert retry.execute(_APPROVE_G02, params).scalar_one()==accepted
+            v6._assert_rejected(reviewer, _APPROVE_G02, {**params, "review": uuid4()}, "23505", "G02_FUNDING_APPROVAL_CONFLICT")
     with admin.begin() as owner:
         v6._tenant(owner, keys)
         approval = owner.execute(text("""

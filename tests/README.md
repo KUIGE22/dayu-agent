@@ -144,6 +144,7 @@
   - `test_b0_staged_sell_admission_fill_t0_protected.py` 用原六参入口在同一事务执行 SELL 准入和 T0 成交，核对零费用和费用余款、原执行时限、整笔回滚、提交确认丢失和 Job 完成回执。
   - `test_g02_funding_approval_binds_exact_native_bytes_and_experiment` 用独立数据库登录对合成 G02 资金绑定实验、策略、完整来源身份、生产者凭据和原始字节。验证应用及跨租户拒绝、错误摘要、真实提交确认丢失后的新连接读回，以及同内容的另一工件拒绝。
   - `test_b0_o26_eligible_preproposal_sources.py[member-sell]` 使用同一混合提案的 SELL 成员、原 v6 领取、同一 G02 资金工件和开仓时钟。经原公开入口锁定组合、选中原开仓批次并进入 O28。在原资金来源授权守卫失败后，通过独立连接核对订单、预留、账本和检查点的整笔回滚。
+  - `test_b0_o26_eligible_preproposal_sources.py[authorized-sell]` 由独立审核角色批准同一合成资金，核对原三臂开仓计划，再用原公开入口完成混合 Q0 SELL 准入和 T0 成交。验证原生费用、过账、Q48、Q74 前驱，以及真实 COMMIT 确认丢失后由新连接重放并完成原 Job。应用角色直接改写 Q48 和 LOT 仍被拒绝。
   - `test_b0_staged_sell_admission_legacy_after_t0.py` 共装新旧 SELL 配置后，用原入口验证旧配置的准入回执、预留和重放字节。
   - `test_b0_shadow_execution_issue.py` 核对同事务入队、签发与配置绑定。独立 Worker 在提交前两次领取不到目标 Job，提交后领取一次。回归覆盖签发拒绝回滚、同请求并发和真实提交 ACK 丢失恢复。 同一混合提案的成员签发用例由真实应用身份分别签发 BUY 和 SELL。Job 请求 UUID 承诺明确的 Q41/Q42 和方向，原 Job、事件、签发、配置和成员绑定共用同一提交。拒绝旧入口签发的无成员请求、方向错误及同 nonce 串接兄弟行。实际提交确认丢失后由新连接恢复，并使用各自原生 Job lease 核对准确执行槽。
   - `test_b0_staged_buy_combined_legacy_after_sell_t0.py` 核对共装前签发的旧组合 BUY 经专用 Worker 完成原 ADMISSION、FILL、账本和待结算 Q21，普通作业仍由普通队列领取。

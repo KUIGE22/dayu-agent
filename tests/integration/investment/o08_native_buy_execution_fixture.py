@@ -142,9 +142,19 @@ def prepare_native_buy_market(admin: Engine, policy: Row, *, security_id: UUID |
             tradability, carrier, _ = sources._tradability_artifact(conn, tenant, scope, market_knowledge, tradable=True)
         row = _read_source(conn, tenant, quote)
         assert parents._read_policy(conn, policy) == identity
+    approved_sources = {
+        source["artifact_id"]: source
+        for source in (quote, tradability, calendar, carrier, unit_source, weights, instrument, tz_material)
+    }
+    assert isinstance(sources_document := manifest["sources"], dict)
+    assert isinstance(roster := sources_document["sources"], list)
+    for source_ref in roster:
+        assert isinstance(source_ref, dict)
+        intrinsic = {key: value for key, value in source_ref.items() if key not in ("role", "ordinal")}
+        assert isinstance(source_id := intrinsic["artifact_id"], str)
+        assert approved_sources.setdefault(source_id, intrinsic) == intrinsic
     return NativeBuyMarket(
-        row, quote, tradability, calendar,
-        (quote, tradability, calendar, carrier, unit_source, weights, instrument, tz_material),
+        row, quote, tradability, calendar, tuple(approved_sources.values()),
         as_of_at, cutoff_at, next_open, window, security, max_age,
     )
 
