@@ -2,7 +2,7 @@
 CREATE FUNCTION dayu_platform._read_staged_c13_population_v1(
     p_tenant pg_catalog.uuid, p_experiment pg_catalog.uuid, p_experiment_version pg_catalog.int8,
     p_experiment_sha pg_catalog.bpchar, p_batch pg_catalog.uuid, p_batch_version pg_catalog.int8,
-    p_batch_sha pg_catalog.bpchar
+    p_batch_sha pg_catalog.bpchar,p_retained boolean DEFAULT false
 )
 RETURNS TABLE (
     experiment dayu_platform.quant_experiments,
@@ -75,9 +75,14 @@ BEGIN
            b.decision_batch_id,b.decision_batch_version,b.decision_batch_sha256)
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha)
     FOR UPDATE;
-    IF ROW(experiment.state,batch.input_state,batch.input_row_version,batch.sealed_at,
-           batch.execution_state,batch.execution_row_version,batch.execution_closed_at,batch.execution_failure_code)
-        IS DISTINCT FROM ROW('RUNNING','INPUT_COMPLETE',1,NULL,'OPEN',0,NULL,NULL)
+    IF (ROW(experiment.state,batch.input_state,batch.input_row_version,batch.sealed_at,
+            batch.execution_state,batch.execution_row_version,batch.execution_closed_at,batch.execution_failure_code)
+        IS NOT DISTINCT FROM ROW('RUNNING','INPUT_COMPLETE',1,NULL,'OPEN',0,NULL,NULL)
+        OR (p_retained IS TRUE AND experiment.state IN ('RUNNING','FROZEN','EVALUATED')
+            AND ((batch.input_state,batch.input_row_version,batch.sealed_at) IS NOT DISTINCT FROM ('INPUT_COMPLETE',1,NULL)
+                 OR (batch.input_state,batch.input_row_version)=('FROZEN',2) AND isfinite(batch.sealed_at))
+            AND batch.execution_state IN ('ALL_SLOTS_TERMINAL','FAILED_CLOSED')
+            AND batch.execution_row_version=1 AND isfinite(batch.execution_closed_at))) IS NOT TRUE
        OR batch.expected_unit_count<=0
        OR batch.expected_unit_count IS DISTINCT FROM batch.eligible_unit_count::bigint+batch.ineligible_unit_count
        OR batch.expected_slot_count IS DISTINCT FROM 3::bigint*batch.eligible_unit_count THEN
@@ -182,9 +187,9 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
 END;
 $population$;
 
-ALTER FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+ALTER FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character,boolean)
 OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+REVOKE ALL ON FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character,boolean)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 CREATE FUNCTION dayu_platform._read_o26_eligible_population_v1(

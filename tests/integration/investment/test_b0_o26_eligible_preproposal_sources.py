@@ -17,6 +17,8 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
+from dayu.investment.domain import treatment_reducer
+from dayu.investment.domain.agent_assessment import AssessmentDecisionV1
 from dayu.investment.domain.baseline_programme import (
     BaselineProgrammeResult,
     CapturedCashBalance,
@@ -37,6 +39,7 @@ from tests.integration.investment import test_b0_buy_combined_public_deployment 
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_ineligible_treatment_lines as o49
+from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -82,11 +85,13 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
 
+from tests.investment import test_treatment_reducer as treatment_oracle
+
 pytestmark = pytest.mark.integration
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _PINS = (
-    ("o26-eligible-population-source.sql", "59c077ae2231513e15bfdfb4da32105ba7bf2a0f4ee141d85e912c1d0d9b0ca9"),
+    ("o26-eligible-population-source.sql", "c53680a18588df80f2c04f69887a835e6b759ddfcdc5b00e25e39ed4dce3b5e3"),
     ("o26-eligible-opening-source.sql", "b43dfefe7b507f34dabfa77dd7814b600d88efe2b6aeaa928139fe2462cb1ad2"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
     ("o16-first-opening-sources.sql", "402620c337bc9ecd4d7c4317e220d607350a29beafeb3d9efca8b6af4da1fb86"),
@@ -101,6 +106,7 @@ _PINS = (
     ("o16-baseline-input-document.sql", "d5c0531decc8622d726423f9331ab5d6a071ac22db5919f2b7eff1b4d9b79a03"),
     ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
+_O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
         json_populate_record(NULL::dayu_platform.baseline_allocation_batches,CAST(:batch AS json)))
@@ -229,6 +235,12 @@ _MARKET = text("""
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
+""")
+_MATERIALIZE_O29 = text("""
+    SELECT * FROM dayu_platform.materialize_staged_o29_eligible_treatment_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+        :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
+        :unit_id,:unit_version,:unit_sha256,:candidate_id,:security_id)
 """)
 _MATERIALIZE_O16_COHORT = text("""
     SELECT * FROM dayu_platform._materialize_staged_o16_cohort_baselines_v1(
@@ -935,10 +947,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1061,7 +1073,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode == "treatment":
+    if mode in ("treatment", "eligible-treatment"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1072,6 +1084,19 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
         )
+        if mode == "eligible-treatment":
+            with admin.begin() as installer:
+                name, digest = _O29_SQL
+                installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+                research.install_fixture_research_routines(installer)
+            treatments = [
+                _verify_o29_on_published_o16(
+                    admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
+                )
+                for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
+                                              strict=True)
+            ]
+            _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
         return
     with rr.begin() as owner:
         v6._tenant(owner, scope)
@@ -1157,6 +1182,190 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert _read_economic_rows(verifier, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS) == before
     if mode == "publish":
         _verify_o16_mixed_cohort_publication(rr, app, monkeypatch, tenant, scope, portfolios)
+
+
+def test_staged_o29_projection_matches_original_reducer(shadow_v6_candidate_pg: tuple[Engine, Engine]) -> None:
+    """独立比较 PostgreSQL O29 与 Python reducer 的完整优先级。数量或原因不同时抛异常。"""
+    admin, _ = shadow_v6_candidate_pg
+    project = text("""
+        SELECT treated_target_quantity,treatment_reason,fallback_marker,closed_reason
+        FROM dayu_platform._project_staged_o29_treatment_v1(
+            json_populate_record(NULL::dayu_platform.baseline_allocation_lines,CAST(:line AS json)),
+            json_populate_record(NULL::dayu_platform.quant_policy_snapshots,CAST(:policy AS json)),
+            json_populate_record(NULL::dayu_platform.unit_primary_treatment_bindings,CAST(:binding AS json)),:decision)
+    """)
+    state = treatment_reducer.EvidenceStateV1
+    disposition = treatment_reducer.ConsumptionDispositionV1
+    choice = treatment_reducer.AssessmentDecisionV1
+    cases = (
+        (state.VALIDATED, disposition.USABLE, choice.SUPPORT, True),
+        (state.VALIDATED, disposition.USABLE, choice.CAUTION, True),
+        (state.VALIDATED, disposition.USABLE, choice.REJECT, True),
+        (state.ABSTAINED, disposition.USABLE, choice.ABSTAIN, True),
+        (state.OUTPUT_REJECTED, disposition.USABLE, choice.SUPPORT, False),
+        (state.NO_USABLE_RESULT, disposition.USABLE, choice.SUPPORT, False),
+        (state.NO_USABLE_RESULT, disposition.AUDIT_ONLY_CANCELLED, choice.SUPPORT, False),
+        (state.NO_USABLE_RESULT, disposition.AUDIT_ONLY_DEADLINE, choice.SUPPORT, False),
+        (state.NO_USABLE_RESULT, disposition.AUDIT_ONLY_INTEGRITY, choice.SUPPORT, False),
+    )
+    with admin.begin() as conn:
+        o49.install_ineligible_treatment_fixture(conn)
+        name, digest = _O29_SQL
+        conn.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        for arm in treatment_reducer.TreatmentArmCodeV1:
+            identity = treatment_oracle._identity(arm)
+            policy = treatment_oracle._policy()
+            eligibility = treatment_oracle._eligible_authority()
+            for evidence_state, consumption, decision, present in cases:
+                evidence = None if arm is treatment_reducer.TreatmentArmCodeV1.Q0 else treatment_oracle._evidence(
+                    identity, evidence_state=evidence_state, disposition=consumption, decision=decision,
+                    assessment_present=present, failure_code=None if present else "SYNTHETIC_FAILURE",
+                )
+                binding: dict[str, JsonValue] = {} if evidence is None else {
+                    "binding_id": str(evidence.binding.binding_id), "evidence_state": evidence_state.value,
+                    "consumption_disposition": consumption.value, "assessment_present": present,
+                }
+                for target in (700, 1000, 2000):
+                    allocation = treatment_oracle._eligible_line(identity, 1000, target)
+                    result = treatment_reducer.reduce_treatment_line_v1(identity, allocation, eligibility, policy, evidence)
+                    actual = conn.execute(project, {
+                        "line": dumps({"arm_code": arm.value, "current_quantity": 1000, "baseline_target_quantity": target,
+                                       "delta_quantity": allocation.delta_quantity, "lot_size": 100,
+                                       "eligibility_disposition": eligibility.result.value}),
+                        "policy": dumps({"caution_cap_ppm": policy.caution_cap_ppm, "lot_rounding": "TOWARD_ZERO"}),
+                        "binding": dumps(binding), "decision": decision.value if present else None,
+                    }).one()
+                    assert actual == (
+                        result.treated_target_quantity, result.treatment_reason.value, result.fallback_marker,
+                        None if result.closed_reason is None else result.closed_reason.value,
+                    )
+
+
+def _verify_o29_on_published_o16(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, reference: R21ReferenceFixture,
+    decision: AssessmentDecisionV1,
+) -> tuple[Row, list[Row]]:
+    """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
+    with admin.begin() as reader:
+        v6._tenant(reader, unit)
+        arms: Row = {
+            f"{row['arm_code'].lower()}_{field}": row[field]
+            for row in reader.execute(_READ_SLOTS, unit).mappings()
+            if row["arm_code"] != "Q0" for field in ("arm_id", "arm_code")
+        }
+    v6._assert_rejected(app, _MATERIALIZE_O29, unit, "42501",
+                        "permission denied for function materialize_staged_o29_eligible_treatment_v1")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        v6._assert_rejected(rr, _MATERIALIZE_O29, unit, "23514", "O29_TREATMENT_ASSESSMENT_INVALID")
+        assert isinstance(market_sha := reference.artifact["artifact_content_sha256"], str)
+        binding, _, _, parsed, _ = research.commit_fixture_assessment(
+            admin, app, unit, arms, decision, expected_market=(market_sha, reference.market_bytes_sha256),
+        )
+        assert parsed.assessment.decision is decision
+        relations = _INPUTS + _ECONOMIC + ("dayu_platform.baseline_allocation_batches",
+                                          "dayu_platform.baseline_allocation_lines", "dayu_platform.quant_artifacts")
+        with admin.begin() as reader:
+            before = _read_economic_rows(reader, tenant, relations)
+            effects = o49._effects(reader, unit)
+            q23 = {row["arm_code"]: row for row in reader.execute(_READ_BASELINE_Q23, unit).mappings()
+                   if row["unit_id"] == unit["unit_id"]}
+            cap = reader.execute(text("""
+                SELECT caution_cap_ppm FROM dayu_platform.quant_policy_snapshots
+                WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+                    =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+            """), unit).scalar_one()
+            assert isinstance(cap, int)
+        first: list[Row] = []
+        commit = executor.dialect.do_commit
+        ack = "synthetic O29 treatment commit acknowledgement loss"
+        with rr.connect() as writer:
+            backend = writer.connection.driver_connection
+
+            def lose_ack(connection: PoolProxiedConnection) -> None:
+                """真实提交 O29 后仅注入目标连接的传输错误。"""
+                commit(connection)
+                if connection.driver_connection is backend:
+                    raise OSError(ack)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(executor.dialect, "do_commit", lose_ack)
+                with pytest.raises(OSError, match=ack), writer.begin():
+                    v6._tenant(writer, unit)
+                    first.extend(dict(row) for row in writer.execute(_MATERIALIZE_O29, unit).mappings())
+            writer.invalidate()
+        q65 = ("dayu_platform.treatment_lines",)
+        with admin.begin() as reader:
+            q65_after_commit = _read_economic_rows(reader, tenant, q65)
+        with rr.begin() as retry:
+            v6._tenant(retry, unit)
+            assert retry.connection.driver_connection is not backend
+            assert [dict(row) for row in retry.execute(_MATERIALIZE_O29, unit).mappings()] == first
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, q65) == q65_after_commit
+            assert _read_economic_rows(reader, tenant, relations) == before
+            assert o49._effects(reader, unit) == (*effects[:-1], effects[-1] + 3)
+
+    assert [row["arm_code"] for row in first] == list(o11._ARMS)
+    for arm, row in zip(o11._ARMS, first, strict=True):
+        source = q23[arm]
+        assert all(row[key] == source[key] for key in (
+            *phase._UNIT_KEY, "arm_id", "portfolio_id", "portfolio_version", "portfolio_sha256",
+            "baseline_allocation_batch_id", "baseline_version", "baseline_sha256", *o49._BATCH_ELIGIBILITY,
+        ))
+        assert row["baseline_line_ordinal"] == source["line_ordinal"] == unit["unit_ordinal"]
+        assert row["baseline_line_sha256"] == source["line_sha256"]
+        assert (row["current_quantity"], row["baseline_target_quantity"]) == (
+            source["current_quantity"], source["baseline_target_quantity"],
+        )
+        if arm == "Q0":
+            assert row["assessment_execution_evidence_id"] is None and row["primary_invocation_id"] is None
+        else:
+            assert row["assessment_execution_evidence_id"] == binding["assessment_execution_evidence_id"]
+            assert row["primary_invocation_id"] == binding["invocation_id"]
+            assert row[f"{arm.lower()}_binding_sha256"] == binding["binding_sha256"]
+        if decision is AssessmentDecisionV1.CAUTION:
+            assert (row["current_quantity"], row["baseline_target_quantity"]) == (0, 2)
+            expected_target = (cap // 1_000_000) * 2 if arm == "A2" else 2
+            expected_reason = "CAP" if arm == "A2" else "BASELINE"
+        else:
+            assert (row["current_quantity"], row["baseline_target_quantity"]) == ({"Q0": 10, "A1": 4, "A2": 8}[arm], 0)
+            expected_target = 0
+            expected_reason = "BASELINE" if arm == "Q0" else "RISK_REDUCING"
+        assert (row["treated_target_quantity"], row["treatment_reason"]) == (expected_target, expected_reason)
+        assert row["treatment_line_sha256"] == construct_treatment_content_v1(
+            c0._record(row, "created_at", "treatment_line_sha256"),
+        ).sha256
+    return unit, first
+
+
+def _verify_o29_after_c13_freeze(
+    admin: Engine, tenant: UUID, scope: Row, treatments: list[tuple[Row, list[Row]]],
+) -> None:
+    """在原 Q13 关闭且冻结后重放已持久 Q65。行或物理版本失配时抛异常。"""
+    q65 = ("dayu_platform.treatment_lines",)
+    with admin.begin() as writer:
+        v6._tenant(writer, scope)
+        before = _read_economic_rows(writer, tenant, q65)
+        assert len(before[q65[0]]) == 9
+        stamp = writer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(stamp, datetime)
+        batch = dict(writer.execute(text("""
+            SELECT * FROM dayu_platform.quant_decision_batches
+            WHERE (tenant_id,decision_batch_id,decision_batch_version,decision_batch_sha256)
+                =(:tenant_id,:decision_batch_id,:decision_batch_version,:decision_batch_sha256)
+        """), scope).mappings().one())
+        closed = batch_guard._write_projection(
+            writer, batch, {**batch_guard._execution_close(True), "execution_closed_at": stamp},
+        )
+        batch_guard._write_projection(writer, closed, {**batch_guard._FREEZE, "sealed_at": stamp})
+    with system.staged_system_engine(admin) as executor:
+        with executor.execution_options(isolation_level="REPEATABLE READ").begin() as retry:
+            v6._tenant(retry, scope)
+            for unit, rows in treatments:
+                assert [dict(row) for row in retry.execute(_MATERIALIZE_O29, unit).mappings()] == rows
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, q65) == before
 
 
 def _verify_o49_on_published_o16(

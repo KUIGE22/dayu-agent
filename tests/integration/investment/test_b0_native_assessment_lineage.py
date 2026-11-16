@@ -117,13 +117,15 @@ def _seed_source_item(conn: Connection, portfolio: Row, scope: Row) -> None:
     })
 
 
-def _read_assessment_context(conn: Connection, unit: Row) -> tuple[AssessmentExpectedContext, Row]:
+def _read_assessment_context(
+    conn: Connection, unit: Row, expected_market: tuple[str, str] | None = None,
+) -> tuple[AssessmentExpectedContext, Row]:
     """参数为连接及单元全键。由已封存证据包、单元及工件返回解析上下文和条目，失配时拒绝。"""
     values: Row = dict(conn.execute(text(f"""
         SELECT u.experiment_id, u.unit_id, u.candidate_id, u.security_id, u.horizon_id,
                b.evidence_bundle_id, b.evidence_bundle_version, b.evidence_bundle_sha256, b.expected_item_count,
                i.item_ordinal, i.artifact_id, i.artifact_version, i.artifact_content_sha256, i.item_sha256,
-               i.extraction_identity_bytes, i.extraction_identity_sha256, a.inline_bytes
+               i.extraction_identity_bytes, i.extraction_identity_sha256, a.inline_bytes, a.schema_name
         FROM (SELECT * FROM dayu_platform.quant_experiment_units WHERE {_UNIT_FILTER}) u
         JOIN dayu_platform.quant_evidence_bundles b USING (tenant_id, {', '.join(_BUNDLE)})
         JOIN dayu_platform.quant_evidence_bundle_items i USING (tenant_id, {', '.join(_BUNDLE)})
@@ -142,7 +144,11 @@ def _read_assessment_context(conn: Connection, unit: Row) -> tuple[AssessmentExp
     extraction, content = values["extraction_identity_bytes"], values["inline_bytes"]
     assert isinstance(extraction, bytes) and isinstance(content, bytes)
     assert sha256(extraction).hexdigest() == values["extraction_identity_sha256"]
-    assert sha256(content).hexdigest() == ah
+    content_sha = sha256(content).hexdigest()
+    if expected_market is None:
+        assert content_sha == ah
+    else:
+        assert values["schema_name"] == "investment.market-price-input" and (ah, content_sha) == expected_market
     assert values["item_ordinal"] == 0 and values["expected_item_count"] == 1
     return AssessmentExpectedContext(
         experiment, unit_id, candidate, str(security), bundle, version, digest, horizon,
@@ -173,7 +179,7 @@ def _fixture_raw(context: AssessmentExpectedContext, decision: AssessmentDecisio
         "claim_target": "RISK_FLAG:VALUATION_RISK",
     })
     payload["decision"] = decision.value
-    if decision is AssessmentDecisionV1.CAUTION:
+    if decision in (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT):
         claims = payload["claims"]
         assert isinstance(claims, list)
         claims.append({"claim_id": "C0001", "claim_ordinal": 1, "display_text": "估值存在不确定性",
@@ -359,9 +365,18 @@ def seed_assessment_chain(
             arms.update({f"{arm.lower()}_arm_id": row["arm_id"], f"{arm.lower()}_arm_code": arm})
         scope, policy = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
         _seed_source_item(conn, portfolio, scope)
+    binding, result, item, parsed, raw = commit_fixture_assessment(engine, app, scope, arms, decision)
+    return AssessmentChain(portfolio, opening, scope, policy, binding, result, item, parsed, raw)
+
+
+def commit_fixture_assessment(
+    engine: Engine, app: Engine, scope: Row, arms: Row, decision: AssessmentDecisionV1,
+    *, expected_market: tuple[str, str] | None = None,
+) -> tuple[Row, Row, Row, ParsedAgentAssessmentV1, bytes]:
+    """对已有 Q12 执行合成 O01 持久化。返回绑定、结果、来源与解析证据，失配时抛异常。"""
     arc = enqueue_and_reserve(engine, app, scope)
     with engine.begin() as conn:
-        context, _ = _read_assessment_context(conn, scope)
+        context, _ = _read_assessment_context(conn, scope, expected_market)
         invocation = seed_bound_research_invocation(conn, scope, arc)
     raw = _fixture_raw(context, decision)
     envelope, usage_hash = _typed_outcome(arc, invocation, raw)
@@ -371,7 +386,7 @@ def seed_assessment_chain(
         result = seed_invocation_result(conn, invocation, usage_observation_sha256=usage_hash)
     engine.dispose()
     with engine.begin() as conn:
-        context, item = _read_assessment_context(conn, scope)
+        context, item = _read_assessment_context(conn, scope, expected_market)
         retained = _durable_raw(conn, result)
         assert retained == raw and result["usage_observation_sha256"] == usage_hash
         parsed = parse_agent_assessment_v1(retained, context)
@@ -385,7 +400,7 @@ def seed_assessment_chain(
         evidence = _insert_evidence(conn, invocation, result, retained, parsed, now)
         assessment = _insert_assessment(conn, evidence, item, parsed, now)
         binding = _bind_both_arms(conn, evidence, assessment, arms, now)
-    return AssessmentChain(portfolio, opening, scope, policy, binding, result, item, parsed, raw)
+    return binding, result, item, parsed, raw
 
 
 def test_durable_synthetic_assessment_binds_exact_source_and_both_arms(shadow_v6_pg: tuple[Engine, Engine]) -> None:

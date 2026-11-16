@@ -153,9 +153,10 @@ def commit_generic_fixture(app: Engine, arc: Row, *, envelope: RunOutcomeEnvelop
 
 def _seed_pricing_budget(conn: Connection, tenant: SqlScalar, now: datetime, currency: str) -> Row:
     """参数为隔离连接、租户、数据库时钟及币种。写入归档的四组合成父行并返回 Q29 投影。"""
+    account = uuid4()
     billing: Row = {
-        "tenant_id": tenant, "provider_billing_account_id": uuid4(), "provider_account_version": 1,
-        "provider_account_digest": _hash("billing"), "route_digest": _hash("route"),
+        "tenant_id": tenant, "provider_billing_account_id": account, "provider_account_version": 1,
+        "provider_account_digest": _hash(f"billing:{account}"), "route_digest": _hash(f"route:{account}"),
     }
     model: Row = {"logical_model": "CONTROLLED_RESEARCH", "physical_model": "CONTROLLED_NO_PROVIDER"}
     pricing: Row = {"pricing_snapshot_id": uuid4(), "pricing_snapshot_version": 1, "pricing_snapshot_sha256": _hash("pricing")}
