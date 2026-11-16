@@ -155,7 +155,7 @@ _FUNDING_AUTH_MISSING = (
 )
 _G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
 _G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0d87ba18037bdfe787a15f23d35b7a8bc9325d2b98d05d9081f5b942a6796c4f")
-_MIXED_BUY_SQL = ("buy-mixed-execution.sql", "a8e5c79fc302646cf93b0464d35a2828149127b0a80fd9bba1e427648f7b015a")
+_MIXED_BUY_SQL = ("buy-mixed-execution.sql", "c0d438f78838b408d91f3e761213de708646d7774cf5a38b7bf4d6f32f53376a")
 _MIXED_BATCH_SQL = (('settled-checkpoint-sell-evidence.sql', 'd0db46a5f83aa9c403ed5f216129b667af673d7d81e1d1929c6ce0c856c4ed00'), ('staged-o11-mixed-batch.sql', '9b53845e2b213b0568d49a599b04eb0bf2819b7221b9bbd52cfee32b7ae75aec'))
 _APPROVE_G02 = text("""
     SELECT dayu_g02_funding.approve_funding_v1(
@@ -1087,15 +1087,15 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
     all_portfolios = mode != "plan"
-    protected_mode = mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell")
+    protected_mode = mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell")
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
     weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
@@ -1112,7 +1112,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
         prior_close_minor=137 if protected_mode else 100,
         protected_execution_inputs=protected_mode, mixed_templates=mixed_templates,
-        next_open_lead=timedelta(minutes=7) if mode in ("settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy") else None,
+        next_open_lead=timedelta(minutes=7) if mode in ("settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy") else None,
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -1126,7 +1126,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     quotes = {securities[0]: (first_market, first_mark, first_ref)}
     for security in securities[1:]:
         market = prepare_native_buy_market(
-            admin, policy, security_id=security, quote_price_minor=200 if mode in ("authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy") and security==securities[1] else None,
+            admin, policy, security_id=security, quote_price_minor=200 if mode in ("authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy") and security==securities[1] else None,
         )
         quotes[security] = (
             market, stage_r21_market_mark(admin, market),
@@ -1241,7 +1241,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1254,12 +1254,12 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             None if crossed is None else {**crossed, "tenant": tenant},
             shared_opening=protected_mode,
         )
-        if mode in ("eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+        if mode in ("eligible-treatment", "proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
                 research.install_fixture_research_routines(installer)
-            first_decision = AssessmentDecisionV1.ABSTAIN if mode == "fallback-proposal" else AssessmentDecisionV1.CAUTION
+            first_decision = AssessmentDecisionV1.ABSTAIN if mode in ("fallback-proposal", "fallback-buy") else AssessmentDecisionV1.CAUTION
             treatments = [
                 _verify_o29_on_published_o16(
                     admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
@@ -1268,11 +1268,11 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 for security, decision in zip(semantic_order[:2], (first_decision, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
+            if mode in ("proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
                     execution_config=(
-                        (quotes[securities[1]][0] if mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy") else first_market, _settlement_deadline_us(policy))
+                        (quotes[securities[1]][0] if mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy") else first_market, _settlement_deadline_us(policy))
                         if protected_mode else None
                     ),
                     sibling_sell_market=first_market if mode=="costed-buy-sell" else None,
@@ -1426,7 +1426,7 @@ def _verify_mixed_research_cost(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"],
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "fallback-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy", "peer-cap", "member-sell", "authorized-sell"],
     execution_config: tuple[NativeBuyMarket, int] | None,
     sibling_sell_market: NativeBuyMarket | None = None,
 ) -> None:
@@ -1542,7 +1542,7 @@ def _verify_mixed_o26_o27(
         with admin.begin() as reader:
             durable = _read_economic_rows(reader, tenant, proposal_relations)
             constructs = _verify_mixed_c0_proposals(
-                reader, args, ranges, final["receipt_id"], first_unit_falls_back=mode == "fallback-proposal",
+                reader, args, ranges, final["receipt_id"], first_unit_falls_back=mode in ("fallback-proposal", "fallback-buy"),
             )
         with rr.begin() as retry:
             v6._tenant(retry, scope)
@@ -1573,16 +1573,17 @@ def _verify_mixed_o26_o27(
         _authorize_mixed_opening(admin, monkeypatch, drafts[2])
         _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, drafts[2])
         _verify_assessed_sell_sources(admin, app, monkeypatch, tenant, drafts[1:], execution_config, sell_profile)
-    elif mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy"):
+    elif mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy"):
         assert execution_config is not None
         if mode in ("costed-buy", "costed-buy-sell"):
             _verify_mixed_research_cost(admin, app, monkeypatch, tenant, drafts[0])
-        proposal = drafts[1] if mode == "assessed-buy" else drafts[0]
+        proposal = drafts[1] if mode in ("assessed-buy", "fallback-buy") else drafts[0]
         _verify_mixed_buy(
             admin, app, monkeypatch, tenant, proposal, execution_config,
-            authorized=mode!="member-buy", settle=mode in ("settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy"),
+            authorized=mode!="member-buy", settle=mode in ("settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "fallback-buy"),
             sibling_sell_market=sibling_sell_market,
             peer_proposals=drafts[1:] if mode=="costed-buy-sell" else None,
+            a1_treatment=("FALLBACK", "ABSTAINED") if mode == "fallback-buy" else ("BASELINE", "VALIDATED"),
         )
         if mode=="costed-buy-sell":
             _freeze_mixed_execution_batch(admin, app, monkeypatch, proposal)
@@ -1979,6 +1980,7 @@ def _verify_mixed_buy(
     configuration: tuple[NativeBuyMarket, int], *, authorized: bool, settle: bool,
     sibling_sell_market: NativeBuyMarket | None = None,
     peer_proposals: list[Row] | None = None,
+    a1_treatment: tuple[str, str] = ("BASELINE", "VALIDATED"),
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -2056,7 +2058,9 @@ def _verify_mixed_buy(
             _verify_assessed_sell_sources(admin, app, monkeypatch, tenant, peer_proposals,
                                           (sibling_sell_market, deadline_us), sell_profile, bearer=bearer, a1_filled=True)
         if settle:
-            _settle_mixed_buys(admin, app, monkeypatch, buy_requests, sibling_sell=sibling_sell_market is not None)
+            _settle_mixed_buys(
+                admin, app, monkeypatch, buy_requests, sibling_sell=sibling_sell_market is not None, a1_treatment=a1_treatment,
+            )
         return
     with admin.begin() as reader:
         durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
@@ -2107,7 +2111,8 @@ def _verify_mixed_buy_ack(
 
 
 def _settle_mixed_buys(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, requests: tuple[Row, ...], *, sibling_sell: bool,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, requests: tuple[Row, ...], *,
+    sibling_sell: bool, a1_treatment: tuple[str, str],
 ) -> None:
     """从已提交混合 BUY 的原 Q21 接续 O15，校验确认、到期领取与提交确认恢复。
 
@@ -2136,7 +2141,8 @@ def _settle_mixed_buys(
                        num_nonnulls(q.assessment_execution_evidence_id,q.evidence_version,q.evidence_sha256),
                        (q.assessment_execution_evidence_id,q.evidence_version,q.evidence_sha256)
                            =(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256),
-                       q.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(q)
+                       q.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(q),
+                       t.treatment_reason,t.evidence_state,t.consumption_disposition
                 FROM dayu_platform.unit_arm_continuation_checkpoints q
                 JOIN dayu_platform.treatment_lines t
                   USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
@@ -2144,9 +2150,7 @@ def _settle_mixed_buys(
                          portfolio_id,portfolio_version,portfolio_sha256,unit_id,unit_version,unit_sha256,
                          candidate_id,security_id)
                 WHERE (q.tenant_id,q.portfolio_id,q.unit_id)=(:tenant_id,:portfolio_id,:unit_id)
-                  AND (t.treatment_reason,t.evidence_state,t.consumption_disposition)
-                      =('BASELINE','VALIDATED','USABLE')
-            """), pending).one() == ("SETTLED", "USABLE", 3, True, True)
+            """), pending).one() == ("SETTLED", "USABLE", 3, True, True, *a1_treatment, "USABLE")
 
 
 def _install_mixed_execution_lanes(admin: Engine, *, authorized: bool) -> str:
