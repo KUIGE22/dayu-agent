@@ -61,6 +61,7 @@ from tests.integration.investment import test_b0_native_o08_protected_buy_execut
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as economic
 from tests.integration.investment import test_b0_o44_reservation_runtime as original_scope
+from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09_terminal
 from tests.integration.investment import test_b0_peer_no_effect as peer_effect
 from tests.integration.investment import test_b0_provider_operation_c1_compat as billing
 from tests.integration.investment import test_b0_shadow_fill_source_selection as approvals
@@ -72,8 +73,7 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
-from tests.integration.investment.o10_stage_install import install_o10_buy_veto_population_fixture
-from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
+from tests.integration.investment.mixed_brief_inputs_fixture import seal_mixed_brief_inputs
 from tests.integration.investment.mixed_common_outcome_fixture import (
     verify_mixed_common_outcome,
     verify_mixed_ineligible_outcomes,
@@ -101,6 +101,8 @@ from tests.integration.investment.o08_native_buy_policy_parents import (
     attach_native_buy_policy_parents,
     plan_native_buy_population,
 )
+from tests.integration.investment.o10_stage_install import install_o10_buy_veto_population_fixture
+from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
 from tests.integration.investment.o16_r21_mark_fixture import (
     R21MarkFixture,
     R21ReferenceFixture,
@@ -1587,6 +1589,13 @@ def _verify_mixed_o26_o27(
             install_mixed_evaluation_fixture(admin, app, snapshot)
             sealed = publish_mixed_outcome(admin, app, monkeypatch, snapshot)
             evaluate_mixed_outcome(admin, snapshot, sealed, monkeypatch)
+            with admin.begin() as reader:
+                reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+                economics = _read_economic_rows(reader, tenant, _ECONOMIC)
+            seal_mixed_brief_inputs(admin, app, snapshot, sealed, monkeypatch)
+            with admin.begin() as reader:
+                reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+                assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
@@ -1608,7 +1617,7 @@ def _freeze_mixed_execution_batch(
     assert isinstance(tenant := keys["tenant_id"], UUID)
     with admin.begin() as installer:
         native_cut.install_common_outcome_cut_fixture(installer)
-        install_o11_buy_veto_fixture(installer)
+        install_o11_buy_veto_fixture(installer, use_p09_terminal_clock=True)
         ineligible_transitions.install_ineligible_unit_transitions_fixture(installer)
         for name, digest in _MIXED_BATCH_SQL:
             installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -2103,7 +2112,12 @@ def _settle_mixed_buys(
         pendings: tuple[Row, ...] = tuple(dict(conn.execute(settlement._OBLIGATION, params).mappings().one())
                                           for params in requests)
     install_native_buy_settlement(admin, mixed_assessed_buy=any(pending["arm_code"] == "A1" for pending in pendings))
-    settled = settle_native_policy_buys(admin, app, pendings, monkeypatch, sibling_sell=sibling_sell)
+    if sibling_sell:
+        with admin.begin() as conn:
+            p09_terminal.install_terminal_clock_fixture(conn)
+    settled = settle_native_policy_buys(
+        admin, app, pendings, monkeypatch, p09_terminal_clock=sibling_sell, sibling_sell=sibling_sell,
+    )
     for pending, retained in zip(pendings, settled, strict=True):
         assert retained.unit_id == pending["unit_id"] and retained.quantity == pending["quantity"]
         if retained.arm_code != "A1":
