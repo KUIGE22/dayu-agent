@@ -19,9 +19,9 @@ BEGIN
     FROM dayu_platform._read_staged_o27_execution_member_v1(
         p_tenant,request_row.proposal_id,request_row.proposal_version,request_row.proposal_sha256,
         member.proposal_line_ordinal,member.proposal_line_sha256,member.risk_verdict_id,member.verdict_sha256,member.side) s
-    WHERE (s.proposal).expected_line_count>1 AND (s.line).arm_code IN ('Q0','A1')
-      AND (((s.line).treatment_reason,(s.line).line_disposition)=('BASELINE','ACTIONABLE')
-           OR ((s.line).arm_code,(s.line).treatment_reason,(s.line).line_disposition)=('A1','FALLBACK','FALLBACK'))
+    WHERE (s.proposal).expected_line_count>1
+      AND (((s.line).arm_code IN ('Q0','A1') AND ((s.line).treatment_reason,(s.line).line_disposition)=('BASELINE','ACTIONABLE'))
+           OR ((s.line).arm_code IN ('A1','A2') AND ((s.line).treatment_reason,(s.line).line_disposition)=('FALLBACK','FALLBACK')))
       AND (s.risk).verdict='ACCEPT';
     IF NOT FOUND THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -220,27 +220,34 @@ BEGIN
          '8c70039abcb7646e88942ae15a9cc95db3f0e1d49e81118312f9b8b7c13ed21a',
          jsonb_build_array(
              jsonb_build_array($before$l.arm_code='Q0' AND b.state='SEALED' AND b.expected_line_count=1$before$,
-                 $after$l.arm_code IN ('Q0','A1') AND b.state='SEALED'
+                 $after$l.arm_code IN ('Q0','A1','A2') AND b.state='SEALED'
         AND b.expected_line_count=(pop.proposal).expected_line_count$after$),
              jsonb_build_array($before$      AND t.ineligible_reason IS NULL AND t.treatment_reason='BASELINE' AND l.treatment_reason='BASELINE'
       AND t.fallback_marker IS NULL AND t.closed_reason IS NULL$before$,$after$      AND t.ineligible_reason IS NULL AND t.closed_reason IS NULL
       AND t.treatment_reason=l.treatment_reason
-      AND ((l.treatment_reason,l.line_disposition)=('BASELINE','ACTIONABLE') AND t.fallback_marker IS NULL
-           OR l.arm_code='A1' AND (l.treatment_reason,l.line_disposition)=('FALLBACK','FALLBACK')
+      AND ((l.arm_code IN ('Q0','A1') AND (l.treatment_reason,l.line_disposition)=('BASELINE','ACTIONABLE')
+            AND t.fallback_marker IS NULL)
+           OR l.arm_code IN ('A1','A2') AND (l.treatment_reason,l.line_disposition)=('FALLBACK','FALLBACK')
               AND t.fallback_marker=t.evidence_state)$after$),
              jsonb_build_array($before$      AND t.primary_invocation_id IS NULL AND t.primary_invocation_version IS NULL AND t.primary_intent_sha256 IS NULL
       AND t.assessment_execution_evidence_id IS NULL AND t.evidence_version IS NULL AND t.evidence_sha256 IS NULL
       AND t.evidence_state IS NULL AND t.consumption_disposition IS NULL
       AND t.assessment_present IS NULL AND t.assessment_state IS NULL AND t.assessment_ref_sha256 IS NULL
       AND t.a1_binding_id IS NULL AND t.a1_binding_sha256 IS NULL
-      AND t.a2_binding_id IS NULL AND t.a2_binding_sha256 IS NULL$before$,$after$      AND t.a2_binding_id IS NULL AND t.a2_binding_sha256 IS NULL
-      AND ((l.arm_code='Q0'
+      AND t.a2_binding_id IS NULL AND t.a2_binding_sha256 IS NULL$before$,$after$      AND ((l.arm_code='Q0'
+        AND num_nonnulls(t.a2_binding_id,t.a2_binding_sha256)=0
         AND t.primary_invocation_id IS NULL AND t.primary_invocation_version IS NULL AND t.primary_intent_sha256 IS NULL
         AND t.assessment_execution_evidence_id IS NULL AND t.evidence_version IS NULL AND t.evidence_sha256 IS NULL
         AND t.evidence_state IS NULL AND t.consumption_disposition IS NULL
         AND t.assessment_present IS NULL AND t.assessment_state IS NULL AND t.assessment_ref_sha256 IS NULL
         AND t.a1_binding_id IS NULL AND t.a1_binding_sha256 IS NULL)
-        OR (l.arm_code='A1' AND b.expected_line_count>1
+        OR (l.arm_code IN ('A1','A2') AND b.expected_line_count>1
+            AND CASE l.arm_code
+                WHEN 'A1' THEN num_nonnulls(t.a1_binding_id,t.a1_binding_sha256)=2
+                           AND num_nonnulls(t.a2_binding_id,t.a2_binding_sha256)=0
+                WHEN 'A2' THEN num_nonnulls(t.a2_binding_id,t.a2_binding_sha256)=2
+                           AND num_nonnulls(t.a1_binding_id,t.a1_binding_sha256)=0
+                ELSE false END
             AND t.consumption_disposition='USABLE'
             AND ((t.treatment_reason,t.evidence_state,t.assessment_present,t.assessment_state)
                     IN (('BASELINE','VALIDATED',true,'SEALED'),('FALLBACK','ABSTAINED',true,'SEALED'))
@@ -248,13 +255,14 @@ BEGIN
                     AND t.assessment_present=false AND t.assessment_state IS NULL))
             AND num_nonnulls(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256,
                              t.primary_invocation_id,t.primary_invocation_version,t.primary_intent_sha256,
-                             t.assessment_ref_sha256,t.a1_binding_id,t.a1_binding_sha256)=9))$after$))),
+                             t.assessment_ref_sha256)=7))$after$))),
         (3,'dayu_shadow_execution._capture_buy_admission_checkpoint_before_v1(dayu_platform.trade_proposal_lines,dayu_platform.risk_verdicts,uuid)',
          '32d991f7965d1ae614d06180eb574e159dc338e10cd58656423e0212ec87e909',
          jsonb_build_array(jsonb_build_array($before$ AND p.expected_line_count=1
       AND l.line_ordinal=0 AND l.line_disposition='ACTIONABLE'$before$,$after$
-      AND (l.line_disposition='ACTIONABLE'
-           OR p.expected_line_count>1 AND (l.arm_code,l.line_disposition,l.treatment_reason)=('A1','FALLBACK','FALLBACK'))$after$),
+      AND ((l.arm_code IN ('Q0','A1') AND l.line_disposition='ACTIONABLE')
+           OR p.expected_line_count>1 AND l.arm_code IN ('A1','A2')
+              AND (l.line_disposition,l.treatment_reason)=('FALLBACK','FALLBACK'))$after$),
              jsonb_build_array($before$      AND NOT EXISTS (
           SELECT 1 FROM dayu_platform.trade_proposal_lines AS extra
           WHERE (extra.tenant_id,extra.proposal_id,extra.proposal_version)
@@ -290,8 +298,8 @@ BEGIN
         (5,'dayu_shadow_execution._prepare_buy_admission_effect_carrier_v1(dayu_platform.trade_proposal_lines,dayu_platform.risk_verdicts,dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_portfolios,dayu_platform.shadow_cash_accounts,dayu_platform.shadow_position_lots[],character,uuid,numeric,timestamp with time zone)',
          'e61ef3f9de1ee0c67a0aa7ba8bf8a6a4a215883a146976c2deec123def1d52a2',
          jsonb_build_array(jsonb_build_array($before$p_line.line_ordinal=0 AND p_line.line_disposition='ACTIONABLE'$before$,
-            $after$p_line.line_ordinal>=0 AND (p_line.line_disposition='ACTIONABLE'
-            OR (p_line.arm_code,p_line.line_disposition,p_line.treatment_reason)=('A1','FALLBACK','FALLBACK'))$after$))),
+            $after$p_line.line_ordinal>=0 AND ((p_line.arm_code IN ('Q0','A1') AND p_line.line_disposition='ACTIONABLE')
+            OR (p_line.arm_code IN ('A1','A2') AND (p_line.line_disposition,p_line.treatment_reason)=('FALLBACK','FALLBACK')))$after$))),
         (6,'dayu_shadow_execution._capture_locked_buy_admission_v1(uuid,uuid,uuid,uuid,bigint)',
          'a69f50117e989765a977569a4c40680f4b833ba3fbbdd2e92d597b750f10f474',
          jsonb_build_array(jsonb_build_array('    reserve_plan:=pg_catalog.row_to_json(planned);',$after$    IF (observed.proposal).expected_line_count>1 THEN
@@ -363,31 +371,31 @@ BEGIN
         (11,'dayu_shadow_execution._produce_proposal_effects_v1(uuid,uuid,uuid,uuid,bigint)',
          '156801b2712c5408aa7f62d775d9c18fd49e4554ee8aed0ec3713e1268b57a45',
          jsonb_build_array(
-             jsonb_build_array($before$(plan.line).arm_code='Q0'$before$,$after$(plan.line).arm_code IN ('Q0','A1')$after$))),
+             jsonb_build_array($before$(plan.line).arm_code='Q0'$before$,$after$(plan.line).arm_code IN ('Q0','A1','A2')$after$))),
         (12,'dayu_shadow_execution._plan_buy_fill_native_leaves_v1(dayu_platform.shadow_orders,dayu_platform.quant_policy_snapshots,pg_catalog.bpchar,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.bpchar,pg_catalog.bpchar,pg_catalog.date,pg_catalog.timestamptz)',
          '9a42661667ab9017ea8e8e437bff19c2ee70a611de1ddff27defd977f6223205',
          jsonb_build_array(
-             jsonb_build_array($before$p_order.arm_code='Q0'$before$,$after$p_order.arm_code IN ('Q0','A1')$after$))),
+             jsonb_build_array($before$p_order.arm_code='Q0'$before$,$after$p_order.arm_code IN ('Q0','A1','A2')$after$))),
         (13,'dayu_shadow_execution._buy_fill_transition_checkpoint_child_v1(dayu_platform.execution_effect_bundles,dayu_platform.unit_arm_continuation_checkpoints)',
          '0d219b925931439930bbd8564f6f6283cf4d16a44a791041556e6ea4755832ad',
          jsonb_build_array(
-             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$),
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1','A2')$after$),
              jsonb_build_array($before$           AND p_before.closed_at IS NULL AND p_before.failure_code IS NULL$before$,$after$           AND ((p_before.arm_code='Q0' AND p_before.consumption_disposition IS NULL)
-             OR (p_before.arm_code='A1' AND p_before.consumption_disposition='USABLE'
+             OR (p_before.arm_code IN ('A1','A2') AND p_before.consumption_disposition='USABLE'
                  AND num_nonnulls(p_before.assessment_execution_evidence_id,p_before.evidence_version,p_before.evidence_sha256)=3))
            AND p_before.closed_at IS NULL AND p_before.failure_code IS NULL$after$))),
         (14,'dayu_shadow_execution._buy_fill_transition_order_child_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders,dayu_platform._shadow_order_events,dayu_platform.shadow_fills)',
          '473295b814c05885949eefea0660d6330ded7ab1d46cf2f383ed6a2877135a7f',
          jsonb_build_array(
-             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1','A2')$after$))),
         (15,'dayu_shadow_execution._plan_buy_fill_state_roots_v1(dayu_platform.execution_effect_bundles,dayu_platform._shadow_cash_accounts,dayu_platform._shadow_position_lots,dayu_platform.shadow_reservations,dayu_platform.shadow_position_lots,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.int4)',
          '985d11c43b701389cec9e31f1a5983d271e8eead8e9f9b00d764b57ba78a909f',
          jsonb_build_array(
-             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1','A2')$after$))),
         (16,'dayu_shadow_execution._plan_buy_fill_ledger_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_fills,dayu_platform.shadow_position_lots,dayu_platform.shadow_reservations)',
          '25bafebc73329ecd32a898f0abb9fce4e7cd73fe1e7518d672d84d6dcf5a27d2',
          jsonb_build_array(
-             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1','A2')$after$))),
         (9,'dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
          'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
          jsonb_build_array(

@@ -1,4 +1,4 @@
--- 混合 A1 BUY 结算沿用原 Q21 创建效果和原 O15 事务。仅对保留已消费 Q65 证据的 A1 启用父键恢复。
+-- 混合 A1/A2 BUY 沿用原 Q21 创建效果和原 O15 事务。仅对保留已消费 Q65 证据的模型臂恢复父键。
 DO $install$
 DECLARE
     original pg_catalog.pg_proc%ROWTYPE;
@@ -8,7 +8,7 @@ DECLARE
     invalid constant text:='SHADOW_MIXED_SETTLEMENT_FILL_PROPOSAL_INSTALL_CONFLICT';
     old_source constant text:=$old$     AND (b.arm_code,b.effect_kind,b.effect_ordinal,b.effect_bundle_version)=('Q0','FILL',0,1)$old$;
     new_source constant text:=$new$     AND (b.effect_kind,b.effect_ordinal,b.effect_bundle_version)=('FILL',0,1)
-     AND (b.arm_code='Q0' OR (b.arm_code='A1' AND p_cp.consumption_disposition='USABLE'
+     AND (b.arm_code='Q0' OR (b.arm_code IN ('A1','A2') AND p_cp.consumption_disposition='USABLE'
          AND pg_catalog.num_nonnulls(p_cp.assessment_execution_evidence_id,p_cp.evidence_version,p_cp.evidence_sha256)=3))$new$;
     body text;
     definition text;
@@ -34,7 +34,7 @@ BEGIN
 
     body:=pg_catalog.replace(original.prosrc,old_source,new_source);
     IF pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(body,'UTF8')),'hex')
-       <>'73a45452038fdc61ed545912f0ee746975c53af3ba49bb8e1ab8f4e76908bd45' THEN
+       <>'ce999be5477bfb552faaf95c6a7f2096fb7893177e92840364fbde22fd6bb633' THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
     END IF;
     definition:=pg_catalog.pg_get_functiondef(original.oid);
