@@ -27,6 +27,7 @@ from tests.integration.investment.held_buy_veto_o42_fixture import approve_held_
 from tests.integration.investment.mixed_brief_inputs_fixture import install_mixed_brief_inputs
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_brief_precedence_evidence import assert_same_cut_precedence, install_precedence_evidence
+from tests.integration.investment.test_b0_brief_precedence_publication import install_precedence_publication
 
 LEDGER_GATE = gate._GATE
 _SQL = incident._SOURCE.with_name("p09-mixed-billing-brief.sql")
@@ -80,6 +81,7 @@ def install_mixed_billing_brief(conn: Connection) -> None:
     ):
         conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
     install_precedence_evidence(conn)
+    install_precedence_publication(conn)
 
 
 def approve_mixed_billing_brief(admin: Engine, keys: Row, monkeypatch: pytest.MonkeyPatch) -> Row:
