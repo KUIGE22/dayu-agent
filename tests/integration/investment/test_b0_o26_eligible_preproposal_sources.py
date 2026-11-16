@@ -1498,6 +1498,8 @@ def _verify_mixed_o26_o27(
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
     elif mode=="peer-cap":
+        _install_mixed_buy_profile(admin, _install_mixed_execution_lanes(admin, authorized=True))
+        _authorize_mixed_opening(admin, monkeypatch, drafts[2])
         _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, drafts[2])
     elif mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell"):
         assert execution_config is not None
@@ -1507,6 +1509,7 @@ def _verify_mixed_o26_o27(
             admin, app, monkeypatch, tenant, drafts[0], execution_config,
             authorized=mode!="member-buy", settle=mode in ("settled-buy", "costed-buy", "costed-buy-sell"),
             sibling_sell_market=sibling_sell_market,
+            peer_cap_proposal=drafts[2] if mode=="costed-buy-sell" else None,
         )
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
@@ -1561,8 +1564,6 @@ def _verify_mixed_peer_cap(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
 ) -> None:
     """以隔离管理、应用引擎和合成提案验证 A2 关槽及跨连接恢复，失配时抛异常。"""
-    _install_mixed_buy_profile(admin, _install_mixed_execution_lanes(admin, authorized=True))
-    _authorize_mixed_opening(admin, monkeypatch, proposal)
     with admin.begin() as installer:
         peer_effect.install_peer_no_effect_fixture(installer, guard_installed=True)
     untouched = (*_ECONOMIC[1:3], *_ECONOMIC[4:], "dayu_platform.shadow_orders", "dayu_platform.shadow_reservations",
@@ -1617,6 +1618,7 @@ def _verify_mixed_buy(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
     configuration: tuple[NativeBuyMarket, int], *, authorized: bool, settle: bool,
     sibling_sell_market: NativeBuyMarket | None = None,
+    peer_cap_proposal: Row | None = None,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -1687,6 +1689,8 @@ def _verify_mixed_buy(
             )
             _verify_mixed_sell_ack(admin, app, monkeypatch, sell_store, sell_scope, sell_claim, sell_params, sell_risk,
                                    _MIXED_SELL_RELATIONS, predecessor=3, expected_cash=cash+137*10-207)
+        if peer_cap_proposal is not None:
+            _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, peer_cap_proposal)
         if settle:
             _settle_mixed_buy(admin, app, monkeypatch, params, sibling_sell=sibling_sell_market is not None)
         return
