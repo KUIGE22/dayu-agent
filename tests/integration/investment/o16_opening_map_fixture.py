@@ -38,6 +38,7 @@ class OpeningLot:
     transaction: UUID
     quantity: int = 10
     days_before_cutoff: int = 0
+    security_id: UUID | None = None
 
     def acquired_on(self, market_date: str) -> str:
         """按合成截点日期返回取得日。日期格式非法时抛 ValueError。"""
@@ -148,8 +149,8 @@ def stage_typed_opening_map(
     currency: dict[str, JsonValue] = {"currency": "USD", "minor_unit_exponent": 2}
     cash: dict[str, JsonValue] = {"funding_ordinal": 0, "currency_unit": currency, "balance_minor": balance}
     lots: list[dict[str, JsonValue]] = [{
-        "funding_ordinal": ordinal, "security_id": str(security), "currency_unit": currency,
-        "quantity_unit": {"security_id": str(security), "unit_name": "SHARE", "integer_unit_multiplier": 1},
+        "funding_ordinal": ordinal, "security_id": str(entry.security_id or security), "currency_unit": currency,
+        "quantity_unit": {"security_id": str(entry.security_id or security), "unit_name": "SHARE", "integer_unit_multiplier": 1},
         "quantity": entry.quantity, "settled_quantity": entry.quantity, "unit_cost_minor": 137,
         "acquired_market_date": entry.acquired_on(market_date),
     } for ordinal, entry in enumerate(ids.lots)]
@@ -177,7 +178,7 @@ def stage_typed_opening_map(
                 "funding_ordinal": lot["funding_ordinal"], "ledger_transaction_id": str(entry.transaction),
                 "transaction_version": 1, "branch": "OPENING_POSITION", "currency": "USD",
                 "amount_minor": entry.quantity, "resource_id": str(entry.lot),
-                "security_id": {"kind": "VALUE", "value": str(security)},
+                "security_id": {"kind": "VALUE", "value": lot["security_id"]},
             },
         })
         opening_lots.append({**lot, "lot_id": str(entry.lot), "reserved_quantity": 0, "creation_facts": facts})

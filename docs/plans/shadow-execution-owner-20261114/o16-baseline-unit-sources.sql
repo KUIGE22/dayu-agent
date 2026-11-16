@@ -261,7 +261,8 @@ FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 CREATE FUNCTION dayu_platform._read_o16_cohort_market_evidence_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
     p_batch uuid,p_batch_version bigint,p_batch_sha character,p_arm text
-) RETURNS TABLE (units json,knowledge json,input_snapshot_sources json,market_sources json)
+) RETURNS TABLE (units json,knowledge json,input_snapshot_sources json,market_sources json,
+    native_policy dayu_platform.quant_policy_snapshots)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
 DECLARE
@@ -278,6 +279,7 @@ DECLARE
 BEGIN
     SELECT * INTO STRICT cohort FROM dayu_platform._read_o16_baseline_cohort_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha);
+    native_policy:=cohort.policy;
     IF (p_arm IN ('Q0','A1','A2')) IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     FOREACH member IN ARRAY cohort.members LOOP
         slot_id:=NULL;

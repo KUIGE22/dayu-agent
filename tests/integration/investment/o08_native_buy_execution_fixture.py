@@ -201,7 +201,7 @@ def _seed_opening_lots(
     for entry in entries:
         lot: Row = {
             **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": entry.lot,
-            "security_id": security, "acquired_market_date": entry.acquired_on(market_date),
+            "security_id": entry.security_id or security, "acquired_market_date": entry.acquired_on(market_date),
             "creation_origin": "OPENING", "quantity": entry.quantity, "settled_quantity": entry.quantity,
             "reserved_quantity": 0, "unit_cost_minor": 137, "currency": "USD", "row_version": 0,
             "lot_creation_sha256": phase._named_digest(f"o08-opening-lot-creation:{entry.lot}"),

@@ -25,9 +25,10 @@ from dayu.investment.domain.baseline_programme import (
     ProgrammeUnit,
     ValuationMark,
     allocate_nav_weight_baseline_v1,
+    weight_plan_sha256_v1,
 )
 from dayu.investment.domain.evidence import JsonValue
-from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule
+from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
@@ -88,14 +89,14 @@ _PINS = (
     ("o16-first-opening-sources.sql", "402620c337bc9ecd4d7c4317e220d607350a29beafeb3d9efca8b6af4da1fb86"),
     ("o16-r21-valuation-source.sql", "784bf90226fe771c7148bb3e7bdfec24a787afb79c600bc59e946923c7721877"),
     ("o16-r21-reference-source.sql", "6d09c1b09a386e0f4a9a551847507539ca5c4890f8cdc203e69ad00e08068d96"),
-    ("o16-r21-opening-settlement-source.sql", "62e8ad426dbd9b13b57223e43bece86dcbb29ecf2d433001b0a12136e86131eb"),
+    ("o16-r21-opening-settlement-source.sql", "8b7203cdd01b64ed633f1ce7a52267669730e86b748ead91c2ee5553d93f2d59"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
     ("o16-baseline-capture-market-context.sql", "fe46949e3fe155891cfd907b9341461145047aa092caa9f33a1f43e17a7abd03"),
-    ("o16-baseline-unit-sources.sql", "0601c5ea2c2f58bb7695b3de0d238f6b555c66b9aba1b5f457af0c6a3cd22518"),
+    ("o16-baseline-unit-sources.sql", "545818fb6490448535b32f8bb4c4e1c5fc9f38df1693ec490cc7a786020aa22a"),
     ("o16-baseline-input-document.sql", "45534b3bd56679dc575a4f198ff98d71424a230ab4b2d361810e3026140cd42c"),
-    ("o16-baseline-materialization.sql", "fac71c217d4589b5b078ad39ee04b95960e413df80fb75eb643f11c65edcaaf1"),
+    ("o16-baseline-materialization.sql", "273ad64828e4fefb7a839ede1b6de90bf69f3071a59c91e71edd578effb607e0"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -224,6 +225,13 @@ _MARKET = text("""
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id,
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
+    )
+""")
+_O16_COHORT_PLAN = text("""
+    SELECT * FROM dayu_platform._plan_staged_o16_cohort_opening_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),:arm,
+        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
     )
 """)
 _O16_COHORT_MARKET = text("""
@@ -412,6 +420,9 @@ def _stage_preproposal(
         opening_ids = None
         if forward_reference:
             entries = (OpeningLot(uuid4(), uuid4()),) if opening_lots is None else opening_lots
+            for entry in entries:
+                if entry.security_id is not None:
+                    _seed_security(conn, entry.security_id, "USD")
             opening_ids = OpeningResourceIds(uuid4(), uuid4(), entries)
         portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
             conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
@@ -923,9 +934,17 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     admin, app = shadow_v6_candidate_pg
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
-    weights = tuple(zip(securities, (500_000, 300_000, 0), strict=True))
+    weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
+    held_sell = OpeningLot(uuid4(), uuid4(), quantity=10, security_id=securities[0])
+    held_ineligible = OpeningLot(uuid4(), uuid4(), quantity=5, security_id=securities[2])
+    fees: tuple[JsonValue, ...] = ({
+        "component_key": "commission", "notional_rate": {"numerator": 0, "denominator": 1},
+        "quantity_rate": {"numerator": 0, "denominator": 1}, "fixed_minor": 207,
+        "minimum_minor": 0, "maximum_minor": {"kind": "NONE"},
+    },)
     keys, first_market, _, first_mark, first_ref = _stage_preproposal(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
+        opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -941,7 +960,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         market = prepare_native_buy_market(admin, policy, security_id=security)
         quotes[security] = (
             market, stage_r21_market_mark(admin, market),
-            stage_r21_prior_close(admin, market, price_minor=400, absent=security==securities[-1]),
+            stage_r21_prior_close(admin, market, price_minor=200, absent=security==securities[-1]),
         )
     with admin.begin() as installer:
         _install_sources(installer)
@@ -964,7 +983,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             installer, keys, template, securities=semantic_order, source_keys_by_security=parent_keys,
             ineligible_reason="REFERENCE_QUOTE_MISSING",
         )
-        scope = {**batch, "tenant": tenant, "arm": "Q0"}
+        scope = {**keys, **batch, "tenant": tenant, "arm": "Q0"}
         enrolled: dict[UUID, Row] = {}
         for security, (_, mark, ref) in quotes.items():
             unit = dict(installer.execute(text("""
@@ -981,9 +1000,36 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             source_keys_by_security={**parent_keys, securities[2]: parent_keys[securities[0]]},
             ineligible_reason="REFERENCE_QUOTE_MISSING",
         )
+        outside = OpeningLot(uuid4(), uuid4(), security_id=uuid4())
+        assert outside.security_id is not None
+        _seed_security(installer, outside.security_id, "USD")
+        ids = OpeningResourceIds(uuid4(), uuid4(), (outside,))
+        arm_id = installer.execute(text("""
+            SELECT arm_id FROM dayu_platform.quant_experiment_arms
+            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_code)
+                = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,'A1')
+        """), keys).scalar_one()
+        stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(stamp, datetime)
+        unvalued = buy_fixture._seed_portfolio(
+            installer, keys, tenant, stamp, first_market, registered_arm_id=arm_id, registered_arm_code="A1",
+            opening_ids=ids,
+        )
+        buy_fixture._seed_opening_lots(installer, unvalued, ids.lots, first_market.security_id,
+                                      first_market.cutoff_at.date().isoformat(), stamp)
+        manifests = read_typed_opening_manifests(installer, unvalued)
+        opening_at = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(opening_at, datetime)
+        seed_opening_for_portfolio(
+            installer, unvalued, balance=1000, opening_time=opening_at, cash_account_id=ids.cash,
+            cash_transaction_id=ids.cash_transaction, lot_transactions=((outside.lot, outside.transaction),),
+            opening_manifests=manifests,
+        )
         before = _read_economic_rows(installer, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS)
     v6._assert_rejected(app, _O16_COHORT_MARKET, scope, "42501",
                         "permission denied for function _read_o16_cohort_market_evidence_v1")
+    v6._assert_rejected(app, _O16_COHORT_PLAN, scope, "42501",
+                        "permission denied for function _plan_staged_o16_cohort_opening_v1")
     rr = admin.execution_options(isolation_level="REPEATABLE READ")
     with rr.begin() as owner:
         v6._tenant(owner, scope)
@@ -1001,7 +1047,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         q0, a1, a2 = [owner.execute(_O16_COHORT_MARKET, {**scope, "arm": arm}).mappings().one() for arm in o11._ARMS]
         assert owner.execute(_O16_COHORT_MARKET, scope).mappings().one() == q0
         assert [unit["ordinal"] for unit in q0["units"]] == [0, 1, 2]
-        assert [unit["reference_price_minor"] for unit in q0["units"]] == [400, 100, None]
+        assert [unit["reference_price_minor"] for unit in q0["units"]] == [200, 100, None]
         assert q0["input_snapshot_sources"]["declared_count"] == 9
         assert q0["market_sources"] == a1["market_sources"] == a2["market_sources"]
         assert q0["input_snapshot_sources"] == a1["input_snapshot_sources"] == a2["input_snapshot_sources"]
@@ -1020,6 +1066,56 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 assert middle["slot_id"] == str(slots["A1"]["decision_slot_id"])
                 assert right["slot_id"] == str(slots["A2"]["decision_slot_id"])
                 assert left["reference"]["kind"] == "VALUE"
+        plan = owner.execute(_O16_COHORT_PLAN, scope).mappings().one()
+        assert owner.execute(_O16_COHORT_PLAN, scope).mappings().one() == plan
+        assert (plan["derived_nav_minor"], plan["available_cash_minor"], plan["remaining_cash_minor"]) == (4000, 1000, 393)
+        assert plan["market_sources"] == q0["market_sources"]
+        assert plan["input_snapshot_sources"] == q0["input_snapshot_sources"]
+        assert [(line["ordinal"], line["side"], line["raw_settled_target_quantity"], line["baseline_target_quantity"],
+                 line["delta_quantity"], line["required_cash_minor"], line["no_trade_reason"])
+                for line in plan["units"]] == [
+            (0, "BUY", 6, 2, 2, 400, None),
+            (1, "SELL", 0, 0, -10, 207, None),
+            (2, "HOLD", None, 5, 0, 0, "UNIT_INELIGIBLE"),
+        ]
+        assert _physical_column(plan["units"][1]["selected_sell_lot"]["lot"], "lot_id") == str(held_sell.lot)
+        assert plan["units"][2]["reference_price_minor"] is None
+        account = plan["settlement_cash_account_id"]
+        zero = FeeRate(0, 1)
+        buy_fees = FeeSchedule("USD", ())
+        sell_fees = FeeSchedule("USD", (FeeComponent("commission", zero, zero, 207, 0, None),))
+        programme = (
+            ProgrammeUnit(securities[1], 300_000, "ELIGIBLE", ProgrammeExecutionTerms(
+                ExecutionPrice(200, "USD"), 2, buy_fees, sell_fees, 0,
+            )),
+            ProgrammeUnit(securities[0], 0, "ELIGIBLE", ProgrammeExecutionTerms(
+                ExecutionPrice(100, "USD"), 2, buy_fees, sell_fees, 0,
+            )),
+            ProgrammeUnit(securities[2], 0, "INELIGIBLE", None),
+        )
+        held = tuple(CapturedPositionLot(
+            lot.lot, security, "USD", first_market.cutoff_at.date(), lot.quantity, 0, 0,
+        ) for lot, security in ((held_sell, securities[0]), (held_ineligible, securities[2])))
+        oracle = allocate_nav_weight_baseline_v1(
+            programme, (CapturedCashBalance(account, "USD", 1000, 0),), held,
+            tuple(ValuationMark(lot.security_id, ExecutionPrice(200, "USD")) for lot in held), (),
+            currency="USD", settlement_cash_account_id=account,
+            expected_weight_plan_sha256=weight_plan_sha256_v1(programme),
+        )
+        assert plan["derived_nav_minor"] == oracle.nav_minor
+        assert plan["remaining_cash_minor"] == oracle.allocation.remaining_cash[0].available_minor
+        for line, target, expected in zip(plan["units"], oracle.targets, oracle.allocation.lines, strict=True):
+            assert (line["raw_settled_target_quantity"], line["baseline_target_quantity"], line["required_cash_minor"]) == (
+                target.raw_settled_target_quantity, expected.target_quantity, expected.cash_ceiling_minor,
+            )
+        with pytest.raises(DBAPIError) as wrong_arm, owner.begin_nested():
+            owner.execute(_O16_COHORT_PLAN, {**scope, "arm": "A2"}).one()
+        assert isinstance(failure := wrong_arm.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O26_ELIGIBLE_OPENING_SOURCE_INVALID"
+        with pytest.raises(DBAPIError) as missing_mark, owner.begin_nested():
+            owner.execute(_O16_COHORT_PLAN, {**scope, **unvalued, "arm": "A1"}).one()
+        assert isinstance(failure := missing_mark.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_COHORT_OPENING_PLAN_INVALID"
         with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
             owner.execute(_O16_COHORT_MARKET, {**crossed, "arm": "Q0"}).one()
         assert isinstance(failure := rejected.value.orig, CheckViolation)

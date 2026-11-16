@@ -324,3 +324,130 @@ OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._materialize_staged_o16_opening_batch_v1(
     uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+
+-- 首开仓整批计划取经审核的 Q03–Q08 与同臂锁定账本，不把输出写回账本。
+CREATE FUNCTION dayu_platform._plan_staged_o16_cohort_opening_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,p_arm text,
+    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character
+) RETURNS TABLE (derived_nav_minor numeric,available_cash_minor numeric,remaining_cash_minor numeric,
+    settlement_cash_account_id uuid,opening_commit_sha256 character,units json,
+    input_snapshot_sources json,market_sources json)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
+DECLARE
+    evidence record;
+    opening record;
+    arm_id uuid;
+    member jsonb;
+    pending jsonb:='[]'::jsonb;
+    planned jsonb;
+    security uuid;
+    disposition text;
+    reference_price numeric;
+    weight_ppm integer;
+    current_quantity numeric;
+    requested_target numeric;
+    lot_size numeric;
+    sell_lot json;
+    allocation record;
+    delta numeric;
+    cost numeric;
+    reason text;
+    invalid constant text:='O16_COHORT_OPENING_PLAN_INVALID';
+BEGIN
+    SELECT * INTO STRICT evidence FROM dayu_platform._read_o16_cohort_market_evidence_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,p_arm);
+    SELECT a.arm_id INTO STRICT arm_id FROM dayu_platform.quant_experiment_arms a
+    WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,a.arm_code)
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_arm);
+    SELECT * INTO STRICT opening FROM dayu_platform._read_o16_verified_opening_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,arm_id,p_arm::varchar,
+        p_portfolio,p_portfolio_version,p_portfolio_sha,evidence.native_policy);
+    PERFORM dayu_platform._o16_g02_economic_manifest_v1(opening.genesis_commit,opening.funding_artifact,opening.funding_bytes);
+    PERFORM dayu_platform._o16_g02_economic_manifest_v1(opening.opening_commit,opening.opening_artifact,opening.opening_bytes);
+    PERFORM dayu_platform._o16_opening_empty_rowsets_v1(p_tenant,p_portfolio,p_portfolio_version);
+    IF EXISTS (SELECT 1 FROM unnest(opening.position_lots) l
+        WHERE NOT EXISTS (SELECT 1 FROM json_array_elements(evidence.units) u
+            WHERE (u.value->'mark'->>'security_id')::uuid=l.security_id
+              AND (u.value->>'mark_price_minor')::numeric IS NOT NULL)) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT (opening.cash).balance_minor+coalesce(sum(l.quantity*(u.value->>'mark_price_minor')::numeric),0)
+    INTO derived_nav_minor FROM unnest(opening.position_lots) l
+    JOIN json_array_elements(evidence.units) u ON (u.value->'mark'->>'security_id')::uuid=l.security_id;
+    PERFORM dayu_platform.fee_m_json_v1(derived_nav_minor);
+    settlement_cash_account_id:=opening.settlement_cash_account_id;
+    opening_commit_sha256:=opening.opening_commit_sha256;
+    available_cash_minor:=(opening.cash).balance_minor-(opening.cash).reserved_minor;
+    remaining_cash_minor:=available_cash_minor;
+
+    FOR member IN SELECT value FROM jsonb_array_elements(evidence.units::jsonb) LOOP
+        security:=(member->'mark'->>'security_id')::uuid;
+        disposition:=CASE WHEN member->>'slot_id' IS NULL THEN 'INELIGIBLE' ELSE 'ELIGIBLE' END;
+        lot_size:=(member->>'lot_size')::numeric;
+        reference_price:=(member->>'reference_price_minor')::numeric;
+        weight_ppm:=(member->'declared_weight'->>'target_weight_ppm')::integer;
+        SELECT coalesce(sum(l.settled_quantity),0) INTO current_quantity
+        FROM unnest(opening.position_lots) l WHERE l.security_id=security;
+        PERFORM dayu_platform.fee_m_json_v1(current_quantity);
+        requested_target:=NULL;
+        sell_lot:=json_build_object('kind','ABSENT');
+        IF disposition='ELIGIBLE' THEN
+            IF reference_price IS NULL OR (weight_ppm<>0 AND reference_price=0) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_BASELINE_REFERENCE_UNAVAILABLE';
+            END IF;
+            requested_target:=CASE WHEN weight_ppm=0 THEN 0
+                ELSE div(derived_nav_minor*weight_ppm,1000000*reference_price) END;
+            PERFORM dayu_platform.fee_m_json_v1(requested_target);
+            IF requested_target<current_quantity THEN
+                sell_lot:=dayu_platform._select_staged_o16_opening_sell_lot_v1(opening.opening_commit,
+                    opening.position_lots,opening.transactions,opening.postings,security,lot_size);
+            END IF;
+        END IF;
+        pending:=pending||jsonb_build_array(member||jsonb_build_object('eligibility_disposition',disposition,
+            'current_quantity',current_quantity,'raw_settled_target_quantity',requested_target,'selected_sell_lot',sell_lot));
+    END LOOP;
+
+    -- 顺序独立于输出顺序：卖出费用先扣，同方向保留 C13 原序，卖出收入不计入可用现金。
+    planned:=pending;
+    FOR member IN
+        SELECT value FROM jsonb_array_elements(pending)
+        ORDER BY ((value->>'raw_settled_target_quantity')::numeric < (value->>'current_quantity')::numeric) DESC NULLS LAST,
+                 (value->>'ordinal')::int
+    LOOP
+        current_quantity:=(member->>'current_quantity')::numeric;
+        requested_target:=(member->>'raw_settled_target_quantity')::numeric;
+        IF member->>'eligibility_disposition'='INELIGIBLE' THEN
+            delta:=0;
+            cost:=0;
+            reason:='UNIT_INELIGIBLE';
+        ELSE
+            SELECT * INTO STRICT allocation FROM dayu_platform._allocate_staged_o16_opening_v1(
+                evidence.native_policy,current_quantity,requested_target,(member->>'lot_size')::numeric,
+                (member->>'reference_price_minor')::numeric,remaining_cash_minor,
+                coalesce((member->'selected_sell_lot'->>'available_quantity')::numeric,0));
+            delta:=allocation.quantity;
+            cost:=allocation.required_cash;
+            reason:=allocation.hold_reason;
+        END IF;
+        remaining_cash_minor:=remaining_cash_minor-cost;
+        planned:=jsonb_set(planned,ARRAY[member->>'ordinal'],member||jsonb_build_object(
+            'baseline_target_quantity',current_quantity+delta,'delta_quantity',delta,'required_cash_minor',cost,
+            'side',CASE WHEN delta>0 THEN 'BUY' WHEN delta<0 THEN 'SELL' ELSE 'HOLD' END,
+            'risk_direction',CASE WHEN delta>0 THEN 'INCREASING' WHEN delta<0 THEN 'REDUCING' ELSE 'NEUTRAL' END,
+            'no_trade_reason',reason),false);
+    END LOOP;
+    units:=planned::json;
+    input_snapshot_sources:=evidence.input_snapshot_sources;
+    market_sources:=evidence.market_sources;
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._plan_staged_o16_cohort_opening_v1(uuid,uuid,bigint,character,uuid,bigint,character,text,uuid,bigint,character)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._plan_staged_o16_cohort_opening_v1(uuid,uuid,bigint,character,uuid,bigint,character,text,uuid,bigint,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
