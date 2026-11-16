@@ -32,7 +32,7 @@ from dayu.investment.domain.baseline_programme import (
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
 from dayu.investment.domain.native_proposal_constructor import (
-    PopulationLineInputV1, construct_proposal_v1, construct_treatment_content_v1,
+    PopulationLineInputV1, ProposalConstructionV1, construct_proposal_v1, construct_risk_content_v1, construct_treatment_content_v1,
 )
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
@@ -98,7 +98,7 @@ _PINS = (
     ("o26-eligible-population-source.sql", "c53680a18588df80f2c04f69887a835e6b759ddfcdc5b00e25e39ed4dce3b5e3"),
     ("o26-eligible-opening-source.sql", "b43dfefe7b507f34dabfa77dd7814b600d88efe2b6aeaa928139fe2462cb1ad2"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "402620c337bc9ecd4d7c4317e220d607350a29beafeb3d9efca8b6af4da1fb86"),
+    ("o16-first-opening-sources.sql", "2e25d5659695d30010cc85066721eb538eb683a438b6a46541b18400bedcd997"),
     ("o16-r21-valuation-source.sql", "784bf90226fe771c7148bb3e7bdfec24a787afb79c600bc59e946923c7721877"),
     ("o16-r21-reference-source.sql", "6d09c1b09a386e0f4a9a551847507539ca5c4890f8cdc203e69ad00e08068d96"),
     ("o16-r21-opening-settlement-source.sql", "8b7203cdd01b64ed633f1ce7a52267669730e86b748ead91c2ee5553d93f2d59"),
@@ -110,6 +110,7 @@ _PINS = (
     ("o16-baseline-input-document.sql", "d5c0531decc8622d726423f9331ab5d6a071ac22db5919f2b7eff1b4d9b79a03"),
     ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
+_O27_SQL = ("o27-opening-risk.sql", "6970569af02193e51c3e444ed273a0a6348bffcf2e7114e258cad7350f99a0ed")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
@@ -240,6 +241,12 @@ _MARKET = text("""
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
+""")
+_MATERIALIZE_O27 = text("""
+    SELECT * FROM dayu_platform.materialize_staged_o27_opening_risk_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+        :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
+        :proposal_id,:proposal_version,:proposal_sha256)
 """)
 _BUILD_MIXED_PROPOSAL = text("""
     SELECT * FROM dayu_platform.build_staged_o26_proposal_range_v1(
@@ -965,10 +972,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1091,7 +1098,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1102,7 +1109,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
         )
-        if mode in ("eligible-treatment", "proposal"):
+        if mode in ("eligible-treatment", "proposal", "risk"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1114,8 +1121,10 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode == "proposal":
-                _verify_mixed_o26_o27(admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant})
+            if mode in ("proposal", "risk"):
+                _verify_mixed_o26_o27(
+                    admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, verify_risk=mode=="risk",
+                )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
         return
@@ -1207,7 +1216,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row,
+    baselines: list[RowMapping], ineligible: Row, *, verify_risk: bool,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     q40 = "dayu_platform.trade_proposals"
@@ -1320,7 +1329,7 @@ def _verify_mixed_o26_o27(
         assert final["state"] == final["finalization_state"] == "SEALED" and final["receipt_id"] is not None
         with admin.begin() as reader:
             durable = _read_economic_rows(reader, tenant, proposal_relations)
-            _verify_mixed_c0_proposals(reader, args, ranges, final["receipt_id"])
+            constructs = _verify_mixed_c0_proposals(reader, args, ranges, final["receipt_id"])
         with rr.begin() as retry:
             v6._tenant(retry, scope)
             assert retry.connection.driver_connection is not backend
@@ -1339,12 +1348,177 @@ def _verify_mixed_o26_o27(
         assert _read_economic_rows(reader, tenant, proposal_relations) == durable
         assert _read_economic_rows(reader, tenant, _ECONOMIC) == econ
 
+    if verify_risk:
+        _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
+
+
+def test_staged_o27_uses_original_policy_and_lot_cash_bounds(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用原 Q09、R19 和基线预算验证整手缩量、拒绝与可行卖出。业务值失配时抛异常。"""
+    admin, _ = shadow_v6_candidate_pg
+    keys, *_ = _stage_preproposal(admin, monkeypatch, forward_reference=True, lot_size=2)
+    call = text("""
+        SELECT x.* FROM dayu_platform.quant_policy_snapshots p
+        CROSS JOIN LATERAL dayu_platform._bound_staged_o27_opening_v1(
+            json_populate_record(NULL::dayu_platform.trade_proposal_lines,CAST(:line AS json)),
+            json_populate_record(NULL::dayu_platform.baseline_allocation_lines,CAST(:baseline AS json)),p,
+            CAST(:limits AS json),CAST(:sellable AS numeric)) x
+        WHERE (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
+            =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+    """)
+    with admin.begin() as owner:
+        _install_sources(owner)
+        name, digest = _O27_SQL
+        owner.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        v6._tenant(owner, keys)
+        limits = {"maximum_target_quantity": 22, "maximum_incremental_buy_quantity": 8,
+                  "maximum_incremental_buy_cash_minor": 650, "maximum_fill_quantity_per_event": 20}
+        buy_line = {"current_quantity": 10, "baseline_target_quantity": 30,
+                    "proposed_target_quantity": 24, "line_disposition": "ACTIONABLE"}
+        buy_basis = {"current_quantity": 10, "baseline_target_quantity": 30, "delta_quantity": 20, "lot_size": 2,
+                     "reference_price_minor": 100, "required_cash_minor": 2000, "eligibility_disposition": "ELIGIBLE"}
+        args = {**keys, "line": dumps(buy_line), "baseline": dumps(buy_basis), "sellable": 0}
+        assert owner.execute(call, {**args, "limits": dumps(limits)}).one() == (16, "REDUCE", "CASH_LIMIT")
+        assert owner.execute(call, {**args, "limits": dumps({**limits, "maximum_incremental_buy_quantity": 1})}).one() == (
+            10, "REJECT", "POSITION_LIMIT",
+        )
+        assert owner.execute(call, {**args,
+            "line": dumps({**buy_line, "baseline_target_quantity": 2, "proposed_target_quantity": 2}),
+            "baseline": dumps({**buy_basis, "baseline_target_quantity": 2, "delta_quantity": -8, "required_cash_minor": 0}),
+            "limits": dumps({**limits, "maximum_target_quantity": 1, "maximum_incremental_buy_cash_minor": 0}),
+            "sellable": 8,
+        }).one() == (2, "ACCEPT", "ACCEPTED")
+
+        for disposition in ("CANCELLED", "FAILED_CLOSED", "INELIGIBLE"):
+            with pytest.raises(DBAPIError) as blocked, owner.begin_nested():
+                owner.execute(call, {**args, "limits": dumps(limits),
+                                     "line": dumps({**buy_line, "line_disposition": disposition})}).one()
+            assert isinstance(failure := blocked.value.orig, CheckViolation)
+            assert failure.diag.message_primary == "O27_RISK_SOURCE_INVALID"
+
+
+def _verify_staged_o27_risk(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID,
+    proposals: list[Row], constructs: dict[str, ProposalConstructionV1],
+) -> None:
+    """验证混合 Q41 到原生 Q42 的整批风险写入和回执恢复。父键、数量或快照失配时抛异常。"""
+    q42 = ("dayu_platform.risk_verdicts",)
+    immutable = (*_ECONOMIC, *_INPUTS, *_BASELINE_RELS, "dayu_platform.quant_artifacts",
+                 "dayu_platform.trade_proposals", "dayu_platform.trade_proposal_lines",
+                 "dayu_platform.shadow_admission_receipts", "dayu_platform.shadow_orders",
+                 "dayu_platform.shadow_reservations", "dayu_platform.execution_effect_bundles")
+    with admin.begin() as installer:
+        name, digest = _O27_SQL
+        installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        installer.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform._probe_o27_missing_verdict() RETURNS trigger
+            LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $probe$
+            BEGIN
+                IF NEW.proposal_line_ordinal=1 AND current_setting('fixture.o27_skip',true)='on' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $probe$;
+            CREATE TRIGGER o27_missing_verdict_probe BEFORE INSERT ON dayu_platform.risk_verdicts
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o27_missing_verdict();
+        """, execution_options=_NO_PARAMETERS)
+        before = _read_economic_rows(installer, tenant, immutable)
+        no_risk = _read_economic_rows(installer, tenant, q42)
+        assert not no_risk[q42[0]]
+    _verify_o27_snapshot_drift(admin, proposals[0])
+    v6._assert_rejected(app, _MATERIALIZE_O27, proposals[0], "42501",
+                        "permission denied for function materialize_staged_o27_opening_risk_v1")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        v6._assert_rejected(rr, _MATERIALIZE_O27, {**proposals[0], "proposal_sha256": "f"*64}, "23514", "O27_RISK_SOURCE_INVALID")
+        with pytest.raises(DBAPIError) as tail, rr.begin() as writer:
+            v6._tenant(writer, proposals[0])
+            writer.exec_driver_sql("SET LOCAL fixture.o27_skip='on'")
+            writer.execute(_MATERIALIZE_O27, proposals[0]).all()
+        assert isinstance(failure := tail.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O27_RISK_WRITE_INVALID", failure.diag.context
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, q42) == no_risk
+        issued: list[list[Row]] = []
+        for proposal in proposals:
+            rows: list[Row] = []
+            ack = "synthetic O27 risk population acknowledgement loss"
+            original_commit = executor.dialect.do_commit
+            with rr.connect() as writer:
+                backend = writer.connection.driver_connection
+
+                def lose_ack(conn: PoolProxiedConnection) -> None:
+                    """实际提交 Q42 后丢弃本物理连接的确认。失配时抛异常。"""
+                    original_commit(conn)
+                    if conn.driver_connection is backend:
+                        raise OSError(ack)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(executor.dialect, "do_commit", lose_ack)
+                    with pytest.raises(OSError, match=ack), writer.begin():
+                        v6._tenant(writer, proposal)
+                        rows = [dict(row) for row in writer.execute(_MATERIALIZE_O27, proposal).mappings()]
+                writer.invalidate()
+            assert isinstance(arm := proposal["arm_code"], str)
+            assert [(row["proposal_line_ordinal"], row["verdict"], row["accepted_delta_quantity"]) for row in rows] == [
+                (0, "ACCEPT", 0 if arm=="A2" else 2), (1, "ACCEPT", {"Q0": -10, "A1": -4, "A2": -8}[arm]),
+            ]
+            for row in rows:
+                assert construct_risk_content_v1(c0._record(row, "created_at", "verdict_sha256"),
+                                                 proposal=constructs[arm]).sha256 == row["verdict_sha256"]
+            issued.append(rows)
+            with admin.begin() as reader:
+                durable = _read_economic_rows(reader, tenant, q42)
+            with rr.begin() as retry:
+                v6._tenant(retry, proposal)
+                assert retry.connection.driver_connection is not backend
+                assert [dict(row) for row in retry.execute(_MATERIALIZE_O27, proposal).mappings()] == rows
+            with admin.begin() as reader:
+                assert _read_economic_rows(reader, tenant, q42) == durable
+    with admin.begin() as reader:
+        assert sum(map(len, issued)) == 6
+        assert len(_read_economic_rows(reader, tenant, q42)[q42[0]]) == 6
+        assert _read_economic_rows(reader, tenant, immutable) == before
+
+
+def _verify_o27_snapshot_drift(admin: Engine, proposal: Row) -> None:
+    """在回滚前测试当前现金变化能否仍命中原捕获。未拒绝陈旧捕获时抛异常。"""
+    capture = text("""
+        SELECT dayu_platform._assert_staged_o27_opening_current_v1(
+            b,p,dayu_platform.parse_pg_retained_canonical_document_v1(e.inline_bytes))
+        FROM dayu_platform.baseline_allocation_batches b
+        JOIN dayu_platform.quant_policy_snapshots p USING (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+        JOIN dayu_platform.quant_artifacts a
+          ON (a.tenant_id,a.artifact_id,a.artifact_version,a.artifact_content_sha256)
+            =(b.tenant_id,b.baseline_input_artifact_id,b.baseline_input_artifact_version,b.baseline_input_artifact_content_sha256)
+        CROSS JOIN LATERAL (
+            SELECT dayu_platform.parse_pg_retained_canonical_document_v1(a.inline_bytes)->'own_economic_capture' AS identity
+        ) c
+        JOIN dayu_platform.quant_artifacts e ON
+            (e.tenant_id,e.artifact_id,e.artifact_version,e.artifact_content_sha256)
+            =(b.tenant_id,(c.identity->>'artifact_id')::uuid,(c.identity->>'artifact_version')::bigint,
+              c.identity->>'artifact_content_sha256')
+        WHERE (b.tenant_id,b.baseline_allocation_batch_id,b.baseline_version,b.baseline_sha256)
+            =(:tenant_id,:baseline_allocation_batch_id,:baseline_version,:baseline_sha256)
+    """)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, proposal)
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            assert owner.execute(_DRIFT_CASH, proposal).scalar_one() is not None
+            owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            owner.execute(capture, proposal).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O27_RISK_SNAPSHOT_DRIFT"
+
 
 def _verify_mixed_c0_proposals(
     reader: Connection, args: list[Row], ranges: list[list[Row]], receipt: c0.FixtureValue,
-) -> None:
+) -> dict[str, ProposalConstructionV1]:
     """用独立 C0 构造器核对实际三臂提案，并复算不合格行集合摘要。失配时抛异常。"""
     ineligible_lines: list[Row] = []
+    results: dict[str, ProposalConstructionV1] = {}
     for arm_args, lines in zip(args, ranges, strict=True):
         header = dict(reader.execute(text("""
             SELECT * FROM dayu_platform.trade_proposals WHERE tenant_id=:tenant_id AND arm_code=:arm_code
@@ -1380,6 +1554,8 @@ def _verify_mixed_c0_proposals(
             entries.append(PopulationLineInputV1(c0._record(source["treatment"], "created_at", "treatment_line_sha256"),
                                                   c0._record(line, "created_at", "line_sha256", "proposal_sha256"), c0._record(risk)))
         result = construct_proposal_v1(c0._record(anchor), c0._record(seed), tuple(expected), tuple(entries))
+        assert isinstance(arm := header["arm_code"], str)
+        results[arm] = result
         assert result.proposal.sha256 == header["proposal_sha256"]
         assert [entry.sha256 for entry in result.ordered_lines] == [line["line_sha256"] for line in lines]
         assert (result.input_fingerprint.sha256,result.manifests.units.sha256,result.manifests.securities.sha256,
@@ -1405,6 +1581,7 @@ def _verify_mixed_c0_proposals(
         assert all(len(member) == len(shared)+len(suffix) for member in members if isinstance(member, list))
         assert batch[key] == codec._domain_hash(domain, codec._canonical(members))
     assert batch["ineligible_finalization_receipt_id"] == receipt
+    return results
 
 
 def test_staged_o29_projection_matches_original_reducer(shadow_v6_candidate_pg: tuple[Engine, Engine]) -> None:

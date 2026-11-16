@@ -1,7 +1,7 @@
 -- 同一 C13 锁内对齐完整 Q12、W01 和 QP，不按资格丢弃任何单元。
 CREATE FUNCTION dayu_platform._read_o16_baseline_cohort_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
-    p_batch uuid,p_batch_version bigint,p_batch_sha character
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,p_retained boolean DEFAULT false
 ) RETURNS TABLE (batch dayu_platform.quant_decision_batches,members dayu_platform.quant_experiment_units[],
     slots dayu_platform.quant_decision_slots[],policy dayu_platform.quant_policy_snapshots,
     policy_artifact json,weight_artifact json,weight_document json,unit_policy_document json,
@@ -21,11 +21,11 @@ DECLARE
     invalid constant text:='O16_BASELINE_COHORT_INVALID';
 BEGIN
     SELECT * INTO STRICT population FROM dayu_platform._read_staged_c13_population_v1(
-        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha);
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,p_retained);
     batch:=population.batch;
     members:=population.members;
     slots:=population.slots;
-    IF EXISTS (SELECT 1 FROM unnest(members) m
+    IF p_retained IS NOT TRUE AND EXISTS (SELECT 1 FROM unnest(members) m
         WHERE (m.unit_state,m.row_version,m.last_transition_source_kind,m.evaluated_at)
             IS DISTINCT FROM (m.eligibility_result,1,'ELIGIBILITY_RESOLUTION',NULL)) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -84,9 +84,9 @@ EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 END;
 $body$;
-ALTER FUNCTION dayu_platform._read_o16_baseline_cohort_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+ALTER FUNCTION dayu_platform._read_o16_baseline_cohort_v1(uuid,uuid,bigint,character,uuid,bigint,character,boolean)
 OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform._read_o16_baseline_cohort_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+REVOKE ALL ON FUNCTION dayu_platform._read_o16_baseline_cohort_v1(uuid,uuid,bigint,character,uuid,bigint,character,boolean)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 -- 按原生组合匹配决策槽，复核首次单证券开仓的输入来源。
