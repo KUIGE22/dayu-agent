@@ -38,6 +38,7 @@ from tests.integration.investment import test_b0_ineligible_treatment_lines as o
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay_runtime as economic
 from tests.integration.investment import test_b0_o44_reservation_runtime as original_scope
 from tests.integration.investment import test_b0_shadow_fill_source_selection as approvals
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
@@ -91,10 +92,10 @@ _PINS = (
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
-    ("o16-baseline-capture-market-context.sql", "a554d2d371582c90f524ed09b2a7ec8180d42f021691305e4ee00ac403eb5fa6"),
+    ("o16-baseline-capture-market-context.sql", "f01892a134c516f6e035b6e003728b9fbd8907caea262b8af4f739e14275dcda"),
     ("o16-baseline-unit-sources.sql", "1bd07afd84e22155a178c45a690949e518890e6a0032412b5f5b32a57ea84553"),
-    ("o16-baseline-input-document.sql", "b89a2910ad0ea87250a814520f7c3e991a71b9cb7f414bb88e1404e495029d03"),
-    ("o16-baseline-materialization.sql", "077f615427d9dfff38cb76cb44b2e03d432e5b97c163efe6ecc0e4becc089fef"),
+    ("o16-baseline-input-document.sql", "1d7f0a37fbb9e862f5a628388833c6cd12bdf9584acc9e99028a5d80b4ae1ed6"),
+    ("o16-baseline-materialization.sql", "1933cef3f9a378e5ffdfe3a1aedd110c9b15ccebdf9caccf02e8fce6ca767fa7"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -302,6 +303,7 @@ _INPUT_LOCKS = (
 def _stage_preproposal(
     admin: Engine, patch: pytest.MonkeyPatch, *, forward_reference: bool = False,
     wrong_economic_manifest: Literal["ECONOMIC_GENESIS", "OPENING"] | None = None,
+    prior_close_minor: int = 100, observe_opening_lot: bool = False,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -310,6 +312,8 @@ def _stage_preproposal(
         patch: 临时控制市场审批的夹具。
         forward_reference: 使用独立向前执行窗口和 Q03 前一收盘，省略成交配置。
         wrong_economic_manifest: 在指定 Q74 操作中故意引用同一组合的另一段 G02 原字节。
+        prior_close_minor: 原行情守卫接收的合成前收盘价。
+        observe_opening_lot: 由原 O44 为开仓批次写 LOT 观察收据。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -348,7 +352,7 @@ def _stage_preproposal(
     policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch, forward_reference=forward_reference)
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
-    reference = stage_r21_prior_close(admin, market) if forward_reference else None
+    reference = stage_r21_prior_close(admin, market, price_minor=prior_close_minor) if forward_reference else None
     plan = plan_native_buy_population()
     arms: tuple[Row, ...] = tuple({
         **phase._arm({}), "arm_code": code, "cost_allocation_weight_ppm": 1_000_000 if code == "Q0" else 0,
@@ -363,7 +367,7 @@ def _stage_preproposal(
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
         opening_ids = OpeningResourceIds(uuid4(), uuid4(), uuid4(), uuid4()) if forward_reference else None
-        portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
+        portfolio, lot, scope, stamp = prepare_native_buy_preproposal_scope(
             conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
             opening_ids=opening_ids,
         )
@@ -392,6 +396,10 @@ def _stage_preproposal(
             lot_transaction_id=None if opening_ids is None else opening_ids.lot_transaction,
             opening_manifests=operation_manifests,
         )
+        if observe_opening_lot:
+            assert operation_manifests is not None
+            economic._append(conn, portfolio, economic._OPENING, subject_kind="LOT", subject_id=lot["lot_id"],
+                             overrides={"manifest": operation_manifests[1], "operation_time": opening_time})
         valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
         keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
@@ -1469,12 +1477,17 @@ def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
             assert _read_economic_rows(observer, tenant, _ECONOMIC + _BASELINE_RELS) == before
 
 
+@pytest.mark.parametrize("allocation_side", ("BUY", "SELL"))
 def test_o16_baseline_materialization_rolls_back_and_recovers_commit_ack_loss(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, allocation_side: str,
 ) -> None:
     """隔离引擎及合成注入器验证 Q02、Q22、Q23 同事务发布。预期不符时抛异常。"""
     admin, app = shadow_v6_candidate_pg
-    keys, _, _, mark_source, reference_source = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    reducing = allocation_side == "SELL"
+    close = 400 if reducing else 100
+    keys, _, _, mark_source, reference_source = _stage_preproposal(
+        admin, monkeypatch, forward_reference=True, prior_close_minor=close, observe_opening_lot=reducing,
+    )
     assert reference_source is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
     with admin.begin() as installer:
@@ -1487,8 +1500,35 @@ def test_o16_baseline_materialization_rolls_back_and_recovers_commit_ack_loss(
     with rr.begin() as owner:
         v6._tenant(owner, keys)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
-        owner.execute(_SEAL_O16_CAPTURE, keys).one()
+        capture = owner.execute(_SEAL_O16_CAPTURE, keys).mappings().one()
         source = owner.execute(_BUILD_O16_INPUT, {**keys, "expected_input": None}).mappings().one()
+        unit = source["document"]["units"][0]
+        selection = unit["selected_sell_lot"]
+        if reducing:
+            retained = loads(capture["inline_bytes"])
+            [lot] = retained["position_lots"]["rows"]
+            lot_receipt_id = owner.execute(text("""
+                SELECT projection_receipt_id FROM dayu_platform.shadow_projection_receipts
+                WHERE tenant_id=:tenant_id AND portfolio_id=:portfolio_id AND subject_kind='LOT'
+            """), keys).scalar_one()
+            assert selection["kind"] == "SELECTED" and selection["available_quantity"] == 10
+            assert selection["lot"] == lot
+            assert selection["projection_receipt"] in retained["projection_receipts"]["rows"]
+            assert _physical_column(selection["projection_receipt"], "projection_receipt_id") == str(lot_receipt_id)
+            order = selection["creation_lineage"]
+            assert [row["table_ordinal"] for row in order] == [19, 20, 20]
+            assert [_physical_column(row, "ledger_transaction_id") for row in order] == [
+                _physical_column(order[0], "ledger_transaction_id"),
+            ] * 3
+            assert _physical_column(order[1], "position_lot_id") == _physical_column(lot, "lot_id")
+            assert [_physical_column(row, "posting_ordinal") for row in order[1:]] == [0, 1]
+            forged = {**source["document"], "units": [{**unit, "selected_sell_lot": {"kind": "ABSENT"}}]}
+            with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+                owner.execute(_BUILD_O16_INPUT, {**keys, "expected_input": codec._canonical(forged)}).one()
+            assert isinstance(failure := rejected.value.orig, CheckViolation)
+            assert failure.diag.message_primary == "O16_BASELINE_CAPTURE_AUTHORITY_INVALID"
+        else:
+            assert selection == {"kind": "ABSENT"}
     relations = _ECONOMIC + _BASELINE_RELS + ("dayu_platform.quant_artifacts",)
     with admin.begin() as observer:
         before = _read_economic_rows(observer, tenant, relations)
@@ -1569,15 +1609,49 @@ def test_o16_baseline_materialization_rolls_back_and_recovers_commit_ack_loss(
             assert (line["baseline_allocation_batch_id"], line["baseline_sha256"]) == (
                 batch["baseline_allocation_batch_id"], batch["baseline_sha256"],
             )
-            assert (line["side"], line["risk_direction"], line["no_trade_reason"]) == ("BUY", "INCREASING", None)
+            direction = "REDUCING" if reducing else "INCREASING"
+            assert (line["side"], line["risk_direction"], line["no_trade_reason"]) == (allocation_side, direction, None)
+            expected = (10, 7, -3, 0, close) if reducing else (10, 20, 10, 1000, close)
             assert (line["current_quantity"], line["baseline_target_quantity"], line["delta_quantity"],
-                    line["required_cash_minor"], line["reference_price_minor"]) == (10, 20, 10, 1000, 100)
+                    line["required_cash_minor"], line["reference_price_minor"]) == expected
             committed = _read_economic_rows(observer, tenant, relations)
             assert all(committed[table] == before[table] for table in _ECONOMIC)
             observer.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
             assert observer.execute(_MATERIALIZE_O16, keys).mappings().one() == batch
         with observer.begin():
             assert _read_economic_rows(observer, tenant, relations) == committed
+
+
+def test_o16_sell_without_original_lot_observation_does_not_publish(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """参数是隔离引擎和合成夹具。缺少原 LOT 收据时拒绝基线发布，失配时抛异常。"""
+    admin, _ = shadow_v6_candidate_pg
+    keys, _, _, mark, reference = _stage_preproposal(admin, monkeypatch, forward_reference=True, prior_close_minor=400)
+    assert reference is not None
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        o11._complete_inputs(installer, keys)
+        approve_r21_mark(installer, keys, mark)
+        approve_r21_prior_close(installer, keys, reference)
+        before = _read_economic_rows(installer, tenant, _ECONOMIC + _BASELINE_RELS)
+
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        owner.execute(_SEAL_O16_CAPTURE, keys).one()
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_MATERIALIZE_O16, keys).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_BASELINE_SELL_LOT_LINEAGE_REQUIRED"
+    with admin.begin() as observer:
+        v6._tenant(observer, keys)
+        assert observer.execute(_READ_O16_Q02, keys).one() is not None
+        assert observer.execute(_READ_BASELINE_Q02, keys).one_or_none() is None
+        assert _read_economic_rows(observer, tenant, _ECONOMIC + _BASELINE_RELS) == before
 
 
 def test_o16_rejects_sealed_evidence_with_wrong_security(

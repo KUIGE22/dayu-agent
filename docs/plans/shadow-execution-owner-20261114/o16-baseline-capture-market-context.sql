@@ -20,6 +20,71 @@ OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._staged_o16_baseline_source_set_v1(uuid,json[],json[])
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
+-- 仅在同一锁定开仓切点，连接原 Q17、Q74 及已核验的创设分录。
+CREATE FUNCTION dayu_platform._select_staged_o16_opening_sell_lot_v1(
+    p_opening dayu_platform.shadow_projection_receipts,p_lots dayu_platform.shadow_position_lots[],
+    p_transactions dayu_platform.shadow_ledger_transactions[],p_postings dayu_platform.shadow_ledger_postings[],
+    p_security uuid,p_lot_size numeric
+) RETURNS json LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
+DECLARE
+    lot dayu_platform.shadow_position_lots%ROWTYPE;
+    receipt dayu_platform.shadow_projection_receipts%ROWTYPE;
+    transaction_row dayu_platform.shadow_ledger_transactions%ROWTYPE;
+    lineage json[];
+    invalid constant text:='O16_BASELINE_SELL_LOT_LINEAGE_REQUIRED';
+BEGIN
+    SELECT l.* INTO lot FROM unnest(p_lots) l
+    WHERE l.security_id=p_security AND l.settled_quantity-l.reserved_quantity>=p_lot_size
+    ORDER BY l.acquired_market_date,l.lot_id LIMIT 1;
+    IF NOT FOUND THEN RETURN json_build_object('kind','ABSENT'); END IF;
+
+    SELECT r.* INTO STRICT receipt FROM dayu_platform.shadow_projection_receipts r
+    WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,
+           r.arm_id,r.arm_code,r.portfolio_id,r.portfolio_version,r.portfolio_sha256)
+        =(lot.tenant_id,lot.experiment_id,lot.experiment_version,lot.experiment_config_sha256,
+          lot.arm_id,lot.arm_code,lot.portfolio_id,lot.portfolio_version,lot.portfolio_sha256)
+      AND (r.subject_kind,r.lot_id,r.economic_operation_key_sha256)=('LOT',lot.lot_id,p_opening.economic_operation_key_sha256);
+    IF (receipt.lot_security_id,receipt.lot_creation_sha256,receipt.observed_row_version,receipt.observed_projection_sha256,
+        receipt.economic_commit_ordinal,receipt.economic_manifest_root_sha256,receipt.economic_commit_sha256,
+        receipt.observed_at,receipt.created_at,receipt.projection_receipt_version)
+       IS DISTINCT FROM (lot.security_id,lot.lot_creation_sha256,lot.row_version,lot.projection_sha256,
+           p_opening.economic_commit_ordinal,p_opening.economic_manifest_root_sha256,p_opening.economic_commit_sha256,
+           p_opening.created_at,p_opening.created_at,1)
+       OR receipt.projection_receipt_id IS DISTINCT FROM dayu_platform._economic_uuid_v1_internal(
+           convert_to(p_opening.economic_operation_key_sha256::text||':LOT:'||lot.lot_id::text||':'||lot.row_version::text,'UTF8'))
+       OR receipt.projection_receipt_sha256 IS DISTINCT FROM dayu_platform._economic_hash_v1_internal(
+           'DAYU_SHADOW_PROJECTION_RECEIPT_V1',convert_to(dayu_platform._economic_q074_hash_json_v1_internal(receipt),'UTF8')) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+
+    SELECT t.* INTO STRICT transaction_row FROM unnest(p_transactions) t
+    JOIN unnest(p_postings) p USING (tenant_id,ledger_transaction_id,transaction_version)
+    WHERE (p.posting_ordinal,p.account_kind,p.position_lot_id,p.position_security_id,p.position_lot_creation_sha256)
+        =(0,'POSITION_AVAILABLE',lot.lot_id,lot.security_id,lot.lot_creation_sha256)
+      AND (t.transaction_kind,t.economic_commit_ordinal,t.economic_manifest_root_sha256,t.economic_commit_sha256)
+        =('OPENING',p_opening.economic_commit_ordinal,p_opening.economic_manifest_root_sha256,p_opening.economic_commit_sha256);
+    lineage:=ARRAY[dayu_platform._encode_o16_opening_physical_row_v1(19,to_json(transaction_row))]
+        ||ARRAY(SELECT dayu_platform._encode_o16_opening_physical_row_v1(20,to_json(p)) FROM unnest(p_postings) p
+                 WHERE (p.tenant_id,p.ledger_transaction_id,p.transaction_version)
+                    =(transaction_row.tenant_id,transaction_row.ledger_transaction_id,transaction_row.transaction_version)
+                 ORDER BY p.posting_ordinal);
+    IF cardinality(lineage)<>3 THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    RETURN json_build_object('kind','SELECTED','lot',dayu_platform._encode_o16_opening_physical_row_v1(17,to_json(lot)),
+        'creation_lineage',to_json(lineage),
+        'projection_receipt',dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(receipt)),
+        'available_quantity',lot.settled_quantity-lot.reserved_quantity);
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._select_staged_o16_opening_sell_lot_v1(dayu_platform.shadow_projection_receipts,
+    dayu_platform.shadow_position_lots[],dayu_platform.shadow_ledger_transactions[],dayu_platform.shadow_ledger_postings[],uuid,numeric)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._select_staged_o16_opening_sell_lot_v1(dayu_platform.shadow_projection_receipts,
+    dayu_platform.shadow_position_lots[],dayu_platform.shadow_ledger_transactions[],dayu_platform.shadow_ledger_postings[],uuid,numeric)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
     p_batch uuid,p_batch_version bigint,p_batch_sha character,
@@ -30,7 +95,7 @@ CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     mark_selection json,reference_selection json,historical_instrument json,execution_instrument json,
     market_sources json,derived_nav_minor numeric,first_capture_at timestamptz,programme json,currency_unit json,
     declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric,
-    input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json,
+    input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json,selected_sell_lot json,
     native_policy dayu_platform.quant_policy_snapshots,native_unit dayu_platform.quant_experiment_units,
     lot_size numeric,reference_price_minor numeric,available_cash_minor numeric)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
@@ -126,6 +191,9 @@ BEGIN
         ELSE div(derived_nav_minor*ctx.target_weight_ppm,1000000*ref.reference_price_minor) END;
     PERFORM dayu_platform._rr_t_i38nonnegative_2d32fd02(to_json(economic_target_quantity));
     raw_settled_target_quantity:=economic_target_quantity;
+    selected_sell_lot:=CASE WHEN raw_settled_target_quantity<current_settled_quantity THEN
+        dayu_platform._select_staged_o16_opening_sell_lot_v1(ctx.opening_commit,ctx.lots,ctx.transactions,
+            ctx.postings,p_security,ctx.lot_size) ELSE json_build_object('kind','ABSENT') END;
     declared_weight:=ctx.weight_document->'strategy_weight_plan'->0;
     PERFORM dayu_platform._rr_t_weightentryv1_4a59e019(declared_weight);
     currency_unit:=ctx.unit_policy_context->'currency_unit';

@@ -170,11 +170,13 @@ def approve_r21_mark(conn: Connection, scope: Row, mark: R21MarkFixture, *, drif
     assert row.rowcount == 1
 
 
-def stage_r21_prior_close(admin: Engine, market: NativeBuyMarket) -> R21ReferenceFixture:
-    """参数为隔离引擎和独立向前执行窗口。生成前一收盘和较新干扰报价，持久化失败时传播异常。"""
+def stage_r21_prior_close(
+    admin: Engine, market: NativeBuyMarket, *, price_minor: int = 100,
+) -> R21ReferenceFixture:
+    """参数为隔离引擎、向前执行窗口和合成收盘价。生成前一收盘和较新干扰报价，持久化失败时传播异常。"""
     close_at = market.cutoff_at - timedelta(seconds=1)
     market_identity, wire_sha, roster_sha, raw = _stage_quote(
-        admin, market, purpose="OFFICIAL_UNADJUSTED_CLOSE", event_time=close_at, price_minor=100,
+        admin, market, purpose="OFFICIAL_UNADJUSTED_CLOSE", event_time=close_at, price_minor=price_minor,
         record_schema="investment.staged-r21-reference-record", add_later_quote=True,
     )
     tenant = market.quote["tenant_id"]

@@ -17,15 +17,17 @@ GRANT SELECT,INSERT,UPDATE (state,row_version,sealed_at) ON dayu_platform.baseli
 GRANT SELECT,INSERT ON dayu_platform.baseline_allocation_lines TO dayu_o16_capture_writer;
 GRANT SELECT ON dayu_platform.baseline_allocation_batches,dayu_platform.baseline_allocation_lines TO dayu_platform_function_owner;
 
--- R20 非减仓单行的精确最大整手。费用按原 R19，价格带错误不当作现金不足。
-CREATE FUNCTION dayu_platform._allocate_staged_o16_nonreducing_v1(
-    p_policy dayu_platform.quant_policy_snapshots,p_current numeric,p_target numeric,p_lot numeric,p_ref numeric,p_cash numeric
+-- R20 首开仓单行的精确最大整手。费用按原 R19，价格带错误不当作现金不足。
+CREATE FUNCTION dayu_platform._allocate_staged_o16_opening_v1(
+    p_policy dayu_platform.quant_policy_snapshots,p_current numeric,p_target numeric,p_lot numeric,p_ref numeric,p_cash numeric,p_sellable numeric
 ) RETURNS TABLE (quantity numeric,required_cash numeric,hold_reason text)
 LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
 DECLARE
     maximum constant numeric:=99999999999999999999999999999999999999;
     projection json;
+    delta numeric:=p_target-p_current;
+    direction text:=CASE WHEN delta<0 THEN 'SELL' ELSE 'BUY' END;
     upper_price numeric;
     low numeric:=0;
     high numeric;
@@ -39,15 +41,24 @@ BEGIN
     PERFORM dayu_platform.fee_m_json_v1(p_lot);
     PERFORM dayu_platform.fee_m_json_v1(p_ref);
     PERFORM dayu_platform.fee_m_json_v1(p_cash);
-    IF p_target<p_current OR p_lot<=0 THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_R20_INPUT_INVALID'; END IF;
+    PERFORM dayu_platform.fee_m_json_v1(p_sellable);
+    IF p_lot<=0 THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_R20_INPUT_INVALID'; END IF;
     projection:=dayu_platform.fee_policy_projection_json_v1(p_policy)::json;
-    high:=div(p_target-p_current,p_lot);
+    high:=div(abs(delta),p_lot);
     quantity:=0;
     required_cash:=0;
     IF high=0 THEN
         hold_reason:=CASE WHEN p_target=p_current THEN 'UNCHANGED' ELSE 'LOT_ROUNDING' END;
         RETURN NEXT;
         RETURN;
+    END IF;
+    IF direction='SELL' THEN
+        high:=least(high,div(p_sellable,p_lot));
+        IF high=0 THEN
+            hold_reason:='SETTLED_LIMIT';
+            RETURN NEXT;
+            RETURN;
+        END IF;
     END IF;
     upper_price:=div(p_ref*(1000000+(projection->>'slippage_ppm')::numeric)+999999,1000000);
     PERFORM dayu_platform.fee_m_json_v1(upper_price);
@@ -58,7 +69,8 @@ BEGIN
         cost:=NULL;
         IF notional<=maximum THEN
             BEGIN
-                cost:=notional+dayu_platform.fee_cumulative_v1(p_policy,'BUY',lots*p_lot,notional);
+                cost:=dayu_platform.fee_cumulative_v1(p_policy,direction,lots*p_lot,notional);
+                IF direction='BUY' THEN cost:=cost+notional; END IF;
             EXCEPTION WHEN check_violation THEN
                 IF SQLERRM<>'FEE_CHAIN_CONSTRAINT_VIOLATION' THEN RAISE; END IF;
             END;
@@ -71,16 +83,16 @@ BEGIN
             high:=lots-1;
         END IF;
     END LOOP;
-    quantity:=low*p_lot;
+    quantity:=low*p_lot*sign(delta);
     IF quantity=0 THEN
         hold_reason:=CASE WHEN first_cost IS NULL OR first_cost>maximum THEN 'EXECUTION_VALUE_LIMIT' ELSE 'CASH_LIMIT' END;
     END IF;
     RETURN NEXT;
 END;
 $body$;
-ALTER FUNCTION dayu_platform._allocate_staged_o16_nonreducing_v1(dayu_platform.quant_policy_snapshots,numeric,numeric,numeric,numeric,numeric)
+ALTER FUNCTION dayu_platform._allocate_staged_o16_opening_v1(dayu_platform.quant_policy_snapshots,numeric,numeric,numeric,numeric,numeric,numeric)
 OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform._allocate_staged_o16_nonreducing_v1(dayu_platform.quant_policy_snapshots,numeric,numeric,numeric,numeric,numeric)
+REVOKE ALL ON FUNCTION dayu_platform._allocate_staged_o16_opening_v1(dayu_platform.quant_policy_snapshots,numeric,numeric,numeric,numeric,numeric,numeric)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 CREATE FUNCTION dayu_platform._write_staged_o16_baseline_rows_v1(
@@ -151,9 +163,10 @@ BEGIN
     PERFORM dayu_o08_policy_source._assert_native_q02_guard_v1();
     profile:=input.document->'header'->'profile';
     unit:=input.document->'units'->0;
-    SELECT * INTO STRICT allocation FROM dayu_platform._allocate_staged_o16_nonreducing_v1(input.native_policy,
+    SELECT * INTO STRICT allocation FROM dayu_platform._allocate_staged_o16_opening_v1(input.native_policy,
         (unit->>'current_settled_quantity')::numeric,(unit->'raw_settled_target_quantity'->>'value')::numeric,
-        input.lot_size,input.reference_price_minor,input.available_cash_minor);
+        input.lot_size,input.reference_price_minor,input.available_cash_minor,
+        coalesce((unit->'selected_sell_lot'->>'available_quantity')::numeric,0));
     scope_identity:=json_build_object('tenant_id',p_tenant,'experiment_id',p_experiment,
         'experiment_version',p_experiment_version,'experiment_config_sha256',p_experiment_sha,
         'decision_batch_id',p_batch,'decision_batch_version',p_batch_version,'decision_batch_sha256',p_batch_sha,
@@ -222,8 +235,8 @@ BEGIN
         to_jsonb(input.native_unit)||scope_identity::jsonb);
     line.line_ordinal:=0; line.current_quantity:=(unit->>'current_settled_quantity')::numeric;
     line.delta_quantity:=allocation.quantity; line.baseline_target_quantity:=line.current_quantity+line.delta_quantity;
-    line.side:=CASE WHEN line.delta_quantity>0 THEN 'BUY' ELSE 'HOLD' END;
-    line.risk_direction:=CASE WHEN line.delta_quantity>0 THEN 'INCREASING' ELSE 'NEUTRAL' END;
+    line.side:=CASE WHEN line.delta_quantity>0 THEN 'BUY' WHEN line.delta_quantity<0 THEN 'SELL' ELSE 'HOLD' END;
+    line.risk_direction:=CASE WHEN line.delta_quantity>0 THEN 'INCREASING' WHEN line.delta_quantity<0 THEN 'REDUCING' ELSE 'NEUTRAL' END;
     line.lot_size:=input.lot_size; line.reference_price_minor:=input.reference_price_minor;
     line.required_cash_minor:=allocation.required_cash; line.no_trade_reason:=allocation.hold_reason;
     line.created_at:=expected.created_at; line.eligibility_disposition:=(input.native_unit).eligibility_result;

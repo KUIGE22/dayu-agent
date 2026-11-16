@@ -31,9 +31,6 @@ BEGIN
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
         p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha);
     retained:=ctx.retained_capture;
-    IF ctx.raw_settled_target_quantity<ctx.current_settled_quantity THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_BASELINE_SELL_LOT_LINEAGE_REQUIRED';
-    END IF;
     stamp:=to_char(ctx.first_capture_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
     PERFORM dayu_platform._rr_t_timestampv1_4a121f84(to_json(stamp));
     IF retained->>'captured_at' IS DISTINCT FROM stamp THEN
@@ -49,7 +46,7 @@ BEGIN
         'pending_buy_quantity',0,'pending_sell_quantity',0,
         'economic_target_quantity',json_build_object('kind','VALUE','value',ctx.economic_target_quantity),
         'raw_settled_target_quantity',json_build_object('kind','VALUE','value',ctx.raw_settled_target_quantity),
-        'settlement_account',ctx.settlement_account,'selected_sell_lot',json_build_object('kind','ABSENT'),
+        'settlement_account',ctx.settlement_account,'selected_sell_lot',ctx.selected_sell_lot,
         'source_evidence',ctx.unit_source_evidence);
     PERFORM dayu_platform._rr_t_baselineunitv1_a527129b(unit);
     -- 原直接来源顺序在前，追加各个已经独立验证的来源集合。按身份和角色保留首次出现。
