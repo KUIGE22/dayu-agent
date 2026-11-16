@@ -1,11 +1,11 @@
 -- 持久发布审批绑定已封存 Q09、原账本门槛和本版本的来源目录。
-CREATE FUNCTION dayu_platform._p09_precedence_registry_manifest_v8() RETURNS jsonb
+CREATE FUNCTION dayu_platform._p09_precedence_registry_manifest_v9() RETURNS jsonb
 LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp
 AS $body$
     SELECT '{
     "schema": "investment.bounded-human-brief-registry",
-    "version": 8,
-    "publication_profile": "P09_NATIVE_PRECEDENCE_V8",
+    "version": 9,
+    "publication_profile": "P09_NATIVE_PRECEDENCE_V9",
     "global_registry_ready": false,
     "required_gate": {
         "gate_code": "LEDGER_CUT_REPLAY_EXACT",
@@ -19,30 +19,33 @@ AS $body$
         "security_audit_receipt_required": false,
         "threshold_selector_kinds": [
             "COST_SET_TOTAL_MINOR",
-            "PORTFOLIO_METRIC"
+            "PORTFOLIO_METRIC",
+            "COHORT_RATE",
+            "PAIR_MEAN_DELTA_PPM",
+            "CALIBRATION_METRIC"
         ]
     },
     "body_schema": "investment.bounded-human-brief",
-    "body_version": 8,
+    "body_version": 9,
     "sources": [
         {
             "signature": "dayu_platform._guard_bounded_brief_rows_v1()",
-            "sha256": "67d143557f5651e3b4311b47a6916fb5827ed84b37a5f150c9b4b4a6aaf7d1af",
-            "alternate_sha256": "f137e81da30c48be90957c7ca925dfd7c2d9620b7b23e3c38ec8b38457b9c8a9",
+            "sha256": "7d518661f02b943d6de1c20eeb33e40b909b3fa19e2113ec9dc442b900d964a5",
+            "alternate_sha256": "fbfb89b2f4ee322e0f1bc5f997243da007013fb3d3477a5a8f93964008ebce18",
             "security_definer": false,
             "volatility": "v",
             "utc": true
         },
         {
             "signature": "dayu_platform._require_bounded_brief_pair_v1()",
-            "sha256": "a6ccfd41f62abcc85908215ee665d7e4355030bb04746a2c14edc97f2d56e685",
+            "sha256": "eeb1d8eb1069cf25bcd4e63e3f692b2e32e620733247197c8a5b85867d9d8c65",
             "security_definer": true,
             "volatility": "v",
             "utc": false
         },
         {
-            "signature": "dayu_platform.persist_p09_brief_precedence_v8(uuid,uuid,bigint,character)",
-            "sha256": "3c758308c90ddd31e355e4651490ca680487b24e3b753e9523a51a3612b6e9f8",
+            "signature": "dayu_platform.persist_p09_brief_precedence_v9(uuid,uuid,bigint,character)",
+            "sha256": "d3ccb9d8f42bb49f9453151932e9dd5ccc36e079e1eeb48a25f9e29051afbc95",
             "security_definer": true,
             "volatility": "v",
             "utc": true,
@@ -106,22 +109,36 @@ AS $body$
             "utc": false
         },
         {
-            "signature": "dayu_platform._read_p09_brief_precedence_evidence_v1(uuid,uuid,bigint,character)",
-            "sha256": "011b5d4f2f8576639157f009e767e88d555b17936fd565c20a146a1e2ada4b49",
+            "signature": "dayu_platform._read_p09_brief_precedence_evidence_v2(uuid,uuid,bigint,character)",
+            "sha256": "df614037eb8aa08331c490622d3c61c9d4b7f36be9ab4bde3bd36f7b138670da",
             "security_definer": false,
             "volatility": "v",
             "utc": true
         },
         {
-            "signature": "dayu_platform._read_brief_threshold_observations_v1(dayu_platform.common_outcome_snapshots)",
-            "sha256": "bf20e194532d19f9e598689c189c55d6d7688050a2c7a3358aaf492015ac0338",
+            "signature": "dayu_platform._read_brief_scalar_threshold_observations_v2(dayu_platform.common_outcome_snapshots,boolean)",
+            "sha256": "db2cddba6158f0ef5f3e528bbaa9313a5c751fdf08220a5f9e0477afdd6174e8",
             "security_definer": false,
             "volatility": "v",
             "utc": true
         },
         {
-            "signature": "dayu_platform._build_p09_brief_precedence_v8(dayu_platform.human_decision_brief_inputs,timestamp with time zone)",
-            "sha256": "7c4322974f927597cfb7d059208287c1f3c5cc91a4706bf20dc31cc8c244727c",
+            "signature": "dayu_platform._read_p09_aggregate_threshold_rules_v1(uuid,uuid,bigint,character)",
+            "sha256": "bf5ee10b2eec102c986fbd2683034dd55a8cd30b574aec75f31ff61ca05bdb4c",
+            "security_definer": false,
+            "volatility": "v",
+            "utc": true
+        },
+        {
+            "signature": "dayu_platform._read_p09_aggregate_threshold_witness_v1(dayu_platform.human_decision_brief_inputs,dayu_platform.common_outcome_snapshots,jsonb)",
+            "sha256": "3273bc125394a202e33b888e29f49f5ec98aaa1c07d0b87667ae62c8eb54b63e",
+            "security_definer": false,
+            "volatility": "s",
+            "utc": true
+        },
+        {
+            "signature": "dayu_platform._build_p09_brief_precedence_v9(dayu_platform.human_decision_brief_inputs,timestamp with time zone)",
+            "sha256": "84eea26f4baae10304148e132078cb993bc0fceea645beb55a953db7eed0a5a8",
             "security_definer": false,
             "volatility": "v",
             "utc": true
@@ -130,12 +147,12 @@ AS $body$
 }'::jsonb
 $body$;
 
-CREATE FUNCTION dayu_platform._assert_p09_precedence_profile_v8() RETURNS void
+CREATE FUNCTION dayu_platform._assert_p09_precedence_profile_v9() RETURNS void
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp
 AS $body$
 BEGIN
     IF EXISTS (
-        SELECT 1 FROM jsonb_to_recordset(dayu_platform._p09_precedence_registry_manifest_v8()->'sources')
+        SELECT 1 FROM jsonb_to_recordset(dayu_platform._p09_precedence_registry_manifest_v9()->'sources')
             a(signature text,sha256 text,alternate_sha256 text,security_definer boolean,volatility text,utc boolean,executor text)
         LEFT JOIN pg_proc p ON p.oid=to_regprocedure(a.signature)
         WHERE p.oid IS NULL OR p.proowner<>'dayu_platform_function_owner'::regrole OR p.prokind<>'f'
@@ -157,12 +174,12 @@ BEGIN
 END;
 $body$;
 
-CREATE TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 (
+CREATE TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 (
     tenant_id uuid NOT NULL,
     experiment_id uuid NOT NULL,
     experiment_version bigint NOT NULL,
     experiment_config_sha256 character(64) NOT NULL,
-    profile_version integer NOT NULL CHECK (profile_version=8),
+    profile_version integer NOT NULL CHECK (profile_version=9),
     gate_profile_version integer NOT NULL DEFAULT 1 CHECK (gate_profile_version=1),
     policy_bytes_sha256 character(64) NOT NULL CHECK (policy_bytes_sha256 ~ '^[0-9a-f]{64}$'),
     registry_sha256 character(64) NOT NULL CHECK (registry_sha256 ~ '^[0-9a-f]{64}$'),
@@ -175,19 +192,19 @@ CREATE TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 (
         REFERENCES dayu_platform.staged_brief_external_gate_approvals_v1
         (tenant_id,experiment_id,experiment_version,experiment_config_sha256,profile_version) MATCH FULL
 );
-ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 ENABLE ROW LEVEL SECURITY;
-ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 FORCE ROW LEVEL SECURITY;
-CREATE POLICY p09_precedence_review_v8 ON dayu_platform.staged_p09_precedence_registry_reviews_v8
+ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 FORCE ROW LEVEL SECURITY;
+CREATE POLICY p09_precedence_review_v9 ON dayu_platform.staged_p09_precedence_registry_reviews_v9
     FOR INSERT TO dayu_p09_brief_registry_reviewer
     WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true));
-CREATE POLICY p09_precedence_review_read_v8 ON dayu_platform.staged_p09_precedence_registry_reviews_v8
+CREATE POLICY p09_precedence_review_read_v9 ON dayu_platform.staged_p09_precedence_registry_reviews_v9
     FOR SELECT TO dayu_platform_function_owner USING (tenant_id::text=current_setting('app.tenant_id',true));
-GRANT SELECT ON dayu_platform.staged_p09_precedence_registry_reviews_v8 TO dayu_platform_function_owner;
+GRANT SELECT ON dayu_platform.staged_p09_precedence_registry_reviews_v9 TO dayu_platform_function_owner;
 GRANT INSERT (tenant_id,experiment_id,experiment_version,experiment_config_sha256,profile_version,policy_bytes_sha256,
     registry_sha256,gate_review_id,review_id,review_sha256)
-    ON dayu_platform.staged_p09_precedence_registry_reviews_v8 TO dayu_p09_brief_registry_reviewer;
+    ON dayu_platform.staged_p09_precedence_registry_reviews_v9 TO dayu_p09_brief_registry_reviewer;
 
-CREATE FUNCTION dayu_platform._validate_p09_precedence_review_v8() RETURNS trigger
+CREATE FUNCTION dayu_platform._validate_p09_precedence_review_v9() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET row_security=on
 AS $body$
 DECLARE
@@ -207,7 +224,7 @@ BEGIN
             AND m.inherit_option AND NOT (m.set_option OR m.admin_option)
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members other WHERE other.member=r.oid AND other.roleid<>m.roleid)
        ) THEN RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='P09_PRECEDENCE_REVIEW_DENIED'; END IF;
-    PERFORM dayu_platform._assert_p09_precedence_profile_v8();
+    PERFORM dayu_platform._assert_p09_precedence_profile_v9();
     SELECT g.* INTO STRICT gate FROM dayu_platform.staged_brief_external_gate_approvals_v1 g
     WHERE (g.tenant_id,g.experiment_id,g.experiment_version,g.experiment_config_sha256,g.profile_version)
         =(NEW.tenant_id,NEW.experiment_id,NEW.experiment_version,NEW.experiment_config_sha256,1);
@@ -237,11 +254,12 @@ BEGIN
     IF (NEW.policy_bytes_sha256,NEW.gate_review_id) IS DISTINCT FROM (gate.policy_bytes_sha256,gate.review_id)
        OR NEW.policy_bytes_sha256::text IS DISTINCT FROM encode(sha256(parent.policy_bytes),'hex')
        OR NEW.registry_sha256 IS DISTINCT FROM dayu_platform._outcome_cut_hash_v1(
-            'DAYU_P09_PRECEDENCE_REGISTRY_V8',dayu_platform._p09_precedence_registry_manifest_v8())
+            'DAYU_P09_PRECEDENCE_REGISTRY_V9',dayu_platform._p09_precedence_registry_manifest_v9())
        OR (gate.approved_at<=NEW.approved_at AND isfinite(gate.approved_at)
            AND body->'required_external_gate_codes'='["LEDGER_CUT_REPLAY_EXACT"]'::jsonb
            AND body->'security_audit_receipt_required'='false'::jsonb AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(body->'threshold_rules') rule
-               WHERE (rule->'selector'->>'kind' IN ('COST_SET_TOTAL_MINOR','PORTFOLIO_METRIC')) IS NOT TRUE)
+               WHERE (rule->'selector'->>'kind' IN ('COST_SET_TOTAL_MINOR','PORTFOLIO_METRIC',
+                   'COHORT_RATE','PAIR_MEAN_DELTA_PPM','CALIBRATION_METRIC')) IS NOT TRUE)
            AND (jsonb_array_length(body->'threshold_rules')>0 OR document->>'billing_limitation_mode'<>'REQUIRE_ACTUAL_ALWAYS'))
            IS NOT TRUE
        OR EXISTS (SELECT 1 FROM dayu_platform.common_outcome_snapshots s
@@ -255,29 +273,29 @@ EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
 END;
 $body$;
 
-ALTER FUNCTION dayu_platform._p09_precedence_registry_manifest_v8() OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_platform._assert_p09_precedence_profile_v8() OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_platform._validate_p09_precedence_review_v8() OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform._p09_precedence_registry_manifest_v8(),
-    dayu_platform._assert_p09_precedence_profile_v8(),dayu_platform._validate_p09_precedence_review_v8()
+ALTER FUNCTION dayu_platform._p09_precedence_registry_manifest_v9() OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._assert_p09_precedence_profile_v9() OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._validate_p09_precedence_review_v9() OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._p09_precedence_registry_manifest_v9(),
+    dayu_platform._assert_p09_precedence_profile_v9(),dayu_platform._validate_p09_precedence_review_v9()
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_p09_brief_registry_reviewer;
 
-CREATE TRIGGER p09_precedence_review_v8 BEFORE INSERT ON dayu_platform.staged_p09_precedence_registry_reviews_v8
-    FOR EACH ROW EXECUTE FUNCTION dayu_platform._validate_p09_precedence_review_v8();
-CREATE TRIGGER p09_precedence_review_no_change_v8 BEFORE UPDATE OR DELETE
-    ON dayu_platform.staged_p09_precedence_registry_reviews_v8
+CREATE TRIGGER p09_precedence_review_v9 BEFORE INSERT ON dayu_platform.staged_p09_precedence_registry_reviews_v9
+    FOR EACH ROW EXECUTE FUNCTION dayu_platform._validate_p09_precedence_review_v9();
+CREATE TRIGGER p09_precedence_review_no_change_v9 BEFORE UPDATE OR DELETE
+    ON dayu_platform.staged_p09_precedence_registry_reviews_v9
     FOR EACH ROW EXECUTE FUNCTION dayu_shadow_execution._immutable_request_v1();
-CREATE TRIGGER p09_precedence_review_no_truncate_v8 BEFORE TRUNCATE
-    ON dayu_platform.staged_p09_precedence_registry_reviews_v8
+CREATE TRIGGER p09_precedence_review_no_truncate_v9 BEFORE TRUNCATE
+    ON dayu_platform.staged_p09_precedence_registry_reviews_v9
     FOR EACH STATEMENT EXECUTE FUNCTION dayu_shadow_execution._immutable_request_v1();
-ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 ENABLE ALWAYS TRIGGER p09_precedence_review_v8;
-ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 ENABLE ALWAYS TRIGGER p09_precedence_review_no_change_v8;
-ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v8 ENABLE ALWAYS TRIGGER p09_precedence_review_no_truncate_v8;
+ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 ENABLE ALWAYS TRIGGER p09_precedence_review_v9;
+ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 ENABLE ALWAYS TRIGGER p09_precedence_review_no_change_v9;
+ALTER TABLE dayu_platform.staged_p09_precedence_registry_reviews_v9 ENABLE ALWAYS TRIGGER p09_precedence_review_no_truncate_v9;
 
 -- 只接续已经核对的 V3 守卫，保持原触发器绑定、原子约束及旧三个分支。
 
 -- Q68 来源核对后，以相同首匹配前缀构建原 Q69/Q60。发布器负责单事务和锁序。
-CREATE FUNCTION dayu_platform._build_p09_brief_precedence_v8(
+CREATE FUNCTION dayu_platform._build_p09_brief_precedence_v9(
     p_input dayu_platform.human_decision_brief_inputs,p_created_at timestamptz
 ) RETURNS TABLE(traces dayu_platform.human_decision_brief_precedence_traces[],brief dayu_platform.human_decision_briefs)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
@@ -285,7 +303,7 @@ SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
     common dayu_platform.common_outcome_snapshots%ROWTYPE;
-    review dayu_platform.staged_p09_precedence_registry_reviews_v8%ROWTYPE;
+    review dayu_platform.staged_p09_precedence_registry_reviews_v9%ROWTYPE;
     rule_source dayu_platform.human_decision_brief_input_items%ROWTYPE;
     policy_source dayu_platform.human_decision_brief_input_items%ROWTYPE;
     trace dayu_platform.human_decision_brief_precedence_traces%ROWTYPE;
@@ -299,7 +317,7 @@ DECLARE
     witnesses_hash char(64);
     invalid constant text:='P09_BRIEF_PRECEDENCE_PUBLICATION_UNAVAILABLE';
 BEGIN
-    PERFORM dayu_platform._assert_p09_precedence_profile_v8();
+    PERFORM dayu_platform._assert_p09_precedence_profile_v9();
     IF (p_input.state='SEALED' AND p_input.row_version=1 AND p_input.brief_input_version=2
         AND isfinite(p_created_at) AND p_created_at>=p_input.sealed_at AND p_created_at<=clock_timestamp()) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
@@ -309,22 +327,22 @@ BEGIN
            s.outcome_snapshot_id,s.outcome_snapshot_version,s.outcome_snapshot_sha256,s.snapshot_state,s.row_version)
         =(p_input.tenant_id,p_input.experiment_id,p_input.experiment_version,p_input.experiment_config_sha256,
           p_input.outcome_snapshot_id,p_input.outcome_snapshot_version,p_input.outcome_snapshot_sha256,'SEALED',2);
-    SELECT a.* INTO STRICT review FROM dayu_platform.staged_p09_precedence_registry_reviews_v8 a
+    SELECT a.* INTO STRICT review FROM dayu_platform.staged_p09_precedence_registry_reviews_v9 a
     JOIN dayu_platform.staged_brief_external_gate_approvals_v1 g
       ON (g.tenant_id,g.experiment_id,g.experiment_version,g.experiment_config_sha256,g.profile_version,
           g.policy_bytes_sha256,g.review_id)=(a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,
           a.gate_profile_version,a.policy_bytes_sha256,a.gate_review_id)
     WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,a.profile_version)
-        =(common.tenant_id,common.experiment_id,common.experiment_version,common.experiment_config_sha256,8)
+        =(common.tenant_id,common.experiment_id,common.experiment_version,common.experiment_config_sha256,9)
       AND a.approved_at>=g.approved_at AND a.approved_at<least(common.created_at,common.return_observation_end_at);
-    SELECT r.* INTO STRICT verified FROM dayu_platform._read_p09_brief_precedence_evidence_v1(
+    SELECT r.* INTO STRICT verified FROM dayu_platform._read_p09_brief_precedence_evidence_v2(
         p_input.tenant_id,p_input.brief_input_id,p_input.brief_input_version,p_input.brief_input_sha256) r;
     IF review.policy_bytes_sha256::text IS DISTINCT FROM verified.witnesses->>'policy_bytes_sha256'
        OR review.registry_sha256 IS DISTINCT FROM dayu_platform._outcome_cut_hash_v1(
-           'DAYU_P09_PRECEDENCE_REGISTRY_V8',dayu_platform._p09_precedence_registry_manifest_v8()) THEN
+           'DAYU_P09_PRECEDENCE_REGISTRY_V9',dayu_platform._p09_precedence_registry_manifest_v9()) THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
     END IF;
-    witnesses_hash:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_WITNESSES_V8',verified.witnesses);
+    witnesses_hash:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_WITNESSES_V9',verified.witnesses);
     SELECT p.* INTO STRICT policy FROM dayu_platform._read_brief_policy_authority_v1(common) p;
     evidence:=dayu_platform._render_p09_settled_eligible_v4(p_input,common);
     SELECT i.* INTO STRICT policy_source FROM dayu_platform.human_decision_brief_input_items i
@@ -361,8 +379,9 @@ BEGIN
             END CASE;
             IF source IS NULL AND choice->>'condition_code' IN ('PAUSE_SAFETY_OR_INTEGRITY','CONTINUE_PROMOTION_NOT_MET') THEN
                 SELECT j.value INTO STRICT source FROM jsonb_array_elements(verified.witnesses->'threshold_rules') j(value)
-                WHERE j.value->'requirement_met'='false'::jsonb AND j.value->>'purpose'=
-                    CASE WHEN choice->>'condition_code'='PAUSE_SAFETY_OR_INTEGRITY' THEN 'STOP' ELSE 'PROMOTION' END
+                WHERE (choice->>'condition_code'='PAUSE_SAFETY_OR_INTEGRITY' AND j.value->'pause_required'='true'::jsonb)
+                    OR (choice->>'condition_code'='CONTINUE_PROMOTION_NOT_MET'
+                        AND j.value->'requirement_met'='false'::jsonb AND j.value->>'purpose'='PROMOTION')
                 ORDER BY (j.value->>'rule_ordinal')::integer LIMIT 1;
             END IF;
         END IF;
@@ -407,7 +426,7 @@ BEGIN
            OR octet_length(trace.threshold_value_bytes) NOT BETWEEN 1 AND 4096 THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='BOUNDED_BRIEF_PAIR_INVALID';
         END IF;
-        trace.trace_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_TRACE_V8',frame||jsonb_build_array(
+        trace.trace_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_TRACE_V9',frame||jsonb_build_array(
             dayu_platform._outcome_projection_json_v1(to_jsonb(trace)-'trace_sha256')));
         traces:=array_append(traces,trace);
     END LOOP;
@@ -425,15 +444,15 @@ BEGIN
     brief.executable:=false;
     brief.live_activation_allowed:=false;
     brief.writes_broker:=false;
-    brief.algorithm_version:=8;
-    brief.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_INPUT_V8',
+    brief.algorithm_version:=9;
+    brief.input_manifest_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_INPUT_V9',
         frame||jsonb_build_array(p_input.brief_input_sha256,p_input.item_manifest_root_sha256,trace_manifest,
             review.registry_sha256,review.review_id,review.review_sha256,review.gate_review_id,witnesses_hash,evidence));
     brief.brief_id:=dayu_platform._economic_uuid_v1_internal(convert_to(
-        dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_BRIEF_ID_V8',
+        dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_BRIEF_ID_V9',
             frame||jsonb_build_array(brief.input_manifest_sha256))::text,'UTF8'));
     brief.brief_bytes:=dayu_platform.encode_pg_retained_json_value_v1(json_build_object(
-        'schema','investment.bounded-human-brief','version',8,'scope','P09_NATIVE_PRECEDENCE_V8',
+        'schema','investment.bounded-human-brief','version',9,'scope','P09_NATIVE_PRECEDENCE_V9',
         'global_registry_ready',false,'registry_sha256',review.registry_sha256,'registry_review_id',review.review_id,
         'precedence_witnesses',verified.witnesses,'precedence_prefix',verified.precedence_prefix,
         'precedence_trace_manifest',trace_manifest,'eligible_evidence',evidence,
@@ -446,7 +465,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='BOUNDED_BRIEF_PAIR_INVALID';
     END IF;
     brief.created_at:=p_created_at;
-    brief.brief_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_ROW_V8',frame||jsonb_build_array(
+    brief.brief_sha256:=dayu_platform._outcome_cut_hash_v1('DAYU_P09_PRECEDENCE_ROW_V9',frame||jsonb_build_array(
         dayu_platform._outcome_projection_json_v1(to_jsonb(brief)-'brief_sha256')));
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
@@ -454,7 +473,7 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
 END;
 $body$;
 
-CREATE FUNCTION dayu_platform.persist_p09_brief_precedence_v8(
+CREATE FUNCTION dayu_platform.persist_p09_brief_precedence_v9(
     p_tenant uuid,p_input uuid,p_version bigint,p_hash character(64)
 ) RETURNS dayu_platform.human_decision_briefs
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -476,7 +495,7 @@ BEGIN
     WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version)=(p_tenant,p_input,p_version);
     SELECT array_agg(t ORDER BY t.precedence_ordinal) INTO traces FROM dayu_platform.human_decision_brief_precedence_traces t
     WHERE (t.tenant_id,t.brief_input_id,t.brief_input_version)=(p_tenant,p_input,p_version);
-    SELECT * INTO STRICT wanted FROM dayu_platform._build_p09_brief_precedence_v8(
+    SELECT * INTO STRICT wanted FROM dayu_platform._build_p09_brief_precedence_v9(
         input,coalesce(kept.created_at,clock_timestamp()));
     IF kept.brief_id IS NULL AND traces IS NULL THEN
         INSERT INTO dayu_platform.human_decision_brief_precedence_traces
@@ -496,14 +515,14 @@ WHEN serialization_failure OR deadlock_detected OR unique_violation THEN
 END;
 $body$;
 
-ALTER FUNCTION dayu_platform._build_p09_brief_precedence_v8(dayu_platform.human_decision_brief_inputs,timestamptz)
+ALTER FUNCTION dayu_platform._build_p09_brief_precedence_v9(dayu_platform.human_decision_brief_inputs,timestamptz)
     OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_platform.persist_p09_brief_precedence_v8(uuid,uuid,bigint,character)
+ALTER FUNCTION dayu_platform.persist_p09_brief_precedence_v9(uuid,uuid,bigint,character)
     OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform._build_p09_brief_precedence_v8(dayu_platform.human_decision_brief_inputs,timestamptz),
-    dayu_platform.persist_p09_brief_precedence_v8(uuid,uuid,bigint,character)
+REVOKE ALL ON FUNCTION dayu_platform._build_p09_brief_precedence_v9(dayu_platform.human_decision_brief_inputs,timestamptz),
+    dayu_platform.persist_p09_brief_precedence_v9(uuid,uuid,bigint,character)
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_p09_brief_registry_reviewer;
-GRANT EXECUTE ON FUNCTION dayu_platform.persist_p09_brief_precedence_v8(uuid,uuid,bigint,character)
+GRANT EXECUTE ON FUNCTION dayu_platform.persist_p09_brief_precedence_v9(uuid,uuid,bigint,character)
     TO dayu_platform_system_executor;
 
 DO $install$
@@ -517,13 +536,13 @@ DECLARE
     expected_succ char(64);
     invalid constant text:='P09_PRECEDENCE_PUBLICATION_PREDECESSOR_REQUIRED';
     branch constant text:=$branch$    IF input.brief_input_version=2 AND EXISTS (
-        SELECT 1 FROM dayu_platform.staged_p09_precedence_registry_reviews_v8 r
+        SELECT 1 FROM dayu_platform.staged_p09_precedence_registry_reviews_v9 r
         WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256)
             =(input.tenant_id,input.experiment_id,input.experiment_version,input.experiment_config_sha256)
     ) THEN
         input:=dayu_platform._lock_eligible_brief_pause_input_v2(
             NEW.tenant_id,NEW.brief_input_id,NEW.brief_input_version,NEW.brief_input_sha256);
-        SELECT * INTO STRICT pair FROM dayu_platform._build_p09_brief_precedence_v8(input,NEW.created_at);
+        SELECT * INTO STRICT pair FROM dayu_platform._build_p09_brief_precedence_v9(input,NEW.created_at);
         IF (TG_TABLE_NAME='human_decision_brief_precedence_traces' AND EXISTS (
             SELECT 1 FROM unnest(pair.traces) t WHERE to_jsonb(NEW)=to_jsonb(t)
         )) OR (TG_TABLE_NAME='human_decision_briefs' AND to_jsonb(NEW)=to_jsonb(pair.brief)) THEN
@@ -541,7 +560,7 @@ $branch$;
 BEGIN
     SELECT b.* INTO brief FROM dayu_platform.human_decision_briefs b
     WHERE (b.tenant_id,b.brief_input_id,b.brief_input_version,b.brief_input_sha256,b.algorithm_version)
-        =(NEW.tenant_id,NEW.brief_input_id,NEW.brief_input_version,NEW.brief_input_sha256,8);
+        =(NEW.tenant_id,NEW.brief_input_id,NEW.brief_input_version,NEW.brief_input_sha256,9);
     IF FOUND THEN
         SELECT array_agg(t ORDER BY t.precedence_ordinal),bool_and(t.matched=(t.precedence_ordinal=brief.matched_precedence_ordinal))
           INTO prefix,selection_valid FROM dayu_platform.human_decision_brief_precedence_traces t
@@ -561,8 +580,8 @@ BEGIN
     assertion_before constant text:=$old$            OR encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') IS DISTINCT FROM a.sha256$old$;
     assertion_after constant text:=$new$            OR encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') IS DISTINCT FROM a.sha256 AND NOT (
                 a.signature='dayu_platform._guard_bounded_brief_rows_v1()'
-                AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='f137e81da30c48be90957c7ca925dfd7c2d9620b7b23e3c38ec8b38457b9c8a9'
-                AND to_regprocedure('dayu_platform._build_p09_brief_precedence_v8(dayu_platform.human_decision_brief_inputs,timestamp with time zone)') IS NOT NULL
+                AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='fbfb89b2f4ee322e0f1bc5f997243da007013fb3d3477a5a8f93964008ebce18'
+                AND to_regprocedure('dayu_platform._build_p09_brief_precedence_v9(dayu_platform.human_decision_brief_inputs,timestamp with time zone)') IS NOT NULL
             )$new$;
 BEGIN
     IF current_user<>session_user OR current_setting('role',true) IS DISTINCT FROM 'none'
@@ -591,10 +610,10 @@ BEGIN
     CASE encode(sha256(convert_to(prior_guard.prosrc,'UTF8')),'hex')
     WHEN 'f4fbcccab1d2c94a3c0a0682d74fd1af27758f03dd48b0b649d2ae16c95bc46e' THEN
         before_text:=$start$    IF input.brief_input_version=2 THEN$start$;
-        expected_succ:='67d143557f5651e3b4311b47a6916fb5827ed84b37a5f150c9b4b4a6aaf7d1af';
+        expected_succ:='7d518661f02b943d6de1c20eeb33e40b909b3fa19e2113ec9dc442b900d964a5';
     WHEN 'ac43ce561fdd0079ee9bc3c99ee2797ed65fdedd938dc43bbc0ce925dd09b483' THEN
         before_text:=$start$    IF (input.brief_input_version,input.incident_commit_ordinal,input.safety_incident_item_count,$start$;
-        expected_succ:='f137e81da30c48be90957c7ca925dfd7c2d9620b7b23e3c38ec8b38457b9c8a9';
+        expected_succ:='fbfb89b2f4ee322e0f1bc5f997243da007013fb3d3477a5a8f93964008ebce18';
         SELECT * INTO STRICT prior_assertion FROM pg_proc
         WHERE oid='dayu_platform._assert_p09_settled_billing_profile_v7()'::regprocedure;
         IF encode(sha256(convert_to(prior_assertion.prosrc,'UTF8')),'hex')<>'86aa2fd0a4fd3e3ad8f8beeae6d2290ed405dc16ba39d9a124a468ce8d52f6bd' THEN
@@ -609,18 +628,18 @@ BEGIN
     END IF;
     EXECUTE replace(pg_get_functiondef(prior_guard.oid),prior_guard.prosrc,successor);
     successor:=replace(deferred_guard.prosrc,deferred_begin,deferred_next);
-    IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'a6ccfd41f62abcc85908215ee665d7e4355030bb04746a2c14edc97f2d56e685' THEN
+    IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'eeb1d8eb1069cf25bcd4e63e3f692b2e32e620733247197c8a5b85867d9d8c65' THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
     END IF;
     EXECUTE replace(pg_get_functiondef(deferred_guard.oid),deferred_guard.prosrc,successor);
     IF prior_assertion.oid IS NOT NULL THEN
         successor:=replace(prior_assertion.prosrc,assertion_before,assertion_after);
-        IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'a8ddce18dca25098182f8312a6a7ae4872c03635abfa0bd8eb79a099552b3a07' THEN
+        IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'924db55b844b76fc19ca11d85c4b0ce4527fb4767a655b632c0c4620ebdc06b5' THEN
             RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
         END IF;
         EXECUTE replace(pg_get_functiondef(prior_assertion.oid),prior_assertion.prosrc,successor);
         PERFORM dayu_platform._assert_p09_settled_billing_profile_v7();
     END IF;
-    PERFORM dayu_platform._assert_p09_precedence_profile_v8();
+    PERFORM dayu_platform._assert_p09_precedence_profile_v9();
 END;
 $install$;

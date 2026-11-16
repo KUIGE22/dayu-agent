@@ -26,7 +26,11 @@ from tests.integration.investment import test_b0_staged_o15_t1_confirmation as s
 from tests.integration.investment.held_buy_veto_o42_fixture import approve_held_buy_veto_ledger_gate_fixture
 from tests.integration.investment.mixed_brief_inputs_fixture import install_mixed_brief_inputs
 from tests.integration.investment.o28_research_parent import Row
-from tests.integration.investment.test_b0_brief_precedence_evidence import assert_same_cut_precedence, install_precedence_evidence
+from tests.integration.investment.test_b0_brief_precedence_evidence import (
+    assert_same_cut_precedence,
+    install_precedence_evidence,
+    install_precedence_thresholds,
+)
 from tests.integration.investment.test_b0_brief_precedence_publication import install_precedence_publication
 
 LEDGER_GATE = gate._GATE
@@ -80,6 +84,7 @@ def install_mixed_billing_brief(conn: Connection) -> None:
         (_SQL, _PIN),
     ):
         conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
+    install_precedence_thresholds(conn)
     install_precedence_evidence(conn)
     install_precedence_publication(conn)
 

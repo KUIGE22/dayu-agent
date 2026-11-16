@@ -9,6 +9,7 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.human_decision_precedence import BriefPrecedenceFacts, evaluate_brief_precedence
+from tests.integration.investment import test_b0_brief_aggregate_thresholds as aggregate
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_publication as publication
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
@@ -31,7 +32,9 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import sh
 
 pytestmark = pytest.mark.integration
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-evidence.sql"
-_PIN = "c0418ba63a16452d416e3295a275c7af0977be54d927a9dde738f1d5355b3fd6"
+_PIN = "a5efd70c9af25494dabff1dea07cc683306dcea602164c3660275ad897644ddf"
+_COMPOSED_SQL = _SOURCE.with_name("p09-brief-composed-thresholds.sql")
+_COMPOSED_PIN = "c39f39bcaad75ad65da25a50dab681a3af93860b0f749e357d2bb27ccddfbefa"
 _FIELDS = (
     "pause_triggered", "open_continuation_overdue", "minimum_sample_met", "minimum_epoch_duration_met",
     "recovery_slo_met", "promotion_thresholds_met",
@@ -42,7 +45,7 @@ _SELECT = text("""
         :recovery_slo_met,:promotion_thresholds_met)
 """)
 _READ = text("""
-    SELECT * FROM dayu_platform._read_p09_brief_precedence_evidence_v1(
+    SELECT * FROM dayu_platform._read_p09_brief_precedence_evidence_v2(
         :tenant_id,:brief_input_id,CAST(:brief_input_version AS bigint),CAST(:brief_input_sha256 AS char(64)))
 """)
 
@@ -59,6 +62,21 @@ def install_precedence_evidence(conn: Connection) -> None:
         DBAPIError: PostgreSQL 拒绝创建或授予例程。
     """
     conn.exec_driver_sql(codec._pinned(_SOURCE, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+
+
+def install_precedence_thresholds(conn: Connection) -> None:
+    """装入组合策略的标量和聚合读取器。
+
+    Args:
+        conn: 已装入原标量读取器的隔离管理连接。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 安装 SQL 与固定摘要不符。
+        DBAPIError: 原标量读取器身份校验失败。
+    """
+    aggregate.install_aggregate_thresholds(conn)
+    conn.exec_driver_sql(codec._pinned(_COMPOSED_SQL, _COMPOSED_PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def _expected(facts: BriefPrecedenceFacts) -> list[tuple[int, str, bool, str | None]]:
@@ -106,21 +124,21 @@ def test_postgres_precedence_matches_original_e02_truth_matrix(shadow_v6_pg: tup
     runtime._assert_rejection(blocked.value, "42501", "permission denied for function _select_p09_brief_precedence_v1")
 
 
-@pytest.mark.parametrize(("limit", "expected_ordinal"), [(1, 2), (0, 3), (None, None)],
-                         ids=["promotion-unmet", "promotion-met", "unsupported-selector"])
+@pytest.mark.parametrize(("limit", "expected_ordinal"), [(1, 2), (0, 3), (None, 2)],
+                         ids=["promotion-unmet", "promotion-met", "incomparable-pair"])
 def test_original_q68_selects_precedence_from_native_promotion_witness(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], limit: int | None, expected_ordinal: int | None,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], limit: int | None, expected_ordinal: int,
 ) -> None:
-    """用封存 Q09 的组合收益规则验证晋级选择及未知来源拒绝。
+    """用封存 Q09 的收益和配对规则验证晋级选择及原生缺失处理。
 
     Args:
         shadow_v6_candidate_pg: 隔离 PostgreSQL 管理与应用引擎。
-        limit: Q09 合成收益下限，空值用于选择尚无读取器的原规则。
+        limit: Q09 合成收益下限，空值用于选择缺少可比观测的配对规则。
         expected_ordinal: 成功时的首匹配序号。
     Returns:
         无。
     Raises:
-        AssertionError: 业务前缀、规则来源或不可用选择器的拒绝行为失配。
+        AssertionError: 业务前缀、规则来源或缺失判定失配。
         DBAPIError: 原生封存或独立审批失败。
     """
     admin, _ = shadow_v6_candidate_pg
@@ -137,6 +155,7 @@ def test_original_q68_selects_precedence_from_native_promotion_witness(
             conn.exec_driver_sql(codec._pinned(source, pin).decode(), execution_options=archive._NO_PARAMETERS)
         p09.install_p09_brief_input_fixture(conn)
         metrics.install_p09_brief_recovery_metrics_fixture(conn)
+        install_precedence_thresholds(conn)
         install_precedence_evidence(conn)
         head, _ = inputs.settlement.seed_settlement_knowledge_genesis(conn, unit)
         inputs.settlement._insert(conn, "settlement_knowledge_heads", head)
@@ -157,17 +176,17 @@ def test_original_q68_selects_precedence_from_native_promotion_witness(
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         v6._tenant(conn, keys)
         conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
-        if limit is None:
-            with pytest.raises(DBAPIError) as unsupported, conn.begin_nested():
-                conn.execute(_READ, retained).one()
-            runtime._assert_rejection(unsupported.value, "55000", "BRIEF_THRESHOLD_SELECTOR_UNAVAILABLE")
-            return
         evidence = conn.execute(_READ, retained).one()
         expected = _expected(BriefPrecedenceFacts(False, False, True, True, True, limit == 0))
         assert expected[-1][0] == expected_ordinal
         assert [(row["precedence_ordinal"], row["condition_code"], row["matched"], row["verdict"])
                 for row in evidence.precedence_prefix] == expected
         [witness] = evidence.witnesses["threshold_rules"]
+        if limit is None:
+            assert witness["threshold_code"] == "PAIR_MIN" and witness["source_kind"] == "PAIR_COMPARISON"
+            assert witness["observed"]["missing_reason"] == "PAIR_POPULATION_NOT_ALL_COMPARABLE"
+            assert witness["observed"]["value"] is None and witness["pause_required"] is False
+            return
         assert witness["threshold_code"] == "A1_RETURN_MIN" and witness["source_kind"] == "PORTFOLIO_OUTCOME"
         assert witness["observed"]["value"] == "0" and witness["threshold"]["value"] == str(limit)
         source = next(item for item in conn.execute(inputs._READ, retained).mappings()
@@ -190,7 +209,7 @@ def assert_same_cut_precedence(admin: Engine, app: Engine, scope: Row, published
     Raises:
         AssertionError: 原生证据、E02 前缀、应用权限或 Q69 物理行失配。
     """
-    v6._assert_rejected(app, _READ, scope, "42501", "permission denied for function _read_p09_brief_precedence_evidence_v1")
+    v6._assert_rejected(app, _READ, scope, "42501", "permission denied for function _read_p09_brief_precedence_evidence_v2")
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
         v6._tenant(conn, scope)
         conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")

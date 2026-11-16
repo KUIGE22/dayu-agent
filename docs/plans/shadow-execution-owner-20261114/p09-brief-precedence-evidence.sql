@@ -24,7 +24,7 @@ BEGIN
 END;
 $body$;
 
-CREATE FUNCTION dayu_platform._read_p09_brief_precedence_evidence_v1(
+CREATE FUNCTION dayu_platform._read_p09_brief_precedence_evidence_v2(
     p_tenant uuid,p_input uuid,p_version bigint,p_hash character(64)
 ) RETURNS TABLE(facts jsonb,precedence_prefix jsonb,witnesses jsonb)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
@@ -33,7 +33,6 @@ AS $body$
 DECLARE
     brief dayu_platform.human_decision_brief_inputs%ROWTYPE;
     common dayu_platform.common_outcome_snapshots%ROWTYPE;
-    source_item dayu_platform.human_decision_brief_input_items%ROWTYPE;
     policy record;
     gate record;
     recovery record;
@@ -44,7 +43,7 @@ DECLARE
     safety_pause boolean;
     billing_pause boolean;
     billing_promotion_unmet boolean;
-    stop_rule_unmet boolean:=false;
+    threshold_pause boolean:=false;
     promotion_rule_unmet boolean:=false;
     minimum_sample bigint;
     sample_met boolean;
@@ -87,27 +86,37 @@ BEGIN
     WHERE (i.tenant_id,i.brief_input_id,i.brief_input_version,i.brief_input_sha256)=(p_tenant,p_input,p_version,p_hash)
       AND i.source_kind IN ('SAFETY_INCIDENT','BILLING_STATUS','OPEN_CONTINUATION');
 
-    -- 原阈值读取器只接受已绑定的成本和组合度量。未知或缺失来源关闭整条分支。
-    FOR reading IN SELECT r.* FROM dayu_platform._read_brief_threshold_observations_v1(common) r ORDER BY r.rule_ordinal LOOP
-        IF reading.rule_ordinal IS DISTINCT FROM rule_count OR (reading.purpose IN ('STOP','PROMOTION')) IS NOT TRUE
-           OR reading.requirement_met IS NULL OR reading.pause_required IS DISTINCT FROM
-              (reading.purpose='STOP' AND NOT reading.requirement_met) THEN
-            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
-        END IF;
-        SELECT i.* INTO STRICT source_item FROM dayu_platform.human_decision_brief_input_items i
-        WHERE (i.tenant_id,i.brief_input_id,i.brief_input_version,i.brief_input_sha256,i.source_kind,i.source_sha256)
-            =(p_tenant,p_input,p_version,p_hash,reading.source_kind,reading.source_sha256);
-        rule_witnesses:=rule_witnesses||jsonb_build_array(jsonb_build_object(
-            'rule_ordinal',reading.rule_ordinal,'threshold_code',reading.threshold_code,'purpose',reading.purpose,
-            'requirement_met',reading.requirement_met,'input_item_ordinal',source_item.input_item_ordinal,
-            'input_item_sha256',source_item.input_item_sha256,'source_kind',source_item.source_kind,
-            'source_sha256',source_item.source_sha256,
-            'observed',dayu_platform.parse_pg_retained_canonical_document_v1(reading.observed_value_bytes),
-            'threshold',dayu_platform.parse_pg_retained_canonical_document_v1(reading.threshold_value_bytes)));
-        stop_rule_unmet:=stop_rule_unmet OR reading.pause_required;
-        promotion_rule_unmet:=promotion_rule_unmet OR (reading.purpose='PROMOTION' AND NOT reading.requirement_met);
-        rule_count:=rule_count+1;
-    END LOOP;
+    IF jsonb_array_length(policy.brief_policy_body->'threshold_rules')>0 THEN
+        -- 按原 Q09 序号合并字面标量与经 Q72 复验的聚合门槛。
+        FOR reading IN
+            SELECT r.rule_ordinal,r.requirement_met,r.pause_required,r.purpose,
+                jsonb_build_object(
+                    'rule_ordinal',r.rule_ordinal,'threshold_code',r.threshold_code,'purpose',r.purpose,
+                    'requirement_met',r.requirement_met,'pause_required',r.pause_required,
+                    'input_item_ordinal',i.input_item_ordinal,'input_item_sha256',i.input_item_sha256,
+                    'source_kind',i.source_kind,'source_sha256',i.source_sha256,
+                    'observed',dayu_platform.parse_pg_retained_canonical_document_v1(r.observed_value_bytes),
+                    'threshold',dayu_platform.parse_pg_retained_canonical_document_v1(r.threshold_value_bytes)) AS witness
+            FROM dayu_platform._read_brief_scalar_threshold_observations_v2(common,true) r
+            JOIN dayu_platform.human_decision_brief_input_items i
+              ON (i.tenant_id,i.brief_input_id,i.brief_input_version,i.brief_input_sha256,i.source_kind,i.source_sha256)
+                =(p_tenant,p_input,p_version,p_hash,r.source_kind,r.source_sha256)
+            UNION ALL
+            SELECT a.rule_ordinal,a.requirement_met,a.pause_required,a.witness->>'purpose',a.witness
+            FROM dayu_platform._read_p09_aggregate_threshold_rules_v1(p_tenant,p_input,p_version,p_hash) a
+            ORDER BY rule_ordinal
+        LOOP
+            IF reading.rule_ordinal IS DISTINCT FROM rule_count OR (reading.purpose IN ('STOP','PROMOTION')) IS NOT TRUE
+               OR reading.requirement_met IS NULL OR reading.pause_required IS NULL
+               OR (reading.pause_required AND reading.requirement_met) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            rule_witnesses:=rule_witnesses||jsonb_build_array(reading.witness);
+            threshold_pause:=threshold_pause OR reading.pause_required;
+            promotion_rule_unmet:=promotion_rule_unmet OR (reading.purpose='PROMOTION' AND NOT reading.requirement_met);
+            rule_count:=rule_count+1;
+        END LOOP;
+    END IF;
     minimum_sample:=(policy.brief_policy_body->>'minimum_materialized_unit_count')::bigint;
     IF rule_count IS DISTINCT FROM jsonb_array_length(policy.brief_policy_body->'threshold_rules')
        OR (minimum_sample>0 AND common.materialized_unit_count>=0) IS NOT TRUE THEN
@@ -115,12 +124,12 @@ BEGIN
     END IF;
     sample_met:=common.materialized_unit_count>=minimum_sample;
     promotion_met:=NOT (billing_promotion_unmet OR promotion_rule_unmet);
-    facts:=jsonb_build_object('pause_triggered',safety_pause OR billing_pause OR stop_rule_unmet,
+    facts:=jsonb_build_object('pause_triggered',safety_pause OR billing_pause OR threshold_pause,
         'open_continuation_overdue',recovery.open_continuation_overdue,'minimum_sample_met',sample_met,
         'minimum_epoch_duration_met',recovery.minimum_epoch_duration_met,'recovery_slo_met',recovery.recovery_slo_met,
         'promotion_thresholds_met',promotion_met);
     SELECT jsonb_agg(to_jsonb(s) ORDER BY s.precedence_ordinal) INTO STRICT precedence_prefix
-    FROM dayu_platform._select_p09_brief_precedence_v1(safety_pause OR billing_pause OR stop_rule_unmet,
+    FROM dayu_platform._select_p09_brief_precedence_v1(safety_pause OR billing_pause OR threshold_pause,
         recovery.open_continuation_overdue,sample_met,recovery.minimum_epoch_duration_met,recovery.recovery_slo_met,promotion_met) s;
     witnesses:=jsonb_build_object('brief_input_sha256',brief.brief_input_sha256,'item_manifest_root_sha256',brief.item_manifest_root_sha256,
         'ledger_gate_evidence_sha256',gate.evidence_sha256,'policy_bytes_sha256',policy.policy_bytes_sha256,
@@ -135,8 +144,8 @@ $body$;
 
 ALTER FUNCTION dayu_platform._select_p09_brief_precedence_v1(boolean,boolean,boolean,boolean,boolean,boolean)
     OWNER TO dayu_platform_function_owner;
-ALTER FUNCTION dayu_platform._read_p09_brief_precedence_evidence_v1(uuid,uuid,bigint,character)
+ALTER FUNCTION dayu_platform._read_p09_brief_precedence_evidence_v2(uuid,uuid,bigint,character)
     OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._select_p09_brief_precedence_v1(boolean,boolean,boolean,boolean,boolean,boolean),
-    dayu_platform._read_p09_brief_precedence_evidence_v1(uuid,uuid,bigint,character)
+    dayu_platform._read_p09_brief_precedence_evidence_v2(uuid,uuid,bigint,character)
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
