@@ -23,19 +23,26 @@ from tests.integration.investment import test_b0_common_outcome_cut as native
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
 from tests.integration.investment import test_b0_common_outcome_mark_grid as grid
+from tests.integration.investment import test_b0_common_outcome_pairs as pairs
+from tests.integration.investment import test_b0_no_effect_observation as no_effect
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
 from tests.integration.investment import test_b0_portfolio_outcome_held as held_outcome
 from tests.integration.investment import test_b0_protected_shared_outcome_cut as shared
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
+from tests.integration.investment import test_b0_unit_outcome_ineligible as ineligible
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.settled_observation_fixture import install_settled_observation_fixture
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/held-settled-common-stage.sql"
 _PIN = "8f4ea95f057dc189219f2f407448af66ff77a586f009347ca3ce73dafa24000b"
 _INCEPTION_SQL = _SQL.with_name("held-portfolio-inception-mark.sql")
 _INCEPTION_PIN = "c093dbd6c94e72836f747a62201dac5a5d22655ba46505c5983082e79de8f438"
+_NO_EFFECT_CUT_SQL = _SQL.with_name("mixed-no-effect-cut.sql")
+_NO_EFFECT_CUT_PIN = "50f06335f24efb797b5a8660143b6c7cac5ae6350579211c757168f59a4b6328"
 _ARMS = ("Q0", "A1", "A2")
 _HEADS = (6, 6, 4)
 _SELL_PRICE = 137
@@ -44,6 +51,55 @@ _BUY_CLOSE = 220
 _HELD_PRICE = 200
 _FEES = 207
 _ACK = "synthetic mixed O33 COMMIT acknowledgement loss"
+_CAP_SOURCE = text("""
+    SELECT e.economic_commit_ordinal,e.economic_manifest_root_sha256,e.economic_commit_sha256,
+           e.effect_kind,e.created_at,cp.closed_at,cp.checkpoint_sha256,
+           t.treatment_reason,a.accepted_delta_quantity,a.ordered_quantity,
+           e.expected_ledger_transaction_count,e.expected_ledger_posting_count
+    FROM dayu_platform.unit_arm_continuation_checkpoints cp
+    JOIN dayu_platform.execution_effect_bundles e
+      USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+             decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,
+             candidate_id,security_id,arm_id,arm_code,portfolio_id,portfolio_version,portfolio_sha256,execution_window_id)
+    JOIN dayu_platform.shadow_admission_receipts a
+      ON (a.tenant_id,a.execution_effect_bundle_id,a.effect_bundle_version,a.effect_bundle_sha256)
+       = (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+    JOIN dayu_platform.risk_verdicts r
+      ON (r.tenant_id,r.risk_verdict_id,r.verdict_sha256)=(a.tenant_id,a.risk_verdict_id,a.verdict_sha256)
+    JOIN dayu_platform.treatment_lines t
+      ON (t.tenant_id,t.treatment_line_id,t.treatment_line_version,t.treatment_line_sha256)
+       = (r.tenant_id,r.treatment_line_id,r.treatment_line_version,r.treatment_line_sha256)
+    WHERE (cp.tenant_id,cp.checkpoint_id,cp.checkpoint_version)=(:tenant_id,:checkpoint_id,:checkpoint_version)
+      AND e.effect_kind='ADMISSION'
+""")
+_INELIGIBLE_UNIT = text("""
+    SELECT unit_id,unit_version,unit_sha256,ineligible_reason FROM dayu_platform.quant_experiment_units
+    WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+      AND eligibility_result='INELIGIBLE'
+""")
+_INELIGIBLE_PARENTS = text("""
+    SELECT cp.arm_code,cp.portfolio_id,cp.checkpoint_id,cp.checkpoint_sha256,
+           cp.ineligible_finalization_receipt_id,cp.ineligible_finalization_receipt_sha256,
+           cp.ineligible_treatment_root_sha256,cp.ineligible_proposal_line_root_sha256,
+           b.ineligible_finalization_receipt_id AS batch_receipt_id,b.ineligible_finalization_receipt_sha256 AS batch_receipt_hash
+    FROM dayu_platform.unit_arm_continuation_checkpoints cp
+    JOIN dayu_platform.quant_decision_batches b
+      USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+             decision_batch_id,decision_batch_version,decision_batch_sha256)
+    WHERE (cp.tenant_id,cp.experiment_id,cp.experiment_version,cp.experiment_config_sha256,
+           cp.unit_id,cp.unit_version,cp.unit_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :unit_id,:unit_version,:unit_sha256)
+      AND cp.state='INELIGIBLE_NO_EFFECT_CLOSED' AND b.ineligible_finalization_state='SEALED'
+""")
+_CUT_PORTFOLIOS = text("""
+    SELECT arm_code,portfolio_id FROM dayu_platform.common_outcome_ledger_cuts
+    WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+           outcome_snapshot_id,outcome_snapshot_version,outcome_snapshot_sha256)
+        =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+          :outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+""")
 
 
 def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,6 +180,93 @@ def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row]) -> None:
         assert expected.model_cost_minor == (200 if arm.arm_code is ArmCode.Q0 else 0)
 
 
+def _assert_cap_observation(conn: Connection, receipt: Row, cut: Row) -> None:
+    """独立核对 CAP 的原 ADMISSION 与 Q85 内历史序号，并重算原 Q76 身份和摘要。"""
+    source = conn.execute(_CAP_SOURCE, receipt).mappings().one()
+    assert (source["treatment_reason"], source["effect_kind"], source["economic_commit_ordinal"]) == (
+        "CAP", "ADMISSION", 2,
+    )
+    assert tuple(source[key] for key in shared._ECONOMIC) == ledger._tail(conn, cut, 2)[:3]
+    assert cut["economic_commit_ordinal"] == 4
+    assert (source["accepted_delta_quantity"], source["ordered_quantity"],
+            source["expected_ledger_transaction_count"], source["expected_ledger_posting_count"]) == (0, 0, 0, 0)
+    assert source["created_at"] == source["closed_at"] <= receipt["observed_at"]
+    assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
+    version, cp_version = cut["outcome_snapshot_version"], receipt["checkpoint_version"]
+    raw = receipt["receipt_wire"]
+    assert isinstance(version, int) and isinstance(cp_version, int) and isinstance(raw, str)
+    seed = [
+        "DAYU_NO_EFFECT_CHECKPOINT_CUT_ID_V1", str(receipt["tenant_id"]), str(cut["outcome_snapshot_id"]),
+        version, str(cut["outcome_snapshot_sha256"]), str(cut["ledger_cut_sha256"]),
+        str(receipt["checkpoint_id"]), cp_version,
+    ]
+    digest = bytearray.fromhex(codec._domain_hash("DAYU_ECONOMIC_UUID8_V1", codec._canonical(seed))[:32])
+    digest[6] = (digest[6] & 0x0F) | 0x80
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    assert receipt["observation_receipt_id"] == UUID(bytes=bytes(digest))
+    wire = loads(raw)
+    assert wire.pop("observation_receipt_sha256") == receipt["observation_receipt_sha256"]
+    assert codec._domain_hash("DAYU_SETTLED_CHECKPOINT_OBSERVATION_V1", codec._canonical(wire)) == (
+        receipt["observation_receipt_sha256"]
+    )
+
+
+def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, snapshot: Row) -> None:
+    """用同一混合 Q85 生成不合格臂的原生 Q56/Q58，检查 ACK 重放及 Q48/Q13 来源。"""
+    with admin.begin() as conn:
+        v6._tenant(conn, snapshot)
+        unit = dict(conn.execute(_INELIGIBLE_UNIT, snapshot).mappings().one())
+        keys = {**snapshot, **unit}
+        ineligible.install_ineligible_unit_outcome_fixture(conn)
+        pairs.install_pair_delta_fixture(conn)
+    ineligible._reject(app, {**keys, "arm_code": "Q0"}, "42501",
+                       "permission denied for function generate_ineligible_unit_outcome_v1")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        original, pid = ineligible._write_three_after_ack_loss(rr, keys, monkeypatch)
+        with rr.begin() as replay:
+            v6._tenant(replay, keys)
+            assert replay.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != pid
+            assert [dict(replay.execute(ineligible._CALL, {**keys, "arm_code": arm}).mappings().one())
+                    for arm in _ARMS] == original
+            comparisons = [dict(row) for row in replay.execute(pairs._ENTRY, keys).mappings()]
+        with rr.begin() as replay:
+            v6._tenant(replay, keys)
+            assert [dict(row) for row in replay.execute(pairs._ENTRY, keys).mappings()] == comparisons
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, keys)
+        assert [dict(row) for row in reader.execute(ineligible._ROWS, keys).mappings()] == original
+        assert [dict(row) for row in reader.execute(pairs._PERSISTED, keys).mappings()] == comparisons
+        parents = {row["arm_code"]: row for row in reader.execute(_INELIGIBLE_PARENTS, keys).mappings()}
+        cut_portfolios = {arm: portfolio for arm, portfolio in reader.execute(_CUT_PORTFOLIOS, keys)}
+        assert set(parents) == set(cut_portfolios) == set(_ARMS)
+        outcomes = {row["arm_code"]: row for row in original}
+        for arm, outcome in outcomes.items():
+            parent = parents[arm]
+            assert outcome["ineligible_source_portfolio_id"] == parent["portfolio_id"] == cut_portfolios[arm]
+            for field in ("checkpoint_id", "checkpoint_sha256"):
+                assert outcome[f"ineligible_{field}"] == parent[field]
+            for field in ("ineligible_finalization_receipt_id", "ineligible_finalization_receipt_sha256",
+                          "ineligible_treatment_root_sha256", "ineligible_proposal_line_root_sha256"):
+                assert outcome[field] == parent[field]
+            assert parent["ineligible_finalization_receipt_id"] == parent["batch_receipt_id"]
+            assert parent["ineligible_finalization_receipt_sha256"] == parent["batch_receipt_hash"]
+            assert (outcome["itt_state"], outcome["missing_reason"], outcome["realized_metric_ppm"]) == (
+                "INELIGIBLE_WITH_REASON", "REFERENCE_QUOTE_MISSING", None,
+            )
+            assert all(value is None for field, value in outcome.items() if field.startswith("eligible_"))
+        assert {(row["left_arm_code"], row["right_arm_code"]) for row in comparisons} == {
+            ("Q0", "A1"), ("Q0", "A2"), ("A1", "A2"),
+        }
+        for row in comparisons:
+            assert (row["comparison_state"], row["missing_reason"], row["delta_value"]) == (
+                "BOTH_MISSING", "BOTH_MISSING", None,
+            )
+            assert row["left_outcome_sha256"] == outcomes[row["left_arm_code"]]["outcome_sha256"]
+            assert row["right_outcome_sha256"] == outcomes[row["right_arm_code"]]["outcome_sha256"]
+
+
 def verify_mixed_common_outcome(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row,
 ) -> Row:
@@ -140,6 +283,10 @@ def verify_mixed_common_outcome(
         conn.exec_driver_sql(codec._pinned(_INCEPTION_SQL, _INCEPTION_PIN).decode(), execution_options=archive._NO_PARAMETERS)
         # BUY/SELL 终态证据已由 C13 安装；装配既有 Q76 原子截点阶段。
         conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+        install_settled_observation_fixture(conn)
+        conn.exec_driver_sql(codec._pinned(no_effect._SOURCE, no_effect._SHA).decode(), execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql(codec._pinned(_NO_EFFECT_CUT_SQL, _NO_EFFECT_CUT_PIN).decode(),
+                             execution_options=archive._NO_PARAMETERS)
         keys = shared._make_draft(conn, {name: frozen[name] for name in three._EXPERIMENT}, population, cost)
         _bind_marks(conn, keys, monkeypatch)
 
@@ -170,6 +317,11 @@ def verify_mixed_common_outcome(
                         v6._tenant(observer, keys)
                         shared._assert_uncommitted_stage_absent(observer, keys)
             writer.invalidate()
+        with admin.begin() as observer:
+            observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+            observer.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+            v6._tenant(observer, keys)
+            committed = [dict(row) for row in observer.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
         with rr.begin() as replay:
             v6._tenant(replay, keys)
             assert replay.connection.driver_connection is not first
@@ -192,13 +344,19 @@ def verify_mixed_common_outcome(
         ]))
         _assert_mixed_metrics(reader, keys, before)
         terminal = [dict(row) for row in reader.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
-        assert len(terminal) == 5 and len({row["observation_receipt_id"] for row in terminal}) == 5
+        assert terminal == committed
+        assert len(terminal) == 6 and len({row["observation_receipt_id"] for row in terminal}) == 6
         stage_root, count, checkpoint_ids = reader.execute(shared._STAGE_EVIDENCE, keys).one()
-        assert (stage_root, count) == (root, 5)
+        assert (stage_root, count) == (root, 6)
         assert set(checkpoint_ids) == {row["checkpoint_id"] for row in terminal}
+        cap, = (row for row in terminal if row["observed_checkpoint_state"] == "NO_EFFECT_CLOSED")
+        assert cap["arm_code"] == "A2" and cap["observed_failure_code"] is None
+        _assert_cap_observation(reader, cap, before[2])
         for receipt in terminal:
+            assert receipt["created_at"] == receipt["observed_at"] == sealed_at
+            if receipt is cap:
+                continue
             source = reader.execute(shared._TERMINAL_SOURCE, receipt).mappings().one()
             assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
-            assert receipt["created_at"] == receipt["observed_at"] == sealed_at
             assert source["effect_kind"] in ("FILL", "SETTLEMENT")
     return keys
