@@ -31,13 +31,17 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
-from dayu.investment.domain.native_proposal_constructor import construct_treatment_content_v1
+from dayu.investment.domain.native_proposal_constructor import (
+    PopulationLineInputV1, construct_proposal_v1, construct_treatment_content_v1,
+)
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_ineligible_checkpoints as o49_checkpoints
+from tests.integration.investment import test_b0_ineligible_proposal_finalization as proposal_fixture
 from tests.integration.investment import test_b0_ineligible_treatment_lines as o49
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
@@ -106,6 +110,7 @@ _PINS = (
     ("o16-baseline-input-document.sql", "d5c0531decc8622d726423f9331ab5d6a071ac22db5919f2b7eff1b4d9b79a03"),
     ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
+_O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -235,6 +240,19 @@ _MARKET = text("""
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
+""")
+_BUILD_MIXED_PROPOSAL = text("""
+    SELECT * FROM dayu_platform.build_staged_o26_proposal_range_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+        :decision_batch_id,:decision_batch_version,:decision_batch_sha256,:arm_code,
+        :baseline_allocation_batch_id,:baseline_version,:baseline_sha256,:range_start)
+""")
+_SEAL_MIXED_PROPOSAL = text("""
+    SELECT s.finalization_state,s.receipt_id,(s.proposal).*
+    FROM dayu_platform.seal_staged_o26_proposal_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+        :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
+        :proposal_id,:proposal_version,:proposal_sha256) s
 """)
 _MATERIALIZE_O29 = text("""
     SELECT * FROM dayu_platform.materialize_staged_o29_eligible_treatment_v1(
@@ -947,10 +965,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1073,7 +1091,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment"):
+    if mode in ("treatment", "eligible-treatment", "proposal"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1084,7 +1102,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
         )
-        if mode == "eligible-treatment":
+        if mode in ("eligible-treatment", "proposal"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1096,7 +1114,10 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
+            if mode == "proposal":
+                _verify_mixed_o26_o27(admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant})
+            else:
+                _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
         return
     with rr.begin() as owner:
         v6._tenant(owner, scope)
@@ -1182,6 +1203,208 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert _read_economic_rows(verifier, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS) == before
     if mode == "publish":
         _verify_o16_mixed_cohort_publication(rr, app, monkeypatch, tenant, scope, portfolios)
+
+
+def _verify_mixed_o26_o27(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
+    baselines: list[RowMapping], ineligible: Row,
+) -> None:
+    """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
+    q40 = "dayu_platform.trade_proposals"
+    q41 = "dayu_platform.trade_proposal_lines"
+    batch_table = "dayu_platform.quant_decision_batches"
+    proposal_relations = (q40, q41, batch_table)
+    read_header = text(f"SELECT * FROM {q40} WHERE tenant_id=:tenant_id AND arm_code=:arm_code")
+    with admin.begin() as installer:
+        proposal_fixture.install_ineligible_proposals_fixture(installer)
+        name, digest = _O26_MIXED_SQL
+        installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        o49_checkpoints.install_ineligible_checkpoints_fixture(installer)
+        installer.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform._probe_o26_missing_range_tail() RETURNS trigger
+            LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $probe$
+            BEGIN
+                IF NEW.line_ordinal=2 AND current_setting('fixture.o26_skip_tail',true)='on' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $probe$;
+            CREATE TRIGGER o26_range_tail_probe BEFORE INSERT ON dayu_platform.trade_proposal_lines
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o26_missing_range_tail();
+        """, execution_options=_NO_PARAMETERS)
+        before_drafts = _read_economic_rows(installer, tenant, proposal_relations)
+        econ = _read_economic_rows(installer, tenant, _ECONOMIC)
+    args = [{**dict(row), "tenant": tenant, "range_start": 0} for row in baselines]
+    v6._assert_rejected(app, _BUILD_MIXED_PROPOSAL, args[0], "42501",
+                        "permission denied for function build_staged_o26_proposal_range_v1")
+    ranges: list[list[Row]] = []
+    drafts: list[Row] = []
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        v6._assert_rejected(rr, _BUILD_MIXED_PROPOSAL, {**args[0], "range_start": 1}, "23514", "O26_PROPOSAL_RANGE_INVALID")
+        with pytest.raises(DBAPIError) as lost_tail, rr.begin() as builder:
+            v6._tenant(builder, args[0])
+            builder.exec_driver_sql("SET LOCAL fixture.o26_skip_tail='on'")
+            builder.execute(_BUILD_MIXED_PROPOSAL, args[0]).all()
+        assert isinstance(tail_failure := lost_tail.value.orig, CheckViolation)
+        assert tail_failure.diag.message_primary == "O26_PROPOSAL_RANGE_INVALID"
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, proposal_relations) == before_drafts
+        for arm_args in args:
+            with rr.begin() as builder:
+                v6._tenant(builder, arm_args)
+                rows = [dict(row) for row in builder.execute(_BUILD_MIXED_PROPOSAL, arm_args).mappings()]
+                assert [row["line_ordinal"] for row in rows] == [0, 1, 2]
+                ranges.append(rows)
+            with admin.begin() as reader:
+                draft = dict(reader.execute(read_header, arm_args).mappings().one())
+                assert (draft["state"], draft["row_version"], draft["sealed_at"]) == ("DRAFT", 0, None)
+                assert all(draft[name] == 0 for name in c0._COUNTS)
+                assert all(row["proposal_sha256"] == draft["proposal_sha256"] for row in rows)
+                drafts.append({**draft, "tenant": tenant})
+            with rr.begin() as retry:
+                v6._tenant(retry, arm_args)
+                assert [dict(row) for row in retry.execute(_BUILD_MIXED_PROPOSAL, {**arm_args, "range_start": 1}).mappings()] == rows[1:]
+                assert not retry.execute(_BUILD_MIXED_PROPOSAL, {**arm_args, "range_start": 3}).all()
+        for draft in drafts[:2]:
+            with rr.begin() as sealer:
+                v6._tenant(sealer, draft)
+                sealed = sealer.execute(_SEAL_MIXED_PROPOSAL, draft).mappings().one()
+                assert (sealed["state"], sealed["ineligible_count"], sealed["finalization_state"], sealed["receipt_id"]) == (
+                    "SEALED", 1, "PENDING", None,
+                )
+        with admin.begin() as installer:
+            installer.exec_driver_sql("""
+                CREATE FUNCTION dayu_platform._probe_o26_mixed_receipt() RETURNS trigger
+                LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $probe$
+                BEGIN
+                    IF NEW.ineligible_finalization_state='SEALED'
+                       AND current_setting('fixture.o26_mixed_reject',true)='on' THEN
+                        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O26_MIXED_RECEIPT_TEST_PROBE';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $probe$;
+                CREATE TRIGGER o26_mixed_receipt_probe BEFORE UPDATE ON dayu_platform.quant_decision_batches
+                    FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o26_mixed_receipt();
+            """, execution_options=_NO_PARAMETERS)
+            before_final_arm = _read_economic_rows(installer, tenant, proposal_relations)
+        with pytest.raises(DBAPIError) as error, rr.begin() as sealer:
+            v6._tenant(sealer, scope)
+            sealer.exec_driver_sql("SET LOCAL fixture.o26_mixed_reject='on'")
+            sealer.execute(_SEAL_MIXED_PROPOSAL, drafts[-1]).one()
+        assert isinstance(failure := error.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O26_MIXED_RECEIPT_TEST_PROBE"
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, proposal_relations) == before_final_arm
+
+        final: Row = {}
+        ack = "synthetic third arm O26 receipt acknowledgement loss"
+        original_commit = executor.dialect.do_commit
+        with rr.connect() as sealer:
+            backend = sealer.connection.driver_connection
+
+            def lose_ack(conn: PoolProxiedConnection) -> None:
+                """提交 A2 和 Q13 后，丢弃指定连接的确认。"""
+                original_commit(conn)
+                if conn.driver_connection is backend:
+                    raise OSError(ack)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(executor.dialect, "do_commit", lose_ack)
+                with pytest.raises(OSError, match=ack), sealer.begin():
+                    v6._tenant(sealer, scope)
+                    final = dict(sealer.execute(_SEAL_MIXED_PROPOSAL, drafts[-1]).mappings().one())
+            sealer.invalidate()
+        assert final["state"] == final["finalization_state"] == "SEALED" and final["receipt_id"] is not None
+        with admin.begin() as reader:
+            durable = _read_economic_rows(reader, tenant, proposal_relations)
+            _verify_mixed_c0_proposals(reader, args, ranges, final["receipt_id"])
+        with rr.begin() as retry:
+            v6._tenant(retry, scope)
+            assert retry.connection.driver_connection is not backend
+            assert dict(retry.execute(_SEAL_MIXED_PROPOSAL, drafts[-1]).mappings().one()) == final
+            for draft, arm_args, lines in zip(drafts, args, ranges, strict=True):
+                receipt = retry.execute(_SEAL_MIXED_PROPOSAL, draft).mappings().one()
+                assert receipt["receipt_id"] == final["receipt_id"]
+                assert [dict(row) for row in retry.execute(_BUILD_MIXED_PROPOSAL, arm_args).mappings()] == lines
+        with rr.begin() as continuation:
+            v6._tenant(continuation, ineligible)
+            checkpoints = continuation.execute(o49_checkpoints._CALL, ineligible).mappings().all()
+            assert [(row["arm_code"], row["state"], row["ineligible_finalization_receipt_id"]) for row in checkpoints] == [
+                (arm, "INELIGIBLE_NO_EFFECT_CLOSED", final["receipt_id"]) for arm in o11._ARMS
+            ]
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, proposal_relations) == durable
+        assert _read_economic_rows(reader, tenant, _ECONOMIC) == econ
+
+
+def _verify_mixed_c0_proposals(
+    reader: Connection, args: list[Row], ranges: list[list[Row]], receipt: c0.FixtureValue,
+) -> None:
+    """用独立 C0 构造器核对实际三臂提案，并复算不合格行集合摘要。失配时抛异常。"""
+    ineligible_lines: list[Row] = []
+    for arm_args, lines in zip(args, ranges, strict=True):
+        header = dict(reader.execute(text("""
+            SELECT * FROM dayu_platform.trade_proposals WHERE tenant_id=:tenant_id AND arm_code=:arm_code
+        """), arm_args).mappings().one())
+        policy = dict(reader.execute(text("""
+            SELECT policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256,risk_t1_fallback_sha256
+            FROM dayu_platform.quant_policy_snapshots WHERE (tenant_id,policy_snapshot_id,policy_snapshot_version,policy_snapshot_sha256)
+                =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+        """), arm_args).mappings().one())
+        anchor = {key: header[key] for key in (*proposal_fixture._SCOPE, "proposal_policy_sha256", "reducer_version")}
+        anchor.update({name: policy[name] for name in original_scope._POLICY_KEY})
+        seed = {key: header[key] for key in (*proposal_fixture._SCOPE, "proposal_id", "proposal_version",
+                                            "proposal_policy_sha256", "reducer_version", *c0._COUNTS)}
+        expected = []
+        entries = []
+        for line in lines:
+            source = reader.execute(text("""
+                SELECT to_jsonb(t) AS treatment,u.market_event_snapshot_sha256,b.lot_size
+                FROM dayu_platform.treatment_lines t
+                JOIN dayu_platform.quant_experiment_units u USING (
+                    tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+                    decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id)
+                JOIN dayu_platform.baseline_allocation_lines b USING (tenant_id,baseline_allocation_batch_id,baseline_version,baseline_sha256,
+                    unit_id,unit_version,unit_sha256,candidate_id,security_id)
+                WHERE (t.tenant_id,t.treatment_line_id,t.treatment_line_version)
+                    =(:tenant_id,:treatment_line_id,:treatment_line_version)
+            """), line).mappings().one()
+            risk = {"lot_size": source["lot_size"], "market_snapshot_sha256": source["market_event_snapshot_sha256"],
+                    "portfolio_snapshot_sha256": arm_args["baseline_input_artifact_content_sha256"],
+                    "risk_policy_sha256": policy["risk_t1_fallback_sha256"]}
+            expected.append(c0._record({key: line[key] for key in (*c0._EXPECTED_KEYS, "baseline_line_ordinal",
+                                                                    "baseline_line_sha256")}))
+            entries.append(PopulationLineInputV1(c0._record(source["treatment"], "created_at", "treatment_line_sha256"),
+                                                  c0._record(line, "created_at", "line_sha256", "proposal_sha256"), c0._record(risk)))
+        result = construct_proposal_v1(c0._record(anchor), c0._record(seed), tuple(expected), tuple(entries))
+        assert result.proposal.sha256 == header["proposal_sha256"]
+        assert [entry.sha256 for entry in result.ordered_lines] == [line["line_sha256"] for line in lines]
+        assert (result.input_fingerprint.sha256,result.manifests.units.sha256,result.manifests.securities.sha256,
+                result.manifests.baseline_treatment.sha256,result.manifests.lines.sha256) == tuple(header[name] for name in c0._ROOTS)
+        assert [line["line_disposition"] for line in lines] == ["ACTIONABLE", "ACTIONABLE", "INELIGIBLE"]
+        ineligible_lines.append(lines[-1])
+    batch = reader.execute(text("""
+        SELECT * FROM dayu_platform.quant_decision_batches WHERE (tenant_id,decision_batch_id,decision_batch_version)
+            =(:tenant_id,:decision_batch_id,:decision_batch_version)
+    """), args[0]).mappings().one()
+    shared = ("arm_id","arm_code","portfolio_id","portfolio_version","portfolio_sha256",
+              "unit_id","unit_version","unit_sha256","candidate_id","security_id")
+    for key, domain, suffix in (
+        ("ineligible_treatment_root_sha256","DAYU_O26_INELIGIBLE_TREATMENTS_V1",(
+            "baseline_allocation_batch_id","baseline_version","baseline_sha256","baseline_line_ordinal","baseline_line_sha256",
+            "treatment_line_id","treatment_line_version","treatment_line_sha256")),
+        ("ineligible_proposal_line_root_sha256","DAYU_O26_INELIGIBLE_PROPOSAL_LINES_V1",(
+            "proposal_id","proposal_version","proposal_sha256","line_ordinal","line_sha256")),
+    ):
+        members: list[JsonValue] = [[str(value) if isinstance(value, UUID) else value
+                                    for name in (*shared, *suffix) if isinstance(value := line[name], (UUID, str, int))]
+                                   for line in ineligible_lines]
+        assert all(len(member) == len(shared)+len(suffix) for member in members if isinstance(member, list))
+        assert batch[key] == codec._domain_hash(domain, codec._canonical(members))
+    assert batch["ineligible_finalization_receipt_id"] == receipt
 
 
 def test_staged_o29_projection_matches_original_reducer(shadow_v6_candidate_pg: tuple[Engine, Engine]) -> None:

@@ -24,7 +24,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
-_PIN = "db0348bb96f46e86e2242507c1ea814f0574e3d771b8da756e88a1e822c5da11"
+_PIN = "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3"
 _CALL = text("""
     SELECT p.* FROM dayu_platform.seal_ineligible_trade_proposals_v1(
         :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
