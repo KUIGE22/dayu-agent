@@ -29,6 +29,7 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
+from dayu.investment.domain.native_proposal_constructor import construct_treatment_content_v1
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
@@ -42,8 +43,10 @@ from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as economic
 from tests.integration.investment import test_b0_o44_reservation_runtime as original_scope
 from tests.integration.investment import test_b0_shadow_fill_source_selection as approvals
+from tests.integration.investment import test_b0_shadow_buy_digests as c0
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
+from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_execution_fixture import (
@@ -932,12 +935,14 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("publish", (False, True), ids=("plan", "publish"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, publish: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["plan", "publish", "treatment"],
 ) -> None:
-    """经隔离原生快照验证完整混合批与每臂执行槽。父链、覆盖或顺序失配时抛异常。"""
+    """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
+    all_portfolios = mode != "plan"
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
     weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
@@ -1010,8 +1015,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
         portfolios = {"Q0": keys}
-        for arm, quantity in (("A1", 4), ("A2", 8)) if publish else (("A1", 0),):
-            peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if publish else (outside,)
+        for arm, quantity in (("A1", 4), ("A2", 8)) if all_portfolios else (("A1", 0),):
+            peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if all_portfolios else (outside,)
             ids = OpeningResourceIds(uuid4(), uuid4(), peer_lots)
             arm_id = installer.execute(text("""
                 SELECT arm_id FROM dayu_platform.quant_experiment_arms
@@ -1035,7 +1040,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 lot_transactions=tuple((lot.lot, lot.transaction) for lot in ids.lots),
                 opening_manifests=manifests,
             )
-            if publish:
+            if all_portfolios:
                 for lot in ids.lots:
                     economic._append(installer, peer, economic._OPENING, subject_kind="LOT", subject_id=lot.lot,
                                      overrides={"manifest": manifests[1], "operation_time": opening_at})
@@ -1056,6 +1061,18 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
+    if mode == "treatment":
+        with rr.begin() as owner:
+            v6._tenant(owner, scope)
+            owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            issued = owner.execute(_MATERIALIZE_O16_COHORT, scope).mappings().all()
+            assert [(batch["arm_code"], batch["state"], batch["expected_line_count"]) for batch in issued] == [
+                (arm, "SEALED", 3) for arm in o11._ARMS
+            ]
+        _verify_o49_on_published_o16(
+            admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
+        )
+        return
     with rr.begin() as owner:
         v6._tenant(owner, scope)
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1127,7 +1144,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             owner.execute(_O16_COHORT_PLAN, {**scope, "arm": "A2"}).one()
         assert isinstance(failure := wrong_arm.value.orig, CheckViolation)
         assert failure.diag.message_primary == "O26_ELIGIBLE_OPENING_SOURCE_INVALID"
-        if not publish:
+        if not all_portfolios:
             with pytest.raises(DBAPIError) as missing_mark, owner.begin_nested():
                 owner.execute(_O16_COHORT_PLAN, {**scope, **portfolios["A1"], "arm": "A1"}).one()
             assert isinstance(failure := missing_mark.value.orig, CheckViolation)
@@ -1138,8 +1155,92 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
     with admin.begin() as verifier:
         assert _read_economic_rows(verifier, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS) == before
-    if publish:
+    if mode == "publish":
         _verify_o16_mixed_cohort_publication(rr, app, monkeypatch, tenant, scope, portfolios)
+
+
+def _verify_o49_on_published_o16(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, other_batch: Row,
+) -> None:
+    """使用原 O49 承接 O16 发布的同臂基线。校验血缘、物理状态、独立摘要和回执，否则抛异常。"""
+    # 原 BUY 组合安装已经提供 O49 所用的 SYSTEM 授权函数。
+    o49._reject(app, unit, "42501", "permission denied for function materialize_ineligible_treatment_lines_v1")
+    treatment_relation = ("dayu_platform.treatment_lines",)
+    baseline_relations = tuple(table for table in _BASELINE_RELS if table not in treatment_relation)
+    relations = _INPUTS + _ECONOMIC + baseline_relations + ("dayu_platform.quant_artifacts",)
+    with admin.begin() as reader:
+        v6._tenant(reader, unit)
+        before = _read_economic_rows(reader, tenant, relations)
+        effects = o49._effects(reader, unit)
+        parents = {
+            row["arm_code"]: row for row in reader.execute(_READ_BASELINE_Q23, unit).mappings()
+            if row["unit_id"] == unit["unit_id"]
+        }
+        assert set(parents) == set(o11._ARMS)
+        assert effects[-1] == 0
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        o49._reject(executor, unit, "25001", "INELIGIBLE_TREATMENT_REQUIRES_REPEATABLE_READ")
+        wrong_parent = {**unit, **{key: other_batch[key] for key in phase._BATCH_KEY[4:]}}
+        o49._reject(rr, wrong_parent, "23514", "INELIGIBLE_TREATMENT_SOURCE_INVALID")
+        o49._reject(rr, other_batch, "23514", "INELIGIBLE_TREATMENT_SOURCE_INVALID")
+        first: list[Row] = []
+        original_commit = executor.dialect.do_commit
+        with rr.connect() as writer:
+            backend = writer.connection.driver_connection
+
+            def commit_then_lose_ack(conn: PoolProxiedConnection) -> None:
+                """提交真实 O49 三臂事务后注入目标连接的回执丢失。"""
+                original_commit(conn)
+                if conn.driver_connection is backend:
+                    raise OSError(o49._ACK)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(executor.dialect, "do_commit", commit_then_lose_ack)
+                with pytest.raises(OSError, match=o49._ACK), writer.begin():
+                    v6._tenant(writer, unit)
+                    first.extend(dict(row) for row in writer.execute(o49._CALL, unit).mappings())
+            writer.invalidate()
+        with admin.begin() as reader:
+            q65_after_commit = _read_economic_rows(reader, tenant, treatment_relation)
+        with rr.begin() as retry:
+            v6._tenant(retry, unit)
+            assert retry.connection.driver_connection is not backend
+            assert [dict(row) for row in retry.execute(o49._CALL, unit).mappings()] == first
+
+    assert [row["arm_code"] for row in first] == list(o11._ARMS)
+    assert len({row["treatment_line_id"] for row in first}) == 3
+    assert len({row["created_at"] for row in first}) == 1
+    for arm, treatment in zip(o11._ARMS, first, strict=True):
+        line = parents[arm]
+        assert all(treatment[key] == line[key] for key in (
+            *phase._UNIT_KEY, "arm_id", "portfolio_id", "portfolio_version", "portfolio_sha256",
+            "baseline_allocation_batch_id", "baseline_version", "baseline_sha256", *o49._BATCH_ELIGIBILITY,
+        ))
+        assert treatment["baseline_line_ordinal"] == line["line_ordinal"] == 2
+        assert treatment["baseline_line_sha256"] == line["line_sha256"]
+        quantity = {"Q0": 5, "A1": 0, "A2": 0}[arm]
+        assert treatment["current_quantity"] == treatment["treated_target_quantity"] == quantity
+        assert treatment["ineligible_reason"] == "REFERENCE_QUOTE_MISSING"
+        assert (treatment["treatment_reason"], treatment["closed_reason"]) == ("INELIGIBLE", "UNIT_INELIGIBLE")
+        assert all(treatment[key] is None for key in (
+            "primary_invocation_id", "assessment_execution_evidence_id", "assessment_state",
+            "assessment_ref_sha256", "a1_binding_id", "a2_binding_id", "fallback_marker",
+        ))
+        assert treatment["treatment_line_sha256"] == construct_treatment_content_v1(
+            c0._record(treatment, "created_at", "treatment_line_sha256"),
+        ).sha256
+    with admin.begin() as reader:
+        v6._tenant(reader, unit)
+        persisted = list(reader.execute(text("""
+            SELECT t.* FROM dayu_platform.treatment_lines t
+            WHERE (t.tenant_id,t.unit_id,t.unit_version,t.unit_sha256)=(:tenant_id,:unit_id,:unit_version,:unit_sha256)
+            ORDER BY array_position(ARRAY['Q0','A1','A2'],t.arm_code::text)
+        """), unit).mappings())
+        assert persisted == first
+        assert o49._effects(reader, unit) == (*effects[:-1], 3)
+        assert _read_economic_rows(reader, tenant, relations) == before
+        assert _read_economic_rows(reader, tenant, treatment_relation) == q65_after_commit
 
 
 def _verify_o16_mixed_cohort_publication(
