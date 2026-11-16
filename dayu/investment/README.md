@@ -56,6 +56,7 @@ dayu.investment.storage        PostgreSQL 存储实现（ORM + Alembic migration
 | `dayu/investment/domain/agent_jobs.py` | Agent F0 业务键、计划、授权投影和结果契约的纯值校验及规范编解码 |
 | `dayu/investment/domain/invocation_authority_slot.py` | `InvocationAuthoritySlotV1` 的固定八键编码、解析与摘要。保留原始 UTF-8 字节，供 PostgreSQL 边界核对活动槽指纹 |
 | `dayu/investment/domain/schedules.py` | durable schedule/occurrence 纯域 owner：frozen DTO、closed 状态/动作/错误与 snapshot 不变量 |
+| `dayu/investment/domain/human_decision_precedence.py` | 校验六项布尔事实，按 E02 返回从零开始、以首个匹配条件结束的完整追踪前缀及 shadow 结论 |
 | `dayu/investment/config.py` | `PlatformSettings`、`PlatformQueueSettings`、deployment profile→queue mode/admission 严格映射与安全启动快照 |
 | `dayu/investment/composition.py` | `PlatformServiceProtocol`、`PlatformCompositionProviderProtocol`、`PlatformIdentityServiceProtocol`、`PlatformWorkspaceImportServiceProtocol` 窄服务契约、`PlatformOwnedLifecycleProtocol`、`PlatformComposition` 组合根、`PlatformCompositionContractError` |
 | `dayu/investment/storage/db.py` | 隐藏 SQL bind 参数的 engine/session factory、确定性 naming convention、schema/role/tenant 常量、`PlatformMigrationAdmissionError` |
