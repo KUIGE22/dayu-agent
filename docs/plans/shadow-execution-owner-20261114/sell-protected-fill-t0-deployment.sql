@@ -165,7 +165,7 @@ $old_route$;
     ('dayu_shadow_execution._sell_t0_legacy_routines_v1()',
      'dc904b128bb649e3040fd533cb91249bb6d3bc3f66bcd02cd5b95d899e734dc0','sql',true,0,ARRAY['search_path=pg_catalog, pg_temp']),
     ('dayu_shadow_execution._assert_sell_fill_t0_native_v1(boolean)',
-     '1bdc5954dc9dc215ceb6ad07f83440badbef056aeed71b2e12e84c9fe5ba73c4','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
+     '79279f5e16a90ffd32b16f9513112204ac8d059c6ec984d9a737b3cbf5ca18cf','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
     ('dayu_shadow_execution._assert_sell_fill_positive_native_v1()',
      '6b64e4fa467a3f3f657ab7319a4f5319ad495d7ca7cf43c7e657ede20eb2221d','plpgsql',false,0,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
     ('dayu_shadow_execution._assert_sell_fill_t0_surplus_native_v1(boolean)',
@@ -245,7 +245,7 @@ BEGIN
     WHERE p.oid='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)'::regprocedure;
     successor:=replace(original.prosrc,old_route,new_route);
     IF encode(sha256(convert_to(original.prosrc,'UTF8')),'hex') IS DISTINCT FROM '4bc1860e857c1538bb8346403a024da3f9e66696ef9e7e9b2ae9454675a3d2f4'
-       OR encode(sha256(convert_to(successor,'UTF8')),'hex') IS DISTINCT FROM '7c41403377e5c74baa8e04a5a88d690b71ec7d8f27782b1e54c8d0ea07620aa3'
+       OR encode(sha256(convert_to(successor,'UTF8')),'hex') IS DISTINCT FROM '6304f2a1f1f2865b13a3b3c0f23cf75a5b70938a672936b1cbd7f8f241a02edd'
        OR length(original.prosrc)-length(replace(original.prosrc,old_route,''))<>length(old_route)
        OR original.prokind<>'f' OR original.proretset OR original.proisstrict OR NOT original.prosecdef
        OR original.provolatile<>'v' OR original.proparallel<>'u' OR original.pronargdefaults<>0

@@ -16,11 +16,11 @@ BEGIN
     RETURN QUERY SELECT s.proposal,s.line,s.risk FROM dayu_platform._read_staged_o27_execution_member_v1(
         p_tenant,request_row.proposal_id,request_row.proposal_version,request_row.proposal_sha256,member.proposal_line_ordinal,
         member.proposal_line_sha256,member.risk_verdict_id,member.verdict_sha256,member.side) s
-    WHERE (s.line).line_disposition='ACTIONABLE' AND (s.risk).verdict='ACCEPT'
-      AND ((s.line).arm_code='Q0' OR (
+    WHERE (s.risk).verdict='ACCEPT'
+      AND (((s.line).arm_code='Q0' AND (s.line).line_disposition='ACTIONABLE') OR (
           (s.line).arm_code IN ('A1','A2') AND (s.proposal).expected_line_count>1
-          AND (s.line).treatment_reason='RISK_REDUCING'
-          -- O27 已按 O26 全人口复算原 Q65 和 O29 研究父链。执行入口只接收可消费的具名减仓行。
+          AND ((s.line).line_disposition,(s.line).treatment_reason) IN (('ACTIONABLE','RISK_REDUCING'),('FALLBACK','FALLBACK'))
+          -- O27 复算 O26 的全人口及 O29 父链。执行层复核本臂 Q65 的可消费证据。
           AND EXISTS (
               SELECT 1 FROM dayu_platform.treatment_lines t
               WHERE (t.tenant_id,t.experiment_id,t.experiment_version,t.experiment_config_sha256,
@@ -33,8 +33,13 @@ BEGIN
                     (s.line).arm_id,(s.line).arm_code,(s.line).portfolio_id,(s.line).portfolio_version,(s.line).portfolio_sha256,
                     (s.line).unit_id,(s.line).unit_version,(s.line).unit_sha256,(s.line).candidate_id,(s.line).security_id,
                     (s.line).treatment_line_id,(s.line).treatment_line_version,(s.line).treatment_line_sha256)
-                AND (t.treatment_reason,t.evidence_state,t.consumption_disposition,t.assessment_present,t.assessment_state)
-                    =('RISK_REDUCING','VALIDATED','USABLE',true,'SEALED')
+                AND t.treatment_reason=(s.line).treatment_reason AND t.consumption_disposition='USABLE'
+                AND ((t.treatment_reason,t.evidence_state,t.assessment_present,t.assessment_state)
+                      IN (('RISK_REDUCING','VALIDATED',true,'SEALED'),('FALLBACK','ABSTAINED',true,'SEALED'))
+                     OR (t.treatment_reason='FALLBACK' AND t.evidence_state IN ('OUTPUT_REJECTED','NO_USABLE_RESULT')
+                         AND NOT t.assessment_present AND t.assessment_state IS NULL))
+                AND CASE WHEN t.treatment_reason='FALLBACK' THEN t.fallback_marker=t.evidence_state
+                         ELSE t.fallback_marker IS NULL END
                 AND num_nonnulls(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)=3
           )));
     IF NOT FOUND THEN
@@ -285,12 +290,14 @@ BEGIN
                    =(p_tenant,p_request,(s.risk).risk_verdict_id,(s.risk).verdict_sha256,'SELL')
            )))$after$))),
         ('dayu_shadow_execution._plan_locked_sell_admission_resources_v1(uuid,uuid,character,character,bigint,character,character,uuid,uuid,bigint,character)',
-         '363be7f5f36238418a9a094516bcb5c4f4329b2044103d0154f6d576a1b056a2','b6e72c5064befc93d70d98b66d95e5dc24c7f0e17b9c5342089932450c0771a9',
+         '363be7f5f36238418a9a094516bcb5c4f4329b2044103d0154f6d576a1b056a2','cc2503b19790b374eacd628d149744b2b75d14b0eadbe5bae512debd4a71dd92',
          jsonb_build_array(jsonb_build_array($before$    source record;$before$,$after$    source record;
     retained_opening record;$after$),jsonb_build_array($before$b.line_sha256 AS baseline_line_sha256,s.execution_window_id$before$,$after$b.line_sha256 AS baseline_line_sha256,s.execution_window_id,p.expected_line_count$after$),jsonb_build_array($before$      AND p.expected_line_count=1 AND l.line_ordinal=0 AND l.line_disposition='ACTIONABLE'
       AND NOT EXISTS (SELECT 1 FROM dayu_platform.trade_proposal_lines other
           WHERE (other.tenant_id,other.proposal_id,other.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version)
-            AND other.line_ordinal<>l.line_ordinal)$before$,$after$      AND l.line_disposition='ACTIONABLE'
+            AND other.line_ordinal<>l.line_ordinal)$before$,$after$      AND (l.line_disposition='ACTIONABLE'
+           OR (p.expected_line_count>1 AND l.arm_code IN ('A1','A2')
+               AND (l.line_disposition,l.treatment_reason)=('FALLBACK','FALLBACK')))
       AND ((p.expected_line_count=1 AND l.line_ordinal=0
             AND NOT EXISTS (SELECT 1 FROM dayu_platform.trade_proposal_lines other
                 WHERE (other.tenant_id,other.proposal_id,other.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version)
@@ -340,8 +347,8 @@ BEGIN
             '_read_request_member_v1','_member_request_id_v1','_guard_mixed_request_member_v1',$after$),jsonb_build_array($before$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1'))$before$,$after$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1',
             '_read_staged_o27_execution_member_v1','_read_staged_o27_retained_v1','_assert_staged_o26_prefix_v1'))$after$),jsonb_build_array($before$IS DISTINCT FROM 24 THEN$before$,$after$IS DISTINCT FROM 32 THEN$after$),jsonb_build_array($before$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1')$before$,$after$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1','request_members_v1')$after$),jsonb_build_array($before$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 2$before$,$after$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 3$after$)))
         ,('dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-          '7c41403377e5c74baa8e04a5a88d690b71ec7d8f27782b1e54c8d0ea07620aa3',
-          'f3c924077ae71a6f2ea9ac439f184838e2c77e157cfe5b269f49fbaef9683d73',
+          '6304f2a1f1f2865b13a3b3c0f23cf75a5b70938a672936b1cbd7f8f241a02edd',
+          '3d5db4419c2df6f8841e6242849312a2744afd72ec5af99950332d515f190e9f',
           jsonb_build_array(jsonb_build_array(
               'e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535',
               '985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e')))

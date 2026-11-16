@@ -397,7 +397,7 @@ BEGIN
          jsonb_build_array(
              jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1','A2')$after$))),
         (9,'dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-         'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
+         'e3d33e467295e847467d8e2e31ab5a50e4388383a9b9a96dce4da8be52c29c77',
          jsonb_build_array(
              jsonb_build_array('c3db2685bdaaa2301d874acb67516b93ca0a6455edcde513bbdb9606c6b41d45',8),
              jsonb_build_array('08cf06d3e2a8c57d932842e468733bb9d03956d1dfeb98d60418c323698db35f',7),
@@ -459,7 +459,7 @@ BEGIN
     IF p_oid='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)'::regprocedure THEN
         routine_signature:='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)';
         expected_live:='@SUCCESSOR@';
-        expected_prior:='ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222';
+        expected_prior:='e3d33e467295e847467d8e2e31ab5a50e4388383a9b9a96dce4da8be52c29c77';
     ELSIF p_oid='dayu_shadow_execution._sell_t0_legacy_routines_v1()'::regprocedure THEN
         routine_signature:='dayu_shadow_execution._sell_t0_legacy_routines_v1()';
         expected_live:='@REGISTRY@';

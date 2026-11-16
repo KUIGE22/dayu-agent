@@ -37,7 +37,7 @@ _PINS = (
     ("sell-fill-t0-positive-native.sql", "eca5e4eb5bff8a8f1695bdbed74037ca3a79e31ffc9463984c2163ab04e12608"),
     (fees._Q18_SQL, fees._Q18_PIN),
     ("sell-fill-t0-surplus-native.sql", "4285a4611dff5ce83b1fbe63e27a854c72bf0479c64b63bed055f45036ac68df"),
-    ("sell-fill-t0-native-install.sql", "01291045fcfc61034c6b5ab4f363a0755c7fe98b104cb27f19f95978504a95c1"),
+    ("sell-fill-t0-native-install.sql", "d13ccfdef9a14ddf251cde8bc5c6d4718df53a379530f349ad0d709cf9067946"),
     ("sell-fill-t0-write.sql", "112900fda11adf12c54905e3c844e12ba1acd3b48c451088e4b050def1eddc2b"),
 )
 _Q18_ARCHIVE = "full88-P2a-C9-transition-authoring-20261024/q018-storage.sql"

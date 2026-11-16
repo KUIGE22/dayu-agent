@@ -8,7 +8,7 @@ from tests.integration.investment import test_b0_staged_sell_fill_t0_write as wr
 
 _LEGACY = ("sell-fill-t0-legacy-compat.sql", "05cc5baf8e55d948b71322b3aeff74dc74a8800ab2ee6f7d3957f3b3d0064872")
 _COMBINED = ("sell-admission-fill-t0-combined.sql", "9ec808282163b63a13263bb7f0dfa446cbc3bf0d704e92d2bb6e7a6acf54637b")
-_DEPLOYMENT = ("sell-protected-fill-t0-deployment.sql", "1d4c4f0d15a15f0214a5f170f12d3054dab3952a3b8e5402444257c106f474e8")
+_DEPLOYMENT = ("sell-protected-fill-t0-deployment.sql", "b5d0434b45f271b679ea328ab8ca36c4aa4b7860f1970c16c24171be15cc9e3f")
 _LEGACY_PROFILE = "SELECT dayu_shadow_execution._verify_sell_admission_deployment_v1()"
 _PROTECTED_PROFILE = "SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()"
 

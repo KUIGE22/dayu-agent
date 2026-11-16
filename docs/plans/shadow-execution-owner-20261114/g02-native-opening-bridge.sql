@@ -102,8 +102,8 @@ $after$))),
       AND ((n.nspname='dayu_shadow_execution' AND c.relname IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1','request_members_v1'))
            OR (n.nspname='dayu_g02_funding' AND c.relname='approvals_v1'));$after$),jsonb_build_array($before$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 3$before$,$after$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 4$after$))),
         ('dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-         'f3c924077ae71a6f2ea9ac439f184838e2c77e157cfe5b269f49fbaef9683d73',
-         'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
+         '3d5db4419c2df6f8841e6242849312a2744afd72ec5af99950332d515f190e9f',
+         'e3d33e467295e847467d8e2e31ab5a50e4388383a9b9a96dce4da8be52c29c77',
          jsonb_build_array(
              jsonb_build_array('dc904b128bb649e3040fd533cb91249bb6d3bc3f66bcd02cd5b95d899e734dc0',
                  '36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39'),

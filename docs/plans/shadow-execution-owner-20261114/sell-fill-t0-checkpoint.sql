@@ -414,7 +414,14 @@ BEGIN
         WHERE (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_sha256,r.risk_verdict_id,r.verdict_sha256,r.arm_id,r.arm_code)
              =(p_effect.tenant_id,p_effect.proposal_id,p_effect.proposal_version,p_effect.proposal_sha256,
                p_effect.risk_verdict_id,p_effect.verdict_sha256,p_effect.arm_id,p_effect.arm_code)
-          AND (t.treatment_reason,t.evidence_state,t.consumption_disposition)=('RISK_REDUCING','VALIDATED','USABLE')
+          AND t.consumption_disposition='USABLE'
+          AND ((t.treatment_reason,t.evidence_state,t.assessment_present,t.assessment_state)
+                  IN (('RISK_REDUCING','VALIDATED',true,'SEALED'),('FALLBACK','ABSTAINED',true,'SEALED'))
+               OR (t.treatment_reason='FALLBACK' AND t.evidence_state IN ('OUTPUT_REJECTED','NO_USABLE_RESULT')
+                   AND NOT t.assessment_present AND t.assessment_state IS NULL))
+          AND CASE WHEN t.treatment_reason='FALLBACK' THEN t.fallback_marker=t.evidence_state
+                       AND t.treated_target_quantity=t.baseline_target_quantity
+                   ELSE t.fallback_marker IS NULL END
           AND (t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)
              =((witness.checkpoint_before).assessment_execution_evidence_id,(witness.checkpoint_before).evidence_version,
                (witness.checkpoint_before).evidence_sha256)
