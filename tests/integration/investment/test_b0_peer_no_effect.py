@@ -26,7 +26,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 pytestmark = pytest.mark.integration
 
 _PATH = admission._PLAN / "peer-no-effect.sql"
-_SHA = "ef0958f4dde72d4ad314da5e3ae04adb3b6f37fb8a6abb50a236d9cb835ac39f"
+_SHA = "ea60feccf1f73741ff9649d56d14311b206b1c9d051d27c7cec88cebea695270"
 _CALL = text("""
     SELECT pg_catalog.to_jsonb(p) FROM dayu_shadow_execution._commit_peer_no_effect_v1(
         :tenant_id,:proposal_id,:proposal_version,CAST(:proposal_sha256 AS char(64))) AS p
@@ -44,15 +44,27 @@ _SNAPSHOT_TABLES = (
 )
 
 
-def install_peer_no_effect_fixture(conn: Connection) -> None:
-    """安装固定候选并给 A1/A2 挂载冻结物理 Q48 守卫，摘要或安装失败时抛异常。"""
+def install_peer_no_effect_fixture(conn: Connection, *, guard_installed: bool = False) -> None:
+    """在连接上安装候选和 CAS 探针，装载或核对 Q48 守卫。安装或摘要失配时抛异常。"""
     conn.exec_driver_sql(codec._pinned(_PATH, _SHA).decode(), execution_options=archive._NO_PARAMETERS)
-    guard = archive._archived_sql(progression._ARCHIVED_STORAGE_GUARD, progression._ARCHIVED_STORAGE_GUARD_SHA)
-    conn.exec_driver_sql(guard.decode(), execution_options=archive._NO_PARAMETERS)
+    if guard_installed:
+        assert conn.exec_driver_sql("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid='dayu_platform.unit_arm_continuation_checkpoints'::regclass
+                  AND t.tgfoid='dayu_platform.guard_q048_storage_v1()'::regprocedure
+                  AND t.tgenabled='A' AND NOT t.tgisinternal
+            )
+        """).scalar_one()
+    else:
+        guard = archive._archived_sql(progression._ARCHIVED_STORAGE_GUARD, progression._ARCHIVED_STORAGE_GUARD_SHA)
+        conn.exec_driver_sql(guard.decode(), execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql("""
+            CREATE TRIGGER fixture_peer_q48_storage_guard BEFORE UPDATE ON dayu_platform.unit_arm_continuation_checkpoints
+            FOR EACH ROW WHEN (OLD.arm_code IN ('A1','A2')) EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1();
+        """, execution_options=archive._NO_PARAMETERS)
     conn.exec_driver_sql(
         """
-        CREATE TRIGGER fixture_peer_q48_storage_guard BEFORE UPDATE ON dayu_platform.unit_arm_continuation_checkpoints
-        FOR EACH ROW WHEN (OLD.arm_code IN ('A1','A2')) EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1();
         CREATE TABLE public.fixture_peer_cas (portfolio_id uuid PRIMARY KEY);
         CREATE FUNCTION public.fixture_peer_cas_proof() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
         SET search_path=pg_catalog,dayu_platform,pg_temp AS $proof$

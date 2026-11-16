@@ -1,4 +1,4 @@
--- 隔离首笔 A1/A2 VETO 候选。复用冻结 C48 更新形状、原 O44 和原 G04；组合调用者负责任务授权。
+-- 隔离首笔 A1/A2 VETO 或混合批 A2 零增量 CAP。复用 C48、O44 和 G04。
 GRANT SELECT ON dayu_platform.unit_primary_treatment_bindings,dayu_platform.agent_assessments
 TO dayu_platform_function_owner;
 GRANT INSERT (assessment_execution_evidence_id,evidence_version,evidence_sha256),
@@ -29,7 +29,8 @@ AS $body$
 $body$;
 
 CREATE FUNCTION dayu_shadow_execution._read_peer_no_effect_source_v1(
-    p_tenant uuid,p_proposal uuid,p_proposal_version bigint,p_proposal_sha256 char(64)
+    p_tenant uuid,p_proposal uuid,p_proposal_version bigint,p_proposal_sha256 char(64),
+    p_ordinal integer,p_line_sha256 char(64),p_risk uuid,p_risk_sha256 char(64)
 ) RETURNS TABLE(risk dayu_platform.risk_verdicts,execution_window_id uuid,assessment_execution_evidence_id uuid,
     evidence_version bigint,evidence_sha256 char(64),source_bytes bytea)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
@@ -74,14 +75,21 @@ AS $body$
       ON (m.tenant_id,m.baseline_allocation_batch_id,m.baseline_version,m.baseline_sha256,m.line_ordinal,m.line_sha256) =
          (a.tenant_id,a.baseline_allocation_batch_id,a.baseline_version,a.baseline_sha256,l.baseline_line_ordinal,l.baseline_line_sha256)
     WHERE (p.tenant_id,p.proposal_id,p.proposal_version,p.proposal_sha256)=(p_tenant,p_proposal,p_proposal_version,p_proposal_sha256)
-      AND p.arm_code IN ('A1','A2') AND (p.state,p.row_version,p.expected_line_count)=('SEALED',1,1)
-      AND p.sealed_at IS NOT NULL AND p.fallback_count=0 AND p.cancelled_count=0 AND p.failed_closed_count=0 AND p.ineligible_count=0
-      AND (a.state,a.row_version,a.expected_line_count)=('SEALED',1,1) AND a.sealed_at IS NOT NULL
-      AND (SELECT pg_catalog.count(*) FROM dayu_platform.trade_proposal_lines extra
-            WHERE (extra.tenant_id,extra.proposal_id,extra.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version))=1
-      AND (SELECT pg_catalog.count(*) FROM dayu_platform.baseline_allocation_lines extra
-            WHERE (extra.tenant_id,extra.baseline_allocation_batch_id,extra.baseline_version)=
-                  (a.tenant_id,a.baseline_allocation_batch_id,a.baseline_version))=1
+      AND (p.state,p.row_version)=('SEALED',1) AND p.sealed_at IS NOT NULL
+      AND (a.state,a.row_version)=('SEALED',1) AND a.sealed_at IS NOT NULL
+      AND CASE WHEN p_ordinal IS NULL THEN
+          p.arm_code IN ('A1','A2') AND p.expected_line_count=1 AND a.expected_line_count=1
+          AND (p.fallback_count,p.cancelled_count,p.failed_closed_count,p.ineligible_count)=(0,0,0,0)
+          AND (SELECT pg_catalog.count(*) FROM dayu_platform.trade_proposal_lines extra
+                WHERE (extra.tenant_id,extra.proposal_id,extra.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version))=1
+          AND (SELECT pg_catalog.count(*) FROM dayu_platform.baseline_allocation_lines extra
+                WHERE (extra.tenant_id,extra.baseline_allocation_batch_id,extra.baseline_version)=
+                      (a.tenant_id,a.baseline_allocation_batch_id,a.baseline_version))=1
+          AND (t.treatment_reason,l.treatment_reason,q.decision)=('VETO','VETO','REJECT')
+        ELSE p.arm_code='A2' AND p.expected_line_count>1
+          AND (t.treatment_reason,l.treatment_reason,q.decision)=('CAP','CAP','CAUTION')
+          AND (l.line_ordinal,l.line_sha256,r.risk_verdict_id,r.verdict_sha256)=(p_ordinal,p_line_sha256,p_risk,p_risk_sha256)
+        END
       AND u.unit_state IN ('ELIGIBLE','OUTCOME_PENDING')
       AND (u.eligibility_result,m.eligibility_disposition)=('ELIGIBLE','ELIGIBLE')
       AND (u.eligibility_policy_version,u.eligibility_policy_sha256,u.eligibility_input_sha256,u.eligibility_receipt_id,
@@ -93,14 +101,14 @@ AS $body$
       AND (m.current_quantity,m.baseline_target_quantity,m.lot_size,m.side,m.risk_direction)=
           (t.current_quantity,t.baseline_target_quantity,r.lot_size,'BUY','INCREASING')
       AND (r.proposal_line_ordinal,r.proposal_line_sha256)=(l.line_ordinal,l.line_sha256)
-      AND (t.eligibility_disposition,t.treatment_reason,l.line_disposition,l.treatment_reason)=('ELIGIBLE','VETO','ACTIONABLE','VETO')
+      AND (t.eligibility_disposition,l.line_disposition)=('ELIGIBLE','ACTIONABLE')
       AND t.fallback_marker IS NULL AND t.closed_reason IS NULL AND l.fallback_marker IS NULL AND l.closed_reason IS NULL
       AND (t.primary_invocation_id,t.primary_invocation_version,t.primary_intent_sha256)=(b.invocation_id,b.invocation_version,b.intent_sha256)
       AND (t.assessment_present,t.assessment_state,t.assessment_ref_sha256)=(true,'SEALED',b.assessment_ref_sha256)
       AND (b.evidence_state,b.consumption_disposition,b.assessment_present,b.assessment_state)=('VALIDATED','USABLE',true,'SEALED')
       AND ((t.arm_id,t.arm_code,t.a1_binding_id,t.a1_binding_sha256)=(b.a1_arm_id,b.a1_arm_code,b.binding_id,b.binding_sha256)
         OR (t.arm_id,t.arm_code,t.a2_binding_id,t.a2_binding_sha256)=(b.a2_arm_id,b.a2_arm_code,b.binding_id,b.binding_sha256))
-      AND (q.state,q.decision)=('SEALED','REJECT') AND q.sealed_at IS NOT NULL AND b.failure_code IS NULL
+      AND q.state='SEALED' AND q.sealed_at IS NOT NULL AND b.failure_code IS NULL
       AND t.baseline_target_quantity>t.current_quantity AND t.baseline_target_quantity=l.baseline_target_quantity
       AND t.current_quantity=t.treated_target_quantity AND t.current_quantity=l.current_quantity
       AND l.current_quantity=l.proposed_target_quantity AND l.current_quantity=r.current_quantity
@@ -109,8 +117,18 @@ AS $body$
       AND r.verdict='ACCEPT' AND r.reason_code='ACCEPTED'
 $body$;
 
-CREATE FUNCTION dayu_shadow_execution._commit_peer_no_effect_v1(
+CREATE FUNCTION dayu_shadow_execution._read_peer_no_effect_source_v1(
     p_tenant uuid,p_proposal uuid,p_proposal_version bigint,p_proposal_sha256 char(64)
+) RETURNS TABLE(risk dayu_platform.risk_verdicts,execution_window_id uuid,assessment_execution_evidence_id uuid,
+    evidence_version bigint,evidence_sha256 char(64),source_bytes bytea)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
+AS $body$
+    SELECT * FROM dayu_shadow_execution._read_peer_no_effect_source_v1($1,$2,$3,$4,NULL,NULL,NULL,NULL)
+$body$;
+
+CREATE FUNCTION dayu_shadow_execution._commit_peer_no_effect_v1(
+    p_tenant uuid,p_proposal uuid,p_proposal_version bigint,p_proposal_sha256 char(64),
+    p_ordinal integer,p_line_sha256 char(64),p_risk uuid,p_risk_sha256 char(64)
 ) RETURNS TABLE(checkpoint dayu_platform.unit_arm_continuation_checkpoints,
     effect dayu_platform.execution_effect_bundles,admission dayu_platform.shadow_admission_receipts,
     authority dayu_platform.shadow_projection_receipts)
@@ -141,7 +159,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
     END IF;
     SELECT * INTO STRICT source FROM dayu_shadow_execution._read_peer_no_effect_source_v1(
-        p_tenant,p_proposal,p_proposal_version,p_proposal_sha256);
+        p_tenant,p_proposal,p_proposal_version,p_proposal_sha256,p_ordinal,p_line_sha256,p_risk,p_risk_sha256);
     risk:=source.risk;
     -- 原 O44 会重取组合锁。所有后续观察按 Q15、Q48、现金、持仓顺序获取。
     SELECT p.* INTO STRICT portfolio FROM dayu_platform.shadow_portfolios p
@@ -150,7 +168,7 @@ BEGIN
           (risk.tenant_id,risk.experiment_id,risk.experiment_version,risk.experiment_config_sha256,risk.arm_id,risk.arm_code,
            risk.portfolio_id,risk.portfolio_version,risk.portfolio_sha256) AND p.state='OPEN' FOR UPDATE;
     SELECT * INTO STRICT reread FROM dayu_shadow_execution._read_peer_no_effect_source_v1(
-        p_tenant,p_proposal,p_proposal_version,p_proposal_sha256);
+        p_tenant,p_proposal,p_proposal_version,p_proposal_sha256,p_ordinal,p_line_sha256,p_risk,p_risk_sha256);
     IF reread.source_bytes IS DISTINCT FROM source.source_bytes THEN
         RAISE EXCEPTION USING ERRCODE='40001',MESSAGE=invalid;
     END IF;
@@ -221,7 +239,8 @@ BEGIN
         INTO lot_rows FROM (SELECT a.* FROM dayu_platform.shadow_position_lots a
             WHERE (a.tenant_id,a.portfolio_id,a.portfolio_version)=(p_tenant,portfolio.portfolio_id,portfolio.portfolio_version)
             ORDER BY a.lot_id FOR UPDATE) l;
-        IF cash_rows IS NULL OR lot_rows IS NULL OR (SELECT pg_catalog.sum(l.settled_quantity)
+        IF cash_rows IS NULL OR (lot_rows IS NULL AND p_ordinal IS NULL) OR (SELECT
+            CASE WHEN p_ordinal IS NULL THEN pg_catalog.sum(l.settled_quantity) ELSE coalesce(pg_catalog.sum(l.settled_quantity),0) END
             FROM dayu_platform.shadow_position_lots l WHERE (l.tenant_id,l.portfolio_id,l.portfolio_version,l.security_id)=
                 (p_tenant,portfolio.portfolio_id,portfolio.portfolio_version,risk.security_id)) IS DISTINCT FROM risk.current_quantity
            OR EXISTS(SELECT 1 FROM dayu_platform.shadow_reservations r WHERE (r.tenant_id,r.portfolio_id,r.portfolio_version)=
@@ -229,12 +248,12 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
         SELECT * INTO STRICT reread FROM dayu_shadow_execution._read_peer_no_effect_source_v1(
-            p_tenant,p_proposal,p_proposal_version,p_proposal_sha256);
+            p_tenant,p_proposal,p_proposal_version,p_proposal_sha256,p_ordinal,p_line_sha256,p_risk,p_risk_sha256);
         IF reread.source_bytes IS DISTINCT FROM source.source_bytes THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE=invalid; END IF;
         effect.cash_projection_before_root_sha256:=dayu_platform._economic_hash_v1_internal('DAYU_PEER_NO_EFFECT_CASH_V1',
             dayu_platform.encode_pg_retained_json_value_v1(cash_rows,1));
         effect.lot_projection_before_root_sha256:=dayu_platform._economic_hash_v1_internal('DAYU_PEER_NO_EFFECT_LOT_V1',
-            dayu_platform.encode_pg_retained_json_value_v1(lot_rows,1));
+            dayu_platform.encode_pg_retained_json_value_v1(coalesce(lot_rows,'[]'::json),1));
         stamp:=pg_catalog.clock_timestamp();
         expected.created_at:=stamp;
         expected.row_version:=0;
@@ -320,12 +339,68 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
 END;
 $body$;
 
+CREATE FUNCTION dayu_shadow_execution._commit_peer_no_effect_v1(
+    p_tenant uuid,p_proposal uuid,p_proposal_version bigint,p_proposal_sha256 char(64)
+) RETURNS TABLE(checkpoint dayu_platform.unit_arm_continuation_checkpoints,
+    effect dayu_platform.execution_effect_bundles,admission dayu_platform.shadow_admission_receipts,
+    authority dayu_platform.shadow_projection_receipts)
+LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+    SELECT * FROM dayu_shadow_execution._commit_peer_no_effect_v1($1,$2,$3,$4,NULL,NULL,NULL,NULL)
+$body$;
+
 ALTER FUNCTION dayu_shadow_execution._peer_no_effect_child_manifest_v1(dayu_platform.execution_effect_bundles,
     dayu_platform.unit_arm_continuation_checkpoints,bigint) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_shadow_execution._read_peer_no_effect_source_v1(uuid,uuid,bigint,character) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_shadow_execution._commit_peer_no_effect_v1(uuid,uuid,bigint,character) OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_shadow_execution._read_peer_no_effect_source_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
+OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_shadow_execution._commit_peer_no_effect_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
+OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_shadow_execution._peer_no_effect_child_manifest_v1(dayu_platform.execution_effect_bundles,
     dayu_platform.unit_arm_continuation_checkpoints,bigint),
     dayu_shadow_execution._read_peer_no_effect_source_v1(uuid,uuid,bigint,character),
-    dayu_shadow_execution._commit_peer_no_effect_v1(uuid,uuid,bigint,character)
+    dayu_shadow_execution._commit_peer_no_effect_v1(uuid,uuid,bigint,character),
+    dayu_shadow_execution._read_peer_no_effect_source_v1(uuid,uuid,bigint,character,integer,character,uuid,character),
+    dayu_shadow_execution._commit_peer_no_effect_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_shadow_fill_publisher;
+
+CREATE FUNCTION dayu_platform.commit_staged_peer_cap_no_effect_v1(
+    p_tenant uuid,p_proposal uuid,p_version bigint,p_proposal_sha256 char(64),
+    p_ordinal integer,p_line_sha256 char(64),p_risk uuid,p_risk_sha256 char(64)
+) RETURNS TABLE(checkpoint dayu_platform.unit_arm_continuation_checkpoints,
+    effect dayu_platform.execution_effect_bundles,admission dayu_platform.shadow_admission_receipts,
+    authority dayu_platform.shadow_projection_receipts)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    selected record;
+    invalid constant text:='SHADOW_PEER_NO_EFFECT_INVALID';
+BEGIN
+    PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
+    IF p_ordinal IS NULL OR current_setting('transaction_isolation') NOT IN ('repeatable read','serializable') THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT * INTO STRICT selected FROM dayu_shadow_execution._read_peer_no_effect_source_v1(
+        p_tenant,p_proposal,p_version,p_proposal_sha256,p_ordinal,p_line_sha256,p_risk,p_risk_sha256);
+    -- 精确 Q42 已存在。O27 因此复算已封存的完整人口，不写行，也不要求当前组合仍是开仓截面。
+    PERFORM 1 FROM dayu_platform.materialize_staged_o27_opening_risk_v1(
+        p_tenant,(selected.risk).experiment_id,(selected.risk).experiment_version,(selected.risk).experiment_config_sha256,
+        (selected.risk).decision_batch_id,(selected.risk).decision_batch_version,(selected.risk).decision_batch_sha256,
+        p_proposal,p_version,p_proposal_sha256) v
+    WHERE (v.risk_verdict_id,v.verdict_sha256)=(p_risk,p_risk_sha256);
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    RETURN QUERY SELECT * FROM dayu_shadow_execution._commit_peer_no_effect_v1(
+        p_tenant,p_proposal,p_version,p_proposal_sha256,p_ordinal,p_line_sha256,p_risk,p_risk_sha256);
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+
+ALTER FUNCTION dayu_platform.commit_staged_peer_cap_no_effect_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform.commit_staged_peer_cap_no_effect_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_shadow_fill_publisher;
+GRANT EXECUTE ON FUNCTION dayu_platform.commit_staged_peer_cap_no_effect_v1(uuid,uuid,bigint,character,integer,character,uuid,character)
+TO dayu_platform_system_executor;
