@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from hashlib import sha256
+from json import dumps
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import text
@@ -55,6 +58,35 @@ _ISSUE = text(f"""
         CAST(:proposal_version AS bigint),CAST(:proposal_sha AS char(64)),CAST(:bearer AS bytea)
     ) AS r
 """)
+_MEMBER_ARGS = """
+    CAST(:nonce AS uuid),CAST(:ordinal AS integer),CAST(:line_sha AS char(64)),
+    CAST(:risk AS uuid),CAST(:risk_sha AS char(64)),CAST(:side AS text)
+"""
+_LOOKUP_MEMBER = text(f"""
+    SELECT {_COLUMNS}
+    FROM dayu_shadow_execution.lookup_member_request_v1(
+        CAST(:tenant AS uuid),CAST(:request AS uuid),CAST(:proposal AS uuid),CAST(:proposal_version AS bigint),
+        CAST(:proposal_sha AS char(64)),CAST(:bearer AS bytea),{_MEMBER_ARGS}
+    ) AS r
+""")
+_ISSUE_MEMBER = text(f"""
+    SELECT {_COLUMNS}
+    FROM dayu_shadow_execution.issue_member_request_v1(
+        CAST(:tenant AS uuid),CAST(:request AS uuid),CAST(:job AS uuid),CAST(:proposal AS uuid),
+        CAST(:proposal_version AS bigint),CAST(:proposal_sha AS char(64)),CAST(:bearer AS bytea),{_MEMBER_ARGS}
+    ) AS r
+""")
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowExecutionMember:
+    """一个已封存的 Q41/Q42 成员及其执行方向。"""
+
+    line_ordinal: int
+    line_sha256: str
+    risk_verdict_id: UUID
+    verdict_sha256: str
+    side: Literal["BUY", "SELL"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,15 +137,17 @@ def _validate_issuance(
 
 def _issue_once(
     store: PostgresJobStore, scope: TenantScope, request: _Request, payload: CanonicalJobDocument,
-    raw_bearer: bytes, duration: timedelta, *, unconfirmed: IssuedShadowExecution | None = None,
+    raw_bearer: bytes, duration: timedelta, *, member: ShadowExecutionMember | None = None,
+    nonce: UUID | None = None, unconfirmed: IssuedShadowExecution | None = None,
 ) -> IssuedShadowExecution:
     """用独立应用事务签发或回读；失败回滚，提交确认不明时携安全结果抛出。"""
     session, tenant = store._session(scope, require_owned_transaction=True)
     try:
         engine = session.get_bind()
+        lookup, issue = (_LOOKUP, _ISSUE) if member is None else (_LOOKUP_MEMBER, _ISSUE_MEMBER)
         if (
-            not isinstance(engine, Engine) or session.get_bind(clause=_LOOKUP) is not engine
-            or session.get_bind(clause=_ISSUE) is not engine
+            not isinstance(engine, Engine) or session.get_bind(clause=lookup) is not engine
+            or session.get_bind(clause=issue) is not engine
         ):
             raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
         conn = _pin_connection(session)
@@ -124,9 +158,12 @@ def _issue_once(
             "tenant": tenant.value, "request": request.id, "proposal": request.proposal,
             "proposal_version": request.version, "proposal_sha": request.sha256, "bearer": raw_bearer,
         }
+        if member is not None:
+            params.update(nonce=nonce, ordinal=member.line_ordinal, line_sha=member.line_sha256,
+                          risk=member.risk_verdict_id, risk_sha=member.verdict_sha256, side=member.side)
         key = f"shadow-execution/v1/{request.id}"
         # 原 lookup 鉴权后取得同一请求事务锁；无回执行时也持锁直至提交。
-        row = conn.execute(_LOOKUP, params).mappings().one_or_none()
+        row = conn.execute(lookup, params).mappings().one_or_none()
         replayed = row is not None
         inserted_identity: tuple[UUID, UUID, str] | None = None
         if row is None:
@@ -139,7 +176,7 @@ def _issue_once(
                 # 旧独立入队留下的未签发 Job 不应由当前请求认领。
                 raise JobStateConflictError("SHADOW_REQUEST_CONFLICT")
             inserted_identity = receipt.job_id, receipt.definition_id, job_enqueue_request_fingerprint(enqueue)
-            row = conn.execute(_ISSUE, {**params, "job": receipt.job_id}).mappings().one()
+            row = conn.execute(issue, {**params, "job": receipt.job_id}).mappings().one()
 
         # 原 JobIdempotencyRecord 以持久原始时间和截止时间重算完整指纹。
         job = store._read_enqueue_identity(session, tenant, _DESCRIPTOR, key)
@@ -174,19 +211,20 @@ def _issue_once(
 def issue_shadow_execution_request(
     store: PostgresJobStore, scope: TenantScope, *, request_id: UUID, proposal_id: UUID,
     proposal_version: int, proposal_sha256: str, raw_bearer: bytes,
-    deadline_seconds: int = _DEFAULT_DEADLINE_SECONDS,
+    deadline_seconds: int = _DEFAULT_DEADLINE_SECONDS, member: ShadowExecutionMember | None = None,
 ) -> IssuedShadowExecution:
     """以原应用登录、租户和 bearer 为确切提案签发原 v6 请求。
 
     Args:
         store: 使用原应用数据库登录的 JobStore。
         scope: 与原 bearer 绑定的租户范围。
-        request_id: 首次调用与原义重试共用的非零 UUID。
+        request_id: 首次调用与原义重试共用的非零 UUID。显式提供成员时用作请求 nonce。
         proposal_id: 被签发的提案 UUID。
         proposal_version: 提案原生版本。
         proposal_sha256: 提案原生摘要。
         raw_bearer: 仅向原数据库签发、查询入口提交的原始凭据。
         deadline_seconds: 首次事务数据库时钟起算的有效期，范围 1 至 120 秒。重试用原有效期。
+        member: 混合提案中要执行的单个确切 Q41/Q42 成员。返回的 Job 请求 UUID 承诺该成员。
 
     Returns:
         已确认提交的请求和原始 Job 身份。
@@ -203,6 +241,17 @@ def issue_shadow_execution_request(
         raise JobInputError("SHADOW_EXECUTION_INPUT_INVALID")
     duration = timedelta(seconds=_integer(deadline_seconds, maximum=_MAX_DEADLINE_SECONDS))
     request = _Request(request_id, proposal_id, _integer(proposal_version), _sha256(proposal_sha256))
+    if member is not None:
+        if (type(member.risk_verdict_id) is not UUID or member.risk_verdict_id.int == 0
+            or member.side not in ("BUY", "SELL")):
+            raise JobInputError("SHADOW_EXECUTION_INPUT_INVALID")
+        member_bytes = dumps(
+            ["DAYU_SHADOW_MEMBER_REQUEST_V1", str(UUID(scope.tenant_id.value)), str(request_id), str(proposal_id),
+             request.version, request.sha256, _integer(member.line_ordinal, minimum=0, maximum=2**31-1),
+             _sha256(member.line_sha256), str(member.risk_verdict_id), _sha256(member.verdict_sha256), member.side],
+            separators=(",", ":"),
+        ).encode("ascii")
+        request = replace(request, id=UUID(bytes=sha256(member_bytes).digest()[:16]))
     payload = build_canonical_document(
         {
             "schema_version": _DESCRIPTOR.payload_schema_version, "request_id": str(request.id),
@@ -211,9 +260,10 @@ def issue_shadow_execution_request(
         schema_name=_DESCRIPTOR.payload_schema_name, schema_version=_DESCRIPTOR.payload_schema_version,
     )
     try:
-        return _issue_once(store, scope, request, payload, raw_bearer, duration)
+        return _issue_once(store, scope, request, payload, raw_bearer, duration, member=member, nonce=request_id)
     except _IssuanceUnconfirmed as error:
         try:
-            return _issue_once(store, scope, request, payload, raw_bearer, duration, unconfirmed=error.result)
+            return _issue_once(store, scope, request, payload, raw_bearer, duration,
+                               member=member, nonce=request_id, unconfirmed=error.result)
         except _IssuanceUnconfirmed:
             raise JobRepositoryFailureError(_REPOSITORY_FAILURE) from None

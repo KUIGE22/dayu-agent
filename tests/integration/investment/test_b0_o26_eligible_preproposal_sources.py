@@ -11,6 +11,8 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import Connection as PsycopgConnection
+from psycopg import OperationalError
 from psycopg.errors import ActiveSqlTransaction, CheckViolation, InsufficientPrivilege, LockNotAvailable
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.engine import RowMapping
@@ -31,9 +33,14 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeComponent, FeeRate, FeeSchedule
+from dayu.investment.domain.identifiers import Principal, TenantId
+from dayu.investment.domain.jobs import JobRepositoryFailureError, JobStateConflictError
 from dayu.investment.domain.native_proposal_constructor import (
     PopulationLineInputV1, ProposalConstructionV1, construct_proposal_v1, construct_risk_content_v1, construct_treatment_content_v1,
 )
+from dayu.investment.storage._shadow_execution_issue import ShadowExecutionMember, issue_shadow_execution_request
+from dayu.investment.storage.db import create_platform_session_factory
+from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
@@ -111,6 +118,7 @@ _PINS = (
     ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
 _O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
+_MEMBER_REQUEST_SQL = ("shadow-execution-member-request.sql", "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
@@ -980,10 +988,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1018,6 +1026,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             market, stage_r21_market_mark(admin, market),
             stage_r21_prior_close(admin, market, price_minor=200, absent=security==securities[-1]),
         )
+    if mode=="member-request":
+        _activate_buy_config(admin, tenant, quotes[securities[1]][0], _settlement_deadline_us(policy), monkeypatch)
     with admin.begin() as installer:
         _install_sources(installer)
         v6._tenant(installer, keys)
@@ -1106,7 +1116,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1117,7 +1127,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
         )
-        if mode in ("eligible-treatment", "proposal", "risk"):
+        if mode in ("eligible-treatment", "proposal", "risk", "member-request"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1129,9 +1139,9 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk"):
+            if mode in ("proposal", "risk", "member-request"):
                 _verify_mixed_o26_o27(
-                    admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, verify_risk=mode=="risk",
+                    admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1224,7 +1234,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, verify_risk: bool,
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request"],
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     q40 = "dayu_platform.trade_proposals"
@@ -1356,8 +1366,135 @@ def _verify_mixed_o26_o27(
         assert _read_economic_rows(reader, tenant, proposal_relations) == durable
         assert _read_economic_rows(reader, tenant, _ECONOMIC) == econ
 
-    if verify_risk:
+    if mode=="risk":
         _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
+    elif mode=="member-request":
+        _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
+
+
+def _verify_mixed_member_request(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
+) -> None:
+    """对同一实际混合提案验证成员签发、原子 ACK 恢复和原生领取。"""
+    member_table = "dayu_shadow_execution.request_members_v1"
+    relations = (v6._JOBS, v6._REQUESTS, v6._EVENTS, member_table, approvals.binding._BINDINGS)
+    with admin.begin() as installer:
+        for name, digest in (_O27_SQL, _MEMBER_REQUEST_SQL):
+            installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        installer.exec_driver_sql("""
+            CREATE FUNCTION dayu_shadow_execution._probe_member_claim_v1(
+                uuid,uuid,uuid,uuid,bigint,text) RETURNS TABLE (risk_id uuid,ordinal integer,unit_id uuid)
+            LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET row_security=on AS $probe$
+                SELECT (m.risk).risk_verdict_id,(m.line).line_ordinal,(m.slot).unit_id
+                FROM dayu_shadow_execution._admit_member_execution_claim_v1($1,$2,$3,$4,$5,$6) m
+            $probe$;
+            ALTER FUNCTION dayu_shadow_execution._probe_member_claim_v1(uuid,uuid,uuid,uuid,bigint,text)
+            OWNER TO dayu_platform_function_owner;
+            REVOKE ALL ON FUNCTION dayu_shadow_execution._probe_member_claim_v1(uuid,uuid,uuid,uuid,bigint,text) FROM PUBLIC;
+            GRANT EXECUTE ON FUNCTION dayu_shadow_execution._probe_member_claim_v1(uuid,uuid,uuid,uuid,bigint,text)
+            TO dayu_platform_app;
+        """, execution_options=_NO_PARAMETERS)
+    with system.staged_system_engine(admin) as executor:
+        with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
+            v6._tenant(writer, proposal)
+            buy_risk, sell_risk = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
+    members: list[ShadowExecutionMember] = []
+    for risk_row, side in zip((buy_risk, sell_risk), ("BUY", "SELL"), strict=True):
+        members.append(ShadowExecutionMember(
+            risk_row["proposal_line_ordinal"], risk_row["proposal_line_sha256"],
+            risk_row["risk_verdict_id"], risk_row["verdict_sha256"], side,
+        ))
+    credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
+    assert isinstance(bearer := credentials["bearer"], bytes)
+    assert isinstance(proposal_id := proposal["proposal_id"], UUID)
+    assert isinstance(version := proposal["proposal_version"], int)
+    assert isinstance(proposal_sha := proposal["proposal_sha256"], str)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-member-request").to_scope()
+    store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
+    nonce = uuid4()
+
+    with admin.begin() as reader:
+        before = _read_economic_rows(reader, tenant, relations)
+        economic_before = _read_economic_rows(reader, tenant, _ECONOMIC)
+    with pytest.raises(JobRepositoryFailureError):
+        issue_shadow_execution_request(
+            store, scope, request_id=nonce, proposal_id=proposal_id, proposal_version=version,
+            proposal_sha256=proposal_sha, raw_bearer=bearer, member=replace(members[0], side="SELL"),
+        )
+    with pytest.raises(JobRepositoryFailureError):
+        issue_shadow_execution_request(
+            store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
+            proposal_sha256=proposal_sha, raw_bearer=bearer,
+        )
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, relations) == before
+    commits: list[int] = []
+    actual_commit = app.dialect.do_commit
+
+    def lose_first_ack(conn: PoolProxiedConnection) -> None:
+        """先执行真实提交，再对第一次调用丢确认。"""
+        driver = conn.driver_connection
+        assert isinstance(driver, PsycopgConnection)
+        commits.append(driver.info.backend_pid)
+        actual_commit(conn)
+        if len(commits)==1:
+            driver.close()
+            raise OperationalError("synthetic member request acknowledgement loss")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.dialect, "do_commit", lose_first_ack)
+        issued = issue_shadow_execution_request(
+            store, scope, request_id=nonce, proposal_id=proposal_id, proposal_version=version,
+            proposal_sha256=proposal_sha, raw_bearer=bearer, member=members[0],
+        )
+    assert issued.replayed and len(set(commits))==2 and issued.request_id!=nonce
+    with pytest.raises(JobStateConflictError, match="SHADOW_REQUEST_CONFLICT"):
+        issue_shadow_execution_request(
+            store, scope, request_id=nonce, proposal_id=proposal_id, proposal_version=version,
+            proposal_sha256=proposal_sha, raw_bearer=bearer, member=members[1],
+        )
+    with admin.begin() as reader:
+        rows = _read_economic_rows(reader, tenant, relations)
+        assert all(len(rows[name])==len(before[name])+1 for name in relations)
+        durable = reader.execute(text("""
+            SELECT m.nonce,m.request_record_sha256,m.risk_verdict_id,j.payload_bytes,
+                   m.xmin::text,b.xmin::text,q.xmin::text,j.xmin::text,e.xmin::text
+            FROM dayu_shadow_execution.request_members_v1 m
+            JOIN dayu_shadow_execution.shadow_execution_requests q USING (tenant_id,request_id)
+            JOIN dayu_fill_control.request_config_binding_v1 b USING (tenant_id,request_id)
+            JOIN dayu_platform.job_runs j ON (j.tenant_id,j.id)=(q.tenant_id,q.job_run_id)
+            JOIN dayu_platform.job_events e ON (e.tenant_id,e.job_run_id)=(q.tenant_id,q.job_run_id)
+            WHERE (m.tenant_id,m.request_id)=(:tenant,:request)
+        """), {"tenant": tenant, "request": issued.request_id}).one()
+        assert durable[:4] == (nonce, issued.request_record_sha256, members[0].risk_verdict_id, issued.job.payload.canonical_bytes)
+        assert len(set(durable[4:]))==1
+
+    sell_issue = issue_shadow_execution_request(
+        store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
+        proposal_sha256=proposal_sha, raw_bearer=bearer, member=members[1],
+    )
+    assert sell_issue.request_id!=issued.request_id and not sell_issue.replayed
+    call = text("""
+        SELECT * FROM dayu_shadow_execution._probe_member_claim_v1(
+            :tenant,:request,:job,:attempt,:fence,:lease_token)
+    """)
+    expected = {
+        issued.job.job_id: (issued.request_id, members[0], buy_risk["unit_id"]),
+        sell_issue.job.job_id: (sell_issue.request_id, members[1], sell_risk["unit_id"]),
+    }
+    for _ in members:
+        claim = store.claim(scope, "synthetic-member-request")
+        assert claim is not None
+        request_id, member, unit_id = expected.pop(claim.job_id)
+        keys = {"tenant": tenant, "request": request_id, "job": claim.job_id, "attempt": claim.attempt_id,
+                "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
+        v6._assert_rejected(app, call, {**keys, "lease_token": "0"*64}, "55000", "SHADOW_CLAIM_LOST")
+        with app.begin() as reader:
+            v6._tenant(reader, keys)
+            assert reader.execute(call, keys).one() == (member.risk_verdict_id, member.line_ordinal, unit_id)
+    assert not expected
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, _ECONOMIC)==economic_before
 
 
 def test_staged_o27_uses_original_policy_and_lot_cash_bounds(

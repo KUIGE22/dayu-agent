@@ -143,7 +143,7 @@
   - `test_b0_staged_sell_fill_positive_source.py` 用封存 Q09 分别验证 SELL 正费用耗尽现金预留和释放余款的原 O14 过账。测试核对 Q47、Q48、Q18 及其 Q74 回执，覆盖无见证时拒绝释放、Q15 CAS 前整笔回滚及真实 COMMIT 确认丢失后的重放。
   - `test_b0_staged_sell_admission_fill_t0_protected.py` 用原六参入口在同一事务执行 SELL 准入和 T0 成交，核对零费用和费用余款、原执行时限、整笔回滚、提交确认丢失和 Job 完成回执。
   - `test_b0_staged_sell_admission_legacy_after_t0.py` 共装新旧 SELL 配置后，用原入口验证旧配置的准入回执、预留和重放字节。
-  - `test_b0_shadow_execution_issue.py` 核对同事务入队、签发与配置绑定。独立 Worker 在提交前两次领取不到目标 Job，提交后领取一次。回归覆盖签发拒绝回滚、同请求并发和真实提交 ACK 丢失恢复。
+  - `test_b0_shadow_execution_issue.py` 核对同事务入队、签发与配置绑定。独立 Worker 在提交前两次领取不到目标 Job，提交后领取一次。回归覆盖签发拒绝回滚、同请求并发和真实提交 ACK 丢失恢复。 同一混合提案的成员签发用例由真实应用身份分别签发 BUY 和 SELL。Job 请求 UUID 承诺明确的 Q41/Q42 和方向，原 Job、事件、签发、配置和成员绑定共用同一提交。拒绝旧入口签发的无成员请求、方向错误及同 nonce 串接兄弟行。实际提交确认丢失后由新连接恢复，并使用各自原生 Job lease 核对准确执行槽。
   - `test_b0_staged_buy_combined_legacy_after_sell_t0.py` 核对共装前签发的旧组合 BUY 经专用 Worker 完成原 ADMISSION、FILL、账本和待结算 Q21，普通作业仍由普通队列领取。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。原生 O33 与合成成本父链在同一 RR 事务记录截点。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂、前向结果和最终派生封存使用显式夹具。
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
