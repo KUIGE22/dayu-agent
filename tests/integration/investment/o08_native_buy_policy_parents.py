@@ -448,8 +448,8 @@ def attach_native_buy_policy_parents(
             assert isinstance(raw_unit_policy := unit_policy["inline_bytes"], bytes)
             manifest: JsonValue = loads(raw_unit_policy)
             assert isinstance(manifest, dict) and isinstance(members := manifest["unit_policies"], list)
-            member, = members
-            assert isinstance(member, dict) and member["security_id"] == str(security_id)
+            matches = [member for member in members if isinstance(member, dict) and member["security_id"] == str(security_id)]
+            assert len(matches) == 1
             assert isinstance(unit_sealed_at := unit_policy["sealed_at"], datetime)
             assert unit_sealed_at <= policy_sealed_at
             source = unit_policy if market_quote is None else _read_artifact(writer, policy, market_quote)

@@ -218,14 +218,14 @@ def _read_genesis(
 
 
 def _plan_weight_source(
-    scope: _Scope, security: UUID, strategy: JsonValue, declared_at: str,
+    scope: _Scope, security_weights: tuple[tuple[UUID, int], ...], strategy: JsonValue, declared_at: str,
     *, strategy_fault: Literal["root", "security"] | None,
 ) -> tuple[_PlannedArtifact, str]:
     """构造一项具体 W01 权重及原六字段声明，空独立证据集合也以原字段路径编码。"""
     assert strategy == "NAV_DECLARED_WEIGHT_PENDING_AWARE_V1"
-    weighted_security = uuid4() if strategy_fault == "security" else security
-    assert (weighted_security != security) == (strategy_fault == "security")
-    weights: list[JsonValue] = [{"security_id": weighted_security.hex, "target_weight_ppm": 1_000_000}]
+    weights: list[JsonValue] = [{
+        "security_id": (uuid4() if strategy_fault == "security" else security).hex, "target_weight_ppm": ppm,
+    } for security, ppm in security_weights]
     weight_bytes = codec._canonical(weights)
     weight_root = sha256(weight_bytes + b"\0" if strategy_fault == "root" else weight_bytes).hexdigest()
     declaration_schema = _schema(_DECLARATION)
@@ -249,31 +249,33 @@ def _plan_weight_source(
 
 
 def _plan_unit(
-    scope: _Scope, security: UUID, mapping_id: UUID, knowledge: dict[str, JsonValue],
-    currency: JsonValue, weights: _Artifact, instrument: _Artifact, calendar: _Artifact, timezone_material: _Artifact,
+    scope: _Scope, mappings: tuple[tuple[UUID, UUID, _PlannedArtifact], ...], knowledge: dict[str, JsonValue],
+    currency: JsonValue, weights: _Artifact, calendar: _Artifact, timezone_material: _Artifact,
     *, lot_size: int,
 ) -> _PlannedArtifact:
     """构造与聚合同一知识窗、币种和具体证券映射的一项原生单位政策。"""
     roster: list[JsonValue] = [
         {**parent.identity, "ordinal": i, "role": role}
         for i, (role, parent) in enumerate((
-            ("STRATEGY_WEIGHTS", weights), ("INSTRUMENT", instrument),
+            ("STRATEGY_WEIGHTS", weights), *(("INSTRUMENT", instrument) for _, _, instrument in mappings),
             ("CALENDAR", calendar), ("TIMEZONE_MATERIAL", timezone_material),
         ))
     ]
-    ref = {"source": instrument.identity, "mapping_id": str(mapping_id), "mapping_version": 1, "record_ordinal": 0}
-    payload: dict[str, JsonValue] = {
-        "header": _header(scope, _UNIT, _POLICY_PROFILE), "knowledge": knowledge,
-        "currency_unit": currency, "strategy_weights_source": weights.identity,
-        "unit_policies": [{
-            "ordinal": 0, "security_id": str(security), "historical_instrument": ref, "execution_instrument": ref,
+    units: list[JsonValue] = []
+    for ordinal, (security, mapping_id, instrument) in enumerate(mappings):
+        ref = {"source": instrument.identity, "mapping_id": str(mapping_id), "mapping_version": 1, "record_ordinal": 0}
+        units.append({
+            "ordinal": ordinal, "security_id": str(security), "historical_instrument": ref, "execution_instrument": ref,
             "currency_unit": currency, "quantity_unit": {"security_id": str(security), "unit_name": "fixture.share",
                                                         "integer_unit_multiplier": 1},
             "lot_size": lot_size, "execution_limits": {
                 "maximum_target_quantity": 100, "maximum_incremental_buy_quantity": 100,
                 "maximum_incremental_buy_cash_minor": 10000, "maximum_fill_quantity_per_event": 100,
             },
-        }],
+        })
+    payload: dict[str, JsonValue] = {
+        "header": _header(scope, _UNIT, _POLICY_PROFILE), "knowledge": knowledge,
+        "currency_unit": currency, "strategy_weights_source": weights.identity, "unit_policies": units,
         "sources": _source_set(scope.tenant_id, _UNIT, roster),
     }
     return _plan_native_artifact(scope, _UNIT, payload, roster)
@@ -284,6 +286,7 @@ def plan_o08_policy_artifacts(
     tenant_id: UUID, policy_snapshot_id: UUID, policy_snapshot_version: int = 1, security_id: UUID | None = None,
     strategy_fault: Literal["root", "security"] | None = None,
     market_opens: tuple[datetime, datetime] | None = None, lot_size: int = 1,
+    security_weights: tuple[tuple[UUID, int], ...] | None = None,
 ) -> O08PolicyArtifacts:
     """只读核对真实 Genesis8 Q02，并用原 full34 策略构造六项完整待发布后像。
 
@@ -298,6 +301,7 @@ def plan_o08_policy_artifacts(
         strategy_fault: 可选负例，改变两处共同声明的权重根或让实际权重指向另一证券。
         market_opens: 可选的当前和下一市场开盘，用于实际合成 FILL 的日历。
         lot_size: 封存于证券单位策略的整手大小。
+        security_weights: 按 UUID 原序供 W01 与 QP 使用的合成证券权重。
     Returns:
         六项待发布完整 Q02、有序来源，以及独立审核所需的参数。
     Raises:
@@ -335,17 +339,26 @@ def plan_o08_policy_artifacts(
     })
     timezone_material = _plan_direct_leaf(scope, _TIMEZONE, {"timezone_name": "UTC"})
     security = uuid4() if security_id is None else security_id
-    mapping_id = uuid4()
-    instrument = _plan_direct_leaf(scope, _INSTRUMENT, {
-        **_schema(_INSTRUMENT), "mapping_id": str(mapping_id), "mapping_version": 1,
-        "records": [{"ordinal": 0, "security_id": str(security)}],
-    })
+    if security_weights is None:
+        security_weights = ((security, 1_000_000),)
+    else:
+        assert security_id is None and strategy_fault is None
+        security = security_weights[0][0]
+    mappings: list[tuple[UUID, UUID, _PlannedArtifact]] = []
+    for member, _ in security_weights:
+        mapping_id = uuid4()
+        instrument = _plan_direct_leaf(scope, _INSTRUMENT, {
+            **_schema(_INSTRUMENT), "mapping_id": str(mapping_id), "mapping_version": 1,
+            "records": [{"ordinal": 0, "security_id": str(member)}],
+        })
+        mappings.append((member, mapping_id, instrument))
+    instruments = tuple(instrument for _, _, instrument in mappings)
     knowledge.update(calendar=calendar.identity, timezone_name="UTC", timezone_material=timezone_material.identity)
     weights, weight_root = _plan_weight_source(
-        scope, security, document["strategy_profile"], as_of, strategy_fault=strategy_fault,
+        scope, security_weights, document["strategy_profile"], as_of, strategy_fault=strategy_fault,
     )
-    unit = _plan_unit(scope, security, mapping_id, knowledge, document["currency_unit"],
-                      weights, instrument, calendar, timezone_material, lot_size=lot_size)
+    unit = _plan_unit(scope, tuple(mappings), knowledge, document["currency_unit"],
+                      weights, calendar, timezone_material, lot_size=lot_size)
     direct = (weights, unit, calendar, timezone_material)
     roles = (*_DIRECT_ROLES, *("POLICY_SOURCE",) * len(genesis))
     roster: list[JsonValue] = [
@@ -354,7 +367,7 @@ def plan_o08_policy_artifacts(
     ]
     document.update(
         header=_header(scope, _AGGREGATE, _POLICY_PROFILE), strategy_weight_source=weights.identity,
-        target_weight_plan_root_sha256=weight_root, unit_policy_manifest=unit.identity, unit_policy_count=1,
+        target_weight_plan_root_sha256=weight_root, unit_policy_manifest=unit.identity, unit_policy_count=len(mappings),
         unit_policy_manifest_root_sha256=unit.identity["artifact_content_sha256"],
         sources=_source_set(tenant_id, _AGGREGATE, roster),
     )
@@ -374,12 +387,12 @@ def plan_o08_policy_artifacts(
         "producer_configuration_sha256": scope.producer_configuration_sha256,
         "direct_sources": codec._canonical([item.review_entry() for item in direct]).decode(),
         "policy_sources": codec._canonical([item.review_entry() for item in genesis]).decode(),
-        "unit_instrument_sources": codec._canonical([instrument.review_entry()]).decode(),
+        "unit_instrument_sources": codec._canonical([instrument.review_entry() for instrument in instruments]).decode(),
         "review_id": uuid4(), "review_sha256": sha256(b"synthetic independent O08 source review").hexdigest(),
     }
-    planned_rows = tuple(item.row for item in (calendar, timezone_material, instrument, weights, unit, aggregate))
+    planned_rows = tuple(item.row for item in (calendar, timezone_material, *instruments, weights, unit, aggregate))
     return O08PolicyArtifacts(aggregate.identity, aggregate.raw, approval, tuple(item.identity for item in direct),
-                              (instrument.identity,), security, planned_rows)
+                              tuple(instrument.identity for instrument in instruments), security, planned_rows)
 
 
 def seed_o08_policy_artifacts(

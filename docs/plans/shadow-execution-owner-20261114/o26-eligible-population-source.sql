@@ -1,22 +1,19 @@
--- Private O26 source for the staged O11 input manifest profile. Recheck the
--- entire Q13 population before returning the requested eligible Q12 and slots.
-CREATE FUNCTION dayu_platform._read_o26_eligible_population_v1(
+-- 原 C13 锁内读取完整 Q12/Q14 人口。O16 使用全批，O26 另核对请求单元。
+CREATE FUNCTION dayu_platform._read_staged_c13_population_v1(
     p_tenant pg_catalog.uuid, p_experiment pg_catalog.uuid, p_experiment_version pg_catalog.int8,
     p_experiment_sha pg_catalog.bpchar, p_batch pg_catalog.uuid, p_batch_version pg_catalog.int8,
-    p_batch_sha pg_catalog.bpchar, p_unit pg_catalog.uuid, p_unit_version pg_catalog.int8,
-    p_unit_sha pg_catalog.bpchar, p_candidate pg_catalog.uuid, p_security pg_catalog.uuid
+    p_batch_sha pg_catalog.bpchar
 )
 RETURNS TABLE (
     experiment dayu_platform.quant_experiments,
     batch dayu_platform.quant_decision_batches,
-    unit dayu_platform.quant_experiment_units,
+    members dayu_platform.quant_experiment_units[],
     slots dayu_platform.quant_decision_slots[]
 )
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER CALLED ON NULL INPUT PARALLEL UNSAFE
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $population$
 DECLARE
-    members dayu_platform.quant_experiment_units[];
     arm_order constant text[]:=ARRAY['Q0','A1','A2'];
     declared_arm_codes text[];
     declared_arm_ids uuid[];
@@ -81,7 +78,7 @@ BEGIN
     IF ROW(experiment.state,batch.input_state,batch.input_row_version,batch.sealed_at,
            batch.execution_state,batch.execution_row_version,batch.execution_closed_at,batch.execution_failure_code)
         IS DISTINCT FROM ROW('RUNNING','INPUT_COMPLETE',1,NULL,'OPEN',0,NULL,NULL)
-       OR batch.expected_unit_count<=0 OR batch.eligible_unit_count<=0
+       OR batch.expected_unit_count<=0
        OR batch.expected_unit_count IS DISTINCT FROM batch.eligible_unit_count::bigint+batch.ineligible_unit_count
        OR batch.expected_slot_count IS DISTINCT FROM 3::bigint*batch.eligible_unit_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -119,14 +116,6 @@ BEGIN
 
     IF unit_rows_valid IS NOT TRUE
        OR ROW(eligible_count,ineligible_count) IS DISTINCT FROM ROW(batch.eligible_unit_count,batch.ineligible_unit_count) THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
-    END IF;
-
-    SELECT m.* INTO STRICT unit FROM unnest(members) m
-    WHERE (m.unit_id,m.unit_version,m.unit_sha256,m.candidate_id,m.security_id)
-        =(p_unit,p_unit_version,p_unit_sha,p_candidate,p_security);
-    IF ROW(unit.unit_state,unit.eligibility_result,unit.row_version,unit.last_transition_source_kind,unit.evaluated_at)
-        IS DISTINCT FROM ROW('ELIGIBLE','ELIGIBLE',1,'ELIGIBILITY_RESOLUTION',NULL) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
@@ -170,12 +159,12 @@ BEGIN
            ),
            jsonb_agg(jsonb_build_array((ms.slot).arm_code,(ms.slot).slot_sha256)
                      ORDER BY ms.unit_ordinal,ms.arm_ordinal),
-           array_agg(ms.slot ORDER BY ms.arm_ordinal) FILTER (WHERE ms.unit_ordinal=unit.unit_ordinal)
+           coalesce(array_agg(ms.slot ORDER BY ms.unit_ordinal,ms.arm_ordinal),ARRAY[]::dayu_platform.quant_decision_slots[])
     INTO native_slot_count,matched_slot_count,slot_population_invalid,slot_manifest,slots
     FROM matched_slots ms;
     IF native_slot_count IS DISTINCT FROM batch.expected_slot_count
        OR matched_slot_count IS DISTINCT FROM native_slot_count
-       OR slot_population_invalid OR cardinality(slots) IS DISTINCT FROM 3 THEN
+       OR slot_population_invalid OR cardinality(slots) IS DISTINCT FROM batch.expected_slot_count THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
@@ -184,7 +173,7 @@ BEGIN
     IF batch.unit_manifest_root_sha256 IS DISTINCT FROM dayu_platform._economic_hash_v1_internal(
            'DAYU_STAGED_O11_UNIT_MANIFEST_V1',dayu_platform.encode_pg_retained_json_value_v1(unit_manifest::json,1))
        OR batch.slot_manifest_root_sha256 IS DISTINCT FROM dayu_platform._economic_hash_v1_internal(
-           'DAYU_STAGED_O11_SLOT_MANIFEST_V1',dayu_platform.encode_pg_retained_json_value_v1(slot_manifest::json,1)) THEN
+           'DAYU_STAGED_O11_SLOT_MANIFEST_V1',dayu_platform.encode_pg_retained_json_value_v1(coalesce(slot_manifest,'[]'::jsonb)::json,1)) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     RETURN NEXT;
@@ -192,6 +181,44 @@ EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 END;
 $population$;
+
+ALTER FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._read_staged_c13_population_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+CREATE FUNCTION dayu_platform._read_o26_eligible_population_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,
+    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid
+) RETURNS TABLE (experiment dayu_platform.quant_experiments,batch dayu_platform.quant_decision_batches,
+    unit dayu_platform.quant_experiment_units,slots dayu_platform.quant_decision_slots[])
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    population record;
+    invalid constant text:='O26_ELIGIBLE_POPULATION_SOURCE_INVALID';
+BEGIN
+    SELECT * INTO STRICT population FROM dayu_platform._read_staged_c13_population_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha);
+    experiment:=population.experiment;
+    batch:=population.batch;
+    SELECT m.* INTO STRICT unit FROM unnest(population.members) m
+    WHERE (m.unit_id,m.unit_version,m.unit_sha256,m.candidate_id,m.security_id)
+        =(p_unit,p_unit_version,p_unit_sha,p_candidate,p_security);
+    IF (unit.unit_state,unit.eligibility_result,unit.row_version,unit.last_transition_source_kind,unit.evaluated_at)
+        IS DISTINCT FROM ('ELIGIBLE','ELIGIBLE',1,'ELIGIBILITY_RESOLUTION',NULL) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    slots:=ARRAY(SELECT s FROM unnest(population.slots) s
+        WHERE (s.unit_id,s.unit_version,s.unit_sha256)=(p_unit,p_unit_version,p_unit_sha)
+        ORDER BY array_position(ARRAY['Q0','A1','A2'],s.arm_code::text));
+    IF cardinality(slots) IS DISTINCT FROM 3 THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
 
 ALTER FUNCTION dayu_platform._read_o26_eligible_population_v1(
     pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar,pg_catalog.uuid,pg_catalog.int8,

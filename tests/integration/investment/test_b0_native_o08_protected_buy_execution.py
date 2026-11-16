@@ -58,6 +58,7 @@ def _commit_policy(
     *, return_window_seconds: int = 1, required_external_gate_codes: tuple[str, ...] = (),
     security_id: UUID | None = None, forward_reference: bool = False,
     sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
+    security_weights: tuple[tuple[UUID, int], ...] | None = None,
 ) -> tuple[Row, UUID, Row]:
     """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
     window_start = due if forward_reference else cutoff - timedelta(seconds=1)
@@ -88,7 +89,7 @@ def _commit_policy(
             tenant_id=tenant,
             policy_snapshot_id=policy_id,
             market_opens=(market_open, due),
-            security_id=security_id, lot_size=lot_size,
+            security_id=security_id, lot_size=lot_size, security_weights=security_weights,
         )
 
     intake = {**scope, **o02_intake_parameters(plan, uuid4())}
@@ -98,7 +99,8 @@ def _commit_policy(
             v6._tenant(conn, intake)
             assert conn.execute(o02._INTAKE, intake).rowcount == 1
     with system.staged_system_engine(admin) as executor, executor.begin() as conn:
-        published = o02._execute_publication(conn, intake, (6, 12, 0))
+        count = len(plan.planned_rows)
+        published = o02._execute_publication(conn, intake, (count, count * 2, 0))
     rows, receipt_count = o02._observe(admin, plan, intake)
     assert receipt_count == 1
     assert {row["artifact_id"]: row for row in rows} == {row["artifact_id"]: row for row in published}

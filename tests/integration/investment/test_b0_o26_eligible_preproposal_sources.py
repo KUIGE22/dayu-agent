@@ -82,10 +82,10 @@ pytestmark = pytest.mark.integration
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _PINS = (
-    ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
+    ("o26-eligible-population-source.sql", "59c077ae2231513e15bfdfb4da32105ba7bf2a0f4ee141d85e912c1d0d9b0ca9"),
     ("o26-eligible-opening-source.sql", "b43dfefe7b507f34dabfa77dd7814b600d88efe2b6aeaa928139fe2462cb1ad2"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "534c74d100b5957c0a9bfc2cc9116cd7e71de20cc09e24b9371be23b74cfdafc"),
+    ("o16-first-opening-sources.sql", "402620c337bc9ecd4d7c4317e220d607350a29beafeb3d9efca8b6af4da1fb86"),
     ("o16-r21-valuation-source.sql", "b82d2233a0d8c95c372b4febfbc0fa9ac8864e37156becce68155b518a4c20b8"),
     ("o16-r21-reference-source.sql", "ba01378a0935fd50a9b0e037672b407f12458d5afff471b52d0fe698373cdd92"),
     ("o16-r21-opening-settlement-source.sql", "62e8ad426dbd9b13b57223e43bece86dcbb29ecf2d433001b0a12136e86131eb"),
@@ -221,6 +221,14 @@ _MARKET = text("""
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
 """)
+_O16_COHORT = text("""
+    SELECT to_jsonb(c.members) AS members,to_jsonb(c.slots) AS slots,
+           c.weight_document,c.unit_policy_document,c.normalized_weight_plan_sha256
+    FROM dayu_platform._read_o16_baseline_cohort_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64))
+    ) c
+""")
 _POPULATION = text("""
     SELECT to_jsonb(p.experiment) AS experiment,to_jsonb(p.batch) AS batch,
            to_jsonb(p.unit) AS unit,to_jsonb(p.slots) AS slots
@@ -311,6 +319,7 @@ def _stage_preproposal(
     wrong_economic_manifest: Literal["ECONOMIC_GENESIS", "OPENING"] | None = None,
     prior_close_minor: int = 100, observe_opening_lot: bool = False,
     opening_lots: tuple[OpeningLot, ...] | None = None, sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
+    security_weights: tuple[tuple[UUID, int], ...] | None = None,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -324,6 +333,7 @@ def _stage_preproposal(
         opening_lots: 可选的有序持仓和分录清单，用于同证券批次竞争。
         sell_fees: 原 Genesis8 发布的合成卖出费率。
         lot_size: 原单位策略封存的整手大小。
+        security_weights: 原 W01/QP 有序合成证券及权重。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -361,6 +371,7 @@ def _stage_preproposal(
         cutoff = due.replace(hour=16, minute=0, second=1, microsecond=0) - timedelta(days=1)
     policy, security, _ = usd._commit_policy(
         admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
+        security_weights=security_weights,
     )
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
@@ -446,16 +457,19 @@ def _install_sources(conn: Connection) -> None:
 
 def _stage_mixed_inputs(
     conn: Connection, source: Row, complete: Row, *, wrong_root: str | None = None,
+    securities: tuple[UUID, UUID, UUID] | None = None, all_ineligible: bool = False,
 ) -> tuple[Row, Row]:
-    """在真实守卫下生出两个合格单元和一个不合格单元。
+    """在真实守卫下生出三个有原资格的合成单元。
 
     Args:
         conn: 隔离管理事务，已选择合成租户。
         source: 已在同一 Q10 下登记的单元和三槽，用作物理形状样例。
         complete: 原本已完成的同租户 Q13，用作批次形状样例。
         wrong_root: 首写时故意写错的单元根或槽根字段，正常用例省略。
+        securities: 原 W01 中的实际合成证券，省略时独立生成。
+        all_ineligible: 将三个成员全部按原入口转到不合格状态。
     Returns:
-        新批次的第二个合格单元及不合格单元全键。
+        新批次后两个单元的原生全键。
     Raises:
         AssertionError: 复制用行或物理状态错误。
         DBAPIError: 原相位、外键或 C13 拒绝候选行。
@@ -464,14 +478,15 @@ def _stage_mixed_inputs(
     source_slots = {slot["arm_code"]: dict(slot) for slot in conn.execute(_READ_SLOTS, source).mappings()}
     assert tuple(sorted(source_slots)) == tuple(sorted(o11._ARMS))
     identity = phase.snapshots._ids("decision_batch")
-    unit_specs = ("ELIGIBLE", "ELIGIBLE", "INELIGIBLE")
+    unit_specs = ("INELIGIBLE",) * 3 if all_ineligible else ("ELIGIBLE", "ELIGIBLE", "INELIGIBLE")
+    ineligible_count = unit_specs.count("INELIGIBLE")
     unit_manifest: list[JsonValue] = []
     slot_manifest: list[JsonValue] = []
     units: list[Row] = []
     slots: list[Row] = []
     for ordinal, eligibility in enumerate(unit_specs):
         unit_keys = phase.snapshots._ids("unit")
-        security = uuid4()
+        security = uuid4() if securities is None else securities[ordinal]
         _seed_security(conn, security, "USD")
         unit: Row = {
             **source_unit, **identity, **unit_keys, "unit_ordinal": ordinal, "security_id": security,
@@ -493,9 +508,10 @@ def _stage_mixed_inputs(
                 })
                 slot_manifest.append([arm, digest])
     batch = {
-        **complete, **identity, "expected_unit_count": len(units), "eligible_unit_count": 2,
-        "ineligible_unit_count": 1, "expected_slot_count": len(slots), "input_state": "MATERIALIZING",
-        "input_row_version": 0, "ineligible_expected_treatment_count": 3, "ineligible_expected_proposal_line_count": 3,
+        **complete, **identity, "expected_unit_count": len(units), "eligible_unit_count": len(units) - ineligible_count,
+        "ineligible_unit_count": ineligible_count, "expected_slot_count": len(slots), "input_state": "MATERIALIZING",
+        "input_row_version": 0, "ineligible_expected_treatment_count": ineligible_count * len(o11._ARMS),
+        "ineligible_expected_proposal_line_count": ineligible_count * len(o11._ARMS),
         "unit_manifest_root_sha256": codec._domain_hash(o11._UNIT_DOMAIN, codec._canonical(unit_manifest)),
         "slot_manifest_root_sha256": codec._domain_hash(o11._SLOT_DOMAIN, codec._canonical(slot_manifest)),
     }
@@ -799,6 +815,81 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
                 owner.execute(_POPULATION, rejected).one()
             assert isinstance(source_error := denied.value.orig, CheckViolation)
             assert source_error.diag.message_primary == "O26_ELIGIBLE_POPULATION_SOURCE_INVALID"
+
+
+def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用隔离数据库和合成入口验证完整 C13/W01/QP。顺序、资格或来源失配时抛异常。"""
+    admin, app = shadow_v6_candidate_pg
+    securities = UUID(int=1), UUID(int=2), UUID(int=3)
+    weights = tuple(zip(securities, (500_000, 300_000, 0), strict=True))
+    keys, _, _, _, _ = _stage_preproposal(admin, monkeypatch, security_weights=weights, lot_size=2)
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        batch = o11._complete_inputs(installer, keys)
+        mixed, ineligible = _stage_mixed_inputs(installer, keys, batch, securities=securities)
+        no_slots, _ = _stage_mixed_inputs(installer, keys, batch, securities=securities, all_ineligible=True)
+        reordered, _ = _stage_mixed_inputs(installer, keys, batch,
+                                            securities=(securities[0], securities[2], securities[1]))
+        wrong_member, _ = _stage_mixed_inputs(installer, keys, batch,
+                                               securities=(securities[0], securities[1], uuid4()))
+        wrong_root, _ = _stage_mixed_inputs(installer, keys, batch, securities=securities,
+                                            wrong_root="slot_manifest_root_sha256")
+        relations = _INPUTS + _BASELINE_RELS + _ECONOMIC + ("dayu_platform.quant_artifacts",)
+        before = _read_economic_rows(installer, tenant, relations)
+    v6._assert_rejected(app, _O16_COHORT, {**mixed, "tenant": tenant}, "42501",
+                        "permission denied for function _read_o16_baseline_cohort_v1")
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        cohort = owner.execute(_O16_COHORT, mixed).mappings().one()
+        members = cohort["members"]
+        assert [(v["unit_ordinal"], v["security_id"], v["eligibility_result"]) for v in members] == [
+            (0, str(securities[0]), "ELIGIBLE"), (1, str(securities[1]), "ELIGIBLE"),
+            (2, str(securities[2]), "INELIGIBLE"),
+        ]
+        assert members[2]["unit_id"] == str(ineligible["unit_id"])
+        assert members[2]["ineligible_reason"] == "MARK_QUOTE_MISSING"
+        assert all(members[2][field] is not None for field in o49._BATCH_ELIGIBILITY)
+        assert [(slot["security_id"], slot["arm_code"]) for slot in cohort["slots"]] == [
+            (str(security), arm) for security in securities[:2] for arm in o11._ARMS
+        ]
+        assert [(unit["ordinal"], unit["security_id"], unit["lot_size"])
+                for unit in cohort["unit_policy_document"]["unit_policies"]] == [
+            (ordinal, str(security), 2) for ordinal, security in enumerate(securities)
+        ]
+        assert cohort["weight_document"]["strategy_weight_plan"] == [
+            {"security_id": security.hex, "target_weight_ppm": weight} for security, weight in weights
+        ]
+        normalized: list[JsonValue] = [{"security_id": str(security), "target_weight_ppm": weight}
+                                       for security, weight in weights]
+        assert cohort["normalized_weight_plan_sha256"] == codec._domain_hash(
+            "DAYU_BASELINE_TARGET_WEIGHT_PLAN_V1", codec._canonical(normalized),
+        )
+        other = owner.execute(_O16_COHORT, reordered).mappings().one()
+        assert [member["security_id"] for member in other["members"]] == [
+            str(security) for security in (securities[0], securities[2], securities[1])
+        ]
+        assert other["weight_document"] == cohort["weight_document"]
+        assert other["unit_policy_document"] == cohort["unit_policy_document"]
+        assert other["normalized_weight_plan_sha256"] == cohort["normalized_weight_plan_sha256"]
+        all_rejected = owner.execute(_O16_COHORT, no_slots).mappings().one()
+        assert all_rejected["slots"] == []
+        assert [member["eligibility_result"] for member in all_rejected["members"]] == ["INELIGIBLE"] * len(securities)
+        assert all_rejected["unit_policy_document"] == cohort["unit_policy_document"]
+        for source, expected in (
+            (keys, "O16_BASELINE_COHORT_INVALID"), (wrong_member, "O16_BASELINE_COHORT_INVALID"),
+            (wrong_root, "O26_ELIGIBLE_POPULATION_SOURCE_INVALID"),
+        ):
+            with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+                owner.execute(_O16_COHORT, source).one()
+            assert isinstance(failure := rejected.value.orig, CheckViolation)
+            assert failure.diag.message_primary == expected
+    with admin.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == before
 
 
 def _o16_oracle_fields(row: dict[str, JsonValue], columns: list[dict[str, str]]) -> list[JsonValue]:

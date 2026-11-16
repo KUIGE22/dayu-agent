@@ -97,7 +97,7 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
         manifest: JsonValue = loads(manifest_raw)
         assert isinstance(manifest, dict) and isinstance(knowledge := manifest["knowledge"], dict)
         assert knowledge == document["knowledge"] and knowledge["timezone_name"] == "UTC"
-        assert isinstance(units := manifest["unit_policies"], list) and len(units) == 1
+        assert isinstance(units := manifest["unit_policies"], list) and units
         assert isinstance(unit := units[0], dict) and isinstance(size := unit["lot_size"], int) and size > 0
         assert isinstance(raw_security := unit["security_id"], str)
         security = UUID(raw_security)
