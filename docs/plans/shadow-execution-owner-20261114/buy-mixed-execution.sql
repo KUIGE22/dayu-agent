@@ -19,7 +19,8 @@ BEGIN
     FROM dayu_platform._read_staged_o27_execution_member_v1(
         p_tenant,request_row.proposal_id,request_row.proposal_version,request_row.proposal_sha256,
         member.proposal_line_ordinal,member.proposal_line_sha256,member.risk_verdict_id,member.verdict_sha256,member.side) s
-    WHERE (s.proposal).expected_line_count>1 AND (s.line).arm_code='Q0'
+    WHERE (s.proposal).expected_line_count>1 AND (s.line).arm_code IN ('Q0','A1')
+      AND (s.line).treatment_reason='BASELINE'
       AND (s.line).line_disposition='ACTIONABLE' AND (s.risk).verdict='ACCEPT';
     IF NOT FOUND THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -216,7 +217,28 @@ BEGIN
     SELECT p, l, v$after$))),
         (2,'dayu_shadow_execution._read_buy_checkpoint_treatment_source_v1(uuid,uuid)',
          '8c70039abcb7646e88942ae15a9cc95db3f0e1d49e81118312f9b8b7c13ed21a',
-         jsonb_build_array(jsonb_build_array('b.expected_line_count=1','b.expected_line_count=(pop.proposal).expected_line_count'))),
+         jsonb_build_array(
+             jsonb_build_array($before$l.arm_code='Q0' AND b.state='SEALED' AND b.expected_line_count=1$before$,
+                 $after$l.arm_code IN ('Q0','A1') AND b.state='SEALED'
+        AND b.expected_line_count=(pop.proposal).expected_line_count$after$),
+             jsonb_build_array($before$      AND t.primary_invocation_id IS NULL AND t.primary_invocation_version IS NULL AND t.primary_intent_sha256 IS NULL
+      AND t.assessment_execution_evidence_id IS NULL AND t.evidence_version IS NULL AND t.evidence_sha256 IS NULL
+      AND t.evidence_state IS NULL AND t.consumption_disposition IS NULL
+      AND t.assessment_present IS NULL AND t.assessment_state IS NULL AND t.assessment_ref_sha256 IS NULL
+      AND t.a1_binding_id IS NULL AND t.a1_binding_sha256 IS NULL
+      AND t.a2_binding_id IS NULL AND t.a2_binding_sha256 IS NULL$before$,$after$      AND t.a2_binding_id IS NULL AND t.a2_binding_sha256 IS NULL
+      AND ((l.arm_code='Q0'
+        AND t.primary_invocation_id IS NULL AND t.primary_invocation_version IS NULL AND t.primary_intent_sha256 IS NULL
+        AND t.assessment_execution_evidence_id IS NULL AND t.evidence_version IS NULL AND t.evidence_sha256 IS NULL
+        AND t.evidence_state IS NULL AND t.consumption_disposition IS NULL
+        AND t.assessment_present IS NULL AND t.assessment_state IS NULL AND t.assessment_ref_sha256 IS NULL
+        AND t.a1_binding_id IS NULL AND t.a1_binding_sha256 IS NULL)
+        OR (l.arm_code='A1' AND b.expected_line_count>1
+            AND (t.evidence_state,t.consumption_disposition,t.assessment_present,t.assessment_state)
+                =('VALIDATED','USABLE',true,'SEALED')
+            AND num_nonnulls(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256,
+                             t.primary_invocation_id,t.primary_invocation_version,t.primary_intent_sha256,
+                             t.assessment_ref_sha256,t.a1_binding_id,t.a1_binding_sha256)=9))$after$))),
         (3,'dayu_shadow_execution._capture_buy_admission_checkpoint_before_v1(dayu_platform.trade_proposal_lines,dayu_platform.risk_verdicts,uuid)',
          '32d991f7965d1ae614d06180eb574e159dc338e10cd58656423e0212ec87e909',
          jsonb_build_array(jsonb_build_array($before$ AND p.expected_line_count=1
@@ -298,13 +320,67 @@ BEGIN
         RETURN dayu_shadow_execution._execute_locked_buy_admission_fill_v1(p_tenant,p_request,p_job,p_attempt,p_fence);
     END IF;
     RETURN dayu_shadow_execution._execute_locked_sell_admission_fill_t0_v1$after$))),
+        (10,'dayu_shadow_execution._materialize_buy_owner_checkpoint_v1(uuid,uuid,uuid,uuid,bigint)',
+         'd753fad968a69d53e110b43f7022a4f2398d1f73b0035ce40e2289596725770c',
+         jsonb_build_array(
+             jsonb_build_array($before$    source_line dayu_platform.trade_proposal_lines%ROWTYPE;$before$,$after$    source_line dayu_platform.trade_proposal_lines%ROWTYPE;
+    source_treatment dayu_platform.treatment_lines%ROWTYPE;$after$),
+             jsonb_build_array($before$    window_id:=source.execution_window_id;$before$,$after$    window_id:=source.execution_window_id;
+    -- 来源字节的第四项是完整 Q65。锁后重算并逐字节比较同一来源。
+    source_treatment:=pg_catalog.json_populate_record(NULL::dayu_platform.treatment_lines,source.source_bytes::json->3);$after$),
+             jsonb_build_array($before$    expected.supersession_version:=0;$before$,$after$    expected.supersession_version:=0;
+    expected.assessment_execution_evidence_id:=source_treatment.assessment_execution_evidence_id;
+    expected.evidence_version:=source_treatment.evidence_version;
+    expected.evidence_sha256:=source_treatment.evidence_sha256;$after$),
+             jsonb_build_array($before$        state,supersession_version,checkpoint_sha256,row_version,created_at$before$,$after$        assessment_execution_evidence_id,evidence_version,evidence_sha256,
+        state,supersession_version,checkpoint_sha256,row_version,created_at$after$),
+             jsonb_build_array($before$        expected.execution_window_id,expected.checkpoint_id,expected.checkpoint_version,expected.state,$before$,$after$        expected.execution_window_id,expected.checkpoint_id,expected.checkpoint_version,
+        expected.assessment_execution_evidence_id,expected.evidence_version,expected.evidence_sha256,expected.state,$after$),
+             jsonb_build_array($before$    END IF;
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    IF before_row$before$,$after$    END IF;
+    expected.consumption_disposition:=CASE WHEN expected.row_version>0 THEN source_treatment.consumption_disposition END;
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    IF before_row$after$),
+             jsonb_build_array($before$    -- C_FIRST_TREATMENT。Q0 无 consumption，保留原初始列及 owner 时钟。$before$,$after$    -- C_FIRST_TREATMENT 保留 Q65 已验证的消费结论和原 owner 时钟。
+    expected.consumption_disposition:=source_treatment.consumption_disposition;$after$),
+             jsonb_build_array($before$    SET state=expected.state,row_version=expected.row_version,checkpoint_sha256=expected.checkpoint_sha256$before$,$after$    SET state=expected.state,row_version=expected.row_version,checkpoint_sha256=expected.checkpoint_sha256,
+        consumption_disposition=expected.consumption_disposition$after$))),
+        (11,'dayu_shadow_execution._produce_proposal_effects_v1(uuid,uuid,uuid,uuid,bigint)',
+         '156801b2712c5408aa7f62d775d9c18fd49e4554ee8aed0ec3713e1268b57a45',
+         jsonb_build_array(
+             jsonb_build_array($before$(plan.line).arm_code='Q0'$before$,$after$(plan.line).arm_code IN ('Q0','A1')$after$))),
+        (12,'dayu_shadow_execution._plan_buy_fill_native_leaves_v1(dayu_platform.shadow_orders,dayu_platform.quant_policy_snapshots,pg_catalog.bpchar,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.bpchar,pg_catalog.bpchar,pg_catalog.date,pg_catalog.timestamptz)',
+         '9a42661667ab9017ea8e8e437bff19c2ee70a611de1ddff27defd977f6223205',
+         jsonb_build_array(
+             jsonb_build_array($before$p_order.arm_code='Q0'$before$,$after$p_order.arm_code IN ('Q0','A1')$after$))),
+        (13,'dayu_shadow_execution._buy_fill_transition_checkpoint_child_v1(dayu_platform.execution_effect_bundles,dayu_platform.unit_arm_continuation_checkpoints)',
+         '0d219b925931439930bbd8564f6f6283cf4d16a44a791041556e6ea4755832ad',
+         jsonb_build_array(
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$),
+             jsonb_build_array($before$           AND p_before.closed_at IS NULL AND p_before.failure_code IS NULL$before$,$after$           AND ((p_before.arm_code='Q0' AND p_before.consumption_disposition IS NULL)
+             OR (p_before.arm_code='A1' AND p_before.consumption_disposition='USABLE'
+                 AND num_nonnulls(p_before.assessment_execution_evidence_id,p_before.evidence_version,p_before.evidence_sha256)=3))
+           AND p_before.closed_at IS NULL AND p_before.failure_code IS NULL$after$))),
+        (14,'dayu_shadow_execution._buy_fill_transition_order_child_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders,dayu_platform._shadow_order_events,dayu_platform.shadow_fills)',
+         '473295b814c05885949eefea0660d6330ded7ab1d46cf2f383ed6a2877135a7f',
+         jsonb_build_array(
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
+        (15,'dayu_shadow_execution._plan_buy_fill_state_roots_v1(dayu_platform.execution_effect_bundles,dayu_platform._shadow_cash_accounts,dayu_platform._shadow_position_lots,dayu_platform.shadow_reservations,dayu_platform.shadow_position_lots,pg_catalog.numeric,pg_catalog.numeric,pg_catalog.int4)',
+         '985d11c43b701389cec9e31f1a5983d271e8eead8e9f9b00d764b57ba78a909f',
+         jsonb_build_array(
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
+        (16,'dayu_shadow_execution._plan_buy_fill_ledger_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_fills,dayu_platform.shadow_position_lots,dayu_platform.shadow_reservations)',
+         '25bafebc73329ecd32a898f0abb9fce4e7cd73fe1e7518d672d84d6dcf5a27d2',
+         jsonb_build_array(
+             jsonb_build_array($before$p_effect.arm_code='Q0'$before$,$after$p_effect.arm_code IN ('Q0','A1')$after$))),
         (9,'dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
          'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
          jsonb_build_array(
              jsonb_build_array('c3db2685bdaaa2301d874acb67516b93ca0a6455edcde513bbdb9606c6b41d45',8),
              jsonb_build_array('08cf06d3e2a8c57d932842e468733bb9d03956d1dfeb98d60418c323698db35f',7),
              jsonb_build_array('36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39',0)))
-    ) entries(sequence,signature,predecessor,edits) ORDER BY sequence
+    ) entries(sequence,signature,predecessor,edits) ORDER BY (sequence=9),sequence
     LOOP
         IF item.sequence=9 THEN
             successor:=replace(registry.prosrc,registrar_anchor,registrar_anchor||legacy_rows);
@@ -313,8 +389,8 @@ BEGIN
             EXECUTE replace(pg_get_functiondef(registry.oid),registry.prosrc,successor);
             successor_hashes:=successor_hashes||jsonb_build_object('0',encode(sha256(convert_to(successor,'UTF8')),'hex'));
         END IF;
-        SELECT * INTO STRICT original FROM pg_proc WHERE oid=to_regprocedure(item.signature);
-        IF original.proowner<>'dayu_platform_function_owner'::regrole
+        SELECT * INTO original FROM pg_proc WHERE oid=to_regprocedure(item.signature);
+        IF NOT FOUND OR original.proowner<>'dayu_platform_function_owner'::regrole
            OR encode(sha256(convert_to(original.prosrc,'UTF8')),'hex') IS DISTINCT FROM item.predecessor THEN
             RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
         END IF;
@@ -333,7 +409,7 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
         END IF;
         successor_hashes:=successor_hashes||jsonb_build_object(item.sequence::text,encode(sha256(convert_to(successor,'UTF8')),'hex'));
-        IF item.sequence<9 THEN
+        IF item.sequence<>9 THEN
             legacy_rows:=legacy_rows||format('        (%L,%L,%L),%s',item.signature,item.predecessor,
                 successor_hashes->>item.sequence::text,chr(10));
         END IF;

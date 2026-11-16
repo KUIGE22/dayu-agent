@@ -38,6 +38,9 @@ SETTLEMENT_PLANNER = (
 )
 SETTLEMENT_PLANNER_ORIGINAL_SHA256 = "eddf6bb57cd8d187343da1c4b424979174257a0cb1ec2c022dfadcf4369b9425"
 SETTLEMENT_PLANNER_STAGED_SHA256 = "6556b7b91b10a4a1c4404df48e92acf139a893d4c36c844661a9f84fa37dd6a5"
+_MIXED_SETTLEMENT_PLANNER_SHA256 = "73a45452038fdc61ed545912f0ee746975c53af3ba49bb8e1ab8f4e76908bd45"
+_MIXED_SETTLEMENT_PLANNER_SOURCE = chain._ADAPTATION.with_name("staged-o15-mixed-buy-t1-fill-proposal.sql")
+_MIXED_SETTLEMENT_PLANNER_SOURCE_SHA256 = "c7b7446330f7526d404d0d2f2910e2d362f3b5494f5a85d362fdcfa6724b0711"
 _SYSTEM_AUTH = "dayu_platform._stage_o15_assert_system_v1(uuid)"
 _SYSTEM_AUTH_SHA256 = "b62dda1586c256ad544c31b431e1853cb993a9ccb4e0bcbf78013660ec6a8c14"
 _CONFIRMATION_START = b"CREATE FUNCTION dayu_platform._stage_o15_confirmation_request_v1("
@@ -59,8 +62,11 @@ def _routine(conn: Connection, signature: str) -> tuple[int, str, str]:
     return oid, metadata, digest
 
 
-def install_native_buy_settlement(admin: Engine) -> None:
-    """参数为已安装公开 BUY 与 O08 的管理引擎。装入同库 O15 结算夹具，目录或原校验不符时抛异常。"""
+def install_native_buy_settlement(admin: Engine, *, mixed_assessed_buy: bool = False) -> None:
+    """为已安装公开 BUY 与 O08 的管理引擎装入同库 O15 夹具。
+
+    mixed_assessed_buy 指明要覆盖实际已评估的混合 A1 BUY。无返回值，目录或原校验不符时抛异常。
+    """
     source = codec._pinned(confirmation._SOURCE, confirmation._SHA)
     assert source.count(_CONFIRMATION_START) == 1
     with admin.begin() as conn:
@@ -89,6 +95,12 @@ def install_native_buy_settlement(admin: Engine) -> None:
         assert original == SETTLEMENT_PLANNER_ORIGINAL_SHA256
         chain._install_adaptation(conn)
         assert _routine(conn, SETTLEMENT_PLANNER) == (oid, metadata, SETTLEMENT_PLANNER_STAGED_SHA256)
+        if mixed_assessed_buy:
+            conn.exec_driver_sql(
+                codec._pinned(_MIXED_SETTLEMENT_PLANNER_SOURCE, _MIXED_SETTLEMENT_PLANNER_SOURCE_SHA256).decode(),
+                execution_options=archive._NO_PARAMETERS,
+            )
+            assert _routine(conn, SETTLEMENT_PLANNER) == (oid, metadata, _MIXED_SETTLEMENT_PLANNER_SHA256)
         assert conn.execute(_VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
 
 
@@ -204,7 +216,7 @@ def settle_native_policy_buy(
         if p09_terminal_clock:
             observer.exec_driver_sql("RESET ROLE")
         assert (retained.portfolio_id, retained.unit_id) == (pending["portfolio_id"], pending["unit_id"])
-        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == ("Q0", settlement_ordinal, 4)
+        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == (pending["arm_code"], settlement_ordinal, 4)
         assert retained.quantity == pending["quantity"] and due <= retained.settled_at < deadline
         result = loads(receipt.result.canonical_bytes)
         assert result["economic_commit_sha256"] == retained.economic_commit_sha256
