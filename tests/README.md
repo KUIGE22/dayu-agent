@@ -192,6 +192,7 @@
   - `test_human_decision_precedence.py` 核对原 E02 内核的输入类型、完整顺序及所有首匹配分支。
   - `test_b0_brief_precedence_evidence.py` 在 PostgreSQL 逐个对照 64 组 E02 输入，核对缺项和应用角色拒绝。原生 Q68 的组合收益阈值分别验证第 2、3 级选择及精确 Q72 来源，缺少读取器的选择器触发拒绝。
   - `test_b0_brief_precedence_publication.py` 使用原生 Q68 验证四级 Q69/Q60 首匹配、先序优先级、孤立追踪和不完整前缀回滚，以及发布和应用确认在真实提交响应丢失后的精确恢复。混合批回归在同一隔离库装配新版发布守卫，并回归原账单暂停简报和应用确认。
+  - `test_b0_brief_aggregate_thresholds.py` 从封存的 Q09 与同一 Q68/Q72 读取 cohort、配对和校准门槛，验证完整总体、确定性来源摘要、显式缺失、停止或继续的原规则判定，以及应用角色权限。
   - `test_b0_p09_o15_terminal_integration.py` 验证同库旧终态重放、新 BUY 与终态时钟、实际提交 ACK 恢复、原账本和结算后的原生恢复指标。
   - `test_b0_o15_deadline_proof.py` 用真实模拟 BUY 和原 Q77 验证初代未领取结算。数据库行锁跨过原截止时间后才取样，并核对原队列到期记录、分派策略漂移拒绝和观测前后持久行一致。
   - `test_b0_o15_deadline_witness.py` 从同一持锁事务的原生到期源生成 Q21 后像、Q75 普通字段与 O02 失败见证预览。独立复算规范字节、摘要和 UUID，覆盖队列记录到期前后及 Q02、账本、知识链和 Job 未写入。
