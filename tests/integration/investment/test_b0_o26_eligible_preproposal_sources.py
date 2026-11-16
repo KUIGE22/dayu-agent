@@ -53,6 +53,8 @@ from tests.integration.investment import test_b0_human_brief_external_gate as re
 from tests.integration.investment import test_b0_ineligible_checkpoints as o49_checkpoints
 from tests.integration.investment import test_b0_ineligible_proposal_finalization as proposal_fixture
 from tests.integration.investment import test_b0_ineligible_treatment_lines as o49
+from tests.integration.investment import test_b0_common_outcome_cut as native_cut
+from tests.integration.investment import test_b0_ineligible_unit_transitions as ineligible_transitions
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
@@ -70,6 +72,7 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
+from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_settlement_fixture import (
@@ -142,6 +145,7 @@ _FUNDING_AUTH_MISSING = (
 _G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
 _G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0d87ba18037bdfe787a15f23d35b7a8bc9325d2b98d05d9081f5b942a6796c4f")
 _MIXED_BUY_SQL = ("buy-mixed-execution.sql", "a8e5c79fc302646cf93b0464d35a2828149127b0a80fd9bba1e427648f7b015a")
+_MIXED_BATCH_SQL = (('settled-checkpoint-sell-evidence.sql', 'd0db46a5f83aa9c403ed5f216129b667af673d7d81e1d1929c6ce0c856c4ed00'), ('staged-o11-mixed-batch.sql', '9b53845e2b213b0568d49a599b04eb0bf2819b7221b9bbd52cfee32b7ae75aec'))
 _APPROVE_G02 = text("""
     SELECT dayu_g02_funding.approve_funding_v1(
         :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:policy_snapshot_sha256,
@@ -1515,9 +1519,80 @@ def _verify_mixed_o26_o27(
             sibling_sell_market=sibling_sell_market,
             peer_proposals=drafts[1:] if mode=="costed-buy-sell" else None,
         )
+        if mode=="costed-buy-sell":
+            _freeze_mixed_execution_batch(admin, app, monkeypatch, proposal)
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
+
+
+def _freeze_mixed_execution_batch(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row,
+) -> None:
+    """以 SYSTEM 从同批原生效果封存六个槽及 O49 来源；权限、回执或重放不符时抛异常。"""
+    entry = text("""
+        SELECT p.* FROM dayu_platform.stage_o11_mixed_batch_v1(
+            :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+            :decision_batch_id,:decision_batch_version,:decision_batch_sha256) p
+    """)
+    tables = (
+        "dayu_platform.quant_decision_batches", "dayu_platform.quant_decision_disposition_events",
+        "dayu_platform.quant_decision_disposition_projections", "dayu_o11_stage.mixed_batch_v1",
+    )
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        native_cut.install_common_outcome_cut_fixture(installer)
+        install_o11_buy_veto_fixture(installer)
+        ineligible_transitions.install_ineligible_unit_transitions_fixture(installer)
+        for name, digest in _MIXED_BATCH_SQL:
+            installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        economics = _read_economic_rows(installer, tenant, _ECONOMIC)
+    v6._assert_rejected(app, entry, keys, "42501", "permission denied for function stage_o11_mixed_batch_v1")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        v6._assert_rejected(executor, entry, keys, "25001", "O26_ELIGIBLE_POPULATION_REQUIRES_REPEATABLE_READ")
+        v6._assert_rejected(rr, entry, {**keys, "tenant": uuid4()}, "42501", "SETTLEMENT_SYSTEM_AUTHORIZATION_DENIED")
+        actual: list[Row] = []
+        message = "synthetic mixed C13 COMMIT acknowledgement loss"
+        commit = rr.dialect.do_commit
+        with rr.connect() as writer:
+            backend = writer.connection.driver_connection
+
+            def lose_ack(connection: PoolProxiedConnection) -> None:
+                """参数为驱动连接。实际提交后仅丢弃首个写者确认。"""
+                commit(connection)
+                if connection.driver_connection is backend:
+                    raise OSError(message)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(rr.dialect, "do_commit", lose_ack)
+                with pytest.raises(OSError, match=message), writer.begin():
+                    v6._tenant(writer, keys)
+                    actual.extend(dict(row) for row in writer.execute(entry, keys).mappings())
+                    assert [row["arm_code"] for row in actual] == [*o11._ARMS, *o11._ARMS]
+                    assert all(row["disposition"] == "EFFECT_CLOSED" and row["row_version"] == 2 for row in actual)
+            writer.invalidate()
+        with admin.begin() as reader:
+            reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+            snapshot = _read_economic_rows(reader, tenant, tables)
+            assert len(snapshot[tables[1]]) == 18 and len(snapshot[tables[2]]) == 6
+            assert len(snapshot[tables[3]]) == 1
+            assert reader.execute(text("""
+                SELECT b.input_state,b.execution_state,b.input_row_version,b.execution_row_version,
+                       cardinality(s.checkpoints),jsonb_array_length(s.ineligible_manifest),
+                       jsonb_array_length(s.ineligible_manifest->0->2)
+                FROM dayu_platform.quant_decision_batches b JOIN dayu_o11_stage.mixed_batch_v1 s
+                 USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+                        decision_batch_id,decision_batch_version,decision_batch_sha256)
+                WHERE b.tenant_id=:tenant_id AND b.decision_batch_id=:decision_batch_id
+            """), keys).one() == ("FROZEN", "ALL_SLOTS_TERMINAL", 2, 1, 6, 1, 3)
+        with rr.begin() as retry:
+            v6._tenant(retry, keys)
+            assert retry.connection.driver_connection is not backend
+            assert [dict(row) for row in retry.execute(entry, keys).mappings()] == actual
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, tables) == snapshot
+        assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
 
 
 def _issue_mixed_execution_member(
