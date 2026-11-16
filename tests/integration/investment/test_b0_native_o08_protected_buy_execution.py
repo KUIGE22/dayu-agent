@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, text
 
+from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
 from tests.integration.investment import test_b0_human_brief_external_gate as reviewers
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
@@ -56,6 +57,7 @@ def _commit_policy(
     monkeypatch: pytest.MonkeyPatch,
     *, return_window_seconds: int = 1, required_external_gate_codes: tuple[str, ...] = (),
     security_id: UUID | None = None, forward_reference: bool = False,
+    sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
 ) -> tuple[Row, UUID, Row]:
     """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
     window_start = due if forward_reference else cutoff - timedelta(seconds=1)
@@ -68,7 +70,7 @@ def _commit_policy(
         window_end=window_start + timedelta(seconds=2),
         reference_max_age_microseconds=2_000_000,
         return_window_seconds=return_window_seconds,
-        required_external_gate_codes=required_external_gate_codes,
+        required_external_gate_codes=required_external_gate_codes, sell_fees=sell_fees,
         settlement_deadline_after_due_us=_SETTLEMENT_WINDOW // timedelta(microseconds=1),
     )
     policy_id = uuid4()
@@ -86,7 +88,7 @@ def _commit_policy(
             tenant_id=tenant,
             policy_snapshot_id=policy_id,
             market_opens=(market_open, due),
-            security_id=security_id,
+            security_id=security_id, lot_size=lot_size,
         )
 
     intake = {**scope, **o02_intake_parameters(plan, uuid4())}

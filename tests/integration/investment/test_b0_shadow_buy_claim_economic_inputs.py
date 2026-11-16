@@ -129,7 +129,8 @@ def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> N
 
 def seed_opening_for_portfolio(
     conn: Connection, portfolio: Row, *, balance: int, opening_time: datetime | None = None,
-    cash_account_id: UUID | None = None, cash_transaction_id: UUID | None = None, lot_transaction_id: UUID | None = None,
+    cash_account_id: UUID | None = None, cash_transaction_id: UUID | None = None,
+    lot_transactions: tuple[tuple[UUID, UUID], ...] | None = None,
     opening_manifests: tuple[bytes, bytes] | None = None,
 ) -> None:
     """沿原 O44/O14 写合成开仓。参数为组合、余额、时间、资源 ID 及可选两段业务原字节。
@@ -167,11 +168,16 @@ def seed_opening_for_portfolio(
             RETURNING cash_account_id
         """), cash).scalar_one() == cash["cash_account_id"]
     seed_opening_cash_ledger(conn, opening, cash, transaction_id=cash_transaction_id)
-    _seed_opening_position(conn, opening, opened, transaction_id=lot_transaction_id)
+    if lot_transactions is None:
+        _seed_opening_position(conn, opening, opened)
+    else:
+        for ordinal, (lot_id, transaction_id) in enumerate(lot_transactions, 1):
+            _seed_opening_position(conn, opening, opened, lot_id=lot_id, transaction_id=transaction_id, ordinal=ordinal)
 
 
 def _seed_opening_position(
     conn: Connection, authority: Row, portfolio: Row, *, transaction_id: UUID | None = None,
+    lot_id: UUID | None = None, ordinal: int = 1,
 ) -> None:
     """为合成 Q17 写原生 OPENING_POSITION 的借贷分录。
 
@@ -180,6 +186,8 @@ def _seed_opening_position(
         authority: 原 O44 OPENING 权威。
         portfolio: 同一 Q15 已推进头。
         transaction_id: 清单首写时声明的可选同一原生分录身份。
+        lot_id: 明确匹配的开仓批次，省略时要求只有一批。
+        ordinal: 从现金分录后的第一笔起递增的原生分录序号。
     Returns:
         无。
     Raises:
@@ -189,12 +197,13 @@ def _seed_opening_position(
         SELECT * FROM dayu_platform.shadow_position_lots
         WHERE (tenant_id,portfolio_id,portfolio_version,portfolio_sha256)
             = (:tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256) AND creation_origin='OPENING'
-    """), portfolio).mappings().one())
+          AND (CAST(:opening_lot AS uuid) IS NULL OR lot_id=CAST(:opening_lot AS uuid))
+    """), {**portfolio, "opening_lot": lot_id}).mappings().one())
     amount = lot["quantity"]
     transaction: Row = {
         **admission.fields(portfolio, genesis._IDENTITY), **admission.fields(authority, _ECONOMIC_TRIPLE),
         "ledger_transaction_id": uuid4() if transaction_id is None else transaction_id,
-        "transaction_version": 1, "economic_transaction_ordinal": 1,
+        "transaction_version": 1, "economic_transaction_ordinal": ordinal,
         "transaction_kind": "OPENING", "transaction_amount_minor": amount, "security_id": lot["security_id"],
         "currency": lot["currency"], "created_at": authority["created_at"],
     }

@@ -2,7 +2,7 @@
 
 from base64 import b64encode
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -31,13 +31,26 @@ _TYPES = {
 
 
 @dataclass(frozen=True, slots=True)
+class OpeningLot:
+    """先于原生账本首写确定的合成持仓与分录。"""
+
+    lot: UUID
+    transaction: UUID
+    quantity: int = 10
+    days_before_cutoff: int = 0
+
+    def acquired_on(self, market_date: str) -> str:
+        """按合成截点日期返回取得日。日期格式非法时抛 ValueError。"""
+        return (date.fromisoformat(market_date) - timedelta(days=self.days_before_cutoff)).isoformat()
+
+
+@dataclass(frozen=True, slots=True)
 class OpeningResourceIds:
-    """在原生账本写入前确定待封存清单使用的四个合成 UUID。"""
+    """原开仓清单用的合成现金账户、分录和有序持仓。"""
 
     cash: UUID
-    lot: UUID
     cash_transaction: UUID
-    lot_transaction: UUID
+    lots: tuple[OpeningLot, ...]
 
 
 def _payload(kind: str, facts: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -51,17 +64,21 @@ def _payload(kind: str, facts: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 def _lines(
-    domain: str, tenant: UUID, scope: dict[str, JsonValue], cash: dict[str, JsonValue], lot: dict[str, JsonValue],
+    domain: str, tenant: UUID, scope: dict[str, JsonValue], cash: dict[str, JsonValue], lots: list[JsonValue],
 ) -> dict[str, JsonValue]:
-    """编码原有序现金和持仓人口及两个根，返回 G02 负载字段，序列化失败时传播异常。"""
-    return {"cash_count": 1, "lot_count": 1, "cash_lines": [cash], "lot_lines": [lot],
-            **{
-                f"{kind}_root_sha256": codec._domain_hash(
-                    f"DAYU_SHADOW_{domain}_{kind.upper()}_ITEMS_V1",
-                    codec._canonical({"tenant_id": str(tenant), "scope": scope, "declared_count": 1, "items": [line]}),
-                )
-                for kind, line in (("cash", cash), ("lot", lot))
-            }}
+    """编码原有序现金和持仓及两个来源根，返回 G02 负载字段，序列化失败时传播异常。"""
+    population: tuple[tuple[str, list[JsonValue]], ...] = (("cash", [cash]), ("lot", lots))
+    return {
+        **{f"{kind}_count": len(items) for kind, items in population},
+        "cash_lines": [cash], "lot_lines": lots,
+        **{
+            f"{kind}_root_sha256": codec._domain_hash(
+                f"DAYU_SHADOW_{domain}_{kind.upper()}_ITEMS_V1",
+                codec._canonical({"tenant_id": str(tenant), "scope": scope, "declared_count": len(items), "items": items}),
+            )
+            for kind, items in population
+        },
+    }
 
 
 def _persist(
@@ -130,19 +147,20 @@ def stage_typed_opening_map(
             scope[key] = str(item) if isinstance(item, UUID) else item
     currency: dict[str, JsonValue] = {"currency": "USD", "minor_unit_exponent": 2}
     cash: dict[str, JsonValue] = {"funding_ordinal": 0, "currency_unit": currency, "balance_minor": balance}
-    lot: dict[str, JsonValue] = {
-        "funding_ordinal": 0, "security_id": str(security), "currency_unit": currency,
+    lots: list[dict[str, JsonValue]] = [{
+        "funding_ordinal": ordinal, "security_id": str(security), "currency_unit": currency,
         "quantity_unit": {"security_id": str(security), "unit_name": "SHARE", "integer_unit_multiplier": 1},
-        "quantity": 10, "settled_quantity": 10, "unit_cost_minor": 137, "acquired_market_date": market_date,
-    }
+        "quantity": entry.quantity, "settled_quantity": entry.quantity, "unit_cost_minor": 137,
+        "acquired_market_date": entry.acquired_on(market_date),
+    } for ordinal, entry in enumerate(ids.lots)]
     funding_scope = codec._domain_hash("DAYU_STAGED_O16_FUNDING_SCOPE_V1", codec._canonical([str(tenant)]))
     funding, _ = _persist(conn, tenant, _FUNDING, "SHADOW_FUNDING_V1", funding_scope, stamp, {
         "funding_declaration": _payload("authorized-shadow-funding-declaration", {
-            "tenant_id": str(tenant), "mode": "AUTHORIZED_SIMULATION_ROOT", "cash_items": [cash], "lot_items": [lot],
+            "tenant_id": str(tenant), "mode": "AUTHORIZED_SIMULATION_ROOT", "cash_items": [cash], "lot_items": list(lots),
         }),
         **_lines("FUNDING", tenant, {"tenant_id": str(tenant)},
                  {**cash, "creation_facts": _payload("shadow-funding-cash-facts", {"item": cash})},
-                 {**lot, "creation_facts": _payload("shadow-funding-lot-facts", {"item": lot})}),
+                 [{**lot, "creation_facts": _payload("shadow-funding-lot-facts", {"item": lot})} for lot in lots]),
     }, [])
     common: dict[str, JsonValue] = {"created_at_native": codec._epoch_microseconds(stamp), "scope": scope, "funding": funding}
     cash_facts = _payload("shadow-opening-cash-facts", {
@@ -152,19 +170,23 @@ def stage_typed_opening_map(
             "security_id": {"kind": "NONE"},
         },
     })
-    lot_facts = _payload("shadow-opening-lot-facts", {
-        **common, "lot_id": str(ids.lot), "item": lot, "transaction_plan": {
-            "funding_ordinal": 0, "ledger_transaction_id": str(ids.lot_transaction), "transaction_version": 1,
-            "branch": "OPENING_POSITION", "currency": "USD", "amount_minor": 10, "resource_id": str(ids.lot),
-            "security_id": {"kind": "VALUE", "value": str(security)},
-        },
-    })
+    opening_lots: list[JsonValue] = []
+    for entry, lot in zip(ids.lots, lots, strict=True):
+        facts = _payload("shadow-opening-lot-facts", {
+            **common, "lot_id": str(entry.lot), "item": lot, "transaction_plan": {
+                "funding_ordinal": lot["funding_ordinal"], "ledger_transaction_id": str(entry.transaction),
+                "transaction_version": 1, "branch": "OPENING_POSITION", "currency": "USD",
+                "amount_minor": entry.quantity, "resource_id": str(entry.lot),
+                "security_id": {"kind": "VALUE", "value": str(security)},
+            },
+        })
+        opening_lots.append({**lot, "lot_id": str(entry.lot), "reserved_quantity": 0, "creation_facts": facts})
     opening_scope = codec._domain_hash("DAYU_STAGED_O16_OPENING_SCOPE_V1", codec._canonical(scope))
     opening, raw = _persist(conn, tenant, _OPENING, "SHADOW_OPENING_V1", opening_scope, stamp, {
         "scope": scope, "funding": funding,
         **_lines("OPENING", tenant, scope,
                  {**cash, "account_id": str(ids.cash), "reserved_minor": 0, "creation_facts": cash_facts},
-                 {**lot, "lot_id": str(ids.lot), "reserved_quantity": 0, "creation_facts": lot_facts}),
+                 opening_lots),
     }, [{**funding, "ordinal": 0, "role": "FUNDING"}])
     result: Row = {"opening_manifest_sha256": codec._domain_hash("DAYU_SHADOW_OPENING_MANIFEST_V1", raw)}
     for prefix, source in (("funding", funding), ("opening", opening)):

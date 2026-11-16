@@ -64,7 +64,8 @@ class BuyGenesisProfile:
 
 def _configuration(tenant: UUID, currency: str, return_window_seconds: int,
                    reference_max_age_microseconds: int, mark_max_age_microseconds: int,
-                   settlement_deadline_after_due_us: int, external_gate_codes: tuple[str, ...]) -> dict[str, JsonValue]:
+                   settlement_deadline_after_due_us: int, external_gate_codes: tuple[str, ...],
+                   sell_fees: tuple[JsonValue, ...]) -> dict[str, JsonValue]:
     """在固定合成八源形状中明确绑定租户、币种及绝对年龄限制。"""
     assert len(currency) == 3 and currency.isascii() and currency.isalpha() and currency.isupper()
     assert 0 < return_window_seconds <= 2**63 - 1
@@ -90,6 +91,7 @@ def _configuration(tenant: UUID, currency: str, return_window_seconds: int,
     settlement["deadline_after_due_us"] = settlement_deadline_after_due_us
     brief["required_external_gate_codes"] = list(external_gate_codes)
     assert (values["FEE"]["buy_fees"], values["FEE"]["sell_fees"], values["FEE"]["slippage_ppm"]) == ([], [], 0)
+    values["FEE"]["sell_fees"] = list(sell_fees)
     return document
 
 
@@ -183,11 +185,11 @@ def publish_buy_genesis_profile(
     window_start: datetime, window_end: datetime, return_window_seconds: int = 1,
     cutoff_at: datetime | None = None, reference_max_age_microseconds: int = 0,
     mark_max_age_microseconds: int = 0, currency: str = "USD", settlement_deadline_after_due_us: int = 120_000_000,
-    required_external_gate_codes: tuple[str, ...] = (),
+    required_external_gate_codes: tuple[str, ...] = (), sell_fees: tuple[JsonValue, ...] = (),
 ) -> BuyGenesisProfile:
     """经真实管理员注册和发布八项 Q02，提交后在另一物理连接验证零写入重放。"""
     config = _configuration(tenant, currency, return_window_seconds, reference_max_age_microseconds,
-                            mark_max_age_microseconds, settlement_deadline_after_due_us, required_external_gate_codes)
+                            mark_max_age_microseconds, settlement_deadline_after_due_us, required_external_gate_codes, sell_fees)
     policy_bytes = buy_policy_bytes(config, as_of_at=as_of_at, execution_window_id=execution_window_id,
                                    window_start=window_start, window_end=window_end, cutoff_at=cutoff_at)
     config_bytes = codec._canonical(config)

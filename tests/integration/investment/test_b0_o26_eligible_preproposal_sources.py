@@ -68,7 +68,7 @@ from tests.integration.investment.o16_r21_mark_fixture import (
     stage_r21_prior_close,
 )
 from tests.integration.investment.o16_opening_map_fixture import (
-    OpeningResourceIds, read_typed_opening_manifests, stage_typed_opening_map,
+    OpeningLot, OpeningResourceIds, read_typed_opening_manifests, stage_typed_opening_map,
 )
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
@@ -304,6 +304,7 @@ def _stage_preproposal(
     admin: Engine, patch: pytest.MonkeyPatch, *, forward_reference: bool = False,
     wrong_economic_manifest: Literal["ECONOMIC_GENESIS", "OPENING"] | None = None,
     prior_close_minor: int = 100, observe_opening_lot: bool = False,
+    opening_lots: tuple[OpeningLot, ...] | None = None, sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -313,7 +314,10 @@ def _stage_preproposal(
         forward_reference: 使用独立向前执行窗口和 Q03 前一收盘，省略成交配置。
         wrong_economic_manifest: 在指定 Q74 操作中故意引用同一组合的另一段 G02 原字节。
         prior_close_minor: 原行情守卫接收的合成前收盘价。
-        observe_opening_lot: 由原 O44 为开仓批次写 LOT 观察收据。
+        observe_opening_lot: 由原 O44 为每个开仓批次写 LOT 观察收据。
+        opening_lots: 可选的有序持仓和分录清单，用于同证券批次竞争。
+        sell_fees: 原 Genesis8 发布的合成卖出费率。
+        lot_size: 原单位策略封存的整手大小。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -349,7 +353,9 @@ def _stage_preproposal(
         if (due + timedelta(seconds=3)).date() != due.date():
             due = due.replace(hour=0, minute=0, second=10, microsecond=0) + timedelta(days=1)
         cutoff = due.replace(hour=16, minute=0, second=1, microsecond=0) - timedelta(days=1)
-    policy, security, _ = usd._commit_policy(admin, tenant, cutoff, due, patch, forward_reference=forward_reference)
+    policy, security, _ = usd._commit_policy(
+        admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
+    )
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
     reference = stage_r21_prior_close(admin, market, price_minor=prior_close_minor) if forward_reference else None
@@ -366,8 +372,11 @@ def _stage_preproposal(
     )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
-        opening_ids = OpeningResourceIds(uuid4(), uuid4(), uuid4(), uuid4()) if forward_reference else None
-        portfolio, lot, scope, stamp = prepare_native_buy_preproposal_scope(
+        opening_ids = None
+        if forward_reference:
+            entries = (OpeningLot(uuid4(), uuid4()),) if opening_lots is None else opening_lots
+            opening_ids = OpeningResourceIds(uuid4(), uuid4(), entries)
+        portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
             conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
             opening_ids=opening_ids,
         )
@@ -393,13 +402,14 @@ def _stage_preproposal(
             conn, portfolio, balance=1000, opening_time=opening_time,
             cash_account_id=None if opening_ids is None else opening_ids.cash,
             cash_transaction_id=None if opening_ids is None else opening_ids.cash_transaction,
-            lot_transaction_id=None if opening_ids is None else opening_ids.lot_transaction,
+            lot_transactions=None if opening_ids is None else tuple((entry.lot, entry.transaction) for entry in opening_ids.lots),
             opening_manifests=operation_manifests,
         )
         if observe_opening_lot:
-            assert operation_manifests is not None
-            economic._append(conn, portfolio, economic._OPENING, subject_kind="LOT", subject_id=lot["lot_id"],
-                             overrides={"manifest": operation_manifests[1], "operation_time": opening_time})
+            assert operation_manifests is not None and opening_ids is not None
+            for entry in opening_ids.lots:
+                economic._append(conn, portfolio, economic._OPENING, subject_kind="LOT", subject_id=entry.lot,
+                                 overrides={"manifest": operation_manifests[1], "operation_time": opening_time})
         valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
         keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
@@ -1620,6 +1630,74 @@ def test_o16_baseline_materialization_rolls_back_and_recovers_commit_ack_loss(
             assert observer.execute(_MATERIALIZE_O16, keys).mappings().one() == batch
         with observer.begin():
             assert _read_economic_rows(observer, tenant, relations) == committed
+
+
+def test_o16_sell_multi_lot_preserves_fifo_and_positive_fee(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在隔离 PostgreSQL 核对多批次 FIFO、整手和原卖出费。血缘或业务值失配时抛异常。"""
+    admin, _ = shadow_v6_candidate_pg
+    chosen = OpeningLot(UUID(int=20), uuid4(), quantity=4, days_before_cutoff=1)
+    lots = (
+        OpeningLot(UUID(int=30), uuid4(), quantity=40, days_before_cutoff=1),
+        OpeningLot(UUID(int=5), uuid4(), quantity=5),
+        chosen,
+        OpeningLot(UUID(int=10), uuid4(), quantity=1, days_before_cutoff=2),
+    )
+    fees: tuple[JsonValue, ...] = ({
+        "component_key": "commission", "notional_rate": {"numerator": 1, "denominator": 100},
+        "quantity_rate": {"numerator": 0, "denominator": 1}, "fixed_minor": 7,
+        "minimum_minor": 0, "maximum_minor": {"kind": "NONE"},
+    },)
+    keys, _, _, mark, reference = _stage_preproposal(
+        admin, monkeypatch, forward_reference=True, prior_close_minor=1000, observe_opening_lot=True,
+        opening_lots=lots, sell_fees=fees, lot_size=2,
+    )
+    assert reference is not None
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        o11._complete_inputs(installer, keys)
+        approve_r21_mark(installer, keys, mark)
+        approve_r21_prior_close(installer, keys, reference)
+        before = _read_economic_rows(installer, tenant, _ECONOMIC)
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        capture = owner.execute(_SEAL_O16_CAPTURE, keys).mappings().one()
+        batch = owner.execute(_MATERIALIZE_O16, keys).mappings().one()
+        # 用同一封存 Q09 验证费用现金不足时缩到一手或 HOLD。
+        cash_bounds = owner.execute(text("""
+            SELECT scenario.cash, allocation.quantity, allocation.required_cash, allocation.hold_reason
+            FROM dayu_platform.quant_policy_snapshots p
+            CROSS JOIN (VALUES (26), (46), (47)) scenario(cash)
+            CROSS JOIN LATERAL dayu_platform._allocate_staged_o16_opening_v1(p,50,11,2,1000,scenario.cash,4) allocation
+            WHERE (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
+                = (:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
+            ORDER BY scenario.cash
+        """), keys).all()
+        assert cash_bounds == [(26, 0, 0, "CASH_LIMIT"), (46, -2, 27, None), (47, -4, 47, None)]
+    with admin.begin() as observer:
+        v6._tenant(observer, keys)
+        assert observer.execute(_READ_BASELINE_Q22, keys).mappings().one() == batch
+        artifact = observer.execute(_READ_BASELINE_Q02, keys).mappings().one()
+        [unit] = loads(artifact["inline_bytes"])["units"]
+        [_, opening] = loads(capture["inline_bytes"])["economic_commits"]
+        assert opening["transactions"]["declared_count"] == 5 and opening["postings"]["declared_count"] == 10
+        selection = unit["selected_sell_lot"]
+        assert unit["current_settled_quantity"] == 50 and unit["raw_settled_target_quantity"]["value"] == 11
+        assert selection["available_quantity"] == chosen.quantity
+        assert _physical_column(selection["lot"], "lot_id") == str(chosen.lot)
+        assert _physical_column(selection["projection_receipt"], "lot_id") == str(chosen.lot)
+        assert _physical_column(selection["creation_lineage"][0], "ledger_transaction_id") == str(chosen.transaction)
+        line = observer.execute(_READ_BASELINE_Q23, keys).mappings().one()
+        assert (line["current_quantity"], line["baseline_target_quantity"], line["delta_quantity"], line["lot_size"],
+                line["side"], line["risk_direction"], line["reference_price_minor"], line["required_cash_minor"]) == (
+            50, 46, -4, 2, "SELL", "REDUCING", 1000, 47,
+        )
+        assert _read_economic_rows(observer, tenant, _ECONOMIC) == before
 
 
 def test_o16_sell_without_original_lot_observation_does_not_publish(

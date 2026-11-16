@@ -25,7 +25,7 @@ from tests.integration.investment import test_b0_opening_cash_lot_identity as op
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment import test_b0_shadow_buy_claim_economic_inputs as funding
 from tests.integration.investment import test_b0_shadow_fill_source_selection as sources
-from tests.integration.investment.o16_opening_map_fixture import OpeningResourceIds, stage_typed_opening_map
+from tests.integration.investment.o16_opening_map_fixture import OpeningLot, OpeningResourceIds, stage_typed_opening_map
 from tests.integration.investment.o28_research_parent import Row
 
 _PG_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -98,7 +98,7 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
         assert isinstance(manifest, dict) and isinstance(knowledge := manifest["knowledge"], dict)
         assert knowledge == document["knowledge"] and knowledge["timezone_name"] == "UTC"
         assert isinstance(units := manifest["unit_policies"], list) and len(units) == 1
-        assert isinstance(unit := units[0], dict) and unit["lot_size"] == 1
+        assert isinstance(unit := units[0], dict) and isinstance(size := unit["lot_size"], int) and size > 0
         assert isinstance(raw_security := unit["security_id"], str)
         security = UUID(raw_security)
         assert isinstance(mapping := unit["execution_instrument"], dict)
@@ -203,15 +203,19 @@ def prepare_native_buy_preproposal_scope(
         conn, experiment, tenant, stamp, market, assessment_funding=assessment_funding, registered_arm_id=registered_arm_id,
         opening_ids=opening_ids,
     )
-    lot: Row = {
-        **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4() if opening_ids is None else opening_ids.lot,
-        "security_id": market.security_id, "acquired_market_date": market.cutoff_at.date().isoformat(),
-        "creation_origin": "OPENING", "quantity": 10, "settled_quantity": 10, "reserved_quantity": 0,
-        "unit_cost_minor": 137, "currency": "USD", "row_version": 0,
-        "lot_creation_sha256": phase._named_digest("o08-opening-lot-creation"),
-        "projection_sha256": phase._named_digest("o08-opening-lot-projection"), "created_at": stamp,
-    }
-    opening._insert_resource(conn, opening._LOT, lot)
+    entries = (OpeningLot(uuid4(), uuid4()),) if opening_ids is None else opening_ids.lots
+    lots: list[Row] = []
+    for entry in entries:
+        lot: Row = {
+            **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": entry.lot,
+            "security_id": market.security_id, "acquired_market_date": entry.acquired_on(market.cutoff_at.date().isoformat()),
+            "creation_origin": "OPENING", "quantity": entry.quantity, "settled_quantity": entry.quantity,
+            "reserved_quantity": 0, "unit_cost_minor": 137, "currency": "USD", "row_version": 0,
+            "lot_creation_sha256": phase._named_digest(f"o08-opening-lot-creation:{entry.lot}"),
+            "projection_sha256": phase._named_digest(f"o08-opening-lot-projection:{entry.lot}"), "created_at": stamp,
+        }
+        opening._insert_resource(conn, opening._LOT, lot)
+        lots.append(lot)
     phase._seed_unit_eligibility(conn, unit, "ELIGIBLE")
     unit_key = {name: unit[name] for name in phase._UNIT_KEY}
     assert isinstance(window := market.window["execution_window_id"], str)
@@ -221,7 +225,7 @@ def prepare_native_buy_preproposal_scope(
         "slot_policy_sha256": phase._named_digest("o08-buy-slot-policy"),
         "slot_sha256": slot_sha256, "created_at": stamp,
     })
-    return portfolio, lot, scope, stamp
+    return portfolio, lots[0], scope, stamp
 
 
 def _seed_buy_parents(

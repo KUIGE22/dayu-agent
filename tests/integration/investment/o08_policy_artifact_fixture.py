@@ -251,6 +251,7 @@ def _plan_weight_source(
 def _plan_unit(
     scope: _Scope, security: UUID, mapping_id: UUID, knowledge: dict[str, JsonValue],
     currency: JsonValue, weights: _Artifact, instrument: _Artifact, calendar: _Artifact, timezone_material: _Artifact,
+    *, lot_size: int,
 ) -> _PlannedArtifact:
     """构造与聚合同一知识窗、币种和具体证券映射的一项原生单位政策。"""
     roster: list[JsonValue] = [
@@ -268,7 +269,7 @@ def _plan_unit(
             "ordinal": 0, "security_id": str(security), "historical_instrument": ref, "execution_instrument": ref,
             "currency_unit": currency, "quantity_unit": {"security_id": str(security), "unit_name": "fixture.share",
                                                         "integer_unit_multiplier": 1},
-            "lot_size": 1, "execution_limits": {
+            "lot_size": lot_size, "execution_limits": {
                 "maximum_target_quantity": 100, "maximum_incremental_buy_quantity": 100,
                 "maximum_incremental_buy_cash_minor": 10000, "maximum_fill_quantity_per_event": 100,
             },
@@ -282,7 +283,7 @@ def plan_o08_policy_artifacts(
     conn: Connection, policy_bytes: bytes, genesis_refs: Sequence[Mapping[str, JsonValue]], *,
     tenant_id: UUID, policy_snapshot_id: UUID, policy_snapshot_version: int = 1, security_id: UUID | None = None,
     strategy_fault: Literal["root", "security"] | None = None,
-    market_opens: tuple[datetime, datetime] | None = None,
+    market_opens: tuple[datetime, datetime] | None = None, lot_size: int = 1,
 ) -> O08PolicyArtifacts:
     """只读核对真实 Genesis8 Q02，并用原 full34 策略构造六项完整待发布后像。
 
@@ -296,6 +297,7 @@ def plan_o08_policy_artifacts(
         security_id: 可选的实际证券标识，默认生成一个合成标识。
         strategy_fault: 可选负例，改变两处共同声明的权重根或让实际权重指向另一证券。
         market_opens: 可选的当前和下一市场开盘，用于实际合成 FILL 的日历。
+        lot_size: 封存于证券单位策略的整手大小。
     Returns:
         六项待发布完整 Q02、有序来源，以及独立审核所需的参数。
     Raises:
@@ -343,7 +345,7 @@ def plan_o08_policy_artifacts(
         scope, security, document["strategy_profile"], as_of, strategy_fault=strategy_fault,
     )
     unit = _plan_unit(scope, security, mapping_id, knowledge, document["currency_unit"],
-                      weights, instrument, calendar, timezone_material)
+                      weights, instrument, calendar, timezone_material, lot_size=lot_size)
     direct = (weights, unit, calendar, timezone_material)
     roles = (*_DIRECT_ROLES, *("POLICY_SOURCE",) * len(genesis))
     roster: list[JsonValue] = [
