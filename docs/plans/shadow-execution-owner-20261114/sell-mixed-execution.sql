@@ -45,6 +45,109 @@ EXCEPTION WHEN no_data_found THEN
 END;
 $body$;
 
+-- 由已领取的具名 SELL 从原 Q65 建立同一原生 C48 槽。组合写者仍负责 O28 和经济提交。
+CREATE FUNCTION dayu_shadow_execution._materialize_assessed_sell_checkpoint_v1(p_tenant uuid,p_request uuid)
+RETURNS dayu_platform.unit_arm_continuation_checkpoints
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $peer$
+DECLARE
+    source record;
+    risk dayu_platform.risk_verdicts;
+    scope jsonb;
+    expected dayu_platform.unit_arm_continuation_checkpoints;
+    actual dayu_platform.unit_arm_continuation_checkpoints;
+    invalid constant text:='SHADOW_ASSESSED_SELL_CHECKPOINT_INVALID';
+BEGIN
+    IF current_user<>'dayu_platform_function_owner' OR p_tenant IS NULL OR p_request IS NULL
+       OR current_setting('app.tenant_id',true) IS DISTINCT FROM p_tenant::text THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    PERFORM dayu_shadow_execution._assert_sell_fill_t0_native_v1(true);
+    SELECT m.risk,s.execution_window_id,t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256
+    INTO STRICT source
+    FROM dayu_shadow_execution._read_mixed_sell_population_v1(p_tenant,p_request) m
+    CROSS JOIN LATERAL (SELECT (m.line).*) l
+    JOIN dayu_platform.treatment_lines t USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+        decision_batch_id,decision_batch_version,decision_batch_sha256,arm_id,arm_code,portfolio_id,portfolio_version,
+        portfolio_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id,
+        treatment_line_id,treatment_line_version,treatment_line_sha256)
+    JOIN dayu_platform.quant_decision_slots s USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+        decision_batch_id,decision_batch_version,decision_batch_sha256,arm_id,arm_code,unit_id,unit_version,unit_sha256,
+        candidate_id,security_id)
+    WHERE l.arm_code IN ('A1','A2') AND t.consumption_disposition='USABLE'
+      AND num_nonnulls(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)=3;
+    risk:=source.risk;
+    scope:=to_jsonb(risk)-ARRAY['baseline_allocation_batch_id','baseline_version','baseline_sha256',
+        'baseline_line_ordinal','baseline_line_sha256','treatment_line_id','treatment_line_version','treatment_line_sha256',
+        'proposal_id','proposal_version','proposal_sha256','proposal_line_ordinal','proposal_line_sha256','risk_verdict_id',
+        'verdict_sha256','verdict','current_quantity','accepted_target_quantity','accepted_delta_quantity','lot_size',
+        'reason_code','portfolio_snapshot_sha256','market_snapshot_sha256','risk_policy_sha256','created_at']
+        ||jsonb_build_object('execution_window_id',source.execution_window_id);
+    expected:=jsonb_populate_record(NULL::dayu_platform.unit_arm_continuation_checkpoints,scope);
+    expected.checkpoint_id:=dayu_platform._economic_uuid_v1_internal(convert_to('DAYU_BUY_CONTINUATION_CHECKPOINT_V1','UTF8')
+        ||decode('00','hex')||dayu_platform.encode_pg_retained_json_value_v1(scope::json,1));
+    expected.checkpoint_version:=1;
+    expected.supersession_version:=0;
+    expected.assessment_execution_evidence_id:=source.assessment_execution_evidence_id;
+    expected.evidence_version:=source.evidence_version;
+    expected.evidence_sha256:=source.evidence_sha256;
+    expected.state:='PENDING_ASSESSMENT';
+    expected.row_version:=0;
+    expected.created_at:=clock_timestamp();
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    INSERT INTO dayu_platform.unit_arm_continuation_checkpoints (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,decision_batch_id,decision_batch_version,
+        decision_batch_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id,arm_id,arm_code,portfolio_id,
+        portfolio_version,portfolio_sha256,execution_window_id,checkpoint_id,checkpoint_version,
+        assessment_execution_evidence_id,evidence_version,evidence_sha256,state,supersession_version,checkpoint_sha256,
+        row_version,created_at
+    ) VALUES (
+        expected.tenant_id,expected.experiment_id,expected.experiment_version,expected.experiment_config_sha256,
+        expected.decision_batch_id,expected.decision_batch_version,expected.decision_batch_sha256,
+        expected.unit_id,expected.unit_version,expected.unit_sha256,expected.candidate_id,expected.security_id,
+        expected.arm_id,expected.arm_code,expected.portfolio_id,expected.portfolio_version,expected.portfolio_sha256,
+        expected.execution_window_id,expected.checkpoint_id,expected.checkpoint_version,
+        expected.assessment_execution_evidence_id,expected.evidence_version,expected.evidence_sha256,expected.state,
+        expected.supersession_version,expected.checkpoint_sha256,expected.row_version,expected.created_at
+    ) ON CONFLICT ON CONSTRAINT uq_checkpoint_unit_arm_portfolio DO NOTHING;
+
+    SELECT q.* INTO STRICT actual FROM dayu_platform.unit_arm_continuation_checkpoints q
+    WHERE (q.tenant_id,q.checkpoint_id,q.checkpoint_version)=(p_tenant,expected.checkpoint_id,1) FOR UPDATE;
+    IF ((actual.state,actual.row_version) IN (('PENDING_ASSESSMENT',0),('TREATMENT_TERMINAL',1),('PROPOSAL_INCLUDED',2)))
+       IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    expected.state:=actual.state;
+    expected.row_version:=actual.row_version;
+    expected.created_at:=actual.created_at;
+    expected.consumption_disposition:=CASE WHEN actual.row_version>0 THEN 'USABLE' END;
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    IF actual IS DISTINCT FROM expected THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    WHILE actual.row_version<2 LOOP
+        expected.row_version:=actual.row_version+1;
+        expected.state:=CASE expected.row_version WHEN 1 THEN 'TREATMENT_TERMINAL' ELSE 'PROPOSAL_INCLUDED' END;
+        expected.consumption_disposition:='USABLE';
+        expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+        UPDATE dayu_platform.unit_arm_continuation_checkpoints q
+        SET (state,row_version,consumption_disposition,checkpoint_sha256)=
+            (expected.state,expected.row_version,expected.consumption_disposition,expected.checkpoint_sha256)
+        WHERE (q.tenant_id,q.checkpoint_id,q.checkpoint_version)=(p_tenant,expected.checkpoint_id,1)
+          AND q IS NOT DISTINCT FROM actual
+        RETURNING q.* INTO STRICT actual;
+        IF actual IS DISTINCT FROM expected THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    END LOOP;
+    RETURN actual;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$peer$;
+
+ALTER FUNCTION dayu_shadow_execution._materialize_assessed_sell_checkpoint_v1(uuid,uuid)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_shadow_execution._materialize_assessed_sell_checkpoint_v1(uuid,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_shadow_fill_publisher;
+GRANT INSERT (assessment_execution_evidence_id,evidence_version,evidence_sha256), UPDATE (consumption_disposition)
+ON dayu_platform.unit_arm_continuation_checkpoints TO dayu_platform_function_owner;
+
 CREATE FUNCTION dayu_shadow_execution._read_mixed_sell_opening_v1(
     p_risk dayu_platform.risk_verdicts,p_portfolio dayu_platform.shadow_portfolios
 ) RETURNS TABLE (lot_id uuid,lot_document json,receipt_document json)
@@ -206,7 +309,7 @@ BEGIN
     END IF;
     -- 卖出容量取基准已结算数量，所选批次还要扣掉现有数量预留。$after$))),
         ('dayu_shadow_execution._execute_locked_sell_admission_v1(uuid,uuid,uuid,uuid,bigint)',
-         '2f6bf02bdb5b0ae13905ebe53b64d2b543423aaab206bb2c9b5997dcb8c53952','482aceea9fdb5351711bf70b324510d6121349a1bb674529d0592e1dc167f2aa',
+         '2f6bf02bdb5b0ae13905ebe53b64d2b543423aaab206bb2c9b5997dcb8c53952','e801b3e2d39f5cce728a23d7695224b5698015f5da599f3eeb2bc3e6f95472d4',
          jsonb_build_array(jsonb_build_array($before$    operation_key char(64);$before$,$after$    operation_key char(64);
     opening_lot uuid;$after$),jsonb_build_array($before$    FOR UPDATE OF p;$before$,$after$    FOR UPDATE OF p;
     IF EXISTS (SELECT 1 FROM dayu_shadow_execution.request_members_v1 b
@@ -214,7 +317,22 @@ BEGIN
         SELECT m.lot_id INTO STRICT opening_lot
         FROM dayu_shadow_execution._read_mixed_sell_opening_v1(risk,portfolio) m;
     END IF;$after$),jsonb_build_array($before$      AND l.settled_quantity-l.reserved_quantity>=-risk.accepted_delta_quantity$before$,$after$      AND (opening_lot IS NULL OR l.lot_id=opening_lot)
-      AND l.settled_quantity-l.reserved_quantity>=-risk.accepted_delta_quantity$after$))),
+      AND l.settled_quantity-l.reserved_quantity>=-risk.accepted_delta_quantity$after$),jsonb_build_array($before$    PERFORM dayu_shadow_execution._materialize_sell_proposal_checkpoint_v1(p_tenant,p_request);$before$,$after$    IF risk.arm_code IN ('A1','A2') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_proc p
+            WHERE p.oid=to_regprocedure('dayu_shadow_execution._materialize_assessed_sell_checkpoint_v1(uuid,uuid)')
+              AND p.proowner='dayu_platform_function_owner'::regrole AND NOT p.prosecdef
+              AND p.provolatile='v' AND NOT p.proisstrict AND NOT p.proretset AND p.proparallel='u'
+              AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']
+              AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                              WHERE a.grantee<>p.proowner)
+              AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')
+                    ='f3b8c1abfe010e964b080d1006e3c9851e21aca4bbc96a94a3f1e71e2902f0a8'
+        ) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='SHADOW_ASSESSED_SELL_CHECKPOINT_DEPLOYMENT_INVALID'; END IF;
+        PERFORM dayu_shadow_execution._materialize_assessed_sell_checkpoint_v1(p_tenant,p_request);
+    ELSE
+        PERFORM dayu_shadow_execution._materialize_sell_proposal_checkpoint_v1(p_tenant,p_request);
+    END IF;$after$))),
         ('dayu_shadow_execution._verify_sell_admission_deployment_v1()',
          'e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535','985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e',
          jsonb_build_array(jsonb_build_array($before$'_read_single_sell_population_v1','_resolve_shadow_sell_admission_market_v1',$before$,$after$'_read_single_sell_population_v1','_resolve_shadow_sell_admission_market_v1',

@@ -133,7 +133,7 @@ _PINS = (
 )
 _O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
 _MEMBER_REQUEST_SQL = ("shadow-execution-member-request.sql", "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098")
-_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "f657d7e07ef71f8ab91a35110a7ef8ecad96128d8a7f1afaec79ee6f92f671c8")
+_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "3e6d2de64f705868961bac95c233ae56960b6b4cda9b403c487bbee9fcb93cfc")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _FUNDING_AUTH_MISSING = (
     "FUNDING_SOURCE_AUTH_MISSING:investment.shadow-funding-snapshot:"
@@ -1621,8 +1621,42 @@ def _verify_assessed_sell_sources(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposals: list[Row],
     configuration: tuple[NativeBuyMarket, int], profile: str,
 ) -> None:
-    """用同批 A1/A2 封存提案签发原 Job，核对精确减仓来源和当前 Q48 拒绝的事务回滚。"""
+    """以原 Job 验证 A1/A2 研究前驱和准入，并检查失败时的事务回滚。"""
     market, deadline_us = configuration
+    with admin.begin() as installer:
+        installer.exec_driver_sql("DROP TRIGGER fixture_peer_cas_proof ON dayu_platform.shadow_portfolios")
+        installer.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform.fixture_assessed_sell_admission(
+                tnt uuid,req uuid,job uuid,attempt uuid,fence bigint,token text,portfolio uuid,unit uuid
+            ) RETURNS TABLE(cp_state text,cp_version bigint,disposition text,same_evidence boolean,
+                            economic_ordinal bigint,prior_ordinal bigint,reservations text[])
+            LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET row_security=on AS $proof$
+            BEGIN
+                PERFORM dayu_shadow_execution._admit_execution_claim_v1(tnt,req,job,attempt,fence,token);
+                PERFORM dayu_shadow_execution._execute_locked_sell_admission_v1(tnt,req,job,attempt,fence);
+                RETURN QUERY
+                SELECT q.state::text,q.row_version,q.consumption_disposition::text,
+                       (q.assessment_execution_evidence_id,q.evidence_version,q.evidence_sha256)
+                         =(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256),
+                       a.economic_commit_ordinal,a.prior_commit_ordinal,
+                       ARRAY(SELECT r.reservation_purpose::text FROM dayu_platform.shadow_reservations r
+                             WHERE (r.tenant_id,r.portfolio_id,r.unit_id)=(tnt,portfolio,unit) ORDER BY 1)
+                FROM dayu_platform.unit_arm_continuation_checkpoints q
+                JOIN dayu_platform.treatment_lines t USING (tenant_id,portfolio_id,portfolio_version,unit_id,arm_id,arm_code)
+                JOIN dayu_platform.shadow_portfolios p USING (tenant_id,portfolio_id,portfolio_version,arm_id,arm_code)
+                JOIN dayu_platform.shadow_projection_receipts a
+                  ON (a.tenant_id,a.portfolio_id,a.subject_kind,a.economic_commit_sha256)=
+                     (p.tenant_id,p.portfolio_id,'ECONOMIC_COMMIT',p.head_economic_commit_sha256)
+                WHERE (q.tenant_id,q.portfolio_id,q.unit_id)=(tnt,portfolio,unit);
+            END;
+            $proof$;
+            ALTER FUNCTION dayu_platform.fixture_assessed_sell_admission(uuid,uuid,uuid,uuid,bigint,text,uuid,uuid)
+            OWNER TO dayu_platform_function_owner;
+            REVOKE ALL ON FUNCTION dayu_platform.fixture_assessed_sell_admission(uuid,uuid,uuid,uuid,bigint,text,uuid,uuid)
+            FROM PUBLIC;
+            GRANT EXECUTE ON FUNCTION dayu_platform.fixture_assessed_sell_admission(uuid,uuid,uuid,uuid,bigint,text,uuid,uuid)
+            TO dayu_platform_app;
+        """, execution_options=_NO_PARAMETERS)
     _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
     credentials, _ = v6._seed_request(admin, retained_proposal=proposals[0], enqueue_job=False)
     assert isinstance(bearer := credentials["bearer"], bytes)
@@ -1646,11 +1680,22 @@ def _verify_assessed_sell_sources(
                          ((m.risk).tenant_id,(m.risk).portfolio_id,(m.risk).portfolio_version,(m.risk).portfolio_sha256)
                     CROSS JOIN LATERAL dayu_shadow_execution._read_mixed_sell_opening_v1(m.risk,p) o
                 """), params).one() == (sale["risk_verdict_id"], "RISK_REDUCING", head, True)
+            keys = {**params, "portfolio": sale["portfolio_id"], "unit": sale["unit_id"]}
+            with app.connect() as writer:
+                tx = writer.begin()
+                v6._tenant(writer, params)
+                assert writer.execute(text("""
+                    SELECT * FROM dayu_platform.fixture_assessed_sell_admission(
+                        :tenant,:request,:job,:attempt,CAST(:fence AS bigint),:lease_token,:portfolio,:unit)
+                """), keys).one() == ("PROPOSAL_INCLUDED", 2, "USABLE", True, head+1, head,
+                                      ["SELL_FEE_CASH_CEILING", "SELL_QUANTITY"])
+                tx.rollback()
             with pytest.raises(DBAPIError) as denied, app.begin() as writer:
                 v6._tenant(writer, params)
                 writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
                 writer.execute(v6._EXECUTE, params).one()
-            v6.runtime._assert_rejection(denied.value, "23514", "SHADOW_SELL_PROPOSAL_CHECKPOINT_INVALID")
+            assert isinstance(failure := denied.value.orig, CheckViolation)
+            assert "_plan_sell_fill" in (failure.diag.context or ""), failure.diag.message_primary
             with admin.begin() as reader:
                 assert _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS) == before
 
