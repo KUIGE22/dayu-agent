@@ -1,0 +1,204 @@
+"""从同一合成混合实验的 QPOP、原生账本与 O43 封存共同截点。"""
+
+from datetime import datetime, timezone
+from json import loads
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
+
+from dayu.investment.domain.portfolio_performance import (
+    ArmCode,
+    FeeDirection,
+    PortfolioMetricArmV1,
+    PortfolioMetricFeeExpenseContributionV1,
+    PortfolioMetricFillContributionV1,
+    PortfolioMetricInputsV1,
+    PortfolioMetricValuedPointV1,
+    compute_portfolio_metrics_v1,
+)
+from tests.integration.investment import test_b0_common_outcome_calendar_grid as calendar
+from tests.integration.investment import test_b0_common_outcome_cut as native
+from tests.integration.investment import test_b0_common_outcome_final as final
+from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
+from tests.integration.investment import test_b0_common_outcome_mark_grid as grid
+from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment import test_b0_portfolio_outcome_held as held_outcome
+from tests.integration.investment import test_b0_protected_shared_outcome_cut as shared
+from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
+from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
+from tests.integration.investment.o28_research_parent import Row
+
+_SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/held-settled-common-stage.sql"
+_PIN = "8f4ea95f057dc189219f2f407448af66ff77a586f009347ca3ce73dafa24000b"
+_INCEPTION_SQL = _SQL.with_name("held-portfolio-inception-mark.sql")
+_INCEPTION_PIN = "c093dbd6c94e72836f747a62201dac5a5d22655ba46505c5983082e79de8f438"
+_ARMS = ("Q0", "A1", "A2")
+_HEADS = (6, 6, 4)
+_SELL_PRICE = 137
+_BUY_PRICE = 200
+_BUY_CLOSE = 220
+_HELD_PRICE = 200
+_FEES = 207
+_ACK = "synthetic mixed O33 COMMIT acknowledgement loss"
+
+
+def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) -> None:
+    """从原 Q19/Q46 提取期初时点和证券，按真实日历封存合成收盘价；覆盖错误时抛异常。"""
+    start, end = conn.execute(text("""
+        SELECT return_observation_start_at,as_of_at FROM dayu_platform.common_outcome_snapshots
+        WHERE (tenant_id,outcome_snapshot_id,outcome_snapshot_version,outcome_snapshot_sha256)
+            =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+    """), keys).one()
+    opening = conn.execute(text("""
+        SELECT DISTINCT created_at FROM dayu_platform.shadow_ledger_transactions
+        WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+          AND transaction_kind='OPENING'
+    """), keys).scalar_one()
+    assert isinstance(start, datetime) and isinstance(end, datetime) and isinstance(opening, datetime)
+    start, opening, end = (value.astimezone(timezone.utc) for value in (start, opening, end))
+    assert start.date() < opening.date() <= end.date() and opening < end
+    buy, sell = conn.execute(text("""
+        SELECT DISTINCT fill_side,security_id FROM dayu_platform.shadow_fills
+        WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+        ORDER BY fill_side
+    """), keys).all()
+    assert buy.fill_side == "BUY" and sell.fill_side == "SELL"
+    held = conn.execute(text("""
+        SELECT security_id FROM dayu_platform.quant_experiment_units
+        WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+          AND eligibility_result='INELIGIBLE'
+    """), keys).scalar_one()
+    prices = ((buy.security_id, _BUY_PRICE, _BUY_CLOSE), (sell.security_id, _SELL_PRICE, _SELL_PRICE),
+              (held, _HELD_PRICE, _HELD_PRICE))
+    assert all(isinstance(security, UUID) for security, _, _ in prices)
+    assert len({security for security, _, _ in prices}) == 3
+    marks = tuple((security, point, final_price if point==end else initial_price)
+                  for security, initial_price, final_price in prices for point in (start, end))
+    approval = calendar.bind_complete_outcome_calendar_fixture(conn, keys, start, end, monkeypatch, marks=marks)
+    assert isinstance(conn.execute(calendar._REGISTER, approval).scalar_one(), datetime)
+
+
+def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row]) -> None:
+    """用同一 Q20、批准标记与 Q71 独立核算 Q54/Q55，任一臂不一致时抛异常。"""
+    valued, outcomes = shared._read_valuations_and_outcomes(conn, keys)
+    arm_rows: list[PortfolioMetricArmV1] = []
+    for cut in cuts:
+        arm_id, arm_code = cut["arm_id"], cut["arm_code"]
+        assert isinstance(arm_id, UUID) and isinstance(arm_code, str)
+        arm_rows.append(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)))
+    arms = tuple(arm_rows)
+    for arm, cut, valuation, outcome in zip(arms, cuts, valued, outcomes, strict=True):
+        bought = arm.arm_code in (ArmCode.Q0, ArmCode.A1)
+        opening_market = 10*_SELL_PRICE + 5*_HELD_PRICE
+        close_market = 5*_HELD_PRICE + (2*_BUY_CLOSE if bought else 0)
+        close_cash = 1000 + 10*_SELL_PRICE - _FEES - (2*_BUY_PRICE if bought else 0)
+        accounts = [(kind, amounts) for kind, _, amounts, _ in conn.execute(shared._ACCOUNTING, cut)]
+        assert [amounts for kind, amounts in accounts if kind == "CASH"] == [[close_cash, 0]]
+        assert [amounts for kind, amounts in accounts if kind == "OBLIGATION"] == [[0]]
+        assert sum(amounts[0] for kind, amounts in accounts if kind == "LOT") == (7 if bought else 5)
+        assert all(amounts[-1] == 0 for kind, amounts in accounts if kind == "RESERVATION")
+        held_value._assert_values(valuation, cut, close_cash, close_market)
+        assert outcome["portfolio_snapshot_sha256"] == valuation["portfolio_snapshot_sha256"]
+        assert outcome["cost_set_sha256"] == keys["cost_set_sha256"]
+        _, costs = three._read_arm_cost(conn, keys, cut)
+        points = (PortfolioMetricValuedPointV1(0, 1000, opening_market, 0, 0),
+                  PortfolioMetricValuedPointV1(1, close_cash, close_market, 0, 0))
+        notionals = (2*_BUY_PRICE, 10*_SELL_PRICE) if bought else (10*_SELL_PRICE,)
+        fills = tuple(PortfolioMetricFillContributionV1(i, value) for i, value in enumerate(notionals))
+        fees = (PortfolioMetricFeeExpenseContributionV1(0, FeeDirection.DEBIT, _FEES),)
+        expected = compute_portfolio_metrics_v1(
+            PortfolioMetricInputsV1(arm, arms, points, fills, fees, costs), limits=shared._METRIC_LIMITS,
+        )
+        assert (outcome["return_ppm"], outcome["drawdown_ppm"], outcome["turnover_ppm"], outcome["exposure_ppm"],
+                outcome["fee_minor"], outcome["model_cost_minor"]) == (
+            expected.return_ppm, expected.drawdown_ppm, expected.turnover_ppm, expected.exposure_ppm,
+            expected.fee_minor, expected.model_cost_minor,
+        )
+        assert expected.model_cost_minor == (200 if arm.arm_code is ArmCode.Q0 else 0)
+
+
+def verify_mixed_common_outcome(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row,
+) -> Row:
+    """共装原阶段入口，提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回原 Q53 键；失配时抛异常。"""
+    population = {
+        "materialized_unit_count": frozen["frozen_materialized_unit_count"],
+        "materialized_unit_manifest_root_sha256": frozen["frozen_materialized_unit_manifest_root_sha256"],
+    }
+    with admin.begin() as conn:
+        final._install_final(conn)
+        grid.install_outcome_mark_grid_fixture(conn)
+        held_value.install_held_valuation_fixture(conn)
+        held_outcome.install_held_portfolio_outcome_fixture(conn)
+        conn.exec_driver_sql(codec._pinned(_INCEPTION_SQL, _INCEPTION_PIN).decode(), execution_options=archive._NO_PARAMETERS)
+        # BUY/SELL 终态证据已由 C13 安装；装配既有 Q76 原子截点阶段。
+        conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+        keys = shared._make_draft(conn, {name: frozen[name] for name in three._EXPERIMENT}, population, cost)
+        _bind_marks(conn, keys, monkeypatch)
+
+    v6._assert_rejected(app, shared._STAGE, keys, "42501", "permission denied for function stage_held_common_outcome_v2")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        before: list[Row] = []
+        commit = rr.dialect.do_commit
+        with rr.connect() as writer:
+            first = writer.connection.driver_connection
+
+            def lose_ack(connection: PoolProxiedConnection) -> None:
+                """目标连接实际提交后丢弃确认。"""
+                commit(connection)
+                if connection.driver_connection is first:
+                    raise OSError(_ACK)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(rr.dialect, "do_commit", lose_ack)
+                with pytest.raises(OSError, match=_ACK), writer.begin():
+                    v6._tenant(writer, keys)
+                    before.extend(shared._stage_rows(writer, keys))
+                    xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text::bigint").scalar_one()
+                    assert tuple(cut["economic_commit_ordinal"] for cut in before) == _HEADS
+                    assert {cut["cut_transaction_snapshot_xid"] for cut in before} == {xid}
+                    with admin.begin() as observer:
+                        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+                        v6._tenant(observer, keys)
+                        shared._assert_uncommitted_stage_absent(observer, keys)
+            writer.invalidate()
+        with rr.begin() as replay:
+            v6._tenant(replay, keys)
+            assert replay.connection.driver_connection is not first
+            assert shared._stage_rows(replay, keys) == before
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        reader.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+        v6._tenant(reader, keys)
+        state, version, root, sealed_at = reader.execute(native._HEAD, keys).one()
+        assert (state, version) == ("CUT_SEALED", 1)
+        assert tuple(cut["arm_code"] for cut in before) == _ARMS
+        stored = [loads(raw) for raw in reader.execute(shared._STORED, keys).scalars()]
+        assert len(stored) == 3
+        for row, cut in zip(stored, before, strict=True):
+            assert row.pop("ledger_cut_sha256") == cut["ledger_cut_sha256"]
+            assert cut["ledger_cut_sha256"] == codec._domain_hash("DAYU_OUTCOME_ARM_LEDGER_CUT_V1", codec._canonical(row))
+            assert cut["cut_observed_at"] == sealed_at
+        assert root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
+            [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in before
+        ]))
+        _assert_mixed_metrics(reader, keys, before)
+        terminal = [dict(row) for row in reader.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
+        assert len(terminal) == 5 and len({row["observation_receipt_id"] for row in terminal}) == 5
+        stage_root, count, checkpoint_ids = reader.execute(shared._STAGE_EVIDENCE, keys).one()
+        assert (stage_root, count) == (root, 5)
+        assert set(checkpoint_ids) == {row["checkpoint_id"] for row in terminal}
+        for receipt in terminal:
+            source = reader.execute(shared._TERMINAL_SOURCE, receipt).mappings().one()
+            assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
+            assert receipt["created_at"] == receipt["observed_at"] == sealed_at
+            assert source["effect_kind"] in ("FILL", "SETTLEMENT")
+    return keys

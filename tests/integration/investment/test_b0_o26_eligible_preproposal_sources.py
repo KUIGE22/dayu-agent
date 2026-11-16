@@ -74,6 +74,7 @@ from tests.integration.investment import test_b0_staged_sell_admission_job as se
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
 from tests.integration.investment.o10_stage_install import install_o10_buy_veto_population_fixture
 from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
+from tests.integration.investment.mixed_common_outcome_fixture import verify_mixed_common_outcome
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_settlement_fixture import (
@@ -506,6 +507,7 @@ def _stage_preproposal(
     policy, security, _ = usd._commit_policy(
         admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
         security_weights=security_weights, execution_at_cutoff=protected_execution_inputs,
+        return_window_seconds=int(timedelta(days=2).total_seconds()) if mixed_templates is not None else 1,
     )
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
@@ -1572,7 +1574,8 @@ def _verify_mixed_o26_o27(
         if mode=="costed-buy-sell":
             _freeze_mixed_execution_batch(admin, app, monkeypatch, proposal)
             frozen = _freeze_mixed_experiment_population(admin, app, monkeypatch, proposal)
-            _seal_mixed_cost_cut(admin, app, monkeypatch, frozen)
+            cost = _seal_mixed_cost_cut(admin, app, monkeypatch, frozen)
+            verify_mixed_common_outcome(admin, app, monkeypatch, frozen, cost)
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
