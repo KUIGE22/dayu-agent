@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from json import dumps
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, text
 
@@ -156,11 +156,13 @@ def effect_lineage(effect: Row, prefix: str) -> Row:
     }
 
 
-def seed_cash(conn: Connection, portfolio: Row, *, created_at: datetime | None = None) -> Row:
+def seed_cash(
+    conn: Connection, portfolio: Row, *, created_at: datetime | None = None, account_id: UUID | None = None,
+) -> Row:
     """参数为测试连接和组合，返回开仓合成现金账户，数据库拒绝时传播异常。"""
     cash: Row = {
         **fields(portfolio, _PORTFOLIO),
-        "cash_account_id": uuid4(), "currency": _CURRENCY, "creation_origin": "OPENING",
+        "cash_account_id": uuid4() if account_id is None else account_id, "currency": _CURRENCY, "creation_origin": "OPENING",
         "balance_minor": 1000, "reserved_minor": 0, "ledger_cursor": 0, "row_version": 0,
         "projection_sha256": phase._named_digest("o15-admission-opening-cash"),
         "created_at": phase._STAMP if created_at is None else created_at,

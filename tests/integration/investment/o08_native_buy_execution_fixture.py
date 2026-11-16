@@ -25,6 +25,7 @@ from tests.integration.investment import test_b0_opening_cash_lot_identity as op
 from tests.integration.investment import test_b0_portfolio_genesis_foreign_keys as genesis
 from tests.integration.investment import test_b0_shadow_buy_claim_economic_inputs as funding
 from tests.integration.investment import test_b0_shadow_fill_source_selection as sources
+from tests.integration.investment.o16_opening_map_fixture import OpeningResourceIds, stage_typed_opening_map
 from tests.integration.investment.o28_research_parent import Row
 
 _PG_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -145,8 +146,9 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
 
 
 def _seed_portfolio(
-    conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, *, assessment_funding: Row | None = None,
-    registered_arm_id: UUID | None = None,
+    conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, market: NativeBuyMarket,
+    *, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
+    opening_ids: OpeningResourceIds | None = None,
 ) -> Row:
     """在指定事务、实验及时间写入 Q0/Q15，返回 Q15，父键或资金来源失配时报错。"""
     experiment_key = {name: experiment[name] for name in phase._EXPERIMENT_KEY}
@@ -158,10 +160,17 @@ def _seed_portfolio(
     identity = {**experiment_key, "arm_id": registered_arm_id, "arm_code": "Q0",
                 **phase.snapshots._ids("portfolio")}
     root, commit = phase._named_digest("o08-genesis-manifest"), phase._named_digest("o08-genesis-commit")
-    funding_source = genesis._typed_artifact(conn, tenant, "funding") if assessment_funding is None else assessment_funding
+    if opening_ids is None:
+        funding_source = genesis._typed_artifact(conn, tenant, "funding") if assessment_funding is None else assessment_funding
+        parents = {**funding_source, **genesis._typed_artifact(conn, tenant, "opening"),
+                   "opening_manifest_sha256": phase._named_digest("o08-opening")}
+    else:
+        assert assessment_funding is None
+        parents = stage_typed_opening_map(
+            conn, identity, opening_ids, stamp, market.security_id, market.cutoff_at.date().isoformat(), balance=1000,
+        )
     portfolio: Row = {
-        **identity, **funding_source, **genesis._typed_artifact(conn, tenant, "opening"),
-        "base_currency": "USD", "opening_manifest_sha256": phase._named_digest("o08-opening"),
+        **identity, **parents, "base_currency": "USD",
         "head_economic_commit_ordinal": 0, "head_economic_manifest_root_sha256": root,
         "head_economic_commit_sha256": commit, "state": "OPEN", "row_version": 0, "created_at": stamp,
     }
@@ -182,6 +191,7 @@ def _seed_portfolio(
 def prepare_native_buy_preproposal_scope(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
     *, slot_sha256: str, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
+    opening_ids: OpeningResourceIds | None = None,
 ) -> tuple[Row, Row, Row, datetime]:
     """按原 Q12 和行情准备 Q15、开仓批次及执行槽。时点或范围失配时抛异常。"""
     tenant = policy["tenant_id"]
@@ -190,10 +200,11 @@ def prepare_native_buy_preproposal_scope(
     stamp = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
     assert isinstance(stamp, datetime) and market.cutoff_at <= stamp < market.next_open_at
     portfolio = _seed_portfolio(
-        conn, experiment, tenant, stamp, assessment_funding=assessment_funding, registered_arm_id=registered_arm_id,
+        conn, experiment, tenant, stamp, market, assessment_funding=assessment_funding, registered_arm_id=registered_arm_id,
+        opening_ids=opening_ids,
     )
     lot: Row = {
-        **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4(),
+        **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": uuid4() if opening_ids is None else opening_ids.lot,
         "security_id": market.security_id, "acquired_market_date": market.cutoff_at.date().isoformat(),
         "creation_origin": "OPENING", "quantity": 10, "settled_quantity": 10, "reserved_quantity": 0,
         "unit_cost_minor": 137, "currency": "USD", "row_version": 0,

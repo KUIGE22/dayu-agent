@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, text
 
@@ -252,12 +252,15 @@ def apply_fill_manifest(
            "root": codec._domain_hash("DAYU_EFFECT_CHILD_MANIFEST_V2", manifest)}).rowcount == 1
 
 
-def seed_opening_cash_ledger(conn: Connection, authority: _Row, cash: _Row) -> None:
+def seed_opening_cash_ledger(
+    conn: Connection, authority: _Row, cash: _Row, *, transaction_id: UUID | None = None,
+) -> None:
     """为合成期初现金写入原生指纹和一对借贷分录，并运行原关系校验。数据库失败时传播异常。"""
     tx: _Row = {
         **{name: cash[name] for name in genesis._IDENTITY},
         **{name: authority[name] for name in _ECONOMIC},
-        "ledger_transaction_id": uuid4(), "transaction_version": 1, "economic_transaction_ordinal": 0,
+        "ledger_transaction_id": uuid4() if transaction_id is None else transaction_id,
+        "transaction_version": 1, "economic_transaction_ordinal": 0,
         "transaction_kind": "OPENING", "transaction_amount_minor": cash["balance_minor"],
         "currency": cash["currency"], "created_at": authority["created_at"],
     }

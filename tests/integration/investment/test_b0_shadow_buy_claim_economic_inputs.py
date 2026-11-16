@@ -129,6 +129,7 @@ def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> N
 
 def seed_opening_for_portfolio(
     conn: Connection, portfolio: Row, *, balance: int, opening_time: datetime | None = None,
+    cash_account_id: UUID | None = None, cash_transaction_id: UUID | None = None, lot_transaction_id: UUID | None = None,
 ) -> None:
     """参数为隔离事务、已写入 Q15 与合成余额。沿原 O44/O14 写入开仓，失配时抛异常。"""
     genesis_override: Row = {}
@@ -151,7 +152,7 @@ def seed_opening_for_portfolio(
     """), portfolio).scalar_one() is not None
     assert runtime._append(conn, updated, runtime._GENESIS, overrides=genesis_override) == plan
     opened, opening = runtime._advance(conn, updated, runtime._OPENING, overrides=opening_override)
-    cash = admission.seed_cash(conn, opened, created_at=opening_time)
+    cash = admission.seed_cash(conn, opened, created_at=opening_time, account_id=cash_account_id)
     if balance != cash["balance_minor"]:
         cash["balance_minor"] = balance
         assert conn.execute(text("""
@@ -159,17 +160,20 @@ def seed_opening_for_portfolio(
             WHERE (tenant_id,cash_account_id)=(:tenant_id,:cash_account_id)
             RETURNING cash_account_id
         """), cash).scalar_one() == cash["cash_account_id"]
-    seed_opening_cash_ledger(conn, opening, cash)
-    _seed_opening_position(conn, opening, opened)
+    seed_opening_cash_ledger(conn, opening, cash, transaction_id=cash_transaction_id)
+    _seed_opening_position(conn, opening, opened, transaction_id=lot_transaction_id)
 
 
-def _seed_opening_position(conn: Connection, authority: Row, portfolio: Row) -> None:
+def _seed_opening_position(
+    conn: Connection, authority: Row, portfolio: Row, *, transaction_id: UUID | None = None,
+) -> None:
     """为合成 Q17 写原生 OPENING_POSITION 的借贷分录。
 
     Args:
         conn: 隔离管理员写入事务。
         authority: 原 O44 OPENING 权威。
         portfolio: 同一 Q15 已推进头。
+        transaction_id: 清单首写时声明的可选同一原生分录身份。
     Returns:
         无。
     Raises:
@@ -183,7 +187,8 @@ def _seed_opening_position(conn: Connection, authority: Row, portfolio: Row) -> 
     amount = lot["quantity"]
     transaction: Row = {
         **admission.fields(portfolio, genesis._IDENTITY), **admission.fields(authority, _ECONOMIC_TRIPLE),
-        "ledger_transaction_id": uuid4(), "transaction_version": 1, "economic_transaction_ordinal": 1,
+        "ledger_transaction_id": uuid4() if transaction_id is None else transaction_id,
+        "transaction_version": 1, "economic_transaction_ordinal": 1,
         "transaction_kind": "OPENING", "transaction_amount_minor": amount, "security_id": lot["security_id"],
         "currency": lot["currency"], "created_at": authority["created_at"],
     }

@@ -1,5 +1,6 @@
 """在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from json import loads
@@ -22,6 +23,7 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule
+from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
@@ -57,6 +59,7 @@ from tests.integration.investment.o16_r21_mark_fixture import (
     stage_r21_market_mark,
     stage_r21_prior_close,
 )
+from tests.integration.investment.o16_opening_map_fixture import OpeningResourceIds, stage_typed_opening_map
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
@@ -75,6 +78,7 @@ _PINS = (
     ("o16-first-opening-sources.sql", "2edc7e573aea32385aa46978adadd7a84498dc0796af5421337c60f2861ae3f6"),
     ("o16-r21-valuation-source.sql", "62c16bc5770fb1b40d2b6d4de1a2e8c012051d9663afb4390cda0068dae058aa"),
     ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
+    ("o16-r21-opening-settlement-source.sql", "6d7e1a3f619b0ab251579971bfb42cd2798ca1a60658ff352621c29dfa50644e"),
 )
 _R21_MARK = text("""
     SELECT * FROM dayu_platform._read_o16_r21_valuation_marks_v1(
@@ -84,6 +88,12 @@ _R21_MARK = text("""
 _R21_REFERENCE = text("""
     SELECT * FROM dayu_platform._read_o16_r21_prior_close_v1(
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id
+    )
+""")
+_R21_SETTLEMENT = text("""
+    SELECT * FROM dayu_platform._resolve_o16_r21_opening_settlement_v1(
+        :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id,
+        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
     )
 """)
 _O16_CONTEXT = text("""
@@ -274,8 +284,10 @@ def _stage_preproposal(
     )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
+        opening_ids = OpeningResourceIds(uuid4(), uuid4(), uuid4(), uuid4()) if forward_reference else None
         portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
             conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
+            opening_ids=opening_ids,
         )
         for arm in peers:
             assert isinstance(code := arm["arm_code"], str)
@@ -288,7 +300,12 @@ def _stage_preproposal(
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
         opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(opening_time, datetime) and stamp <= opening_time
-        seed_opening_for_portfolio(conn, portfolio, balance=1000, opening_time=opening_time)
+        seed_opening_for_portfolio(
+            conn, portfolio, balance=1000, opening_time=opening_time,
+            cash_account_id=None if opening_ids is None else opening_ids.cash,
+            cash_transaction_id=None if opening_ids is None else opening_ids.cash_transaction,
+            lot_transaction_id=None if opening_ids is None else opening_ids.lot_transaction,
+        )
         valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
         keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
@@ -385,7 +402,10 @@ def _stage_mixed_inputs(
     return units[1], units[2]
 
 
-def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, security: UUID, reference_minor: int) -> None:
+def _verify_r21_opening_allocation(
+    capture: RowMapping, mark: RowMapping, security: UUID, reference_minor: int,
+    *, settlement_account: UUID | None = None,
+) -> None:
     """将真实开仓、Q06 验证估值及参考价接入完整 R21/R20。
 
     Args:
@@ -393,6 +413,7 @@ def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, securi
         mark: 从独立 Q06 和原 Q02 报价验证后读取的估值。
         security: 本组合的实际合成证券。
         reference_minor: 同一组合的整数参考价。
+        settlement_account: 已从原序开仓清单解析的现金账户，旧成交夹具省略。
     Returns:
         无，核对 NAV、请求数量和现金约束后的可行数量。
     Raises:
@@ -400,6 +421,8 @@ def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, securi
     """
     cash = capture["cash"]
     account = UUID(cash["cash_account_id"])
+    if settlement_account is not None:
+        assert settlement_account == account
     currency = cash["currency"]
     [lot] = capture["lots"]
     assert UUID(lot["security_id"]) == security and lot["quantity"] == lot["settled_quantity"]
@@ -424,7 +447,7 @@ def _verify_r21_opening_allocation(capture: RowMapping, mark: RowMapping, securi
     valuations = (ValuationMark(security, ExecutionPrice(int(mark["mark_price_minor"]), currency)),)
     result = allocate_nav_weight_baseline_v1(
         units, balances, lots, valuations, (),
-        currency=currency, settlement_cash_account_id=account,
+        currency=currency, settlement_cash_account_id=settlement_account or account,
         expected_weight_plan_sha256=capture["normalized_weight_plan_sha256"],
     )
     assert result.nav_minor == 3000
@@ -527,6 +550,10 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
         assert mark["market_artifact"] != capture["market_artifact"]
         assert mark["valuation_snapshot_sha256"] == keys["valuation_snapshot_sha256"]
         _verify_r21_opening_allocation(capture, mark, market.security_id, 100)
+        with pytest.raises(DBAPIError) as missing_map, owner.begin_nested():
+            owner.execute(_R21_SETTLEMENT, keys).one()
+        assert isinstance(missing_source := missing_map.value.orig, CheckViolation)
+        assert missing_source.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"
         with pytest.raises(DBAPIError) as spliced, owner.begin_nested():
             owner.execute(_O16, {**keys, "portfolio_sha256": "f" * 64}).one()
         assert isinstance(spliced.value.orig, CheckViolation)
@@ -679,6 +706,9 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         assert not any(_read_economic_rows(writer, tenant, _BASELINE_RELS).values())
 
     v6._assert_rejected(app, _R21_REFERENCE, keys, "42501", "permission denied for function _read_o16_r21_prior_close_v1")
+    v6._assert_rejected(
+        app, _R21_SETTLEMENT, keys, "42501", "permission denied for function _resolve_o16_r21_opening_settlement_v1",
+    )
     for bad_approval in (False, True):
         with pytest.raises(DBAPIError) as rejected, admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
             v6._tenant(owner, keys)
@@ -690,7 +720,7 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         assert bad_reference.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
 
     immutable = _ECONOMIC + _MARK_RELS + (
-        "dayu_platform.quant_data_snapshots", "dayu_platform.staged_r21_reference_approvals_v1",
+        "dayu_platform.quant_data_snapshots", "dayu_platform.staged_r21_reference_approvals_v1", "dayu_platform.quant_artifacts",
     )
     with admin.begin() as reviewer:
         v6._tenant(reviewer, keys)
@@ -704,6 +734,7 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         capture = owner.execute(_O16_CONTEXT, keys).mappings().one()
         reference = owner.execute(_R21_REFERENCE, keys).mappings().one()
         mark = owner.execute(_R21_MARK, keys).mappings().one()
+        settlement = owner.execute(_R21_SETTLEMENT, keys).mappings().one()
         assert reference["security_id"] == market.security_id and reference["reference_currency"] == "USD"
         assert (reference["calendar_session_ordinal"], reference["reference_at"]) == (0, reference_source.close_at)
         assert reference["reference_at"] < market.cutoff_at
@@ -711,13 +742,60 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         assert reference["market_artifact"] != mark["market_artifact"]
         assert reference["reference_price_minor"] == 100 and reference["raw_bytes"] == reference_source.raw
         assert capture["opening_commit"]["economic_commit_ordinal"] == 1
-        _verify_r21_opening_allocation(capture, mark, market.security_id, int(reference["reference_price_minor"]))
+        assert settlement["funding_ordinal"] == 0
+        assert settlement["opening_commit_sha256"] == capture["opening_commit"]["economic_commit_sha256"]
+        assert settlement["opening_manifest_sha256"] == keys["opening_manifest_sha256"]
+        for prefix in ("funding", "opening"):
+            assert settlement[f"{prefix}_artifact"]["artifact_id"] == str(keys[f"{prefix}_artifact_id"])
+        account = settlement["settlement_cash_account_id"]
+        assert isinstance(account, UUID)
+        _verify_r21_opening_allocation(
+            capture, mark, market.security_id, int(reference["reference_price_minor"]), settlement_account=account,
+        )
         with pytest.raises(DBAPIError) as wrong_slot, owner.begin_nested():
             owner.execute(_R21_REFERENCE, {**keys, "decision_slot_id": uuid4()}).one()
         assert isinstance(wrong_slot.value.orig, CheckViolation)
+        with pytest.raises(DBAPIError) as foreign_slot, owner.begin_nested():
+            owner.execute(_R21_SETTLEMENT, {**keys, "decision_slot_id": uuid4()}).one()
+        assert isinstance(unknown_map := foreign_slot.value.orig, CheckViolation)
+        assert unknown_map.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"
 
     with admin.begin() as verifier:
         assert _read_economic_rows(verifier, tenant, immutable) == before
         assert not any(_read_economic_rows(verifier, tenant, _BASELINE_RELS).values())
         assert verifier.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
         assert verifier.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+
+
+def test_r21_rejects_opening_map_cash_uuid_that_differs_from_native_ledger(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """即使合成工件摘要自洽，只要现金 UUID 与实际开仓不符，结算读取须失败。"""
+    admin, _ = shadow_v6_candidate_pg
+    unrelated_account = uuid4()
+
+    def unrelated_cash_map(
+        conn: Connection, portfolio: Row, ids: OpeningResourceIds, stamp: datetime,
+        security: UUID, market_date: str, *, balance: int,
+    ) -> Row:
+        """在清单首写时替换现金 UUID，返回完整重算的合成工件键，存储失败时传播异常。"""
+        return stage_typed_opening_map(
+            conn, portfolio, replace(ids, cash=unrelated_account), stamp, security, market_date, balance=balance,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(buy_fixture, "stage_typed_opening_map", unrelated_cash_map)
+        keys, _, _, _, _ = _stage_preproposal(admin, patch, forward_reference=True)
+    with admin.begin() as writer:
+        _install_sources(writer)
+        v6._tenant(writer, keys)
+        o11._complete_inputs(writer, keys)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        capture = owner.execute(_O16_CONTEXT, keys).mappings().one()
+        assert capture["cash"]["cash_account_id"] != str(unrelated_account)
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_R21_SETTLEMENT, keys).one()
+        assert isinstance(wrong_cash := rejected.value.orig, CheckViolation)
+        assert wrong_cash.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"
