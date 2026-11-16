@@ -30,7 +30,7 @@ CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     mark_selection json,reference_selection json,historical_instrument json,execution_instrument json,
     market_sources json,derived_nav_minor numeric,first_capture_at timestamptz,programme json,currency_unit json,
     declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric,
-    input_snapshot_sources json,unit_source_evidence json,unit_population json)
+    input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
 DECLARE
@@ -55,6 +55,7 @@ BEGIN
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
         p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha,false);
     retained:=dayu_platform.parse_pg_retained_canonical_document_v1(captured.inline_bytes);
+    retained_capture:=retained;
     own_economic_capture:=json_build_object('tenant_id',captured.tenant_id,'artifact_id',captured.artifact_id,
         'artifact_version',captured.artifact_version,'artifact_content_sha256',captured.artifact_content_sha256,
         'schema_name',captured.schema_name,'schema_version',captured.schema_version,'state',captured.state,

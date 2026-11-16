@@ -1,6 +1,6 @@
 """在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -91,8 +91,9 @@ _PINS = (
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
-    ("o16-baseline-capture-market-context.sql", "05acafdd0152114ae348da709ba88d7fd98065159fc12e1f41b8d799a54f12eb"),
+    ("o16-baseline-capture-market-context.sql", "e4b01cdfecb18b52eddfba359ea702f7d76d86f63fd25b61db1e6ced1963e901"),
     ("o16-baseline-unit-sources.sql", "1bd07afd84e22155a178c45a690949e518890e6a0032412b5f5b32a57ea84553"),
+    ("o16-baseline-input-document.sql", "e72504f4092cbd0f4648b0cfcdbaa50cdfb8fa7613fb8a7821f6ed2a27393352"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -149,6 +150,9 @@ _SEAL_O16_CAPTURE = text(str(_O16_PHYSICAL_CAPTURE).replace(
 _O16_BASELINE_CAPTURE_MARKET = text(str(_O16_PHYSICAL_CAPTURE).replace(
     "_capture_o16_opening_physical_v1", "_read_staged_o16_baseline_capture_market_v1",
 ))
+_BUILD_O16_INPUT = text(str(_O16_PHYSICAL_CAPTURE).replace(
+    "_capture_o16_opening_physical_v1", "_build_staged_o16_baseline_input_v1",
+).replace("    )\n", ", CAST(:expected_input AS bytea)\n    )\n"))
 _READ_O16_Q02 = text("""
     SELECT * FROM dayu_platform.quant_artifacts
     WHERE tenant_id=:tenant_id AND schema_name='investment.own-economic-capture'
@@ -1313,6 +1317,57 @@ def _verify_o16_baseline_capture_market(conn: Connection, keys: Row, artifact: R
                                "field_path": source_path, "declared_count": 3, "sources": expected_roster}
         assert baseline[field] == {"declared_count": 3, "sources": expected_roster,
             "sources_root_sha256": codec._domain_hash("DAYU_WHOLE_SOURCE_SET_V1", codec._canonical(preimage))}
+
+    _verify_o16_baseline_input_document(conn, keys, baseline, body)
+
+
+def _verify_o16_baseline_input_document(conn: Connection, keys: Row, ctx: RowMapping, retained: dict[str, JsonValue]) -> None:
+    """独立重算完整基线规范字节、捕获授权根和 V2 指纹，并拒绝两种自洽篡改。"""
+    result = conn.execute(_BUILD_O16_INPUT, {**keys, "expected_input": None}).mappings().one()
+    doc = result["document"]
+    raw = result["canonical_bytes"]
+    assert raw == codec._canonical(doc) and result["input_artifact_id"] == ctx["input_artifact_id"]
+    assert set(doc) == {"header", "scope", "programme", "knowledge", "units", "input_snapshot_sources", "policy",
+                        "strategy_weights", "own_economic_capture", "market_sources", "funding", "opening", "derived_nav_minor",
+                        "currency_unit", "sources", "first_capture_at", "capture_authority", "source_decoder", "source_algorithm"}
+    assert doc["scope"] == ctx["baseline_scope"] and doc["own_economic_capture"] == ctx["own_economic_capture"]
+    assert doc["derived_nav_minor"] == 3000 and doc["first_capture_at"] == retained["captured_at"]
+    assert doc["source_algorithm"] == {"schema_name": "investment.o16-baseline-materialization", "schema_version": 2}
+    [unit] = doc["units"]
+    assert unit["unit"] == ctx["unit_row"] and unit["source_evidence"] == ctx["unit_source_evidence"]
+    assert unit["raw_settled_target_quantity"] == {"kind": "VALUE", "value": 30}
+    assert unit["selected_sell_lot"] == {"kind": "ABSENT"}
+    authority = doc["capture_authority"]
+    authority_raw = b64decode(authority["canonical_bytes_base64"], validate=True)
+    proof = loads(authority_raw)
+    assert proof["scope"] == retained["scope"] and proof["economic_head"] == retained["economic_head"]
+    assert authority["byte_length"] == len(authority_raw) and authority["raw_sha256"] == sha256(authority_raw).hexdigest()
+    families = ("economic_head", "cash_accounts", "position_lots", "reservations", "economic_commits", "settlement_obligations",
+                "settlement_events", "orders", "admissions", "reservation_memberships", "order_events", "fills", "fee_accruals",
+                "projection_receipts", "supporting_rows")
+    assert proof["native_rowset_root_sha256"] == codec._domain_hash("DAYU_STAGED_O16_RETAINED_ECONOMIC_ROWS_V1",
+        codec._canonical([retained[name] for name in families]))
+    source_roots: list[JsonValue] = [value["sources_root_sha256"] for value in (
+        doc["input_snapshot_sources"], doc["market_sources"], unit["source_evidence"],
+        doc["programme"]["evidence_sources"], doc["sources"],
+    )]
+    assert proof["source_root_manifest_sha256"] == codec._domain_hash("DAYU_STAGED_O16_BASELINE_SOURCE_ROOTS_V1",
+        codec._canonical(source_roots))
+    fingerprint_document: JsonValue = {"logical_input": {
+        "schema": doc["header"]["schema"], "semantic_schema_binding_sha256": doc["header"]["profile"]["profile_binding_sha256"],
+        "canonical_bytes_base64": b64encode(raw).decode(), "byte_length": len(raw), "raw_sha256": sha256(raw).hexdigest(),
+    }, "storage": {"kind": "INLINE"}}
+    assert result["input_fingerprint"] == codec._domain_hash("DAYU_O16_BASELINE_INPUT_FINGERPRINT_V2",
+                                                             b"[]\x00" + codec._canonical(fingerprint_document))
+    assert conn.execute(_BUILD_O16_INPUT, {**keys, "expected_input": raw}).mappings().one() == result
+    altered = codec._canonical({**proof, "source_root_manifest_sha256": "0" * 64})
+    forged_authority = {**authority, "canonical_bytes_base64": b64encode(altered).decode(),
+                        "byte_length": len(altered), "raw_sha256": sha256(altered).hexdigest()}
+    for forged in ({**doc, "capture_authority": forged_authority}, {**doc, "derived_nav_minor": 3001}):
+        with pytest.raises(DBAPIError) as rejected, conn.begin_nested():
+            conn.execute(_BUILD_O16_INPUT, {**keys, "expected_input": codec._canonical(forged)}).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_BASELINE_CAPTURE_AUTHORITY_INVALID"
 
 
 def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
