@@ -153,6 +153,7 @@ def _seed_portfolio(
     conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, market: NativeBuyMarket,
     *, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
     opening_ids: OpeningResourceIds | None = None, registered_arm_code: str = "Q0",
+    shared_funding: dict[str, JsonValue] | None = None,
 ) -> Row:
     """在指定事务、实验及时间写入 Q0/Q15，返回 Q15，父键或资金来源失配时报错。"""
     experiment_key = {name: experiment[name] for name in phase._EXPERIMENT_KEY}
@@ -173,6 +174,7 @@ def _seed_portfolio(
         assert assessment_funding is None
         parents = stage_typed_opening_map(
             conn, identity, opening_ids, stamp, market.security_id, market.cutoff_at.date().isoformat(), balance=1000,
+            shared_funding=shared_funding,
         )
     portfolio: Row = {
         **identity, **parents, "base_currency": "USD",
@@ -275,11 +277,12 @@ def _settlement_deadline_us(policy: Row) -> int:
 
 def _activate_buy_config(
     admin: Engine, tenant: UUID, market: NativeBuyMarket, deadline_us: int, monkeypatch: pytest.MonkeyPatch,
+    *, producer_body_sha256: str = buy._COMBINED_BODY_SHA,
 ) -> None:
     """通过既有发布角色提交已审核同窗配置，来源审核保留完整 Q02 身份。"""
     config, binding = sources.config, sources.binding
     with monkeypatch.context() as patch:
-        patch.setattr(config, "_BODY", buy._COMBINED_BODY_SHA)
+        patch.setattr(config, "_BODY", producer_body_sha256)
         document, _ = config._config(tenant, [market.quote_source, market.tradability, market.calendar])
         assert isinstance(selection := document["selection"], dict)
         selection["max_quote_age_us"] = min(2_000_000, market.max_quote_age_us)

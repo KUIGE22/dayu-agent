@@ -59,9 +59,10 @@ def _commit_policy(
     security_id: UUID | None = None, forward_reference: bool = False,
     sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
+    execution_at_cutoff: bool = False,
 ) -> tuple[Row, UUID, Row]:
     """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
-    window_start = due if forward_reference else cutoff - timedelta(seconds=1)
+    window_start = cutoff if execution_at_cutoff else due if forward_reference else cutoff - timedelta(seconds=1)
     genesis = publish_buy_genesis_profile(
         admin,
         tenant,

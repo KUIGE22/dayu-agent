@@ -61,6 +61,8 @@ from tests.integration.investment import test_b0_shadow_buy_digests as c0
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
+from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
+from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_execution_fixture import (
@@ -86,9 +88,10 @@ from tests.integration.investment.o16_r21_mark_fixture import (
     stage_r21_prior_close,
 )
 from tests.integration.investment.o16_opening_map_fixture import (
-    OpeningLot, OpeningResourceIds, read_typed_opening_manifests, stage_typed_opening_map,
+    OpeningLot, OpeningResourceIds, read_typed_funding_identity, read_typed_opening_manifests, stage_typed_opening_map,
 )
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.sell_fill_t0_protected_install_fixture import install_sell_fill_t0_protected
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
 from tests.integration.investment.test_b0_shadow_buy_claim_economic_inputs import seed_opening_for_portfolio
@@ -119,7 +122,12 @@ _PINS = (
 )
 _O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
 _MEMBER_REQUEST_SQL = ("shadow-execution-member-request.sql", "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098")
+_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "012f6ce783387d9f531e461d9188182e98514cb89fc518b64276fb25859c6008")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
+_FUNDING_AUTH_MISSING = (
+    "FUNDING_SOURCE_AUTH_MISSING:investment.shadow-funding-snapshot:"
+    "independent_fixed_producer_caller_config_context_authorization_bytes_unbound"
+)
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -401,6 +409,7 @@ def _stage_preproposal(
     opening_lots: tuple[OpeningLot, ...] | None = None, sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
     reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
+    protected_execution_inputs: bool = False,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -418,6 +427,7 @@ def _stage_preproposal(
         reference_absent: 原前收盘记录缺失，保留同证券较晚记录和完整覆盖证明。
         incomplete_reference_coverage: 从覆盖期中故意移除原已收盘时点。
         misproject_reference: 原记录为前收盘，但投影故意改成较晚时点。
+        protected_execution_inputs: 使用原账本的共同开仓时钟和有效成交报价窗口。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -446,7 +456,7 @@ def _stage_preproposal(
         now = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(now, datetime)
     now = now.astimezone(timezone.utc)
-    due = now + timedelta(minutes=2)
+    due = now + timedelta(minutes=20 if protected_execution_inputs else 2)
     cutoff = min(now.replace(microsecond=0) - timedelta(seconds=1),
                  due.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1))
     if forward_reference:
@@ -455,7 +465,7 @@ def _stage_preproposal(
         cutoff = due.replace(hour=16, minute=0, second=1, microsecond=0) - timedelta(days=1)
     policy, security, _ = usd._commit_policy(
         admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
-        security_weights=security_weights,
+        security_weights=security_weights, execution_at_cutoff=protected_execution_inputs,
     )
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
@@ -498,7 +508,7 @@ def _stage_preproposal(
             })
         lineage = {**portfolio, **scope}
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
-        opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        opening_time = stamp if protected_execution_inputs else conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(opening_time, datetime) and stamp <= opening_time
         operation_manifests = None
         if opening_ids is not None:
@@ -988,10 +998,10 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1009,6 +1019,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     keys, first_market, _, first_mark, first_ref = _stage_preproposal(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
+        prior_close_minor=137 if mode=="member-sell" else 100,
+        protected_execution_inputs=mode=="member-sell",
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -1070,24 +1082,27 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
         portfolios = {"Q0": keys}
+        funding = read_typed_funding_identity(installer, keys) if mode=="member-sell" else None
         for arm, quantity in (("A1", 4), ("A2", 8)) if all_portfolios else (("A1", 0),):
             peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if all_portfolios else (outside,)
+            if funding is not None:
+                peer_lots = tuple(replace(entry, lot=uuid4(), transaction=uuid4()) for entry in (held_sell, held_ineligible))
             ids = OpeningResourceIds(uuid4(), uuid4(), peer_lots)
             arm_id = installer.execute(text("""
                 SELECT arm_id FROM dayu_platform.quant_experiment_arms
                 WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_code)
                     = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:arm)
             """), {**keys, "arm": arm}).scalar_one()
-            stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            stamp = keys["created_at"] if funding is not None else installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
             assert isinstance(stamp, datetime)
             peer = buy_fixture._seed_portfolio(
                 installer, keys, tenant, stamp, first_market, registered_arm_id=arm_id, registered_arm_code=arm,
-                opening_ids=ids,
+                opening_ids=ids, shared_funding=funding,
             )
             buy_fixture._seed_opening_lots(installer, peer, ids.lots, first_market.security_id,
                                           first_market.cutoff_at.date().isoformat(), stamp)
             manifests = read_typed_opening_manifests(installer, peer)
-            opening_at = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            opening_at = stamp if funding is not None else installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
             assert isinstance(opening_at, datetime)
             seed_opening_for_portfolio(
                 installer, peer, balance=1000, opening_time=opening_at, cash_account_id=ids.cash,
@@ -1100,6 +1115,15 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                     economic._append(installer, peer, economic._OPENING, subject_kind="LOT", subject_id=lot.lot,
                                      overrides={"manifest": manifests[1], "operation_time": opening_at})
             portfolios[arm] = peer
+        if funding is not None:
+            for portfolio in portfolios.values():
+                with pytest.raises(DBAPIError) as unapproved, installer.begin_nested():
+                    installer.execute(text("""
+                        SELECT dayu_platform._ledger_opening_plan_v2(:tenant_id,:portfolio_id,:portfolio_version)
+                    """), portfolio).one()
+                assert isinstance(failure := unapproved.value.orig, CheckViolation)
+                assert failure.diag.message_primary == "PG_RETAINED_RESOURCE_CLOSURE_INVALID"
+                assert failure.diag.message_detail == _FUNDING_AUTH_MISSING
         before = _read_economic_rows(installer, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS)
     v6._assert_rejected(app, _O16_COHORT_MARKET, scope, "42501",
                         "permission denied for function _read_o16_cohort_market_evidence_v1")
@@ -1116,7 +1140,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1126,8 +1150,9 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             ]
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
+            shared_opening=mode=="member-sell",
         )
-        if mode in ("eligible-treatment", "proposal", "risk", "member-request"):
+        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1135,13 +1160,15 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             treatments = [
                 _verify_o29_on_published_o16(
                     admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
+                    shared_opening=mode=="member-sell",
                 )
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk", "member-request"):
+            if mode in ("proposal", "risk", "member-request", "member-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
+                    sell_config=(first_market, _settlement_deadline_us(policy)) if mode=="member-sell" else None,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1234,7 +1261,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request"],
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-sell"],
+    sell_config: tuple[NativeBuyMarket, int] | None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     q40 = "dayu_platform.trade_proposals"
@@ -1370,6 +1398,71 @@ def _verify_mixed_o26_o27(
         _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
+    elif mode=="member-sell":
+        assert sell_config is not None
+        _verify_mixed_sell_funding_refusal(admin, app, monkeypatch, tenant, drafts[0], sell_config)
+
+
+def _verify_mixed_sell_funding_refusal(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
+    configuration: tuple[NativeBuyMarket, int],
+) -> None:
+    """从实际混合 Q42 进入原 SELL 准入，核对原资金拒绝和事务回滚。"""
+    with admin.begin() as installer:
+        sell_admission._install(installer)
+        for name, digest in sell_fill._PINS:
+            installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+    install_sell_fill_t0_protected(admin)
+    with admin.begin() as installer:
+        for name, digest in (_O27_SQL, _MEMBER_REQUEST_SQL, _MIXED_SELL_SQL):
+            installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        profile = installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()").scalar_one()
+        assert isinstance(profile, str)
+    with system.staged_system_engine(admin) as executor:
+        with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
+            v6._tenant(writer, proposal)
+            _, risk = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
+    market, deadline_us = configuration
+    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
+    credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
+    assert isinstance(bearer := credentials["bearer"], bytes)
+    assert isinstance(proposal_id := proposal["proposal_id"], UUID)
+    assert isinstance(version := proposal["proposal_version"], int)
+    assert isinstance(proposal_sha := proposal["proposal_sha256"], str)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-mixed-sell").to_scope()
+    store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
+    issued = issue_shadow_execution_request(
+        store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
+        proposal_sha256=proposal_sha, raw_bearer=bearer, member=ShadowExecutionMember(
+            risk["proposal_line_ordinal"], risk["proposal_line_sha256"], risk["risk_verdict_id"], risk["verdict_sha256"], "SELL",
+        ),
+    )
+    claim = store.claim(scope, "synthetic-mixed-sell")
+    assert claim is not None and claim.job_id==issued.job.job_id
+    params = {"tenant": tenant, "request": issued.request_id, "job": claim.job_id, "attempt": claim.attempt_id,
+              "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
+    v6._assert_rejected(app, v6._EXECUTE, {**params, "lease_token": "0"*64}, "55000", "SHADOW_CLAIM_LOST")
+    native_rows = (*_ECONOMIC, "dayu_platform.execution_effect_bundles", "dayu_platform.shadow_orders",
+                   "dayu_platform.shadow_order_events", "dayu_platform.shadow_reservations",
+                   "dayu_platform.shadow_admission_receipts", "dayu_platform.shadow_fills",
+                   "dayu_platform.shadow_fee_accruals", "dayu_platform.shadow_settlement_obligations",
+                   "dayu_platform.unit_arm_continuation_checkpoints", sell_admission._RECEIPTS,
+                   "dayu_shadow_execution.sell_admission_replay_v1", "dayu_shadow_execution.sell_fill_t0_replay_v1",
+                   "dayu_shadow_execution.request_members_v1", v6._JOBS, v6._ATTEMPTS, v6._LEASES)
+    with admin.begin() as reader:
+        before = _read_economic_rows(reader, tenant, native_rows)
+        assert not before["dayu_platform.execution_effect_bundles"]
+    for _ in range(2):
+        with pytest.raises(DBAPIError) as denied, app.begin() as writer:
+            v6._tenant(writer, params)
+            writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
+            writer.execute(v6._EXECUTE, params).one()
+        assert isinstance(failure := denied.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "PG_RETAINED_RESOURCE_CLOSURE_INVALID"
+        assert failure.diag.message_detail == _FUNDING_AUTH_MISSING
+        assert "_commit_locked_sell_admission_v1" in (failure.diag.context or "")
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, native_rows)==before
 
 
 def _verify_mixed_member_request(
@@ -1842,7 +1935,7 @@ def test_staged_o29_projection_matches_original_reducer(shadow_v6_candidate_pg: 
 
 def _verify_o29_on_published_o16(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, reference: R21ReferenceFixture,
-    decision: AssessmentDecisionV1,
+    decision: AssessmentDecisionV1, *, shared_opening: bool = False,
 ) -> tuple[Row, list[Row]]:
     """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
     with admin.begin() as reader:
@@ -1928,7 +2021,8 @@ def _verify_o29_on_published_o16(
             expected_target = (cap // 1_000_000) * 2 if arm == "A2" else 2
             expected_reason = "CAP" if arm == "A2" else "BASELINE"
         else:
-            assert (row["current_quantity"], row["baseline_target_quantity"]) == ({"Q0": 10, "A1": 4, "A2": 8}[arm], 0)
+            expected_current = 10 if shared_opening else {"Q0": 10, "A1": 4, "A2": 8}[arm]
+            assert (row["current_quantity"], row["baseline_target_quantity"]) == (expected_current, 0)
             expected_target = 0
             expected_reason = "BASELINE" if arm == "Q0" else "RISK_REDUCING"
         assert (row["treated_target_quantity"], row["treatment_reason"]) == (expected_target, expected_reason)
@@ -1969,6 +2063,7 @@ def _verify_o29_after_c13_freeze(
 
 def _verify_o49_on_published_o16(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, other_batch: Row,
+    *, shared_opening: bool = False,
 ) -> None:
     """使用原 O49 承接 O16 发布的同臂基线。校验血缘、物理状态、独立摘要和回执，否则抛异常。"""
     # 原 BUY 组合安装已经提供 O49 所用的 SYSTEM 授权函数。
@@ -2027,7 +2122,7 @@ def _verify_o49_on_published_o16(
         ))
         assert treatment["baseline_line_ordinal"] == line["line_ordinal"] == 2
         assert treatment["baseline_line_sha256"] == line["line_sha256"]
-        quantity = {"Q0": 5, "A1": 0, "A2": 0}[arm]
+        quantity = 5 if shared_opening or arm=="Q0" else 0
         assert treatment["current_quantity"] == treatment["treated_target_quantity"] == quantity
         assert treatment["ineligible_reason"] == "REFERENCE_QUOTE_MISSING"
         assert (treatment["treatment_reason"], treatment["closed_reason"]) == ("INELIGIBLE", "UNIT_INELIGIBLE")

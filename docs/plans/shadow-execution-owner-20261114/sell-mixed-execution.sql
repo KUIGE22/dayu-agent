@@ -1,0 +1,198 @@
+-- 混合 SELL 发行。新目录从既有 SELL 发行演进，原经济写者继续由原入口调用。
+CREATE FUNCTION dayu_shadow_execution._read_mixed_sell_population_v1(p_tenant uuid,p_request uuid)
+RETURNS TABLE (proposal dayu_platform.trade_proposals,line dayu_platform.trade_proposal_lines,risk dayu_platform.risk_verdicts)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
+DECLARE
+    request_row dayu_shadow_execution.shadow_execution_requests;
+    member dayu_shadow_execution.request_members_v1;
+BEGIN
+    SELECT q.* INTO STRICT request_row FROM dayu_shadow_execution.shadow_execution_requests q
+    WHERE (q.tenant_id,q.request_id)=(p_tenant,p_request)
+      AND q.request_record_sha256=dayu_shadow_execution._request_hash_v1(q);
+    member:=dayu_shadow_execution._read_request_member_v1(request_row);
+    IF member.side<>'SELL' THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_SELL_ADMISSION_SOURCE_INVALID';
+    END IF;
+    RETURN QUERY SELECT s.proposal,s.line,s.risk FROM dayu_platform._read_staged_o27_execution_member_v1(
+        p_tenant,request_row.proposal_id,request_row.proposal_version,request_row.proposal_sha256,member.proposal_line_ordinal,
+        member.proposal_line_sha256,member.risk_verdict_id,member.verdict_sha256,member.side) s
+    WHERE (s.line).arm_code='Q0' AND (s.line).line_disposition='ACTIONABLE' AND (s.risk).verdict='ACCEPT';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_SELL_ADMISSION_SOURCE_INVALID';
+    END IF;
+EXCEPTION WHEN no_data_found THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_SELL_ADMISSION_SOURCE_INVALID';
+END;
+$body$;
+
+CREATE FUNCTION dayu_shadow_execution._read_mixed_sell_opening_v1(
+    p_risk dayu_platform.risk_verdicts,p_portfolio dayu_platform.shadow_portfolios
+) RETURNS TABLE (lot_id uuid,lot_document json,receipt_document json)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
+DECLARE
+    baseline dayu_platform.baseline_allocation_batches;
+    input_artifact record;
+    capture record;
+    picked json;
+    ref json;
+    invalid constant text:='SHADOW_MIXED_SELL_OPENING_STALE';
+BEGIN
+    SELECT b.* INTO STRICT baseline FROM dayu_platform.baseline_allocation_batches b
+    WHERE (b.tenant_id,b.baseline_allocation_batch_id,b.baseline_version,b.baseline_sha256,b.baseline_input_artifact_content_sha256)
+        =(p_risk.tenant_id,p_risk.baseline_allocation_batch_id,p_risk.baseline_version,p_risk.baseline_sha256,p_risk.portfolio_snapshot_sha256)
+      AND b.state='SEALED' AND b.expected_line_count>1;
+    SELECT * INTO STRICT input_artifact FROM dayu_platform._read_staged_o27_retained_v1(
+        baseline.tenant_id,baseline.baseline_input_artifact_id,baseline.baseline_input_artifact_version,
+        baseline.baseline_input_artifact_content_sha256,'investment.baseline-input-snapshot');
+    ref:=input_artifact.document->'own_economic_capture';
+    SELECT * INTO STRICT capture FROM dayu_platform._read_staged_o27_retained_v1(
+        baseline.tenant_id,(ref->>'artifact_id')::uuid,(ref->>'artifact_version')::bigint,
+        (ref->>'artifact_content_sha256')::character(64),'investment.own-economic-capture');
+    picked:=input_artifact.document->'units'->p_risk.baseline_line_ordinal->'selected_sell_lot';
+    IF capture.identity::jsonb IS DISTINCT FROM ref::jsonb
+       OR (capture.document->'economic_head')::jsonb IS DISTINCT FROM
+            dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(p_portfolio))::jsonb
+       OR picked->>'kind' IS DISTINCT FROM 'SELECTED' THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    lot_document:=picked->'lot';
+    receipt_document:=picked->'projection_receipt';
+    SELECT (c.value->'value'->>'value')::uuid INTO STRICT lot_id FROM json_array_elements(lot_document->'columns') c
+    WHERE c.value->>'column_name'='lot_id';
+    IF lot_id IS NULL OR receipt_document IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+
+ALTER FUNCTION dayu_shadow_execution._read_mixed_sell_population_v1(uuid,uuid)
+OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_shadow_execution._read_mixed_sell_opening_v1(dayu_platform.risk_verdicts,dayu_platform.shadow_portfolios)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_shadow_execution._read_mixed_sell_population_v1(uuid,uuid),
+    dayu_shadow_execution._read_mixed_sell_opening_v1(dayu_platform.risk_verdicts,dayu_platform.shadow_portfolios)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor,dayu_shadow_fill_publisher;
+
+-- 只替换已冻结的精确片段，并核对每个后继的函数体和原目录身份。
+DO $install$
+DECLARE
+    item record;
+    change jsonb;
+    original pg_proc%ROWTYPE;
+    installed pg_proc%ROWTYPE;
+    successor text;
+    anchor text;
+    definition text;
+    public_entry boolean;
+    invalid constant text:='SHADOW_MIXED_SELL_INSTALL_CONFLICT';
+BEGIN
+    IF current_user<>session_user OR current_setting('role',true) IS DISTINCT FROM 'none'
+       OR current_setting('session_replication_role')<>'origin'
+       OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=session_user AND rolsuper) THEN
+        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
+    END IF;
+    FOR item IN SELECT * FROM (VALUES
+        ('dayu_shadow_execution._read_single_sell_population_v1(uuid,uuid)',
+         '2ba0974ddfaec0befe5e95cb1e88780f895af0d03a041d7c6417c9b8819fc1af','06981bf87d3965cc9c113d90b751c70fa59e7f7c396ff650caf82c789e8c5fd8',
+         jsonb_build_array(jsonb_build_array($before$    RETURN QUERY
+    SELECT p, l, v$before$,$after$    IF EXISTS (SELECT 1 FROM dayu_shadow_execution.request_members_v1 b
+               WHERE (b.tenant_id,b.request_id)=(p_tenant,p_request)) THEN
+        RETURN QUERY SELECT s.* FROM dayu_shadow_execution._read_mixed_sell_population_v1(p_tenant,p_request) s;
+        RETURN;
+    END IF;
+    RETURN QUERY
+    SELECT p, l, v$after$))),
+        ('dayu_shadow_execution._read_sell_checkpoint_treatment_v1(uuid,uuid)',
+         '7f8446130039efbf681e98a669f8d4c194afc421c302b27bbfcf7778a99e6ff0','f0c22ad9e08ca1527e18df2ce088cc4c070c6e1cbc0260ac52cb0fd46f54e02a',
+         jsonb_build_array(jsonb_build_array($before$      AND l.line_ordinal=0 AND (s.risk).verdict='ACCEPT'$before$,$after$      AND (s.risk).verdict='ACCEPT'$after$),jsonb_build_array($before$      AND b.state='SEALED' AND b.expected_line_count=1$before$,$after$      AND b.state='SEALED'
+      AND ((b.expected_line_count=1 AND l.line_ordinal=0)
+           OR (b.expected_line_count>1 AND EXISTS (
+               SELECT 1 FROM dayu_shadow_execution.request_members_v1 member
+               WHERE (member.tenant_id,member.request_id,member.risk_verdict_id,member.verdict_sha256,member.side)
+                   =(p_tenant,p_request,(s.risk).risk_verdict_id,(s.risk).verdict_sha256,'SELL')
+           )))$after$))),
+        ('dayu_shadow_execution._plan_locked_sell_admission_resources_v1(uuid,uuid,character,character,bigint,character,character,uuid,uuid,bigint,character)',
+         '363be7f5f36238418a9a094516bcb5c4f4329b2044103d0154f6d576a1b056a2','b6e72c5064befc93d70d98b66d95e5dc24c7f0e17b9c5342089932450c0771a9',
+         jsonb_build_array(jsonb_build_array($before$    source record;$before$,$after$    source record;
+    retained_opening record;$after$),jsonb_build_array($before$b.line_sha256 AS baseline_line_sha256,s.execution_window_id$before$,$after$b.line_sha256 AS baseline_line_sha256,s.execution_window_id,p.expected_line_count$after$),jsonb_build_array($before$      AND p.expected_line_count=1 AND l.line_ordinal=0 AND l.line_disposition='ACTIONABLE'
+      AND NOT EXISTS (SELECT 1 FROM dayu_platform.trade_proposal_lines other
+          WHERE (other.tenant_id,other.proposal_id,other.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version)
+            AND other.line_ordinal<>l.line_ordinal)$before$,$after$      AND l.line_disposition='ACTIONABLE'
+      AND ((p.expected_line_count=1 AND l.line_ordinal=0
+            AND NOT EXISTS (SELECT 1 FROM dayu_platform.trade_proposal_lines other
+                WHERE (other.tenant_id,other.proposal_id,other.proposal_version)=(p.tenant_id,p.proposal_id,p.proposal_version)
+                  AND other.line_ordinal<>l.line_ordinal))
+           OR (p.expected_line_count>1 AND EXISTS (SELECT 1 FROM dayu_shadow_execution.request_members_v1 member
+               WHERE (member.tenant_id,member.risk_verdict_id,member.verdict_sha256,member.side)
+                   =(p_tenant,p_risk_id,p_risk_sha,'SELL'))))$after$),jsonb_build_array($before$    -- 卖出容量取基准已结算数量，所选批次还要扣掉现有数量预留。$before$,$after$    IF source.expected_line_count>1 THEN
+        SELECT * INTO STRICT retained_opening
+        FROM dayu_shadow_execution._read_mixed_sell_opening_v1(risk,portfolio_before);
+        IF dayu_platform._encode_o16_opening_physical_row_v1(17,to_json(lot_before))::jsonb
+                IS DISTINCT FROM retained_opening.lot_document::jsonb
+           OR dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(lot_receipt))::jsonb
+                IS DISTINCT FROM retained_opening.receipt_document::jsonb THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_MIXED_SELL_OPENING_STALE';
+        END IF;
+    END IF;
+    -- 卖出容量取基准已结算数量，所选批次还要扣掉现有数量预留。$after$))),
+        ('dayu_shadow_execution._execute_locked_sell_admission_v1(uuid,uuid,uuid,uuid,bigint)',
+         '2f6bf02bdb5b0ae13905ebe53b64d2b543423aaab206bb2c9b5997dcb8c53952','482aceea9fdb5351711bf70b324510d6121349a1bb674529d0592e1dc167f2aa',
+         jsonb_build_array(jsonb_build_array($before$    operation_key char(64);$before$,$after$    operation_key char(64);
+    opening_lot uuid;$after$),jsonb_build_array($before$    FOR UPDATE OF p;$before$,$after$    FOR UPDATE OF p;
+    IF EXISTS (SELECT 1 FROM dayu_shadow_execution.request_members_v1 b
+               WHERE (b.tenant_id,b.request_id)=(p_tenant,p_request)) THEN
+        SELECT m.lot_id INTO STRICT opening_lot
+        FROM dayu_shadow_execution._read_mixed_sell_opening_v1(risk,portfolio) m;
+    END IF;$after$),jsonb_build_array($before$      AND l.settled_quantity-l.reserved_quantity>=-risk.accepted_delta_quantity$before$,$after$      AND (opening_lot IS NULL OR l.lot_id=opening_lot)
+      AND l.settled_quantity-l.reserved_quantity>=-risk.accepted_delta_quantity$after$))),
+        ('dayu_shadow_execution._verify_sell_admission_deployment_v1()',
+         'e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535','985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e',
+         jsonb_build_array(jsonb_build_array($before$'_read_single_sell_population_v1','_resolve_shadow_sell_admission_market_v1',$before$,$after$'_read_single_sell_population_v1','_resolve_shadow_sell_admission_market_v1',
+            '_read_mixed_sell_population_v1','_read_mixed_sell_opening_v1',
+            '_read_request_member_v1','_member_request_id_v1','_guard_mixed_request_member_v1',$after$),jsonb_build_array($before$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1'))$before$,$after$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1',
+            '_read_staged_o27_execution_member_v1','_read_staged_o27_retained_v1','_assert_staged_o26_prefix_v1'))$after$),jsonb_build_array($before$IS DISTINCT FROM 24 THEN$before$,$after$IS DISTINCT FROM 32 THEN$after$),jsonb_build_array($before$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1')$before$,$after$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1','request_members_v1')$after$),jsonb_build_array($before$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 2$before$,$after$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 3$after$)))
+        ,('dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
+          '62f0cb8b629f1475d555455efa0797e4cffa1d052ef609c85cc486c18dc6d407',
+          '266f1e4f98704664303d5ea4eec60e2afaade47daaa3a5d8d9601f1516ce4eb8',
+          jsonb_build_array(jsonb_build_array(
+              'e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535',
+              '985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e')))
+    ) entries(signature,predecessor_sha256,successor_sha256,changes)
+    LOOP
+        SELECT p.* INTO STRICT original FROM pg_proc p WHERE p.oid=to_regprocedure(item.signature);
+        public_entry:=original.oid='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)'::regprocedure;
+        IF original.proowner<>'dayu_platform_function_owner'::regrole
+           OR original.prosecdef IS DISTINCT FROM public_entry
+           OR has_function_privilege('dayu_platform_app',original.oid,'EXECUTE') IS DISTINCT FROM public_entry
+           OR encode(sha256(convert_to(original.prosrc,'UTF8')),'hex')<>item.predecessor_sha256
+           OR EXISTS (SELECT 1 FROM aclexplode(coalesce(original.proacl,acldefault('f',original.proowner)))
+                      WHERE grantee<>original.proowner
+                        AND NOT (public_entry AND grantee='dayu_platform_app'::regrole
+                             AND grantor=original.proowner AND privilege_type='EXECUTE' AND NOT is_grantable)) THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
+        END IF;
+        successor:=original.prosrc;
+        FOR change IN SELECT value FROM jsonb_array_elements(item.changes) LOOP
+            anchor:=change->>0;
+            IF length(successor)-length(replace(successor,anchor,''))<>length(anchor) THEN
+                RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
+            END IF;
+            successor:=replace(successor,anchor,change->>1);
+        END LOOP;
+        definition:=pg_get_functiondef(original.oid);
+        IF length(definition)-length(replace(definition,original.prosrc,''))<>length(original.prosrc)
+           OR encode(sha256(convert_to(successor,'UTF8')),'hex')<>item.successor_sha256 THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
+        END IF;
+        EXECUTE replace(definition,original.prosrc,successor);
+        SELECT p.* INTO STRICT installed FROM pg_proc p WHERE p.oid=original.oid;
+        IF installed.prosrc IS DISTINCT FROM successor
+           OR (to_jsonb(installed)-'prosrc') IS DISTINCT FROM (to_jsonb(original)-'prosrc') THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=item.signature;
+        END IF;
+    END LOOP;
+END;
+$install$;

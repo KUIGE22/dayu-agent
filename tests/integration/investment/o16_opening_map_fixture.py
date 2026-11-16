@@ -121,7 +121,7 @@ def _persist(
 
 def stage_typed_opening_map(
     conn: Connection, portfolio: Row, ids: OpeningResourceIds, stamp: datetime, security: UUID, market_date: str,
-    *, balance: int,
+    *, balance: int, shared_funding: dict[str, JsonValue] | None = None,
 ) -> Row:
     """在 Q15 首写前构造资金与开仓完整工件。
 
@@ -133,6 +133,7 @@ def stage_typed_opening_map(
         security: 唯一合成开仓证券。
         market_date: 持仓取得的市场日期。
         balance: 合成资金清单余额。
+        shared_funding: 同一实验已封存的原资金身份，各臂开仓仍有独立资源。
     Returns:
         绑定 Q15 的两个实际持久化工件和独立开仓根。
     Raises:
@@ -155,14 +156,16 @@ def stage_typed_opening_map(
         "acquired_market_date": entry.acquired_on(market_date),
     } for ordinal, entry in enumerate(ids.lots)]
     funding_scope = codec._domain_hash("DAYU_STAGED_O16_FUNDING_SCOPE_V1", codec._canonical([str(tenant)]))
-    funding, _ = _persist(conn, tenant, _FUNDING, "SHADOW_FUNDING_V1", funding_scope, stamp, {
-        "funding_declaration": _payload("authorized-shadow-funding-declaration", {
-            "tenant_id": str(tenant), "mode": "AUTHORIZED_SIMULATION_ROOT", "cash_items": [cash], "lot_items": list(lots),
-        }),
-        **_lines("FUNDING", tenant, {"tenant_id": str(tenant)},
-                 {**cash, "creation_facts": _payload("shadow-funding-cash-facts", {"item": cash})},
-                 [{**lot, "creation_facts": _payload("shadow-funding-lot-facts", {"item": lot})} for lot in lots]),
-    }, [])
+    funding = shared_funding
+    if funding is None:
+        funding, _ = _persist(conn, tenant, _FUNDING, "SHADOW_FUNDING_V1", funding_scope, stamp, {
+            "funding_declaration": _payload("authorized-shadow-funding-declaration", {
+                "tenant_id": str(tenant), "mode": "AUTHORIZED_SIMULATION_ROOT", "cash_items": [cash], "lot_items": list(lots),
+            }),
+            **_lines("FUNDING", tenant, {"tenant_id": str(tenant)},
+                     {**cash, "creation_facts": _payload("shadow-funding-cash-facts", {"item": cash})},
+                     [{**lot, "creation_facts": _payload("shadow-funding-lot-facts", {"item": lot})} for lot in lots]),
+        }, [])
     common: dict[str, JsonValue] = {"created_at_native": codec._epoch_microseconds(stamp), "scope": scope, "funding": funding}
     cash_facts = _payload("shadow-opening-cash-facts", {
         **common, "account_id": str(ids.cash), "item": cash, "transaction_plan": {
@@ -199,6 +202,22 @@ def stage_typed_opening_map(
             suffix = "artifact_state" if key == "state" else key
             result[f"{prefix}_{suffix}"] = value
     return result
+
+
+def read_typed_funding_identity(conn: Connection, portfolio: Row) -> dict[str, JsonValue]:
+    """从同一 Q15 原生键读取已封存资金的完整来源身份，缺行时抛异常。"""
+    identity = conn.execute(text("""
+        SELECT to_jsonb(a) FROM (
+            SELECT tenant_id,artifact_id,artifact_version,artifact_content_sha256,schema_name,schema_version,state,
+                   producer_receipt_schema_name,producer_receipt_schema_version,producer_receipt_sha256
+            FROM dayu_platform.quant_artifacts
+            WHERE (tenant_id,artifact_id,artifact_version,artifact_content_sha256,schema_name,schema_version,state)
+                =(:tenant_id,:funding_artifact_id,:funding_artifact_version,:funding_artifact_content_sha256,
+                  'investment.shadow-funding-snapshot',1,'SEALED')
+        ) a
+    """), portfolio).scalar_one()
+    assert isinstance(identity, dict)
+    return identity
 
 
 def read_typed_opening_manifests(conn: Connection, portfolio: Row) -> tuple[bytes, bytes]:
