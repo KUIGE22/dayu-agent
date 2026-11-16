@@ -26,6 +26,20 @@ _ACK = text("""
     FROM dayu_shadow_execution.record_published_brief_acknowledgement_v1(
         :tenant,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) a
 """)
+_SESSION_ACK = text("""
+    SELECT a.tenant_id,a.actor_id,a.operation_id,a.recorded_at,
+           a.brief_input_id,a.brief_input_version,a.brief_input_sha256,
+           a.brief_id,a.brief_version,a.brief_sha256
+    FROM dayu_shadow_execution.record_synthetic_session_brief_ack_v1(
+        :tenant,:session,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) a
+""")
+_ISSUE_SESSION = text("""
+    SELECT s.tenant_id,s.approval_id,s.session_id,s.operation_id,
+           s.brief_id,s.brief_version,s.brief_sha256,s.expires_at,s.claim_sha256
+    FROM dayu_shadow_execution.issue_synthetic_brief_session_v1(
+        :tenant,:approval,:issuer,:audience,CAST(:subject AS char(64)),:session,:operation,
+        :brief_id,:brief_version,CAST(:brief_sha AS char(64)),CAST(:claim_sha AS char(64)),:expires_at) s
+""")
 _TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant,true)")
 _TRANSACTION = text(f"""
     SELECT current_setting('{TENANT_CONTEXT_SETTING}',true),current_setting('transaction_isolation'),
@@ -38,6 +52,10 @@ _REJECTED = frozenset({
     ("23514", "PUBLISHED_BRIEF_ACK_TARGET_INVALID"),
     ("23505", "PUBLISHED_BRIEF_ACK_CONFLICT"),
     ("23505", "SHADOW_REVIEW_ACTION_CONFLICT"),
+    ("42501", "SYNTHETIC_BRIEF_ISSUER_DENIED"),
+    ("42501", "SYNTHETIC_BRIEF_SESSION_DENIED"),
+    ("23514", "SYNTHETIC_BRIEF_SESSION_INVALID"),
+    ("23505", "SYNTHETIC_BRIEF_SESSION_CONFLICT"),
 })
 
 
@@ -83,6 +101,22 @@ class PublishedBriefAcknowledgement:
     recorded_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class SyntheticBriefSession:
+    """验证声明产生的精确签发数据，持久层只接收其证据摘要。"""
+
+    tenant_id: UUID
+    approval_id: UUID
+    issuer_id: UUID
+    audience: str
+    subject_sha256: str
+    session_id: UUID
+    operation_id: UUID
+    brief_key: BriefKey
+    expires_at: datetime
+    claim_sha256: str
+
+
 class _CommitUnconfirmed(Exception):
     """确认事务已提交或结果未知，需要使用原操作键恢复。"""
 
@@ -90,6 +124,35 @@ class _CommitUnconfirmed(Exception):
         """保留事务返回的预期主体和键，支持独立连接读回。"""
         super().__init__()
         self.receipt = receipt
+
+
+class _CommitOutcomeUnknown(Exception):
+    """连接无法确认事务提交结果。"""
+
+
+def _commit(conn: Connection) -> None:
+    """提交事务，状态未知时废弃原连接以便重放。
+
+    Args:
+        conn: 持有已执行事务的连接。
+    Returns:
+        无。
+    Raises:
+        _CommitOutcomeUnknown: 连接故障或数据库报告未知提交结果。
+        DBAPIError: 已明确的数据库失败。
+    """
+    try:
+        conn.commit()
+    except DBAPIError as error:
+        cause = error.orig
+        state = cause.sqlstate if isinstance(cause, PsycopgError) else None
+        if not error.connection_invalidated and state != "40003" and not (state or "").startswith("08"):
+            raise
+        conn.invalidate()
+        raise _CommitOutcomeUnknown from None
+    except OSError:
+        conn.invalidate()
+        raise _CommitOutcomeUnknown from None
 
 
 def _database_failure(error: DBAPIError) -> PublishedBriefError:
@@ -109,6 +172,78 @@ def _validate_authority(tenant_id: UUID, bearer: bytes) -> None:
         or type(bearer) is not bytes or fullmatch(rb"[A-Za-z0-9_-]{43}", bearer) is None
     ):
         raise PublishedBriefError("SHADOW_AUTHORIZATION_DENIED")
+
+
+class PostgresSyntheticBriefSessionIssuer:
+    """仅在隔离数据库中使用独立合成签发登录。"""
+
+    def __init__(self, engine: Engine) -> None:
+        """绑定关闭 SQL 参数输出的签发引擎。
+
+        Args:
+            engine: 独立 PostgreSQL 签发引擎。
+        Returns:
+            无。
+        Raises:
+            PublishedBriefError: 引擎传输或日志配置不满足条件。
+        """
+        if engine.dialect.name != "postgresql" or engine.dialect.driver != "psycopg" or not engine.hide_parameters or engine.echo:
+            raise PublishedBriefError("PUBLISHED_BRIEF_ENGINE_INVALID")
+        self._engine = engine
+
+    def issue(self, proof: SyntheticBriefSession) -> None:
+        """为精确目标提交或重读已经验证的会话证明。
+
+        Args:
+            proof: 经过服务端验证的数据与原声明摘要。
+        Returns:
+            无。
+        Raises:
+            PublishedBriefError: 签发被拒绝或返回身份失配。
+        """
+        try:
+            self._issue_once(proof)
+        except _CommitOutcomeUnknown:
+            try:
+                self._issue_once(proof)
+            except (_CommitOutcomeUnknown, PublishedBriefError):
+                raise PublishedBriefError("SYNTHETIC_BRIEF_ISSUE_COMMIT_UNCONFIRMED") from None
+
+    def _issue_once(self, proof: SyntheticBriefSession) -> None:
+        """提交一次签发并核对数据库返回的精确身份。
+
+        Args:
+            proof: 服务端已验证的签发数据。
+        Returns:
+            无。
+        Raises:
+            _CommitOutcomeUnknown: 需要在新连接恢复提交。
+            PublishedBriefError: 签发被拒绝或结果失配。
+        """
+        values = {
+            "tenant": proof.tenant_id, "approval": proof.approval_id, "issuer": proof.issuer_id,
+            "audience": proof.audience, "subject": proof.subject_sha256, "session": proof.session_id,
+            "operation": proof.operation_id, "brief_id": proof.brief_key.id, "brief_version": proof.brief_key.version,
+            "brief_sha": proof.brief_key.sha256, "claim_sha": proof.claim_sha256, "expires_at": proof.expires_at,
+        }
+        try:
+            with self._engine.begin() as conn:
+                driver = conn.connection.driver_connection
+                if not isinstance(driver, PsycopgConnection) or driver.autocommit or driver.cursor_factory is not PsycopgCursor:
+                    raise PublishedBriefError("PUBLISHED_BRIEF_ENGINE_INVALID")
+                conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
+                conn.execute(_TENANT, {"tenant": str(proof.tenant_id)}).scalar_one()
+                retained = conn.execute(_ISSUE_SESSION, values).one()
+                if tuple(retained) != (
+                    proof.tenant_id, proof.approval_id, proof.session_id, proof.operation_id, proof.brief_key.id,
+                    proof.brief_key.version, proof.brief_key.sha256, proof.expires_at, proof.claim_sha256,
+                ):
+                    raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
+                _commit(conn)
+        except DBAPIError as error:
+            raise _database_failure(error) from None
+        except (SQLAlchemyError, OSError):
+            raise PublishedBriefError("PUBLISHED_BRIEF_STORAGE_FAILURE") from None
 
 
 class PostgresPublishedBriefs:
@@ -158,13 +293,15 @@ class PostgresPublishedBriefs:
             return PublishedBrief(tenant, source, key, body)
 
     def _acknowledge(
-        self, target: PublishedBrief, operation: UUID, bearer: bytes, *, expected_actor: UUID | None = None,
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, *,
+        session: UUID | None, expected_actor: UUID | None = None,
     ) -> PublishedBriefAcknowledgement:
         """提交完整 Q60 键并核对原 SQL 返回的持久确认。"""
         with self._transaction(target.tenant_id, read_only=False) as conn:
-            row = conn.execute(_ACK, {
+            row = conn.execute(_ACK if session is None else _SESSION_ACK, {
                 "tenant": target.tenant_id, "operation": operation, "brief_id": target.brief_key.id,
                 "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
+                "session": session,
             }).mappings().one()
             source = BriefKey(row["brief_input_id"], row["brief_input_version"], row["brief_input_sha256"])
             key = BriefKey(row["brief_id"], row["brief_version"], row["brief_sha256"])
@@ -179,28 +316,47 @@ class PostgresPublishedBriefs:
                 raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
             receipt = PublishedBriefAcknowledgement(target.tenant_id, source, key, operation, actor, timestamp)
             try:
-                conn.commit()
-            except DBAPIError as error:
-                cause = error.orig
-                state = cause.sqlstate if isinstance(cause, PsycopgError) else None
-                if not error.connection_invalidated and state != "40003" and not (state or "").startswith("08"):
-                    raise
-                conn.invalidate()
-                raise _CommitUnconfirmed(receipt) from None
-            except OSError:
-                conn.invalidate()
+                _commit(conn)
+            except _CommitOutcomeUnknown:
                 raise _CommitUnconfirmed(receipt) from None
             return receipt
 
     def acknowledge(self, target: PublishedBrief, operation: UUID, bearer: bytes) -> PublishedBriefAcknowledgement:
         """由应用显式确认，提交回执未知时用相同操作键恢复一次。"""
+        return self._commit_acknowledgement(target, operation, bearer, session=None)
+
+    def acknowledge_session(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, session: UUID,
+    ) -> PublishedBriefAcknowledgement:
+        """把同一发布版本交给已经签发的会话确认入口。
+
+        Args:
+            target: 已通过原应用入口读取的 Q60。
+            operation: 声明绑定的操作键。
+            bearer: 仍需原应用授权验证的凭据。
+            session: 通过独立签发角色持久化的同一会话。
+        Returns:
+            包含原主体及精确 Q60 的持久确认。
+        Raises:
+            PublishedBriefError: 会话、授权、目标或重放失败。
+        """
+        if not isinstance(session, UUID) or session.int == 0:
+            raise PublishedBriefError("SYNTHETIC_BRIEF_SESSION_DENIED")
+        return self._commit_acknowledgement(target, operation, bearer, session=session)
+
+    def _commit_acknowledgement(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, *, session: UUID | None,
+    ) -> PublishedBriefAcknowledgement:
+        """固定动作和会话键，在独立连接恢复未知提交结果。"""
         _validate_authority(target.tenant_id, bearer)
         if not isinstance(operation, UUID) or operation.int == 0:
             raise PublishedBriefError("SHADOW_REVIEW_ACTION_INVALID")
         try:
-            return self._acknowledge(target, operation, bearer)
+            return self._acknowledge(target, operation, bearer, session=session)
         except _CommitUnconfirmed as original:
             try:
-                return self._acknowledge(target, operation, bearer, expected_actor=original.receipt.actor_id)
+                return self._acknowledge(
+                    target, operation, bearer, session=session, expected_actor=original.receipt.actor_id,
+                )
             except (_CommitUnconfirmed, PublishedBriefError):
                 raise PublishedBriefError("PUBLISHED_BRIEF_ACK_COMMIT_UNCONFIRMED") from None

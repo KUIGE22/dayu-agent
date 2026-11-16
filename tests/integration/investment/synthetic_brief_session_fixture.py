@@ -1,16 +1,27 @@
 """通过隔离签发登录验收 Q60 确认的合成会话绑定。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from hmac import digest
 from pathlib import Path
 from queue import Queue
-from uuid import uuid4
+from secrets import token_bytes
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, text
+from psycopg import Connection as PsycopgConnection
+from sqlalchemy import Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
+from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from dayu.investment.storage.postgres_published_briefs import (
+    BriefKey,
+    PostgresPublishedBriefs,
+    PostgresSyntheticBriefSessionIssuer,
+    PublishedBriefError,
+)
+from dayu.services.investment_brief_review import SyntheticBriefProviderTrust, SyntheticBriefReviewService
 from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
 from tests.integration.investment import test_b0_human_brief_eligible_pause as publication
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
@@ -21,12 +32,12 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment.o28_research_parent import Row
 
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/synthetic-brief-session.sql"
-_PIN = "fdfc7be2ef41f27cb66867ec4ed978b327d15cdc2b6aee478f1e9c79f3c8febd"
+_PIN = "8f1205ca5b6d94dbe26c92ce1f874f307a3ffa4b513013b1852b5dfe38c388ed"
 _ISSUER = "dayu_synthetic_brief_session_issuer"
 _ISSUE = text("""
     SELECT s.* FROM dayu_shadow_execution.issue_synthetic_brief_session_v1(
         :tenant,:approval,:issuer,:audience,CAST(:subject AS char(64)),:session,:operation,:brief_id,
-        :brief_version,CAST(:brief_sha256 AS char(64)),:expires) s
+        :brief_version,CAST(:brief_sha256 AS char(64)),CAST(:claim_sha AS char(64)),:expires) s
 """)
 _REVOKE = text("""
     SELECT dayu_shadow_execution.revoke_synthetic_brief_session_v1(
@@ -45,7 +56,7 @@ _APPROVE = text("""
     FROM pg_roles r WHERE r.rolname=:issuer_login
 """)
 _READ = text("""
-    SELECT s.session_id,a.actor_id,a.operation_id,a.brief_sha256,x.token_id,proof.review_sha256
+    SELECT s.session_id,a.actor_id,a.operation_id,a.brief_sha256,x.token_id,proof.review_sha256,p.claim_sha256
     FROM dayu_shadow_execution.synthetic_brief_session_acks_v1 s
     JOIN dayu_shadow_execution.published_brief_acknowledgements_v1 a USING (tenant_id,actor_id,operation_id)
     JOIN dayu_shadow_execution.human_review_actions x USING (tenant_id,actor_id,operation_id)
@@ -109,6 +120,100 @@ def _revoke_while_ack_waits(admin: Engine, issuer: Engine, app: Engine, intent: 
         runtime._assert_rejection(denied.value, "42501", "SYNTHETIC_BRIEF_SESSION_DENIED")
 
 
+def _lose_first_commit_response(engine: Engine, patch: pytest.MonkeyPatch) -> list[int]:
+    """对一个引擎仅丢失首次成功提交的响应。
+
+    Args:
+        engine: 要验证的实际签发或应用引擎。
+        patch: 只在当前操作内生效的补丁。
+    Returns:
+        实际提交所用后端的 PID 列表。
+    Raises:
+        AssertionError: 实际驱动类型失配。
+    """
+    commit = engine.dialect.do_commit
+    backends: list[int] = []
+
+    def lose_response(connection: PoolProxiedConnection) -> None:
+        """完成真实提交，记录后端并丢失第一个响应。"""
+        commit(connection)
+        driver = connection.driver_connection
+        assert isinstance(driver, PsycopgConnection)
+        backends.append(driver.info.backend_pid)
+        if len(backends) == 1:
+            raise OSError("synthetic signed-provider response lost")
+
+    patch.setattr(engine.dialect, "do_commit", lose_response)
+    return backends
+
+
+def _verify_signed_provider(
+    app: Engine, issuer: Engine, approved: Row, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[UUID, UUID, str]:
+    """验证合成提供者声明经服务端验签并通过原应用入口恢复。
+
+    Args:
+        app: 原应用引擎。
+        issuer: 实际独立签发登录。
+        approved: 已审批映射和原精确 Q60。
+        monkeypatch: 注入指定应用 COMMIT 的响应故障。
+    Returns:
+        已持久化的会话、操作和证据摘要。
+    Raises:
+        AssertionError: 验签、原生读取或确认结果失配。
+    """
+    tenant, approval_id, issuer_id, bearer = (approved[k] for k in ("tenant", "approval", "issuer", "bearer"))
+    assert isinstance(tenant, UUID) and isinstance(approval_id, UUID) and isinstance(issuer_id, UUID)
+    assert isinstance(bearer, bytes)
+    input_id, version, source_sha = (approved[k] for k in ("brief_input_id", "brief_input_version", "brief_input_sha256"))
+    assert isinstance(input_id, UUID) and isinstance(version, int) and isinstance(source_sha, str)
+    briefs = PostgresPublishedBriefs(app)
+    target = briefs.read(tenant, BriefKey(input_id, version, source_sha), bearer)
+    key = token_bytes(32)
+    service = SyntheticBriefReviewService(
+        SyntheticBriefProviderTrust(issuer_id, approval_id, key),
+        PostgresSyntheticBriefSessionIssuer(issuer), briefs,
+    )
+    session_id, operation = uuid4(), uuid4()
+    now_seconds = int(datetime.now(UTC).timestamp())
+    assert isinstance(subject := approved["subject"], str)
+    claims: dict[str, JsonValue] = {
+        "issuer": str(issuer_id), "audience": "dayu-shadow-brief", "subject_sha256": subject,
+        "tenant": str(tenant), "session": str(session_id), "operation": str(operation),
+        "brief": str(target.brief_key.id), "brief_version": target.brief_key.version,
+        "brief_sha256": target.brief_key.sha256, "action": "ACKNOWLEDGE",
+        "issued_at": now_seconds, "expires_at": now_seconds + 120,
+    }
+    prefix = b"dayu.synthetic-brief-provider.v1\0"
+    raw = canonical_json_bytes(claims)
+    signature = digest(key, prefix + raw, "sha256")
+    duplicate = raw[:-1] + b',"action":"ACKNOWLEDGE"}'
+    invalid_claims = [raw + b" ", duplicate]
+    for change in (
+        {"issuer": str(uuid4())}, {"tenant": str(uuid4())}, {"audience": "another-audience"},
+        {"operation": str(uuid4())}, {"brief_sha256": "0" * 64},
+        {"expires_at": now_seconds}, {"issued_at": now_seconds + 30},
+    ):
+        invalid_claims.append(canonical_json_bytes({**claims, **change}))
+    invalid_proofs = [(raw, bytes(len(signature)))]
+    invalid_proofs.extend((value, digest(key, prefix + value, "sha256")) for value in invalid_claims)
+    for bad_raw, bad_signature in invalid_proofs:
+        with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_PROVIDER_DENIED"):
+            service.acknowledge(target, operation, bearer, bad_raw, bad_signature)
+    with monkeypatch.context() as patch:
+        issuer_backends = _lose_first_commit_response(issuer, patch)
+        app_backends = _lose_first_commit_response(app, patch)
+        receipt = service.acknowledge(target, operation, bearer, raw, signature)
+    assert len(issuer_backends) == 2 and issuer_backends[0] != issuer_backends[1]
+    assert len(app_backends) == 2 and app_backends[0] != app_backends[1]
+    assert receipt == service.acknowledge(target, operation, bearer, raw, signature)
+    assert (receipt.operation_id, receipt.actor_id, receipt.brief_key) == (operation, approved["actor"], target.brief_key)
+    changed = canonical_json_bytes({**claims, "issued_at": now_seconds - 1})
+    with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_CONFLICT"):
+        service.acknowledge(target, operation, bearer, changed, digest(key, prefix + changed, "sha256"))
+    return session_id, operation, sha256(prefix + raw + signature).hexdigest()
+
+
 def verify_synthetic_session_ack(
     admin: Engine, app: Engine, published: Row, actor: Row, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,7 +233,8 @@ def verify_synthetic_session_ack(
     approved = {**published, **actor, "approval": uuid4(), "issuer": uuid4(), "session": uuid4(),
                 "audience": "dayu-shadow-brief",
                 "operation": uuid4(), "subject": sha256(b"synthetic identity subject").hexdigest(),
-                "review": sha256(b"synthetic issuer reviewed mapping").hexdigest()}
+                "review": sha256(b"synthetic issuer reviewed mapping").hexdigest(),
+                "claim_sha": sha256(b"synthetic direct issuer claim").hexdigest()}
     with admin.begin() as conn:
         v6._tenant(conn, approved)
         conn.exec_driver_sql(codec._pinned(_SOURCE, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
@@ -178,12 +284,15 @@ def verify_synthetic_session_ack(
             _issue(issuer, revoked)
             v6._assert_rejected(other, _REVOKE, revoked, "42501", "SYNTHETIC_BRIEF_ISSUER_DENIED")
             _revoke_while_ack_waits(admin, issuer, app, revoked)
+            signed_id, signed_operation, signed_hash = _verify_signed_provider(app, issuer, approved, monkeypatch)
     with admin.begin() as conn:
         v6._tenant(conn, approved)
-        assert conn.execute(_READ, approved).all() == [
+        assert set(conn.execute(_READ, approved).all()) == {
             (approved["session"], approved["actor"], approved["operation"], published["brief_sha256"],
-             approved["token"], approved["review"]),
-        ]
+             approved["token"], approved["review"], approved["claim_sha"]),
+            (signed_id, approved["actor"], signed_operation, published["brief_sha256"],
+             approved["token"], approved["review"], signed_hash),
+        }
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.human_review_actions
             WHERE tenant_id=:tenant AND operation_id=:operation

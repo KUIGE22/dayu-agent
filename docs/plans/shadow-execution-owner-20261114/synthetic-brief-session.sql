@@ -42,6 +42,7 @@ CREATE TABLE dayu_shadow_execution.synthetic_brief_sessions_v1 (
     brief_id uuid NOT NULL,
     brief_version bigint NOT NULL CHECK (brief_version>0),
     brief_sha256 character(64) NOT NULL CHECK (brief_sha256 ~ '^[0-9a-f]{64}$'),
+    claim_sha256 character(64) NOT NULL CHECK (claim_sha256 ~ '^[0-9a-f]{64}$'),
     issued_at timestamptz NOT NULL CHECK (isfinite(issued_at)),
     expires_at timestamptz NOT NULL CHECK (isfinite(expires_at) AND expires_at>issued_at),
     PRIMARY KEY (tenant_id,session_id),
@@ -135,7 +136,7 @@ $body$;
 
 CREATE FUNCTION dayu_shadow_execution.issue_synthetic_brief_session_v1(
     p_tenant uuid,p_approval uuid,p_issuer uuid,p_audience text,p_subject character(64),p_session uuid,p_operation uuid,
-    p_brief uuid,p_version bigint,p_hash character(64),p_expires timestamptz
+    p_brief uuid,p_version bigint,p_hash character(64),p_claim_hash character(64),p_expires timestamptz
 ) RETURNS dayu_shadow_execution.synthetic_brief_sessions_v1
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -149,7 +150,7 @@ BEGIN
     IF current_setting('transaction_isolation')<>'read committed' THEN
         RAISE EXCEPTION USING ERRCODE='25001',MESSAGE='SYNTHETIC_BRIEF_SESSION_REQUIRES_READ_COMMITTED';
     END IF;
-    IF p_session IS NULL OR p_operation IS NULL THEN
+    IF p_session IS NULL OR p_operation IS NULL OR (p_claim_hash ~ '^[0-9a-f]{64}$') IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='SYNTHETIC_BRIEF_SESSION_INVALID';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('dayu.synthetic-brief-session.v1/'||p_tenant||'/'||p_session,0));
@@ -164,12 +165,12 @@ BEGIN
     WHERE (s.tenant_id,s.session_id)=(p_tenant,p_session);
     IF NOT FOUND THEN
         INSERT INTO dayu_shadow_execution.synthetic_brief_sessions_v1 VALUES
-            (p_tenant,p_session,p_approval,approved.actor_id,p_operation,p_brief,p_version,p_hash,observed,p_expires)
+            (p_tenant,p_session,p_approval,approved.actor_id,p_operation,p_brief,p_version,p_hash,p_claim_hash,observed,p_expires)
         RETURNING * INTO STRICT retained;
     END IF;
     IF (retained.approval_id,retained.actor_id,retained.operation_id,retained.brief_id,retained.brief_version,
-        retained.brief_sha256,retained.expires_at) IS DISTINCT FROM
-       (p_approval,approved.actor_id,p_operation,p_brief,p_version,p_hash,p_expires) THEN
+        retained.brief_sha256,retained.claim_sha256,retained.expires_at) IS DISTINCT FROM
+       (p_approval,approved.actor_id,p_operation,p_brief,p_version,p_hash,p_claim_hash,p_expires) THEN
         RAISE EXCEPTION USING ERRCODE='23505',MESSAGE='SYNTHETIC_BRIEF_SESSION_CONFLICT';
     END IF;
     RETURN retained;
@@ -255,19 +256,19 @@ $body$;
 
 ALTER FUNCTION dayu_shadow_execution._require_synthetic_brief_issuer_v1(uuid,uuid,uuid,text,character)
     OWNER TO dayu_synthetic_brief_session_owner;
-ALTER FUNCTION dayu_shadow_execution.issue_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,timestamptz)
+ALTER FUNCTION dayu_shadow_execution.issue_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,character,timestamptz)
     OWNER TO dayu_synthetic_brief_session_owner;
 ALTER FUNCTION dayu_shadow_execution.revoke_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid)
     OWNER TO dayu_synthetic_brief_session_owner;
 ALTER FUNCTION dayu_shadow_execution.record_synthetic_session_brief_ack_v1(uuid,uuid,uuid,uuid,bigint,character,bytea)
     OWNER TO dayu_synthetic_brief_session_owner;
 REVOKE ALL ON FUNCTION dayu_shadow_execution._require_synthetic_brief_issuer_v1(uuid,uuid,uuid,text,character),
-    dayu_shadow_execution.issue_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,timestamptz),
+    dayu_shadow_execution.issue_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,character,timestamptz),
     dayu_shadow_execution.revoke_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid),
     dayu_shadow_execution.record_synthetic_session_brief_ack_v1(uuid,uuid,uuid,uuid,bigint,character,bytea)
     FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_shadow_execution.issue_synthetic_brief_session_v1(
-        uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,timestamptz),
+        uuid,uuid,uuid,text,character,uuid,uuid,uuid,bigint,character,character,timestamptz),
     dayu_shadow_execution.revoke_synthetic_brief_session_v1(uuid,uuid,uuid,text,character,uuid)
     TO dayu_synthetic_brief_session_issuer;
 GRANT EXECUTE ON FUNCTION dayu_shadow_execution.record_synthetic_session_brief_ack_v1(uuid,uuid,uuid,uuid,bigint,character,bytea)
