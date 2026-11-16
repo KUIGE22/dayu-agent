@@ -53,7 +53,7 @@ CREATE FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
     p_batch uuid,p_batch_version bigint,p_batch_sha character,
     p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
-    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character
+    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,p_publish boolean DEFAULT true
 ) RETURNS dayu_platform.quant_artifacts LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
 DECLARE
@@ -87,6 +87,9 @@ BEGIN
     SELECT a.* INTO waiting FROM dayu_platform.quant_artifacts a
     WHERE (a.tenant_id,a.artifact_id,a.artifact_version)=(p_tenant,expected.artifact_id,1);
     present:=FOUND;
+    IF NOT present AND p_publish IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_SEALED_CAPTURE_REQUIRED';
+    END IF;
     expected.created_at:=CASE WHEN present THEN waiting.created_at ELSE capture.captured_at END;
     IF expected.created_at IS NULL OR expected.created_at>capture.captured_at THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_CAPTURE_Q02_INVALID';
@@ -138,8 +141,8 @@ BEGIN
 END;
 $body$;
 ALTER FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
-    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character)
+    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character,boolean)
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
-    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character)
+    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character,boolean)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;

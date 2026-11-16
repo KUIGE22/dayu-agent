@@ -22,7 +22,9 @@ CREATE FUNCTION dayu_platform._read_o16_first_opening_context_v1(
     normalized_weight_plan_sha256 character,
     fee_projection jsonb,
     lot_size numeric,
-    genesis_commit dayu_platform.shadow_projection_receipts
+    genesis_commit dayu_platform.shadow_projection_receipts,
+    batch dayu_platform.quant_decision_batches,
+    unit_policy_context json
 )
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -50,6 +52,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     unit:=population.unit;
+    batch:=population.batch;
     slot:=population.slots[1];
     SELECT * INTO STRICT opening_source FROM dayu_platform._read_o26_eligible_opening_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,slot.arm_id,slot.arm_code,
@@ -112,6 +115,7 @@ BEGIN
         'investment.execution-unit-policy-manifest',approval.approved_at);
     SELECT value INTO STRICT unit_policy FROM json_array_elements(unit_manifest.document->'unit_policies')
     WHERE (value->>'security_id')::uuid=p_security;
+    unit_policy_context:=unit_policy;
     lot_size:=(unit_policy->>'lot_size')::numeric;
     IF (lot_size>0 AND lot_size=trunc(lot_size)) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;

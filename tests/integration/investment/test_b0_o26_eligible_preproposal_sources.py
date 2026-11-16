@@ -82,13 +82,14 @@ _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "b042726056f4ff8be430b095c18840a1ad4fe8a74dc3c09dec1b44b380a39afc"),
-    ("o16-r21-valuation-source.sql", "62c16bc5770fb1b40d2b6d4de1a2e8c012051d9663afb4390cda0068dae058aa"),
-    ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
+    ("o16-first-opening-sources.sql", "dd47385863e4fbc822f4636d00e361b298a6652abe9d73fb9320b187329a40ff"),
+    ("o16-r21-valuation-source.sql", "b82d2233a0d8c95c372b4febfbc0fa9ac8864e37156becce68155b518a4c20b8"),
+    ("o16-r21-reference-source.sql", "8d8d13c34e91e901704b8a5c0a665865421760a26c30569b36b164b9a7933e54"),
     ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
-    ("o16-opening-physical-capture.sql", "d963a917a0857c7b99666af4e6304f070f05bdd9370e1f3501611ecec829959f"),
-    ("o16-economic-capture-publication.sql", "660ac3c75a756afb86cfd74e855408b0514bf53bc1e0b6229a31f7ea01330135"),
+    ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
+    ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
+    ("o16-baseline-capture-market-context.sql", "a090ccde31ffc443d07c242c29c5b0d636812ee2340acde4faeffbfee2276489"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -141,6 +142,9 @@ _O16_PHYSICAL_CAPTURE = text("""
 """)
 _SEAL_O16_CAPTURE = text(str(_O16_PHYSICAL_CAPTURE).replace(
     "_capture_o16_opening_physical_v1", "_seal_staged_o16_economic_capture_v1",
+))
+_O16_BASELINE_CAPTURE_MARKET = text(str(_O16_PHYSICAL_CAPTURE).replace(
+    "_capture_o16_opening_physical_v1", "_read_staged_o16_baseline_capture_market_v1",
 ))
 _READ_O16_Q02 = text("""
     SELECT * FROM dayu_platform.quant_artifacts
@@ -1216,21 +1220,85 @@ def test_o16_rejects_q74_committed_with_other_opening_manifest(
         assert owner.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
 
 
+def _verify_o16_baseline_capture_market(conn: Connection, keys: Row, artifact: RowMapping, body: dict[str, JsonValue]) -> None:
+    """接入已封存捕获、Q13/Q12、真实 Q03/Q06 及独立市场根；身份及内容失配时抛异常。"""
+    baseline = conn.execute(_O16_BASELINE_CAPTURE_MARKET, keys).mappings().one()
+    economic = baseline["own_economic_capture"]
+    assert economic == {name: str(artifact[name]) if isinstance(artifact[name], UUID) else artifact[name] for name in (
+        "tenant_id", "artifact_id", "artifact_version", "artifact_content_sha256", "schema_name", "schema_version", "state",
+        "producer_receipt_schema_name", "producer_receipt_schema_version", "producer_receipt_sha256",
+    )}
+    assert baseline["first_capture_at"] == artifact["created_at"]
+    scope = baseline["baseline_scope"]
+    assert scope["portfolio"] == body["economic_head"]
+    assert _physical_column(scope["decision_batch"], "decision_batch_id") == str(keys["decision_batch_id"])
+    assert _physical_column(baseline["unit_row"], "unit_id") == str(keys["unit_id"])
+    assert baseline["derived_nav_minor"] == 3000
+    assert (baseline["current_settled_quantity"], baseline["economic_target_quantity"],
+            baseline["raw_settled_target_quantity"]) == (10, 30, 30)
+    assert baseline["declared_weight"] == {"security_id": UUID(str(keys["security_id"])).hex, "target_weight_ppm": 1_000_000}
+    assert baseline["currency_unit"] == {"currency": "USD", "minor_unit_exponent": 2}
+    programme = baseline["programme"]
+    assert programme["programme_name"] == "investment.nav-weight-programme-declaration"
+    programme_root: JsonValue = {"tenant_id": str(keys["tenant_id"]),
+        "enclosing_schema": {"schema_name": "investment.baseline-input-snapshot", "schema_version": 1},
+        "field_path": [{"kind": "FIELD", "name": "programme"}, {"kind": "FIELD", "name": "evidence_sources"}],
+        "declared_count": 0, "sources": []}
+    assert programme["evidence_sources"] == {"declared_count": 0, "sources": [], "sources_root_sha256":
+        codec._domain_hash("DAYU_WHOLE_SOURCE_SET_V1", codec._canonical(programme_root))}
+    assert baseline["funding"] == body["funding"] and baseline["opening"] == body["opening"]
+    assert baseline["settlement_account"]["funding_cash_ordinal"] == 0
+    mark = conn.execute(_R21_MARK, keys).mappings().one()
+    ref = conn.execute(_R21_REFERENCE, keys).mappings().one()
+    refs: list[dict[str, JsonValue]] = []
+    for label, selected in (("mark_selection", mark), ("reference_selection", ref)):
+        quote = selected["selected_quote"]
+        assert baseline[label] == {"source": selected["market_artifact"], "record_ordinal": quote["ordinal"],
+                                   "purpose": quote["purpose"], "security_id": str(keys["security_id"])}
+        refs.append({**selected["market_artifact"], "role": "MARKET_PRICE"})
+        assert baseline["knowledge"] == selected["market_knowledge"]
+    refs.extend(mark["market_source_refs"])
+    refs.extend(ref["market_source_refs"])
+    refs.append({**baseline["execution_instrument"]["source"], "role": "INSTRUMENT"})
+    refs.append({**ref["session_schedule_artifact"], "role": "CALENDAR"})
+    unique = list({codec._canonical({k: v for k, v in item.items() if k != "ordinal"}): item for item in refs}.values())
+    roster: list[JsonValue] = [{**entry, "ordinal": ordinal} for ordinal, entry in enumerate(unique)]
+    market: JsonValue = {"tenant_id": str(keys["tenant_id"]),
+                         "enclosing_schema": {"schema_name": "investment.baseline-input-snapshot", "schema_version": 1},
+                         "field_path": [{"kind": "FIELD", "name": "market_sources"}],
+                         "declared_count": len(roster), "sources": roster}
+    assert baseline["market_sources"] == {"declared_count": len(roster), "sources": roster,
+                                         "sources_root_sha256": codec._domain_hash("DAYU_WHOLE_SOURCE_SET_V1", codec._canonical(market))}
+
+
 def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证原 Q02 事务回滚、真实 COMMIT 后 ACK 丢失及精确持久读回。"""
     admin, app = shadow_v6_candidate_pg
-    keys, _, _, _, _ = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    keys, _, _, mark_source, reference_source = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    assert reference_source is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
     with admin.begin() as installer:
         _install_sources(installer)
         v6._tenant(installer, keys)
         o11._complete_inputs(installer, keys)
+        approve_r21_mark(installer, keys, mark_source)
+        approve_r21_prior_close(installer, keys, reference_source)
         before = _read_economic_rows(installer, tenant, _ECONOMIC + _BASELINE_RELS)
     v6._assert_rejected(app, _SEAL_O16_CAPTURE, keys, "42501",
                         "permission denied for function _seal_staged_o16_economic_capture_v1")
+    v6._assert_rejected(app, _O16_BASELINE_CAPTURE_MARKET, keys, "42501",
+                        "permission denied for function _read_staged_o16_baseline_capture_market_v1")
     rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as missing, owner.begin_nested():
+            owner.execute(_O16_BASELINE_CAPTURE_MARKET, keys).one()
+        assert isinstance(failure := missing.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_SEALED_CAPTURE_REQUIRED"
+        assert owner.execute(_READ_O16_Q02, keys).one_or_none() is None
     with rr.connect() as operator:
         transaction = operator.begin()
         v6._tenant(operator, keys)
@@ -1283,6 +1351,7 @@ def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
             """), {"tenant_id": tenant, "id": row["artifact_id"]}).scalar_one()
             observer.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
             assert observer.execute(_SEAL_O16_CAPTURE, keys).mappings().one() == row
+            _verify_o16_baseline_capture_market(observer, keys, row, body)
         with observer.begin():
             assert observer.execute(text("""SELECT xmin::text FROM dayu_platform.quant_artifacts
                 WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1

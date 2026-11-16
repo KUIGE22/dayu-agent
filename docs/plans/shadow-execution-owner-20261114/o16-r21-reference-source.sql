@@ -36,7 +36,8 @@ CREATE FUNCTION dayu_platform._read_o16_r21_prior_close_v1(
 ) RETURNS TABLE (
     security_id uuid,reference_price_minor numeric,reference_currency char(3),reference_at timestamptz,
     calendar_session_ordinal integer,raw_bytes bytea,market_artifact json,session_schedule_artifact json,
-    data_snapshot_sha256 character
+    data_snapshot_sha256 character,
+    selected_quote json,market_knowledge json,market_source_refs json
 )
 LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -275,6 +276,9 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     data_snapshot_sha256:=selected.data_snapshot_sha256;
+    selected_quote:=quote;
+    market_knowledge:=document->'knowledge';
+    market_source_refs:=receipt->'source_refs';
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
