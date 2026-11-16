@@ -328,7 +328,7 @@ def _seed_unit(
     conn: Connection, experiment: Row, artifact: Row, tenant: UUID, security_id: UUID, currency: str, stamp: datetime,
     *, quote_knowledge: Row | None = None, population: NativeBuyPopulationPlan | None = None,
     assessment_funding: Row | None = None, retained_evidence: Row | None = None,
-    valuation_selection: bytes | None = None, reference_selection: tuple[Row, bytes] | None = None,
+    valuation_selection: bytes | None = None, reference_selection: tuple[Row, bytes] | None = None, persist_unit: bool = True,
 ) -> Row:
     """经原物理父键插入合成 Q12 首行。
 
@@ -346,8 +346,9 @@ def _seed_unit(
         retained_evidence: 已提交的原生证据包完整键。
         valuation_selection: 如有，使用原 Q06 守卫封存的合成估值选择字节。
         reference_selection: 如有，使用 Q03 原守卫封存独立收盘工件和选择字节。
+        persist_unit: 混合批次传入 false，在保留原证据父链后只返回 Q12 字段。
     Returns:
-        新插入的 Q12 MATERIALIZED 整行。
+        原生 Q12 MATERIALIZED 字段。
     Raises:
         AssertionError: 快照父链或原物理外键失配。
     """
@@ -363,6 +364,16 @@ def _seed_unit(
     if population is not None:
         unit_ids["unit_sha256"] = population.unit_sha256
         unit_root, slot_root = population.manifest_roots()
+    unit: Row = {
+        **batch, **unit_ids, **source_keys,
+        **{key: experiment[key] for key in _POLICY_KEY},
+        "candidate_id": uuid4(), "security_id": security_id, "unit_ordinal": 0, "horizon_id": _HORIZON,
+        "unit_state": "MATERIALIZED", "last_transition_source_kind": "INITIAL_MATERIALIZATION",
+        "transition_source_manifest_sha256": phase._named_digest("o08-linked-unit"),
+        "row_version": 0, "created_at": stamp,
+    }
+    if not persist_unit:
+        return unit
     phase._insert(conn, phase._BATCHES, {
         **batch, "expected_unit_count": 1, "eligible_unit_count": 1, "ineligible_unit_count": 0,
         "expected_slot_count": 3, "unit_manifest_root_sha256": unit_root,
@@ -372,14 +383,6 @@ def _seed_unit(
         "input_row_version": 0, "execution_row_version": 0, "ineligible_finalization_row_version": 0,
         "created_at": stamp,
     })
-    unit: Row = {
-        **batch, **unit_ids, **source_keys,
-        **{key: experiment[key] for key in _POLICY_KEY},
-        "candidate_id": uuid4(), "security_id": security_id, "unit_ordinal": 0, "horizon_id": _HORIZON,
-        "unit_state": "MATERIALIZED", "last_transition_source_kind": "INITIAL_MATERIALIZATION",
-        "transition_source_manifest_sha256": phase._named_digest("o08-linked-unit"),
-        "row_version": 0, "created_at": stamp,
-    }
     _expect_policy_fk(conn, phase._UNITS, {**unit, "policy_snapshot_id": uuid4()}, {"fk_unit_policy"})
     _expect_policy_fk(conn, phase._UNITS, {**unit, "policy_snapshot_sha256": phase._named_digest("wrong-o08-policy")},
                       {"fk_unit_policy"})
@@ -429,7 +432,7 @@ def attach_native_buy_policy_parents(
     admin: Engine, policy: Row, security_id: UUID, *, market_quote: Row | None = None,
     population: NativeBuyPopulationPlan | None = None, assessment_funding: Row | None = None,
     retained_evidence: Row | None = None, planned_arms: tuple[Row, ...] = (), valuation_selection: bytes | None = None,
-    reference_selection: tuple[Row, bytes] | None = None,
+    reference_selection: tuple[Row, bytes] | None = None, persist_unit: bool = True,
 ) -> tuple[Row, Row]:
     """提交已封存 Q09 所属的首份合成 Q10/Q12 并由独立连接回读。
 
@@ -444,8 +447,9 @@ def attach_native_buy_policy_parents(
         planned_arms: 可选原 Q11 草稿期登记成员，先于 Q10 准入。
         valuation_selection: 可选合成 Q06 原生封存字节。
         reference_selection: 可选 Q03 独立参考工件和已封存选择字节。
+        persist_unit: 混合批次传入 false，由调用方直接创建完整人口。
     Returns:
-        持久 Q10 RUNNING 和持久 Q12 MATERIALIZED 整行。
+        持久 Q10 RUNNING 和 Q12 MATERIALIZED 字段。
     Raises:
         AssertionError: 源行、外键约束、物理版本或时间顺序失配。
         SQLAlchemyError: SQL 操作或原物理约束拒绝。
@@ -479,13 +483,13 @@ def attach_native_buy_policy_parents(
             unit = _seed_unit(writer, experiment, source, tenant, security_id, currency, stamp,
                               quote_knowledge=knowledge, population=population, assessment_funding=assessment_funding,
                               retained_evidence=retained_evidence, valuation_selection=valuation_selection,
-                              reference_selection=reference_selection)
+                              reference_selection=reference_selection, persist_unit=persist_unit)
         with observer.begin():
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             assert observer.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != writer_pid
             snapshots._set_tenant(observer, tenant)
             actual_experiment = dict(observer.execute(_EXPERIMENT_READ, experiment).mappings().one())
-            actual_unit = dict(observer.execute(_UNIT_READ, unit).mappings().one())
+            actual_unit = dict(observer.execute(_UNIT_READ, unit).mappings().one()) if persist_unit else unit
             assert (actual_experiment, actual_unit) == (experiment, unit)
             assert _read_policy(observer, policy) == before
             assert _read_artifact(observer, policy, source) == source
@@ -495,7 +499,7 @@ def attach_native_buy_policy_parents(
             assert (actual_experiment["cost_base_currency"], actual_unit["security_id"], actual_unit["unit_state"]) == (
                 currency, security_id, "MATERIALIZED",
             )
-            if population is not None:
+            if population is not None and persist_unit:
                 assert actual_unit["unit_sha256"] == population.unit_sha256
                 assert observer.execute(_BATCH_MANIFESTS, actual_unit).one() == (1, 3, *population.manifest_roots())
             columns = list(_POLICY_KEY)

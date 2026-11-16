@@ -72,6 +72,7 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
+from tests.integration.investment.o10_stage_install import install_o10_buy_veto_population_fixture
 from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
@@ -446,6 +447,7 @@ def _stage_preproposal(
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
     reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
     protected_execution_inputs: bool = False, next_open_lead: timedelta | None = None,
+    mixed_templates: list[tuple[Row, Row, dict[str, Row]]] | None = None,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -465,6 +467,7 @@ def _stage_preproposal(
         misproject_reference: 原记录为前收盘，但投影故意改成较晚时点。
         protected_execution_inputs: 使用原账本的共同开仓时钟和有效成交报价窗口。
         next_open_lead: 从隔离数据库时钟到合成下一开盘的间隔。
+        mixed_templates: 提供时只记录 Q13/Q12/Q14 模板，由调用方直接写入本实验完整人口。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -522,6 +525,7 @@ def _stage_preproposal(
         admin, policy, security, market_quote=market.quote, population=plan, planned_arms=arms,
         valuation_selection=mark.values,
         reference_selection=None if reference is None else (reference.artifact, reference.manifest),
+        persist_unit=mixed_templates is None,
     )
     with admin.begin() as conn:
         v6._tenant(conn, {"tenant": tenant})
@@ -532,17 +536,46 @@ def _stage_preproposal(
                 if entry.security_id is not None:
                     _seed_security(conn, entry.security_id, "USD")
             opening_ids = OpeningResourceIds(uuid4(), uuid4(), entries)
-        portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
-            conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
-            opening_ids=opening_ids,
-        )
-        for arm in peers:
-            assert isinstance(code := arm["arm_code"], str)
-            phase._insert(conn, phase._SLOTS, {
-                **scope, "arm_id": arm["arm_id"], "arm_code": code, "decision_slot_id": uuid4(),
-                "slot_policy_sha256": phase._named_digest(f"o26-source-{code}-slot-policy"),
-                "slot_sha256": plan.slot_sha256[code], "created_at": stamp,
-            })
+        if mixed_templates is None:
+            portfolio, _, scope, stamp = prepare_native_buy_preproposal_scope(
+                conn, policy, experiment, unit, market, slot_sha256=plan.slot_sha256["Q0"], registered_arm_id=q0_arm_id,
+                opening_ids=opening_ids,
+            )
+            for arm in peers:
+                assert isinstance(code := arm["arm_code"], str)
+                phase._insert(conn, phase._SLOTS, {
+                    **scope, "arm_id": arm["arm_id"], "arm_code": code, "decision_slot_id": uuid4(),
+                    "slot_policy_sha256": phase._named_digest(f"o26-source-{code}-slot-policy"),
+                    "slot_sha256": plan.slot_sha256[code], "created_at": stamp,
+                })
+            decision_slot = conn.execute(_SLOT, {**portfolio, **scope}).scalar_one()
+        else:
+            assert opening_ids is not None
+            stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            portfolio = buy_fixture._seed_portfolio(
+                conn, experiment, tenant, stamp, market, registered_arm_id=q0_arm_id, opening_ids=opening_ids,
+            )
+            buy_fixture._seed_opening_lots(
+                conn, portfolio, opening_ids.lots, market.security_id, market.cutoff_at.date().isoformat(), stamp,
+            )
+            assert isinstance(window := market.window["execution_window_id"], str)
+            scope = {**{key: unit[key] for key in phase._UNIT_KEY}, "execution_window_id": UUID(window)}
+            slots = {}
+            for arm in arms:
+                assert isinstance(code := arm["arm_code"], str)
+                slots[code] = {
+                    **scope, "arm_id": arm["arm_id"], "arm_code": code, "decision_slot_id": uuid4(),
+                    "slot_policy_sha256": phase._named_digest(f"o26-source-{code}-slot-policy"),
+                    "slot_sha256": plan.slot_sha256[code], "created_at": stamp,
+                }
+            batch_fields: Row = {
+                **{key: unit[key] for key in phase._BATCH_KEY}, "batch_cutoff_at": unit["created_at"],
+                "execution_state": "OPEN", "ineligible_finalization_state": "DRAFT",
+                "execution_row_version": 0, "ineligible_finalization_row_version": 0, "created_at": unit["created_at"],
+            }
+            mixed_templates.append((batch_fields, unit, slots))
+            decision_slot = slots["Q0"]["decision_slot_id"]
         lineage = {**portfolio, **scope}
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
         opening_time = stamp if protected_execution_inputs else conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
@@ -567,7 +600,7 @@ def _stage_preproposal(
                 economic._append(conn, portfolio, economic._OPENING, subject_kind="LOT", subject_id=entry.lot,
                                  overrides={"manifest": operation_manifests[1], "operation_time": opening_time})
         valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
-        keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
+        keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": decision_slot}
         assert conn.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
     approve = approvals._approve
 
@@ -598,6 +631,7 @@ def _stage_mixed_inputs(
     conn: Connection, source: Row, complete: Row, *, wrong_root: str | None = None,
     securities: tuple[UUID, UUID, UUID] | None = None, all_ineligible: bool = False,
     ineligible_reason: str = "MARK_QUOTE_MISSING", source_keys_by_security: dict[UUID, Row] | None = None,
+    unit_and_slots: tuple[Row, dict[str, Row]] | None = None,
 ) -> tuple[Row, Row]:
     """在真实守卫下生出三个有原资格的合成单元。
 
@@ -610,14 +644,18 @@ def _stage_mixed_inputs(
         all_ineligible: 将三个成员全部按原入口转到不合格状态。
         ineligible_reason: 写入合成原资格决议的不合格原因。
         source_keys_by_security: 各证券独立首写的实际 Q03–Q08 父键。
+        unit_and_slots: 使用未物化的 Q12 和槽位模板，省略时读取已持久化模板。
     Returns:
         新批次后两个单元的原生全键。
     Raises:
         AssertionError: 复制用行或物理状态错误。
         DBAPIError: 原相位、外键或 C13 拒绝候选行。
     """
-    source_unit = dict(conn.execute(_READ_UNIT, source).mappings().one())
-    source_slots = {slot["arm_code"]: dict(slot) for slot in conn.execute(_READ_SLOTS, source).mappings()}
+    if unit_and_slots is None:
+        source_unit = dict(conn.execute(_READ_UNIT, source).mappings().one())
+        source_slots = {str(slot["arm_code"]): dict(slot) for slot in conn.execute(_READ_SLOTS, source).mappings()}
+    else:
+        source_unit, source_slots = unit_and_slots
     assert tuple(sorted(source_slots)) == tuple(sorted(o11._ARMS))
     identity = phase.snapshots._ids("decision_batch")
     unit_specs = ("INELIGIBLE",) * 3 if all_ineligible else ("ELIGIBLE", "ELIGIBLE", "INELIGIBLE")
@@ -667,7 +705,9 @@ def _stage_mixed_inputs(
     for slot in slots:
         phase._insert(conn, phase._SLOTS, slot)
     # C13 本身仅保护行状态。错误根用真实 CAS 保存，验证 O26 独立重算。
-    assert batch_guard._write_projection(conn, batch, batch_guard._COMPLETE) == {**batch, **batch_guard._COMPLETE}
+    stored = dict(conn.execute(o11._BATCH, batch).mappings().one())
+    assert {key: stored[key] for key in batch} == batch
+    assert batch_guard._write_projection(conn, batch, batch_guard._COMPLETE) == {**stored, **batch_guard._COMPLETE}
     return units[1], units[2]
 
 
@@ -1054,11 +1094,12 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         "quantity_rate": {"numerator": 0, "denominator": 1}, "fixed_minor": 207,
         "minimum_minor": 0, "maximum_minor": {"kind": "NONE"},
     },)
+    mixed_templates: list[tuple[Row, Row, dict[str, Row]]] | None = [] if mode=="costed-buy-sell" else None
     keys, first_market, _, first_mark, first_ref = _stage_preproposal(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
         prior_close_minor=137 if protected_mode else 100,
-        protected_execution_inputs=protected_mode,
+        protected_execution_inputs=protected_mode, mixed_templates=mixed_templates,
         next_open_lead=timedelta(minutes=7) if mode in ("settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy") else None,
     )
     assert first_ref is not None
@@ -1084,7 +1125,12 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as installer:
         _install_sources(installer)
         v6._tenant(installer, keys)
-        template = o11._complete_inputs(installer, keys)
+        if mixed_templates is None:
+            template = o11._complete_inputs(installer, keys)
+            unit_and_slots = None
+        else:
+            (template, source_unit, source_slots), = mixed_templates
+            unit_and_slots = (source_unit, source_slots)
         parent_keys: dict[UUID, Row] = {}
         for security, (market, mark, ref) in quotes.items():
             stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
@@ -1100,7 +1146,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             }
         batch, absent = _stage_mixed_inputs(
             installer, keys, template, securities=semantic_order, source_keys_by_security=parent_keys,
-            ineligible_reason="REFERENCE_QUOTE_MISSING",
+            ineligible_reason="REFERENCE_QUOTE_MISSING", unit_and_slots=unit_and_slots,
         )
         scope = {**keys, **batch, "tenant": tenant, "arm": "Q0"}
         enrolled: dict[UUID, Row] = {}
@@ -1114,11 +1160,13 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             approve_r21_mark(installer, unit, mark)
             if security != securities[-1]:
                 approve_r21_prior_close(installer, unit, ref)
-        crossed, _ = _stage_mixed_inputs(
-            installer, keys, template, securities=semantic_order,
-            source_keys_by_security={**parent_keys, securities[2]: parent_keys[securities[0]]},
-            ineligible_reason="REFERENCE_QUOTE_MISSING",
-        )
+        crossed = None
+        if mixed_templates is None:
+            crossed, _ = _stage_mixed_inputs(
+                installer, keys, template, securities=semantic_order,
+                source_keys_by_security={**parent_keys, securities[2]: parent_keys[securities[0]]},
+                ineligible_reason="REFERENCE_QUOTE_MISSING",
+            )
         outside = OpeningLot(uuid4(), uuid4(), security_id=uuid4())
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
@@ -1190,7 +1238,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 (arm, "SEALED", 3) for arm in o11._ARMS
             ]
         _verify_o49_on_published_o16(
-            admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
+            admin, app, monkeypatch, tenant, {**absent, "tenant": tenant},
+            None if crossed is None else {**crossed, "tenant": tenant},
             shared_opening=protected_mode,
         )
         if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "assessed-buy", "peer-cap", "member-sell", "authorized-sell"):
@@ -1294,6 +1343,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 owner.execute(_O16_COHORT_PLAN, {**scope, **portfolios["A1"], "arm": "A1"}).one()
             assert isinstance(failure := missing_mark.value.orig, CheckViolation)
             assert failure.diag.message_primary == "O16_COHORT_OPENING_PLAN_INVALID"
+        assert crossed is not None
         with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
             owner.execute(_O16_COHORT_MARKET, {**crossed, "arm": "Q0"}).one()
         assert isinstance(failure := rejected.value.orig, CheckViolation)
@@ -1521,6 +1571,8 @@ def _verify_mixed_o26_o27(
         )
         if mode=="costed-buy-sell":
             _freeze_mixed_execution_batch(admin, app, monkeypatch, proposal)
+            frozen = _freeze_mixed_experiment_population(admin, app, monkeypatch, proposal)
+            _seal_mixed_cost_cut(admin, app, monkeypatch, frozen)
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
@@ -1593,6 +1645,107 @@ def _freeze_mixed_execution_batch(
     with admin.begin() as reader:
         assert _read_economic_rows(reader, tenant, tables) == snapshot
         assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
+
+
+def _freeze_mixed_experiment_population(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row,
+) -> Row:
+    """用封存的 C13 执行 O10 和 QPOP，核对原生回执、原子回滚、权限及重放。"""
+    entry = text("""
+        SELECT e.* FROM dayu_platform.freeze_o09_mixed_population_v1(
+            :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+            :decision_batch_id,:decision_batch_version,:decision_batch_sha256) e
+    """)
+    tables = ("dayu_platform.quant_experiments", "dayu_platform.quant_experiment_units",
+              "dayu_o10_stage.mixed_population_v1", "dayu_platform.quant_decision_batches",
+              "dayu_o11_stage.mixed_batch_v1", *_ECONOMIC)
+    name, digest = ("staged-o10-o09-mixed-population.sql", "3ae80714d47a5287dc8bbfa6ba21d499834c0e8cd9005994eea39bfad6c30487")
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        install_o10_buy_veto_population_fixture(installer)
+        installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        before = _read_economic_rows(installer, tenant, tables)
+    v6._assert_rejected(app, entry, keys, "42501", "permission denied for function freeze_o09_mixed_population_v1")
+    with system.staged_system_engine(admin) as executor:
+        rr = executor.execution_options(isolation_level="REPEATABLE READ")
+        v6._assert_rejected(executor, entry, keys, "25001", "O26_ELIGIBLE_POPULATION_REQUIRES_REPEATABLE_READ")
+        v6._assert_rejected(rr, entry, {**keys, "tenant": uuid4()}, "42501", "SETTLEMENT_SYSTEM_AUTHORIZATION_DENIED")
+        with rr.connect() as writer:
+            tx = writer.begin()
+            v6._tenant(writer, keys)
+            assert writer.execute(entry, keys).mappings().one()["state"] == "FROZEN"
+            tx.rollback()
+        with admin.begin() as reader:
+            assert _read_economic_rows(reader, tenant, tables) == before
+        frozen = cost_writers._commit_and_replay(rr, entry, keys, monkeypatch)
+        assert (frozen["state"], frozen["frozen_materialized_unit_count"]) == ("FROZEN", 3)
+        with admin.begin() as reader:
+            reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+            v6._tenant(reader, keys)
+            assert reader.execute(text("""
+                SELECT eligibility_result,unit_state,row_version,last_transition_source_kind
+                FROM dayu_platform.quant_experiment_units
+                WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                    =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+                ORDER BY unit_ordinal
+            """), keys).all() == [
+                ("ELIGIBLE", "OUTCOME_PENDING", 3, "CHECKPOINT_COMPLETION"),
+                ("ELIGIBLE", "OUTCOME_PENDING", 3, "CHECKPOINT_COMPLETION"),
+                ("INELIGIBLE", "OUTCOME_PENDING", 3, "CHECKPOINT_COMPLETION"),
+            ]
+            root, durable_root, source_count, recorded_at = reader.execute(text("""
+                SELECT dayu_platform.experiment_frozen_unit_population_root_v1(tenant_id,experiment_id,experiment_version),
+                       population_root_sha256,cardinality(initial_units),recorded_at
+                FROM dayu_o10_stage.mixed_population_v1
+                WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                    =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+            """), keys).one()
+            assert root == durable_root == frozen["frozen_materialized_unit_manifest_root_sha256"]
+            assert (source_count, recorded_at) == (3, frozen["sealed_at"])
+            durable = _read_economic_rows(reader, tenant, tables)
+            assert all(durable[name] == before[name] for name in tables[3:])
+        with rr.begin() as retry:
+            v6._tenant(retry, keys)
+            assert dict(retry.execute(entry, keys).mappings().one()) == frozen
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, tables) == durable
+    return frozen
+
+
+def _seal_mixed_cost_cut(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row) -> Row:
+    """从同批已分摊 Q35/Q36 封存原 O43 成本截点，返回 Q70；来源或回执失配时抛异常。"""
+    tenant = frozen["tenant_id"]
+    assert isinstance(tenant, UUID)
+    request: Row = {**frozen, "tenant": tenant, "evaluation_version": 1, "idempotency_request_id": uuid4()}
+    with admin.begin() as reader:
+        v6._tenant(reader, request)
+        allocations = {row["invocation_id"]: dict(row) for row in reader.execute(text(f"""
+            SELECT * FROM dayu_platform.{cost_cuts._Q35}
+            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+              AND state='SEALED'
+        """), request).mappings()}
+    assert len(allocations) == 2
+    v6._assert_rejected(app, cost_cuts._O43, request, "42501", "permission denied for function seal_model_cost_set_v1")
+    with system.staged_system_engine(admin) as executor:
+        cost, xid = cost_cuts._seal_with_ack(executor, request, monkeypatch)
+    assert (cost["state"], cost["expected_invocation_count"], cost["expected_entry_count"],
+            cost["total_effective_cost_minor"]) == ("SEALED", 2, 2, 200)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, request)
+        cut = cost_cuts._read_verified_native_cost_cut(reader, request, cost)
+        assert (cut["cut_transaction_snapshot_xid"], cut["cost_knowledge_commit_ordinal"]) == (xid, 2)
+        rows = reader.execute(cost_cuts._Q71_ROWS, cost).mappings().all()
+        assert len(rows) == 2 and {row["invocation_id"] for row in rows} == set(allocations)
+        for row in rows:
+            allocation = allocations[row["invocation_id"]]
+            source = reader.execute(cost_cuts._Q36_ROWS, allocation).mappings().one()
+            assert (row["recipient_kind"], row["arm_recipient_arm_code"], row["arm_allocated_minor"],
+                    row["effective_cost_basis"], row["billing_status"]) == ("ARM", "Q0", 100, "MAX", "UNAVAILABLE")
+            assert row["cost_resolution_sha256"] == allocation["cost_resolution_sha256"]
+            assert row["arm_allocated_minor"] == source["arm_allocated_minor"]
+    return cost
 
 
 def _issue_mixed_execution_member(
@@ -2856,7 +3009,7 @@ def _verify_o29_after_c13_freeze(
 
 
 def _verify_o49_on_published_o16(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, other_batch: Row,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, other_batch: Row | None,
     *, shared_opening: bool = False,
 ) -> None:
     """使用原 O49 承接 O16 发布的同臂基线。校验血缘、物理状态、独立摘要和回执，否则抛异常。"""
@@ -2878,9 +3031,12 @@ def _verify_o49_on_published_o16(
     with system.staged_system_engine(admin) as executor:
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
         o49._reject(executor, unit, "25001", "INELIGIBLE_TREATMENT_REQUIRES_REPEATABLE_READ")
-        wrong_parent = {**unit, **{key: other_batch[key] for key in phase._BATCH_KEY[4:]}}
+        wrong_parent = {**unit, "decision_batch_id": uuid4()} if other_batch is None else {
+            **unit, **{key: other_batch[key] for key in phase._BATCH_KEY[4:]},
+        }
         o49._reject(rr, wrong_parent, "23514", "INELIGIBLE_TREATMENT_SOURCE_INVALID")
-        o49._reject(rr, other_batch, "23514", "INELIGIBLE_TREATMENT_SOURCE_INVALID")
+        if other_batch is not None:
+            o49._reject(rr, other_batch, "23514", "INELIGIBLE_TREATMENT_SOURCE_INVALID")
         first: list[Row] = []
         original_commit = executor.dialect.do_commit
         with rr.connect() as writer:
