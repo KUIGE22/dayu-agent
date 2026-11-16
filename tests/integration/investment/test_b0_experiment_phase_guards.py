@@ -284,7 +284,9 @@ def _insert_evidence(connection: Connection, tenant: SqlScalar) -> dict[str, Sql
     return keys
 
 
-def _seed_unit_eligibility(connection: Connection, unit: dict[str, SqlScalar], eligibility: str) -> None:
+def _seed_unit_eligibility(
+    connection: Connection, unit: dict[str, SqlScalar], eligibility: str, *, ineligible_reason: str = "MARK_QUOTE_MISSING",
+) -> None:
     """参数为连接、完整单元键及合成资格。用测试 bootstrap 写入，数据库失败时传播异常。"""
     assert eligibility in {"ELIGIBLE", "INELIGIBLE"}
     unit_key = " AND ".join(f"{name}=:{name}" for name in _UNIT_KEY)
@@ -302,7 +304,7 @@ def _seed_unit_eligibility(connection: Connection, unit: dict[str, SqlScalar], e
         {
             **unit,
             "eligibility": eligibility,
-            "reason": "MARK_QUOTE_MISSING" if eligibility == "INELIGIBLE" else None,
+            "reason": ineligible_reason if eligibility == "INELIGIBLE" else None,
             "policy": _named_digest("eligibility-policy"),
             "input": _named_digest("eligibility-input"),
             "receipt_id": uuid4(),

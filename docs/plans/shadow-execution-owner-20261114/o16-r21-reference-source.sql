@@ -37,7 +37,7 @@ CREATE FUNCTION dayu_platform._read_o16_r21_prior_close_v1(
     security_id uuid,reference_price_minor numeric,reference_currency char(3),reference_at timestamptz,
     calendar_session_ordinal integer,raw_bytes bytea,market_artifact json,session_schedule_artifact json,
     data_snapshot_sha256 character,
-    selected_quote json,market_knowledge json,market_source_refs json
+    selected_quote json,market_knowledge json,market_source_refs json,reference_observation json
 )
 LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -62,6 +62,13 @@ DECLARE
     open_count integer:=0;
     found_later_session boolean:=false;
     quote json;
+    candidates json[];
+    coverage json;
+    assertion json;
+    covered_record json;
+    record_bytes bytea;
+    expected_record json;
+    absent_branch boolean;
     raw json;
     instrument_artifact json;
     instrument_document json;
@@ -81,20 +88,29 @@ BEGIN
     SELECT d.data_snapshot_sha256,d.artifact_id,d.artifact_version,d.artifact_content_sha256,d.manifest_bytes,
            d.as_of_at,d.cutoff_at,d.calendar_snapshot_sha256,d.timezone_name,d.sealed_at,
            a.manifest_sha256,a.market_bytes_sha256,a.source_roster_sha256,
-           u.security_id,p.currency,p.policy_bytes,s.execution_window_id
+           u.security_id,p.currency,p.policy_bytes,s.execution_window_id,
+           u.eligibility_result,u.ineligible_reason,u.eligibility_policy_version,u.eligibility_policy_sha256,
+           u.eligibility_input_sha256,u.eligibility_receipt_id,u.eligibility_receipt_version,u.eligibility_receipt_sha256
     INTO STRICT selected
     FROM dayu_platform.quant_experiment_units u
-    JOIN dayu_platform.quant_decision_slots s USING (
-        tenant_id,experiment_id,experiment_version,experiment_config_sha256,
-        decision_batch_id,decision_batch_version,decision_batch_sha256,
-        unit_id,unit_version,unit_sha256,candidate_id,security_id
-    )
-    JOIN dayu_platform.quant_input_snapshots i USING (
-        tenant_id,input_snapshot_id,input_snapshot_version,input_snapshot_sha256,
-        market_event_snapshot_id,market_event_snapshot_version,market_event_snapshot_sha256
-    )
-    JOIN dayu_platform.quant_data_snapshots d USING (tenant_id,data_snapshot_id,data_snapshot_version,data_snapshot_sha256)
-    JOIN dayu_platform.staged_r21_reference_approvals_v1 a USING (tenant_id,data_snapshot_id,data_snapshot_version,data_snapshot_sha256)
+    LEFT JOIN dayu_platform.quant_decision_slots s ON
+        (s.tenant_id,s.experiment_id,s.experiment_version,s.experiment_config_sha256,
+         s.decision_batch_id,s.decision_batch_version,s.decision_batch_sha256,
+         s.unit_id,s.unit_version,s.unit_sha256,s.candidate_id,s.security_id,s.decision_slot_id)
+        =(u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
+          u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,
+          u.unit_id,u.unit_version,u.unit_sha256,u.candidate_id,u.security_id,p_slot)
+    JOIN dayu_platform.quant_input_snapshots i ON
+        (i.tenant_id,i.input_snapshot_id,i.input_snapshot_version,i.input_snapshot_sha256,
+         i.market_event_snapshot_id,i.market_event_snapshot_version,i.market_event_snapshot_sha256)
+        =(u.tenant_id,u.input_snapshot_id,u.input_snapshot_version,u.input_snapshot_sha256,
+          u.market_event_snapshot_id,u.market_event_snapshot_version,u.market_event_snapshot_sha256)
+    JOIN dayu_platform.quant_data_snapshots d ON
+        (d.tenant_id,d.data_snapshot_id,d.data_snapshot_version,d.data_snapshot_sha256)
+        =(i.tenant_id,i.data_snapshot_id,i.data_snapshot_version,i.data_snapshot_sha256)
+    JOIN dayu_platform.staged_r21_reference_approvals_v1 a ON
+        (a.tenant_id,a.data_snapshot_id,a.data_snapshot_version,a.data_snapshot_sha256)
+        =(d.tenant_id,d.data_snapshot_id,d.data_snapshot_version,d.data_snapshot_sha256)
     JOIN dayu_platform.quant_policy_snapshots p
       ON (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
        = (u.tenant_id,u.policy_snapshot_id,u.policy_snapshot_version,u.policy_snapshot_sha256)
@@ -103,8 +119,18 @@ BEGIN
        = (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
      AND sealed.sealed_policy IS NOT DISTINCT FROM p
     WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
-      AND s.decision_slot_id=p_slot AND s.arm_code IN ('Q0','A1','A2')
-      AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE'
+      AND (
+          (p_slot IS NOT NULL AND s.arm_code IN ('Q0','A1','A2')
+           AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE')
+          OR (p_slot IS NULL AND
+              (u.unit_state,u.eligibility_result,u.row_version,u.last_transition_source_kind,u.ineligible_reason)
+                =('INELIGIBLE','INELIGIBLE',1,'ELIGIBILITY_RESOLUTION','REFERENCE_QUOTE_MISSING')
+              AND num_nonnulls(u.eligibility_policy_version,u.eligibility_policy_sha256,u.eligibility_input_sha256,
+                               u.eligibility_receipt_id,u.eligibility_receipt_version,u.eligibility_receipt_sha256)=6
+              AND NOT EXISTS (SELECT 1 FROM dayu_platform.quant_decision_slots other
+                  WHERE (other.tenant_id,other.unit_id,other.unit_version,other.unit_sha256)
+                       =(u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)))
+      )
       AND d.state='SEALED' AND i.state='SEALED' AND p.state='SEALED'
       AND d.sealed_at<=i.sealed_at AND d.sealed_at<=a.approved_at AND p.sealed_at<=i.sealed_at;
 
@@ -112,6 +138,7 @@ BEGIN
        OR encode(sha256(selected.manifest_bytes),'hex') IS DISTINCT FROM selected.manifest_sha256::text THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
+    absent_branch:=p_slot IS NULL;
     manifest:=dayu_platform.parse_pg_retained_canonical_document_v1(selected.manifest_bytes);
     IF manifest::jsonb-ARRAY['market_artifact','close_calendar'] IS DISTINCT FROM
         '{"schema_name":"investment.staged-r21-reference-selection","schema_version":1}'::jsonb THEN
@@ -132,7 +159,8 @@ BEGIN
     window_start:=(policy_document->'knowledge'->'window'->>'window_start')::timestamptz;
     window_end:=(policy_document->'knowledge'->'window'->>'window_end')::timestamptz;
     IF (document->'knowledge')::jsonb IS DISTINCT FROM (policy_document->'knowledge')::jsonb
-       OR (document->'knowledge'->'window'->>'execution_window_id')::uuid IS DISTINCT FROM selected.execution_window_id
+       OR (NOT absent_branch AND
+           (document->'knowledge'->'window'->>'execution_window_id')::uuid IS DISTINCT FROM selected.execution_window_id)
        OR document->'knowledge'->>'timezone_name' IS DISTINCT FROM selected.timezone_name
        OR calendar_artifact->>'artifact_content_sha256' IS DISTINCT FROM selected.calendar_snapshot_sha256::text
        OR (document->'knowledge'->>'as_of_at')::timestamptz IS DISTINCT FROM selected.as_of_at
@@ -221,12 +249,81 @@ BEGIN
     END IF;
 
     security_id:=selected.security_id;
-    SELECT q.value INTO STRICT quote FROM json_array_elements(document->'quotes') q
-    WHERE q.value->>'security_id'=security_id::text AND q.value->>'purpose'='OFFICIAL_UNADJUSTED_CLOSE'
-      AND (q.value->>'event_at')::timestamptz=reference_at
-      AND (q.value->'calendar_session'->>'record_ordinal')::integer=calendar_session_ordinal;
-    reference_price_minor:=(quote->>'price_minor')::numeric;
+    SELECT ARRAY(SELECT q.value FROM json_array_elements(document->'quotes') q
+        WHERE q.value->>'security_id'=security_id::text AND q.value->>'purpose'='OFFICIAL_UNADJUSTED_CLOSE'
+          AND (q.value->>'event_at')::timestamptz=reference_at
+          AND (q.value->'calendar_session'->>'record_ordinal')::integer=calendar_session_ordinal) INTO candidates;
+    data_snapshot_sha256:=selected.data_snapshot_sha256;
+    market_knowledge:=document->'knowledge';
+    market_source_refs:=receipt->'source_refs';
     reference_currency:=selected.currency;
+    IF absent_branch THEN
+        coverage:=document->'coverage';
+        assertion:=coverage->'coverage_assertion';
+        IF cardinality(candidates)<>0
+           OR assertion->>'kind' IS DISTINCT FROM 'INLINE'
+           OR json_array_length(coverage->'records') IS DISTINCT FROM json_array_length(document->'quotes')
+           OR (SELECT count(*) FROM json_array_elements(coverage->'securities') c
+               WHERE c.value->>'security_id'=security_id::text)<>1
+           OR NOT EXISTS (SELECT 1 FROM json_array_elements(coverage->'time_ranges') r
+                          WHERE (r.value->>'start')::timestamptz<=reference_at
+                            AND (r.value->>'end')::timestamptz>=selected.cutoff_at) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        -- 审核覆盖前像绑定确切证券、目的、完整记录根及本次知识切点。
+        record_bytes:=dayu_platform.decode_pg_retained_canonical_base64_v1(assertion->>'bytes_base64');
+        IF (octet_length(record_bytes),encode(sha256(record_bytes),'hex')) IS DISTINCT FROM
+                ((assertion->>'byte_length')::bigint,assertion->>'raw_sha256')
+           OR dayu_platform.parse_pg_retained_canonical_document_v1(record_bytes)::jsonb IS DISTINCT FROM
+              jsonb_build_object('schema_name','investment.staged-r21-prior-close-coverage','schema_version',1,
+                  'tenant_id',p_tenant,'security_id',security_id,'purpose','OFFICIAL_UNADJUSTED_CLOSE',
+                  'reference_at',to_char(reference_at,'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                  'knowledge',market_knowledge,'records_count',coverage->'complete_record_count',
+                  'records_root_sha256',coverage->'complete_records_root_sha256') THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        -- 从完整原记录复核零命中。不能只扫描可被截短的 quotes 投影。
+        FOR covered_record IN SELECT value FROM json_array_elements(coverage->'records') LOOP
+            SELECT q.value INTO STRICT quote FROM json_array_elements(document->'quotes') q
+            WHERE (q.value->'source_record')::jsonb=covered_record::jsonb;
+            raw:=covered_record->'raw_record';
+            record_bytes:=dayu_platform.decode_pg_retained_canonical_base64_v1(raw->>'bytes_base64');
+            expected_record:=json_build_object('security_id',security_id,'currency',reference_currency,
+                'price_minor',(quote->>'price_minor')::numeric,'event_at',quote->>'event_at','published_at',quote->>'published_at');
+            IF quote->>'security_id' IS DISTINCT FROM security_id::text
+               OR quote->>'purpose' IS DISTINCT FROM 'OFFICIAL_UNADJUSTED_CLOSE'
+               OR (quote->>'event_at')::timestamptz=reference_at
+               OR ((quote->>'event_at')::timestamptz <= (quote->>'published_at')::timestamptz
+                   AND (quote->>'published_at')::timestamptz<=selected.cutoff_at
+                   AND (quote->'currency_unit')::jsonb=(policy_document->'currency_unit')::jsonb) IS NOT TRUE
+               OR (covered_record->'source_record_schema')::jsonb IS DISTINCT FROM
+                   '{"schema_name":"investment.staged-r21-reference-record","schema_version":1}'::jsonb
+               OR raw->>'kind' IS DISTINCT FROM 'INLINE'
+               OR (octet_length(record_bytes),encode(sha256(record_bytes),'hex')) IS DISTINCT FROM
+                   ((raw->>'byte_length')::bigint,raw->>'raw_sha256')
+               OR dayu_platform.parse_pg_retained_canonical_document_v1(record_bytes)::jsonb IS DISTINCT FROM expected_record::jsonb
+               OR 1<>(SELECT count(*) FROM json_array_elements(coverage->'records') c
+                      WHERE c.value::jsonb=covered_record::jsonb) THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        END LOOP;
+        reference_observation:=json_build_object('kind','MISSING','security_id',security_id,'purpose','OFFICIAL_UNADJUSTED_CLOSE',
+            'market_artifact',market_artifact,'session_schedule_artifact',session_schedule_artifact,
+            'reference_at',to_char(reference_at,'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            'coverage_assertion_sha256',assertion->'raw_sha256',
+            'ineligible_reason',selected.ineligible_reason,
+            'eligibility_receipt_id',selected.eligibility_receipt_id,
+            'eligibility_receipt_version',selected.eligibility_receipt_version,
+            'eligibility_receipt_sha256',selected.eligibility_receipt_sha256,
+            'eligibility_input_sha256',selected.eligibility_input_sha256,
+            'eligibility_policy_version',selected.eligibility_policy_version,
+            'eligibility_policy_sha256',selected.eligibility_policy_sha256);
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    IF cardinality(candidates)<>1 THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+    quote:=candidates[1];
+    reference_price_minor:=(quote->>'price_minor')::numeric;
     raw:=quote->'source_record'->'raw_record';
     published_at:=(quote->>'published_at')::timestamptz;
     IF (reference_price_minor>=0 AND reference_price_minor=trunc(reference_price_minor)
@@ -275,10 +372,8 @@ BEGIN
                             'event_at',quote->>'event_at','published_at',quote->>'published_at') THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    data_snapshot_sha256:=selected.data_snapshot_sha256;
     selected_quote:=quote;
-    market_knowledge:=document->'knowledge';
-    market_source_refs:=receipt->'source_refs';
+    reference_observation:=json_build_object('kind','VALUE','value',reference_price_minor);
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;

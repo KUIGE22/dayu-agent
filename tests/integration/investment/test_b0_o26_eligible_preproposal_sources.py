@@ -86,14 +86,14 @@ _PINS = (
     ("o26-eligible-opening-source.sql", "b43dfefe7b507f34dabfa77dd7814b600d88efe2b6aeaa928139fe2462cb1ad2"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
     ("o16-first-opening-sources.sql", "402620c337bc9ecd4d7c4317e220d607350a29beafeb3d9efca8b6af4da1fb86"),
-    ("o16-r21-valuation-source.sql", "b82d2233a0d8c95c372b4febfbc0fa9ac8864e37156becce68155b518a4c20b8"),
-    ("o16-r21-reference-source.sql", "ba01378a0935fd50a9b0e037672b407f12458d5afff471b52d0fe698373cdd92"),
+    ("o16-r21-valuation-source.sql", "784bf90226fe771c7148bb3e7bdfec24a787afb79c600bc59e946923c7721877"),
+    ("o16-r21-reference-source.sql", "6d09c1b09a386e0f4a9a551847507539ca5c4890f8cdc203e69ad00e08068d96"),
     ("o16-r21-opening-settlement-source.sql", "62e8ad426dbd9b13b57223e43bece86dcbb29ecf2d433001b0a12136e86131eb"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
     ("o16-baseline-capture-market-context.sql", "195f11d8b0fe8d46c9e9ddfe949cfcf792d1cf935bcae400164d11f6854b3d08"),
-    ("o16-baseline-unit-sources.sql", "1bd07afd84e22155a178c45a690949e518890e6a0032412b5f5b32a57ea84553"),
+    ("o16-baseline-unit-sources.sql", "17d4043132ce3b61eb9cc3faf312a7ccd3f31303d1fa6c381265f37c862a83d4"),
     ("o16-baseline-input-document.sql", "45534b3bd56679dc575a4f198ff98d71424a230ab4b2d361810e3026140cd42c"),
     ("o16-baseline-materialization.sql", "fac71c217d4589b5b078ad39ee04b95960e413df80fb75eb643f11c65edcaaf1"),
 )
@@ -119,6 +119,11 @@ _R21_MARK = text("""
 _R21_REFERENCE = text("""
     SELECT * FROM dayu_platform._read_o16_r21_prior_close_v1(
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:decision_slot_id
+    )
+""")
+_O16_ABSENCE_EVIDENCE = text("""
+    SELECT * FROM dayu_platform._read_o16_reference_absence_evidence_v1(
+        :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64))
     )
 """)
 _R21_SETTLEMENT = text("""
@@ -320,6 +325,7 @@ def _stage_preproposal(
     prior_close_minor: int = 100, observe_opening_lot: bool = False,
     opening_lots: tuple[OpeningLot, ...] | None = None, sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
+    reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -334,6 +340,9 @@ def _stage_preproposal(
         sell_fees: 原 Genesis8 发布的合成卖出费率。
         lot_size: 原单位策略封存的整手大小。
         security_weights: 原 W01/QP 有序合成证券及权重。
+        reference_absent: 原前收盘记录缺失，保留同证券较晚记录和完整覆盖证明。
+        incomplete_reference_coverage: 从覆盖期中故意移除原已收盘时点。
+        misproject_reference: 原记录为前收盘，但投影故意改成较晚时点。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -375,7 +384,12 @@ def _stage_preproposal(
     )
     market = prepare_native_buy_market(admin, policy)
     mark = stage_r21_market_mark(admin, market)
-    reference = stage_r21_prior_close(admin, market, price_minor=prior_close_minor) if forward_reference else None
+    reference = None
+    if forward_reference:
+        reference = stage_r21_prior_close(
+            admin, market, price_minor=prior_close_minor, absent=reference_absent,
+            incomplete_coverage=incomplete_reference_coverage, misproject_reference=misproject_reference,
+        )
     plan = plan_native_buy_population()
     arms: tuple[Row, ...] = tuple({
         **phase._arm({}), "arm_code": code, "cost_allocation_weight_ppm": 1_000_000 if code == "Q0" else 0,
@@ -458,6 +472,7 @@ def _install_sources(conn: Connection) -> None:
 def _stage_mixed_inputs(
     conn: Connection, source: Row, complete: Row, *, wrong_root: str | None = None,
     securities: tuple[UUID, UUID, UUID] | None = None, all_ineligible: bool = False,
+    ineligible_reason: str = "MARK_QUOTE_MISSING",
 ) -> tuple[Row, Row]:
     """在真实守卫下生出三个有原资格的合成单元。
 
@@ -468,6 +483,7 @@ def _stage_mixed_inputs(
         wrong_root: 首写时故意写错的单元根或槽根字段，正常用例省略。
         securities: 原 W01 中的实际合成证券，省略时独立生成。
         all_ineligible: 将三个成员全部按原入口转到不合格状态。
+        ineligible_reason: 写入合成原资格决议的不合格原因。
     Returns:
         新批次后两个单元的原生全键。
     Raises:
@@ -520,7 +536,7 @@ def _stage_mixed_inputs(
     phase._insert(conn, phase._BATCHES, batch)
     for unit, eligibility in zip(units, unit_specs, strict=True):
         phase._insert(conn, phase._UNITS, unit)
-        phase._seed_unit_eligibility(conn, unit, eligibility)
+        phase._seed_unit_eligibility(conn, unit, eligibility, ineligible_reason=ineligible_reason)
     for slot in slots:
         phase._insert(conn, phase._SLOTS, slot)
     # C13 本身仅保护行状态。错误根用真实 CAS 保存，验证 O26 独立重算。
@@ -1287,6 +1303,95 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         assert not any(_read_economic_rows(verifier, tenant, _BASELINE_RELS).values())
         assert verifier.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
         assert verifier.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
+
+
+@pytest.mark.parametrize("coverage", ("complete", "undercovered", "misprojected", "present"))
+def test_r21_proves_reference_absence_for_exact_ineligible_unit(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, coverage: str,
+) -> None:
+    """隔离引擎和合成报价验证 Q03 缺失证明。来源或原资格不符时抛异常。"""
+    admin, app = shadow_v6_candidate_pg
+    keys, market, _, mark, reference = _stage_preproposal(
+        admin, monkeypatch, forward_reference=True, reference_absent=coverage!="present",
+        prior_close_minor=0 if coverage=="present" else 100,
+        incomplete_reference_coverage=coverage=="undercovered", misproject_reference=coverage=="misprojected",
+    )
+    assert reference is not None
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        batch = o11._complete_inputs(installer, keys)
+        _, unit = _stage_mixed_inputs(
+            installer, keys, batch, securities=(uuid4(), uuid4(), market.security_id),
+            ineligible_reason="REFERENCE_QUOTE_MISSING",
+        )
+        request = {**unit, "tenant": tenant, "decision_slot_id": None}
+        retained = installer.execute(_READ_UNIT, request).mappings().one()
+    v6._assert_rejected(app, _R21_REFERENCE, request, "42501", "permission denied for function _read_o16_r21_prior_close_v1")
+    v6._assert_rejected(app, _O16_ABSENCE_EVIDENCE, request, "42501",
+                        "permission denied for function _read_o16_reference_absence_evidence_v1")
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_R21_REFERENCE, request).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+
+    with admin.begin() as installer:
+        v6._tenant(installer, keys)
+        approve_r21_prior_close(installer, request, reference)
+        approve_r21_mark(installer, request, mark)
+        relations = _INPUTS + _ECONOMIC + _BASELINE_RELS + ("dayu_platform.quant_artifacts",)
+        before = _read_economic_rows(installer, tenant, relations)
+    with rr.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        if coverage=="complete":
+            observed = owner.execute(_R21_REFERENCE, request).mappings().one()
+            assert observed["reference_price_minor"] is None and observed["selected_quote"] is None
+            assert observed["reference_at"] == reference.close_at
+            assert observed["security_id"] == market.security_id
+            proof = observed["reference_observation"]
+            assert (proof["kind"], proof["security_id"], proof["purpose"]) == (
+                "MISSING", str(market.security_id), "OFFICIAL_UNADJUSTED_CLOSE",
+            )
+            assert proof["reference_at"] == approvals._wire_timestamp(reference.close_at)
+            assert isinstance(market_bytes := reference.artifact["inline_bytes"], bytes)
+            coverage_proof = loads(market_bytes)["coverage"]["coverage_assertion"]
+            assert proof["coverage_assertion_sha256"] == coverage_proof["raw_sha256"]
+            for field in o49._BATCH_ELIGIBILITY:
+                expected = retained[field]
+                assert proof[field] == (str(expected) if isinstance(expected, UUID) else expected)
+            assert owner.execute(_R21_REFERENCE, request).mappings().one() == observed
+            evidence = owner.execute(_O16_ABSENCE_EVIDENCE, request).mappings().one()
+            assert evidence["reference_observation"] == proof
+            assert evidence["mark_selection"]["source"] == mark.identity
+            assert evidence["unit_population"]["input_snapshot"] == [
+                str(retained["input_snapshot_id"]), retained["input_snapshot_version"], retained["input_snapshot_sha256"],
+            ]
+            assert evidence["unit_population"]["evidence_bundle"] == [
+                str(retained["evidence_bundle_id"]), retained["evidence_bundle_version"], retained["evidence_bundle_sha256"],
+            ]
+            assert evidence["unit_source_evidence"]["declared_count"] == 3
+            assert evidence["input_snapshot_sources"]["declared_count"] == 3
+        else:
+            with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+                owner.execute(_R21_REFERENCE, request).one()
+            assert isinstance(failure := rejected.value.orig, CheckViolation)
+            assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+        if coverage=="present":
+            priced = owner.execute(_R21_REFERENCE, keys).mappings().one()
+            assert priced["reference_price_minor"] == 0
+            assert priced["reference_observation"] == {"kind": "VALUE", "value": 0}
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_R21_REFERENCE, {**request, "decision_slot_id": keys["decision_slot_id"]}).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
+    with admin.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == before
 
 
 def test_r21_rejects_opening_map_cash_uuid_that_differs_from_native_ledger(

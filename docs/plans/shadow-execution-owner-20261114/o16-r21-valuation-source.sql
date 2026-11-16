@@ -171,7 +171,9 @@ BEGIN
        = (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
      AND s.sealed_policy IS NOT DISTINCT FROM p
     WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
-      AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE'
+      AND ((u.unit_state,u.eligibility_result)=('ELIGIBLE','ELIGIBLE')
+           OR (u.unit_state,u.eligibility_result,u.ineligible_reason)
+               =('INELIGIBLE','INELIGIBLE','REFERENCE_QUOTE_MISSING'))
       AND v.state='SEALED' AND v.row_version=1 AND v.valuation_method='REVIEWED_R21_MARK_V1'
       AND i.state='SEALED' AND d.state='SEALED' AND m.state='SEALED'
       AND GREATEST(i.sealed_at,d.sealed_at,m.sealed_at)<=v.sealed_at AND v.sealed_at<=r.approved_at

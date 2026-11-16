@@ -67,7 +67,8 @@ class R21ReferenceFixture:
 
 def _stage_quote(
     admin: Engine, market: NativeBuyMarket, *, purpose: str, event_time: datetime, price_minor: int, record_schema: str,
-    add_later_quote: bool = False,
+    add_later_quote: bool = False, reference_coverage_at: datetime | None = None, incomplete_coverage: bool = False,
+    misproject_reference: bool = False,
 ) -> tuple[dict[str, JsonValue], str, str, bytes]:
     """参数为隔离引擎、市场模板及选定记录值；返回封存身份与审核摘要，持久化失败时传播异常。"""
     assert isinstance(tenant := market.quote["tenant_id"], UUID)
@@ -77,12 +78,14 @@ def _stage_quote(
     receipt = loads(template_receipt)
     quotes = document["quotes"]
     [quote] = quotes
-    event_at = approvals._wire_timestamp(event_time)
+    event_at = quote["published_at"] if reference_coverage_at is not None else approvals._wire_timestamp(event_time)
     quote.update(purpose=purpose, price_minor=price_minor, event_at=event_at)
     document["coverage"]["time_ranges"] = [{"start": event_at, "end": quote["published_at"]}]
     raw = codec._canonical({
         "security_id": str(market.security_id), "currency": "USD", "price_minor": price_minor,
-        "event_at": quote["event_at"], "published_at": quote["published_at"],
+        "event_at": approvals._wire_timestamp(reference_coverage_at)
+        if misproject_reference and reference_coverage_at is not None else quote["event_at"],
+        "published_at": quote["published_at"],
     })
     raw_record = {"kind": "INLINE", "bytes_base64": b64encode(raw).decode(),
                   "byte_length": len(raw), "raw_sha256": sha256(raw).hexdigest()}
@@ -108,6 +111,22 @@ def _stage_quote(
             "DAYU_STAGED_Q06_R21_COVERAGE_RECORDS_V1", codec._canonical(records),
         ),
     )
+    if reference_coverage_at is not None:
+        cutoff = document["knowledge"]["cutoff_at"]
+        reference_at = approvals._wire_timestamp(reference_coverage_at)
+        document["coverage"]["time_ranges"] = [
+            {"start": event_at if incomplete_coverage else reference_at, "end": cutoff},
+        ]
+        assertion = codec._canonical({
+            "schema_name": "investment.staged-r21-prior-close-coverage", "schema_version": 1,
+            "tenant_id": str(tenant), "security_id": str(market.security_id), "purpose": purpose,
+            "reference_at": reference_at, "knowledge": document["knowledge"], "records_count": len(records),
+            "records_root_sha256": document["coverage"]["complete_records_root_sha256"],
+        })
+        document["coverage"]["coverage_assertion"] = {
+            "kind": "INLINE", "bytes_base64": b64encode(assertion).decode(),
+            "byte_length": len(assertion), "raw_sha256": sha256(assertion).hexdigest(),
+        }
     sources = document["sources"]["sources"]
     header = document["header"]
     prefix = {**header["schema"], "profile_name": header["profile"]["profile_name"], "profile_version": 1}
@@ -171,13 +190,16 @@ def approve_r21_mark(conn: Connection, scope: Row, mark: R21MarkFixture, *, drif
 
 
 def stage_r21_prior_close(
-    admin: Engine, market: NativeBuyMarket, *, price_minor: int = 100,
+    admin: Engine, market: NativeBuyMarket, *, price_minor: int = 100, absent: bool = False,
+    incomplete_coverage: bool = False, misproject_reference: bool = False,
 ) -> R21ReferenceFixture:
     """参数为隔离引擎、向前执行窗口和合成收盘价。生成前一收盘和较新干扰报价，持久化失败时传播异常。"""
     close_at = market.cutoff_at - timedelta(seconds=1)
     market_identity, wire_sha, roster_sha, raw = _stage_quote(
         admin, market, purpose="OFFICIAL_UNADJUSTED_CLOSE", event_time=close_at, price_minor=price_minor,
-        record_schema="investment.staged-r21-reference-record", add_later_quote=True,
+        record_schema="investment.staged-r21-reference-record", add_later_quote=not absent,
+        reference_coverage_at=close_at if absent else None, incomplete_coverage=incomplete_coverage,
+        misproject_reference=misproject_reference,
     )
     tenant = market.quote["tenant_id"]
     assert isinstance(tenant, UUID)
