@@ -1,10 +1,12 @@
 """在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
+from base64 import b64encode
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
-from hashlib import sha256
-from json import loads
+from hashlib import sha1, sha256
+from json import dumps, loads
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +16,7 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.baseline_programme import (
+    BaselineProgrammeResult,
     CapturedCashBalance,
     CapturedPositionLot,
     ProgrammeExecutionTerms,
@@ -79,7 +82,22 @@ _PINS = (
     ("o16-r21-valuation-source.sql", "62c16bc5770fb1b40d2b6d4de1a2e8c012051d9663afb4390cda0068dae058aa"),
     ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
     ("o16-r21-opening-settlement-source.sql", "6d7e1a3f619b0ab251579971bfb42cd2798ca1a60658ff352621c29dfa50644e"),
+    ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
 )
+_O16_IDS = text("""
+    SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
+        json_populate_record(NULL::dayu_platform.baseline_allocation_batches,CAST(:batch AS json)))
+""")
+_O16_DIGESTS = text("""
+    SELECT * FROM dayu_platform._derive_o16_baseline_digests_v2(
+        json_populate_record(NULL::dayu_platform.baseline_allocation_batches,CAST(:batch AS json)),
+        ARRAY(SELECT l FROM json_populate_recordset(
+            NULL::dayu_platform.baseline_allocation_lines,CAST(:lines AS json)) l))
+""")
+_O16_PROTOCOL = Path(__file__).resolve().parents[6] / "docs/reviews" / (
+    "root-business-P10B-reference-absence-eligibility-echo-V2-dual0-Root-finite-adoption-original-goal-active-v7459f-20261020.json"
+)
+_O16_PROTOCOL_SHA = "f0a9cac20eed35c08809889ba444883cd533a8040759d2e0641952896876caef"
 _R21_MARK = text("""
     SELECT * FROM dayu_platform._read_o16_r21_valuation_marks_v1(
         :tenant_id,:unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64))
@@ -324,7 +342,7 @@ def _stage_preproposal(
 
 
 def _install_sources(conn: Connection) -> None:
-    """在连接中安装固定的私有读取器。原 BUY 身份或源码失配时抛异常。"""
+    """在连接中安装固定的私有读取和摘要函数。原 BUY 身份或源码失配时抛异常。"""
     assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
     before = parents._protected_routines(conn)
     for name, digest in _PINS:
@@ -405,7 +423,7 @@ def _stage_mixed_inputs(
 def _verify_r21_opening_allocation(
     capture: RowMapping, mark: RowMapping, security: UUID, reference_minor: int,
     *, settlement_account: UUID | None = None,
-) -> None:
+) -> BaselineProgrammeResult:
     """将真实开仓、Q06 验证估值及参考价接入完整 R21/R20。
 
     Args:
@@ -415,7 +433,7 @@ def _verify_r21_opening_allocation(
         reference_minor: 同一组合的整数参考价。
         settlement_account: 已从原序开仓清单解析的现金账户，旧成交夹具省略。
     Returns:
-        无，核对 NAV、请求数量和现金约束后的可行数量。
+        已核对的 NAV、请求数量和现金约束后的可行分配。
     Raises:
         AssertionError: 开仓来源、权重规范化、费用或分配错配。
     """
@@ -456,6 +474,7 @@ def _verify_r21_opening_allocation(
     [line] = result.allocation.lines
     assert (line.input.current_quantity, line.target_quantity, line.cash_ceiling_minor) == (10, 20, 1000)
     assert result.allocation.remaining_cash[0].available_minor == 0
+    return result
 
 
 def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
@@ -690,6 +709,133 @@ def test_o16_and_o26_read_native_sources_before_baseline_and_proposal(
             assert source_error.diag.message_primary == "O26_ELIGIBLE_POPULATION_SOURCE_INVALID"
 
 
+def _o16_oracle_fields(row: dict[str, JsonValue], columns: list[dict[str, str]]) -> list[JsonValue]:
+    """从固定 V2 清单独立编码候选行的指定列。缺列或数据不能编码时抛异常。"""
+    tags = {"uuid": "UUID", "bigint": "I64", "integer": "I32", "numeric(38,0)": "NUMERIC38_0"}
+    result: list[JsonValue] = []
+    for spec in columns:
+        name = spec["name"]
+        raw = row[name]
+        kind = tags.get(spec["pg_type"], "TEXT_UTF8")
+        value: dict[str, JsonValue]
+        if raw is None:
+            value = {"kind": "NULL"}
+        elif kind == "TEXT_UTF8":
+            assert isinstance(raw, str)
+            value = {"kind": kind, "utf8_base64": b64encode(raw.encode()).decode()}
+        else:
+            value = {"kind": kind, "value": raw}
+        result.append({"column_name": name, "value": value})
+    return result
+
+
+def _verify_o16_native_baseline_digests(
+    conn: Connection, keys: Row, unit: dict[str, JsonValue], result: BaselineProgrammeResult,
+) -> None:
+    """对单位、R21 分配和 V2 规范做跨语言摘要比对。摘要、范围或成员错误时抛异常。"""
+    spec = loads(_pinned(_O16_PROTOCOL, _O16_PROTOCOL_SHA))["completeFiniteV2SourceRule"][
+        "completeEffectiveConstructorHashIdentityRuleV2"
+    ]
+    tuples = cast(dict[str, list[dict[str, str]]], spec["literalTupleFieldManifests"])
+    views: dict[str, list[dict[str, str]]] = {}
+    for view in spec["completeHashFieldViews"][:2]:
+        views[view["kind"]] = view["completeOrderedBodyFields"]
+        declared = {col["name"]: (col["pg_type"], col["nullable"]) for group in (
+            "completeOrderedPrefixFields", "completeOrderedBodyFields", "completeExcludedFields",
+        ) for col in view[group]}
+        catalog = conn.execute(text("""
+            SELECT attname,format_type(atttypid,atttypmod),NOT attnotnull
+            FROM pg_attribute WHERE attrelid=to_regclass(:relation) AND attnum>0 AND NOT attisdropped
+        """), {"relation": "dayu_platform." + view["source_table"]}).all()
+        assert declared == {
+            name: (pg_type.replace("character varying(", "varchar(").replace("character(", "char(")
+                   .replace("timestamp with time zone", "timestamptz"), nullable)
+            for name, pg_type, nullable in catalog
+        }
+    batch: dict[str, JsonValue] = {}
+    for field in (*tuples["COMMON_SCOPE"], *tuples["POLICY"]):
+        name = field["name"]
+        value = keys[name] if name in keys else unit[name]
+        assert isinstance(value, (UUID, int, str))
+        batch[name] = str(value) if isinstance(value, UUID) else value
+    batch["baseline_version"] = 1
+    scope_fields = _o16_oracle_fields(batch, tuples["COMMON_SCOPE"])
+    namespace = UUID(spec["UUIDIdentity"]["namespace"])
+    baseline_name: JsonValue = {"scope_fields": scope_fields, "baseline_version": 1}
+    baseline_id = UUID(bytes=sha1(
+        namespace.bytes + b"DAYU_O16_BASELINE_ID_NAME_V2\x00" + codec._canonical(baseline_name),
+    ).digest()[:16], version=5)
+    batch["baseline_allocation_batch_id"] = str(baseline_id)
+    key_fields = _o16_oracle_fields(batch, tuples["BASELINE_KEY"])
+    artifact_name: JsonValue = {"scope_fields": scope_fields, "baseline_key_fields": key_fields}
+    artifact_id = UUID(bytes=sha1(
+        namespace.bytes + b"DAYU_O16_BASELINE_INPUT_ARTIFACT_ID_NAME_V2\x00" + codec._canonical(artifact_name),
+    ).digest()[:16], version=5)
+    assert conn.execute(_O16_IDS, {"batch": dumps(batch)}).one() == (baseline_id, artifact_id)
+    batch.update({
+        "expected_line_count": 2, "input_fingerprint": sha256(b"synthetic retained input vector").hexdigest(),
+        "baseline_input_artifact_id": str(artifact_id), "baseline_input_artifact_version": 1,
+        "baseline_input_artifact_content_sha256": sha256(b"synthetic typed Q02 locator vector").hexdigest(),
+        "baseline_input_schema_name": "investment.baseline-input-snapshot", "baseline_input_schema_version": 1,
+        "baseline_input_artifact_state": "SEALED",
+    })
+    [allocation] = result.allocation.lines
+    first: dict[str, JsonValue] = {**batch, **{col["name"]: unit[col["name"]] for col in tuples["UNIT"]}}
+    first.update({name: unit[name] for name in (
+        "ineligible_reason", "eligibility_policy_version", "eligibility_policy_sha256", "eligibility_input_sha256",
+        "eligibility_receipt_id", "eligibility_receipt_version", "eligibility_receipt_sha256",
+    )})
+    first.update({
+        "line_ordinal": 0, "current_quantity": allocation.input.current_quantity,
+        "baseline_target_quantity": allocation.target_quantity,
+        "delta_quantity": allocation.target_quantity - allocation.input.current_quantity, "side": "BUY",
+        "risk_direction": "INCREASING", "lot_size": 1, "reference_price_minor": 100,
+        "required_cash_minor": allocation.cash_ceiling_minor, "no_trade_reason": None,
+        "eligibility_disposition": unit["eligibility_result"],
+    })
+    second: dict[str, JsonValue] = {**first, **{key: str(uuid4()) for key in ("unit_id", "candidate_id", "security_id")}}
+    second.update({
+        "line_ordinal": 1, "current_quantity": 0, "baseline_target_quantity": 0, "delta_quantity": 0,
+        "side": "HOLD", "risk_direction": "NEUTRAL", "reference_price_minor": None, "required_cash_minor": 0,
+        "no_trade_reason": "UNIT_INELIGIBLE", "eligibility_disposition": "INELIGIBLE",
+        "ineligible_reason": "REFERENCE_QUOTE_MISSING",
+    })
+    context: JsonValue = {
+        "policy_fields": _o16_oracle_fields(batch, tuples["POLICY"]), "input_fingerprint": batch["input_fingerprint"],
+    }
+    prefix = codec._canonical(scope_fields + key_fields) + b"\x00"
+    members: list[JsonValue] = []
+    expected_lines = []
+    for line in (first, second):
+        body: JsonValue = {"row": {"table_ordinal": 23, "fields": _o16_oracle_fields(line, views["BASELINE_LINE"])},
+                           "context": context}
+        line_hash = sha256(b"DAYU_O16_BASELINE_LINE_CONTENT_V2\x00" + prefix + codec._canonical(body)).hexdigest()
+        members.append({"unit_fields": _o16_oracle_fields(line, tuples["UNIT"]),
+                        "line_ordinal": line["line_ordinal"], "line_sha256": line_hash})
+        expected_lines.append(line_hash)
+    parent: JsonValue = {"row": {"table_ordinal": 22, "fields": _o16_oracle_fields(batch, views["BASELINE_BATCH"])},
+                         "lines": members}
+    expected_batch = sha256(b"DAYU_O16_BASELINE_BATCH_CONTENT_V2\x00" + prefix + codec._canonical(parent)).hexdigest()
+    params = {"batch": dumps(batch), "lines": dumps([second, first])}
+    assert conn.execute(_O16_DIGESTS, params).one() == (expected_batch, expected_lines)
+    stamp = "2026-01-01T00:00:00+00:00"
+    persisted = {**batch, "baseline_sha256": expected_batch, "state": "SEALED", "row_version": 1,
+                 "created_at": stamp, "sealed_at": stamp}
+    sealed_lines = [{**line, "baseline_sha256": expected_batch, "line_sha256": digest, "created_at": stamp}
+                    for line, digest in zip((first, second), expected_lines, strict=True)]
+    assert conn.execute(_O16_DIGESTS, {"batch": dumps(persisted), "lines": dumps(sealed_lines)}).one() == (
+        expected_batch, expected_lines,
+    )
+    changed = {**second, "eligibility_receipt_sha256": sha256(b"different eligible receipt").hexdigest()}
+    altered = conn.execute(_O16_DIGESTS, {**params, "lines": dumps([first, changed])}).one()
+    assert altered[0] != expected_batch and altered[1][0] == expected_lines[0] and altered[1][1] != expected_lines[1]
+    for bad in ({**second, "portfolio_id": str(uuid4())}, {**second, "line_ordinal": 2}, first):
+        with pytest.raises(DBAPIError) as rejected, conn.begin_nested():
+            conn.execute(_O16_DIGESTS, {**params, "lines": dumps([first, bad])}).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_BASELINE_CONTENT_INVALID"
+
+
 def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -706,6 +852,9 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
         assert not any(_read_economic_rows(writer, tenant, _BASELINE_RELS).values())
 
     v6._assert_rejected(app, _R21_REFERENCE, keys, "42501", "permission denied for function _read_o16_r21_prior_close_v1")
+    v6._assert_rejected(
+        app, _O16_IDS, {**keys, "batch": "{}"}, "42501", "permission denied for function _derive_o16_baseline_ids_v2",
+    )
     v6._assert_rejected(
         app, _R21_SETTLEMENT, keys, "42501", "permission denied for function _resolve_o16_r21_opening_settlement_v1",
     )
@@ -749,9 +898,10 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
             assert settlement[f"{prefix}_artifact"]["artifact_id"] == str(keys[f"{prefix}_artifact_id"])
         account = settlement["settlement_cash_account_id"]
         assert isinstance(account, UUID)
-        _verify_r21_opening_allocation(
+        programme = _verify_r21_opening_allocation(
             capture, mark, market.security_id, int(reference["reference_price_minor"]), settlement_account=account,
         )
+        _verify_o16_native_baseline_digests(owner, keys, capture["unit"], programme)
         with pytest.raises(DBAPIError) as wrong_slot, owner.begin_nested():
             owner.execute(_R21_REFERENCE, {**keys, "decision_slot_id": uuid4()}).one()
         assert isinstance(wrong_slot.value.orig, CheckViolation)
