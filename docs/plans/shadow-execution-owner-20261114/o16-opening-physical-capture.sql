@@ -393,6 +393,51 @@ BEGIN
 END;
 $body$;
 
+-- 创世承诺资金原件，开仓承诺引用该资金及账本计划的开仓原件。两类均使用原 O44 摘要域。
+CREATE FUNCTION dayu_platform._o16_g02_economic_manifest_v1(
+    p_authority dayu_platform.shadow_projection_receipts,p_artifact json,p_bytes bytea
+) RETURNS json LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
+DECLARE
+    schema_name text;
+    binding_sha text;
+    commit_ordinal bigint;
+    document json;
+    invalid constant text:='O16_OPENING_ECONOMIC_MANIFEST_INVALID';
+BEGIN
+    CASE p_authority.economic_operation_kind
+        WHEN 'ECONOMIC_GENESIS' THEN
+            schema_name:='investment.shadow-funding-snapshot';
+            binding_sha:='fd5e8b3b48f0bc688958c621db720cd6d60915506f0b6b7d14ae484aff11de87';
+            commit_ordinal:=0;
+        WHEN 'OPENING' THEN
+            schema_name:='investment.shadow-opening-manifest';
+            binding_sha:='b77bdae639945dabfcc4afdaadaf5224945a4fae0cf7013a8c4892a7d82dc852';
+            commit_ordinal:=1;
+        ELSE RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END CASE;
+    IF p_bytes IS NULL OR p_authority.subject_kind IS DISTINCT FROM 'ECONOMIC_COMMIT'
+       OR p_authority.economic_commit_ordinal IS DISTINCT FROM commit_ordinal
+       OR p_artifact->>'tenant_id' IS DISTINCT FROM p_authority.tenant_id::text
+       OR p_artifact->>'schema_name' IS DISTINCT FROM schema_name OR p_artifact->>'schema_version' IS DISTINCT FROM '1'
+       OR p_authority.economic_business_manifest_sha256 IS DISTINCT FROM dayu_platform._economic_hash_v1_internal(
+           'DAYU_ECONOMIC_BUSINESS_MANIFEST_V1',p_bytes) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    -- 调用方已从 Q15 独立验证原 G02 工件、授权作用域、业务内容和账本对应关系。
+    document:=dayu_platform.parse_pg_retained_canonical_document_v1(p_bytes);
+    IF document->'header'->'schema'->>'schema_name' IS DISTINCT FROM schema_name
+       OR document->'header'->'schema'->>'schema_version' IS DISTINCT FROM '1'
+       OR document->'header'->'profile'->>'profile_binding_sha256' IS DISTINCT FROM binding_sha THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN json_build_object('schema',json_build_object('schema_name',schema_name,'schema_version',1),
+        'semantic_schema_binding_sha256',binding_sha,'byte_length',octet_length(p_bytes),
+        'raw_sha256',encode(sha256(p_bytes),'hex'),
+        'canonical_bytes_base64',replace(encode(p_bytes,'base64'),chr(10),''));
+END;
+$body$;
+
 -- 仅在同一个所有者事务内从实际冻结范围读取。新布局和摘要域只绑定该私有来源阶段。
 CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
@@ -402,7 +447,8 @@ CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
 ) RETURNS TABLE (captured_at timestamptz,economic_head json,cash_accounts json,position_lots json,
     transactions json,postings json,projection_receipts json,genesis_authority json,opening_authority json,
     settlement_cash_account_id uuid,funding_artifact json,opening_artifact json,
-    funding_bytes bytea,opening_bytes bytea,native_rowsets_root_sha256 character)
+    funding_bytes bytea,opening_bytes bytea,native_rowsets_root_sha256 character,
+    genesis_manifest json,opening_manifest json)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO, YMD' AS $body$
 DECLARE
@@ -418,6 +464,10 @@ BEGIN
        IS DISTINCT FROM ROW((ctx.cash).cash_account_id,(ctx.opening_commit).economic_commit_sha256) THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_PHYSICAL_CAPTURE_INVALID';
     END IF;
+    genesis_manifest:=dayu_platform._o16_g02_economic_manifest_v1(
+        ctx.genesis_commit,settlement.funding_artifact,settlement.funding_bytes);
+    opening_manifest:=dayu_platform._o16_g02_economic_manifest_v1(
+        ctx.opening_commit,settlement.opening_artifact,settlement.opening_bytes);
     captured_at:=transaction_timestamp();
     economic_head:=dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(ctx.portfolio));
     cash_accounts:=dayu_platform._o16_opening_rowset_v1(16,ARRAY[
@@ -468,6 +518,11 @@ FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 ALTER FUNCTION dayu_platform._o16_opening_rowset_v1(integer,json[])
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._o16_opening_rowset_v1(integer,json[])
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+ALTER FUNCTION dayu_platform._o16_g02_economic_manifest_v1(dayu_platform.shadow_projection_receipts,json,bytea)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._o16_g02_economic_manifest_v1(dayu_platform.shadow_projection_receipts,json,bytea)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 ALTER FUNCTION dayu_platform._capture_o16_opening_physical_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character)

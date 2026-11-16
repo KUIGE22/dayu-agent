@@ -130,14 +130,20 @@ def _seed_opening_funding(conn: Connection, proposal: Row, *, balance: int) -> N
 def seed_opening_for_portfolio(
     conn: Connection, portfolio: Row, *, balance: int, opening_time: datetime | None = None,
     cash_account_id: UUID | None = None, cash_transaction_id: UUID | None = None, lot_transaction_id: UUID | None = None,
+    opening_manifests: tuple[bytes, bytes] | None = None,
 ) -> None:
-    """参数为隔离事务、已写入 Q15 与合成余额。沿原 O44/O14 写入开仓，失配时抛异常。"""
+    """沿原 O44/O14 写合成开仓。参数为组合、余额、时间、资源 ID 及可选两段业务原字节。
+
+    无返回值。原生开仓或账本约束不符时抛异常。
+    """
     genesis_override: Row = {}
     opening_override: Row = {}
     if opening_time is not None:
         assert isinstance(origin := portfolio["created_at"], datetime) and origin <= opening_time
         genesis_override["operation_time"] = origin
         opening_override["operation_time"] = opening_time
+    if opening_manifests is not None:
+        genesis_override["manifest"], opening_override["manifest"] = opening_manifests
     # 仅移除准备夹具的结构占位行。Q15 外键延迟到提交，以便 O44 写入真实替代行。
     plan = dict(conn.execute(
         runtime._PLAN, {**portfolio, **runtime._GENESIS.params(), **genesis_override},

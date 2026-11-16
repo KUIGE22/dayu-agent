@@ -7,7 +7,7 @@ from decimal import Decimal
 from hashlib import sha1, sha256
 from json import dumps, loads
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -63,7 +63,9 @@ from tests.integration.investment.o16_r21_mark_fixture import (
     stage_r21_market_mark,
     stage_r21_prior_close,
 )
-from tests.integration.investment.o16_opening_map_fixture import OpeningResourceIds, stage_typed_opening_map
+from tests.integration.investment.o16_opening_map_fixture import (
+    OpeningResourceIds, read_typed_opening_manifests, stage_typed_opening_map,
+)
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_o44_planner_bytes import _pinned
 from tests.integration.investment.test_b0_o44_replay import _NO_PARAMETERS
@@ -84,7 +86,7 @@ _PINS = (
     ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
     ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
-    ("o16-opening-physical-capture.sql", "05ef912f7423cd805fcdd199f1ffa7468c606e0f3e9bb14cc4b6486cfae119e4"),
+    ("o16-opening-physical-capture.sql", "8d9e5b4255fb85bf5fa041991ee1995b8b1a5cf6d47a59606f35e5441b09e1bb"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -136,6 +138,17 @@ _O16_PHYSICAL_CAPTURE = text("""
     )
 """)
 _P1_BOOTSTRAP_SHA = "9cd8d7321487a9b1e9c6697b9be7d25c3edb2bfefa5f2fe566688baea3e2a3a6"
+_P08_ADOPTION = Path(__file__).resolve().parents[6] / "docs/reviews" / (
+    "root-business-P08-V1a-dual0-final600-Root-finite-complete17-rule-adoption-v7390a-20261019.json"
+)
+_P08_ADOPTION_SHA = "c0c14b3e4a8acd625c80e8aa3934598b2152b89061b720d95f0366dddb3dc85e"
+_Q74_MANIFEST_DIGESTS = text("""
+    SELECT economic_operation_kind,economic_business_manifest_sha256
+    FROM dayu_platform.shadow_projection_receipts
+    WHERE (tenant_id,portfolio_id,portfolio_version,portfolio_sha256)
+        = (:tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256)
+      AND subject_kind='ECONOMIC_COMMIT' ORDER BY economic_commit_ordinal
+""")
 _O16 = text("""
     SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.slot) AS slot,to_jsonb(c.portfolio) AS portfolio,
            to_jsonb(c.opening_commit) AS opening_commit,to_jsonb(c.cash) AS cash,to_jsonb(c.lots) AS lots,
@@ -256,6 +269,7 @@ _INPUT_LOCKS = (
 
 def _stage_preproposal(
     admin: Engine, patch: pytest.MonkeyPatch, *, forward_reference: bool = False,
+    wrong_economic_manifest: Literal["ECONOMIC_GENESIS", "OPENING"] | None = None,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -263,6 +277,7 @@ def _stage_preproposal(
         admin: 独占合成数据库的管理引擎。
         patch: 临时控制市场审批的夹具。
         forward_reference: 使用独立向前执行窗口和 Q03 前一收盘，省略成交配置。
+        wrong_economic_manifest: 在指定 Q74 操作中故意引用同一组合的另一段 G02 原字节。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -329,11 +344,19 @@ def _stage_preproposal(
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
         opening_time = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(opening_time, datetime) and stamp <= opening_time
+        operation_manifests = None
+        if opening_ids is not None:
+            funding_raw, opening_raw = read_typed_opening_manifests(conn, portfolio)
+            operation_manifests = (
+                opening_raw if wrong_economic_manifest == "ECONOMIC_GENESIS" else funding_raw,
+                funding_raw if wrong_economic_manifest == "OPENING" else opening_raw,
+            )
         seed_opening_for_portfolio(
             conn, portfolio, balance=1000, opening_time=opening_time,
             cash_account_id=None if opening_ids is None else opening_ids.cash,
             cash_transaction_id=None if opening_ids is None else opening_ids.cash_transaction,
             lot_transaction_id=None if opening_ids is None else opening_ids.lot_transaction,
+            opening_manifests=operation_manifests,
         )
         valuation = {k: unit[k] for k in ("valuation_snapshot_id", "valuation_snapshot_version", "valuation_snapshot_sha256")}
         keys = {**lineage, **pkeys, **valuation, "tenant": tenant, "decision_slot_id": conn.execute(_SLOT, lineage).scalar_one()}
@@ -905,6 +928,9 @@ def _verify_o16_physical_capture(conn: Connection, keys: Row, settlement: RowMap
     capture = conn.execute(_O16_PHYSICAL_CAPTURE, keys).mappings().one()
     assert capture["captured_at"] == conn.exec_driver_sql("SELECT transaction_timestamp()").scalar_one()
     assert capture["settlement_cash_account_id"] == settlement["settlement_cash_account_id"]
+    p08 = loads(_pinned(_P08_ADOPTION, _P08_ADOPTION_SHA))
+    bindings = {entry["schema_name"]: entry["expectedBindingSha256"] for entry in p08["expectedEntries"]}
+    digests = dict(conn.execute(_Q74_MANIFEST_DIGESTS, keys).tuples().all())
     for prefix in ("funding", "opening"):
         assert capture[f"{prefix}_artifact"] == settlement[f"{prefix}_artifact"]
         raw = conn.execute(text("""
@@ -912,6 +938,16 @@ def _verify_o16_physical_capture(conn: Connection, keys: Row, settlement: RowMap
             WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1 AND state='SEALED'
         """), {"tenant_id": keys["tenant_id"], "id": keys[f"{prefix}_artifact_id"]}).scalar_one()
         assert raw == capture[f"{prefix}_bytes"] == settlement[f"{prefix}_bytes"]
+        kind, label = ("ECONOMIC_GENESIS", "genesis") if prefix == "funding" else ("OPENING", "opening")
+        manifest = capture[f"{label}_manifest"]
+        schema = capture[f"{prefix}_artifact"]["schema_name"]
+        assert manifest == {
+            "schema": {"schema_name": schema, "schema_version": 1},
+            "semantic_schema_binding_sha256": bindings[schema],
+            "byte_length": len(raw), "raw_sha256": sha256(raw).hexdigest(),
+            "canonical_bytes_base64": b64encode(raw).decode(),
+        }
+        assert digests[kind] == codec._domain_hash("DAYU_ECONOMIC_BUSINESS_MANIFEST_V1", raw)
     [head] = _physical_oracle_rows(conn, keys, "shadow_portfolios", 15, "portfolio_id")
     assert capture["economic_head"] == head
     native_sets: list[JsonValue] = [head]
@@ -1073,3 +1109,34 @@ def test_r21_rejects_opening_map_cash_uuid_that_differs_from_native_ledger(
                 owner.execute(source_reader, keys).one()
             assert isinstance(wrong_cash := rejected.value.orig, CheckViolation)
             assert wrong_cash.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"
+
+
+@pytest.mark.parametrize("wrong_kind", ["ECONOMIC_GENESIS", "OPENING"])
+def test_o16_rejects_q74_committed_with_other_opening_manifest(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    wrong_kind: Literal["ECONOMIC_GENESIS", "OPENING"],
+) -> None:
+    """走原 O44 提交另一段有效业务字节，验证原开仓父链仍可读且 O16 捕获拒绝。"""
+    admin, _ = shadow_v6_candidate_pg
+    keys, _, _, _, _ = _stage_preproposal(
+        admin, monkeypatch, forward_reference=True, wrong_economic_manifest=wrong_kind,
+    )
+    with admin.begin() as writer:
+        _install_sources(writer)
+        v6._tenant(writer, keys)
+        o11._complete_inputs(writer, keys)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        # 原 Q74 重新计算及实际开仓资金、交易、分录均成立，差异只在 O44 收到的原字节。
+        settlement = owner.execute(_R21_SETTLEMENT, keys).mappings().one()
+        other = settlement["opening_bytes" if wrong_kind == "ECONOMIC_GENESIS" else "funding_bytes"]
+        proper = settlement["funding_bytes" if wrong_kind == "ECONOMIC_GENESIS" else "opening_bytes"]
+        digests = dict(owner.execute(_Q74_MANIFEST_DIGESTS, keys).tuples().all())
+        assert digests[wrong_kind] == codec._domain_hash("DAYU_ECONOMIC_BUSINESS_MANIFEST_V1", other)
+        assert digests[wrong_kind] != codec._domain_hash("DAYU_ECONOMIC_BUSINESS_MANIFEST_V1", proper)
+        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+            owner.execute(_O16_PHYSICAL_CAPTURE, keys).one()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_OPENING_ECONOMIC_MANIFEST_INVALID"
+        assert owner.execute(_ABSENT, keys).one() == (0, 0, 0, 0)

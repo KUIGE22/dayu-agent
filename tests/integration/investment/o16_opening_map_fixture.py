@@ -6,7 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -17,6 +17,10 @@ from tests.integration.investment.o28_research_parent import Row
 _FUNDING = "investment.shadow-funding-snapshot"
 _OPENING = "investment.shadow-opening-manifest"
 _RECEIPT = "investment.artifact-producer-receipt"
+_PROFILE_BINDINGS = {
+    "SHADOW_FUNDING_V1": "fd5e8b3b48f0bc688958c621db720cd6d60915506f0b6b7d14ae484aff11de87",
+    "SHADOW_OPENING_V1": "b77bdae639945dabfcc4afdaadaf5224945a4fae0cf7013a8c4892a7d82dc852",
+}
 _TYPES = {
     "authorized-shadow-funding-declaration": "450b59efa89ab74939c8aa96f12617f9703f040a306fb128f013c9a376946dee",
     "shadow-funding-cash-facts": "d17fb55fbcfd7dcffdd288925d6d59c114935a2801217cb47712af99bb9cf6dc",
@@ -68,7 +72,7 @@ def _persist(
     header: dict[str, JsonValue] = {"schema_name": schema, "schema_version": 1}
     producer: dict[str, JsonValue] = {
         "profile_name": profile, "profile_version": 1,
-        "profile_binding_sha256": sha256(profile.encode()).hexdigest(), "producer_configuration_sha256": authority,
+        "profile_binding_sha256": _PROFILE_BINDINGS[profile], "producer_configuration_sha256": authority,
     }
     document: dict[str, JsonValue] = {
         "header": {"schema": header, "tenant_id": str(tenant), "profile": producer}, **body,
@@ -172,3 +176,24 @@ def stage_typed_opening_map(
             suffix = "artifact_state" if key == "state" else key
             result[f"{prefix}_{suffix}"] = value
     return result
+
+
+def read_typed_opening_manifests(conn: Connection, portfolio: Row) -> tuple[bytes, bytes]:
+    """按 Q15 两个精确类型键读取将交原 O44 的原字节。缺行、重复或失配时抛异常。"""
+    read = text("""
+        SELECT inline_bytes FROM dayu_platform.quant_artifacts
+        WHERE (tenant_id,artifact_id,artifact_version,artifact_content_sha256,schema_name,schema_version,state)
+            = (:tenant_id,:id,:version,:sha,:schema,1,'SEALED')
+          AND content_mode='INLINE' AND media_type='application/json'
+    """)
+    raw = []
+    for prefix, schema in (("funding", _FUNDING), ("opening", _OPENING)):
+        item = conn.execute(read, {
+            "tenant_id": portfolio["tenant_id"], "id": portfolio[f"{prefix}_artifact_id"],
+            "version": portfolio[f"{prefix}_artifact_version"],
+            "sha": portfolio[f"{prefix}_artifact_content_sha256"], "schema": schema,
+        }).scalar_one()
+        assert isinstance(item, bytes) and item
+        raw.append(item)
+    funding, opening = raw
+    return funding, opening
