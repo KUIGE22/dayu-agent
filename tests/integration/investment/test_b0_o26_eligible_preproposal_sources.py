@@ -1007,15 +1007,15 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
     all_portfolios = mode != "plan"
-    sell_mode = mode in ("member-sell", "authorized-sell")
+    protected_mode = mode in ("member-buy", "member-sell", "authorized-sell")
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
     weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
@@ -1029,8 +1029,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     keys, first_market, _, first_mark, first_ref = _stage_preproposal(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
-        prior_close_minor=137 if sell_mode else 100,
-        protected_execution_inputs=sell_mode,
+        prior_close_minor=137 if protected_mode else 100,
+        protected_execution_inputs=protected_mode,
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -1092,7 +1092,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
         portfolios = {"Q0": keys}
-        funding = read_typed_funding_identity(installer, keys) if sell_mode else None
+        funding = read_typed_funding_identity(installer, keys) if protected_mode else None
         for arm, quantity in (("A1", 4), ("A2", 8)) if all_portfolios else (("A1", 0),):
             peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if all_portfolios else (outside,)
             if funding is not None:
@@ -1150,7 +1150,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1160,9 +1160,9 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             ]
         _verify_o49_on_published_o16(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
-            shared_opening=sell_mode,
+            shared_opening=protected_mode,
         )
-        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-sell", "authorized-sell"):
+        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1170,15 +1170,18 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             treatments = [
                 _verify_o29_on_published_o16(
                     admin, app, monkeypatch, tenant, {**enrolled[security], "tenant": tenant}, quotes[security][2], decision,
-                    shared_opening=sell_mode,
+                    shared_opening=protected_mode,
                 )
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk", "member-request", "member-sell", "authorized-sell"):
+            if mode in ("proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
-                    sell_config=(first_market, _settlement_deadline_us(policy)) if sell_mode else None,
+                    execution_config=(
+                        (quotes[securities[1]][0] if mode=="member-buy" else first_market, _settlement_deadline_us(policy))
+                        if protected_mode else None
+                    ),
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1271,8 +1274,8 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-sell", "authorized-sell"],
-    sell_config: tuple[NativeBuyMarket, int] | None,
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-buy", "member-sell", "authorized-sell"],
+    execution_config: tuple[NativeBuyMarket, int] | None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     q40 = "dayu_platform.trade_proposals"
@@ -1408,9 +1411,73 @@ def _verify_mixed_o26_o27(
         _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
+    elif mode=="member-buy":
+        assert execution_config is not None
+        _verify_mixed_buy_boundary(admin, app, monkeypatch, tenant, drafts[0], execution_config)
     elif mode in ("member-sell", "authorized-sell"):
-        assert sell_config is not None
-        _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], sell_config, authorized=mode=="authorized-sell")
+        assert execution_config is not None
+        _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
+
+
+def _issue_mixed_execution_member(
+    admin: Engine, app: Engine, tenant: UUID, proposal: Row, risk: RowMapping, side: Literal["BUY", "SELL"],
+) -> tuple[PostgresJobStore, TenantScope, JobClaim, Row]:
+    """以合成租户、封存的提案与风险成员签发，返回仓储、作用域、领取和执行参数。
+
+    签发、领取或无效令牌拒绝失配时抛出数据库异常或断言。
+    """
+    worker = f"synthetic-mixed-{side.lower()}"
+    credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
+    assert isinstance(bearer := credentials["bearer"], bytes)
+    assert isinstance(proposal_id := proposal["proposal_id"], UUID)
+    assert isinstance(version := proposal["proposal_version"], int)
+    assert isinstance(proposal_sha := proposal["proposal_sha256"], str)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=worker).to_scope()
+    store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
+    issued = issue_shadow_execution_request(
+        store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
+        proposal_sha256=proposal_sha, raw_bearer=bearer, member=ShadowExecutionMember(
+            risk["proposal_line_ordinal"], risk["proposal_line_sha256"], risk["risk_verdict_id"], risk["verdict_sha256"], side,
+        ),
+    )
+    claim = store.claim(scope, worker)
+    assert claim is not None and claim.job_id==issued.job.job_id
+    params = {"tenant": tenant, "request": issued.request_id, "job": claim.job_id, "attempt": claim.attempt_id,
+              "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
+    v6._assert_rejected(app, v6._EXECUTE, {**params, "lease_token": "0"*64}, "55000", "SHADOW_CLAIM_LOST")
+    return store, scope, claim, params
+
+
+def _verify_mixed_buy_boundary(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
+    configuration: tuple[NativeBuyMarket, int],
+) -> None:
+    """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
+
+    无返回值。成员选择、拒绝边界或整笔回滚失配时抛出断言或数据库异常。
+    """
+    with admin.begin() as installer:
+        for name, digest in (_O27_SQL, _MEMBER_REQUEST_SQL):
+            installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+    with system.staged_system_engine(admin) as executor:
+        with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
+            v6._tenant(writer, proposal)
+            risk, _ = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
+    market, deadline_us = configuration
+    assert risk["security_id"] == market.security_id and risk["accepted_delta_quantity"] > 0
+    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=buy._COMBINED_BODY_SHA)
+    _, _, _, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "BUY")
+    with admin.begin() as reader:
+        durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
+    with pytest.raises(DBAPIError) as denied, app.begin() as writer:
+        v6._tenant(writer, params)
+        writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
+        writer.execute(v6._EXECUTE, params).one()
+    assert isinstance(failure := denied.value.orig, CheckViolation)
+    assert failure.diag.message_primary == "SHADOW_BUY_POPULATION_INVALID"
+    assert "_read_single_buy_population_v1" in (failure.diag.context or "")
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, buy.fill._TABLES) == durable
 
 
 def _verify_mixed_sell(
@@ -1447,24 +1514,7 @@ def _verify_mixed_sell(
             _, risk = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
     market, deadline_us = configuration
     _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
-    credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
-    assert isinstance(bearer := credentials["bearer"], bytes)
-    assert isinstance(proposal_id := proposal["proposal_id"], UUID)
-    assert isinstance(version := proposal["proposal_version"], int)
-    assert isinstance(proposal_sha := proposal["proposal_sha256"], str)
-    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-mixed-sell").to_scope()
-    store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
-    issued = issue_shadow_execution_request(
-        store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
-        proposal_sha256=proposal_sha, raw_bearer=bearer, member=ShadowExecutionMember(
-            risk["proposal_line_ordinal"], risk["proposal_line_sha256"], risk["risk_verdict_id"], risk["verdict_sha256"], "SELL",
-        ),
-    )
-    claim = store.claim(scope, "synthetic-mixed-sell")
-    assert claim is not None and claim.job_id==issued.job.job_id
-    params = {"tenant": tenant, "request": issued.request_id, "job": claim.job_id, "attempt": claim.attempt_id,
-              "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
-    v6._assert_rejected(app, v6._EXECUTE, {**params, "lease_token": "0"*64}, "55000", "SHADOW_CLAIM_LOST")
+    store, scope, claim, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "SELL")
     native_rows = (*_ECONOMIC, "dayu_platform.execution_effect_bundles", "dayu_platform.shadow_orders",
                    "dayu_platform.shadow_order_events", "dayu_platform.shadow_reservations",
                    "dayu_platform.shadow_admission_receipts", "dayu_platform.shadow_fills",
