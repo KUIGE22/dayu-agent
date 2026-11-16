@@ -10,6 +10,7 @@ from uuid import UUID
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_document
 from dayu.investment.storage.postgres_published_briefs import (
+    BriefDecisionAction,
     PostgresPublishedBriefs,
     PostgresSyntheticBriefSessionIssuer,
     PublishedBrief,
@@ -48,7 +49,7 @@ class SyntheticBriefProviderTrust:
 
 def _verify_claim(
     trust: SyntheticBriefProviderTrust, raw: bytes, signature: bytes,
-    target: PublishedBrief, operation: UUID,
+    target: PublishedBrief, operation: UUID, *, decision: BriefDecisionAction | None = None,
 ) -> SyntheticBriefSession:
     """先验签，再按固定模式对照同一租户、Q60 与操作键。
 
@@ -58,6 +59,7 @@ def _verify_claim(
         signature: 分离的 32 字节 HMAC-SHA256。
         target: 应用从原读取入口获取的 Q60。
         operation: 由用户确认的精确操作键。
+        decision: 需要签名绑定的影子动作。空值表示普通确认。
     Returns:
         包含证据摘要的签发数据。
     Raises:
@@ -80,7 +82,7 @@ def _verify_claim(
             or claim["tenant"] != str(target.tenant_id) or claim["operation"] != str(operation)
             or claim["brief"] != str(target.brief_key.id) or type(claim["brief_version"]) is not int
             or claim["brief_version"] != target.brief_key.version or claim["brief_sha256"] != target.brief_key.sha256
-            or claim["action"] != "ACKNOWLEDGE"
+            or claim["action"] != ("ACKNOWLEDGE" if decision is None else decision.value)
             or not isinstance(subject := claim["subject_sha256"], str) or fullmatch("[0-9a-f]{64}", subject) is None
             or not isinstance(raw_session := claim["session"], str)
             or type(issued_seconds := claim["issued_at"]) is not int
@@ -96,7 +98,7 @@ def _verify_claim(
         raise PublishedBriefError(_DENIED) from None
     return SyntheticBriefSession(
         target.tenant_id, trust.approval, trust.issuer, _AUDIENCE, subject, session_id, operation,
-        target.brief_key, expires, sha256(signed + signature).hexdigest(),
+        target.brief_key, expires, sha256(signed + signature).hexdigest(), decision,
     )
 
 
@@ -141,3 +143,27 @@ class SyntheticBriefReviewService:
         proof = _verify_claim(self._trust, claim, signature, target, operation)
         self._issuer.issue(proof)
         return self._briefs.acknowledge_session(target, operation, bearer, proof.session_id)
+
+    def record_decision(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, decision: BriefDecisionAction,
+        claim: bytes, signature: bytes,
+    ) -> PublishedBriefAcknowledgement:
+        """验签后记录人类选择的影子动作。
+
+        Args:
+            target: 已读回的同一 Q60。
+            operation: 声明绑定的语义操作键。
+            bearer: 原应用凭据。
+            decision: 需要与签名声明一致的影子动作。
+            claim: 合成提供方的规范 JSON 声明。
+            signature: 合成提供方分离签名。
+        Returns:
+            与影子动作一起提交的原确认回执。
+        Raises:
+            PublishedBriefError: 签名、动作、授权或持久提交失配。
+        """
+        if not isinstance(decision, BriefDecisionAction):
+            raise PublishedBriefError(_DENIED)
+        proof = _verify_claim(self._trust, claim, signature, target, operation, decision=decision)
+        self._issuer.issue(proof)
+        return self._briefs.record_decision(target, operation, bearer, proof.session_id, decision)

@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from re import fullmatch
 from uuid import UUID
 
@@ -34,6 +35,14 @@ _SESSION_ACK = text("""
     FROM dayu_shadow_execution.record_synthetic_session_brief_ack_v1(
         :tenant,:session,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) a
 """)
+_RECORD_DECISION = text("""
+    SELECT (d.ack).*,d.action_code,d.session_id FROM dayu_shadow_execution.record_synthetic_brief_decision_v1(
+        :tenant,:session,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer,:action) d
+""")
+_READ_DECISION = text("""
+    SELECT dayu_shadow_execution.read_synthetic_brief_decision_v1(
+        :tenant,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer)
+""")
 _READ_SESSION_EVIDENCE = text("""
     SELECT e.* FROM dayu_shadow_execution.read_synthetic_session_brief_ack_v1(
         :tenant,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) e
@@ -44,6 +53,13 @@ _ISSUE_SESSION = text("""
     FROM dayu_shadow_execution.issue_synthetic_brief_session_v1(
         :tenant,:approval,:issuer,:audience,CAST(:subject AS char(64)),:session,:operation,
         :brief_id,:brief_version,CAST(:brief_sha AS char(64)),CAST(:claim_sha AS char(64)),:expires_at) s
+""")
+_ISSUE_DECISION = text("""
+    SELECT s.tenant_id,s.approval_id,s.session_id,s.operation_id,
+           s.brief_id,s.brief_version,s.brief_sha256,s.expires_at,s.claim_sha256
+    FROM dayu_shadow_execution.issue_synthetic_brief_decision_v1(
+        :tenant,:approval,:issuer,:audience,CAST(:subject AS char(64)),:session,:operation,
+        :brief_id,:brief_version,CAST(:brief_sha AS char(64)),CAST(:claim_sha AS char(64)),:expires_at,:action) s
 """)
 _TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant,true)")
 _TRANSACTION = text(f"""
@@ -62,7 +78,20 @@ _REJECTED = frozenset({
     ("23514", "SYNTHETIC_BRIEF_SESSION_INVALID"),
     ("23514", "SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"),
     ("23505", "SYNTHETIC_BRIEF_SESSION_CONFLICT"),
+    ("22023", "SYNTHETIC_BRIEF_DECISION_INVALID"),
+    ("42501", "SYNTHETIC_BRIEF_DECISION_DENIED"),
+    ("23505", "SYNTHETIC_BRIEF_DECISION_CONFLICT"),
+    ("23514", "SYNTHETIC_BRIEF_DECISION_REQUIRED"),
+    ("23514", "SYNTHETIC_BRIEF_DECISION_NOT_FOUND"),
 })
+
+
+class BriefDecisionAction(StrEnum):
+    """人类可记录的三个影子决策动作。"""
+
+    ACCEPT_SHADOW_RECOMMENDATION = "ACCEPT_SHADOW_RECOMMENDATION"
+    REJECT = "REJECT"
+    DEFER = "DEFER"
 
 
 class PublishedBriefError(RuntimeError):
@@ -136,6 +165,7 @@ class SyntheticBriefSession:
     brief_key: BriefKey
     expires_at: datetime
     claim_sha256: str
+    decision: BriefDecisionAction | None = None
 
 
 class _CommitUnconfirmed(Exception):
@@ -275,6 +305,7 @@ class PostgresSyntheticBriefSessionIssuer:
             "audience": proof.audience, "subject": proof.subject_sha256, "session": proof.session_id,
             "operation": proof.operation_id, "brief_id": proof.brief_key.id, "brief_version": proof.brief_key.version,
             "brief_sha": proof.brief_key.sha256, "claim_sha": proof.claim_sha256, "expires_at": proof.expires_at,
+            "action": proof.decision,
         }
         try:
             with self._engine.begin() as conn:
@@ -283,7 +314,8 @@ class PostgresSyntheticBriefSessionIssuer:
                     raise PublishedBriefError("PUBLISHED_BRIEF_ENGINE_INVALID")
                 conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE")
                 conn.execute(_TENANT, {"tenant": str(proof.tenant_id)}).scalar_one()
-                retained = conn.execute(_ISSUE_SESSION, values).one()
+                statement = _ISSUE_SESSION if proof.decision is None else _ISSUE_DECISION
+                retained = conn.execute(statement, values).one()
                 if tuple(retained) != (
                     proof.tenant_id, proof.approval_id, proof.session_id, proof.operation_id, proof.brief_key.id,
                     proof.brief_key.version, proof.brief_key.sha256, proof.expires_at, proof.claim_sha256,
@@ -344,15 +376,18 @@ class PostgresPublishedBriefs:
 
     def _acknowledge(
         self, target: PublishedBrief, operation: UUID, bearer: bytes, *,
-        session: UUID | None, expected_actor: UUID | None = None,
+        session: UUID | None, decision: BriefDecisionAction | None, expected_actor: UUID | None = None,
     ) -> PublishedBriefAcknowledgement:
         """提交完整 Q60 键并核对原 SQL 返回的持久确认。"""
         with self._transaction(target.tenant_id, read_only=False) as conn:
-            row = conn.execute(_ACK if session is None else _SESSION_ACK, {
+            statement = _ACK if session is None else (_SESSION_ACK if decision is None else _RECORD_DECISION)
+            row = conn.execute(statement, {
                 "tenant": target.tenant_id, "operation": operation, "brief_id": target.brief_key.id,
                 "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
-                "session": session,
+                "session": session, "action": decision,
             }).mappings().one()
+            if decision is not None and (row["action_code"], row["session_id"]) != (decision.value, session):
+                raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
             receipt = _ack_receipt(row, target, operation, expected_actor=expected_actor)
             try:
                 _commit(conn)
@@ -404,7 +439,7 @@ class PostgresPublishedBriefs:
 
     def acknowledge(self, target: PublishedBrief, operation: UUID, bearer: bytes) -> PublishedBriefAcknowledgement:
         """由应用显式确认，提交回执未知时用相同操作键恢复一次。"""
-        return self._commit_acknowledgement(target, operation, bearer, session=None)
+        return self._commit_acknowledgement(target, operation, bearer, session=None, decision=None)
 
     def acknowledge_session(
         self, target: PublishedBrief, operation: UUID, bearer: bytes, session: UUID,
@@ -423,21 +458,67 @@ class PostgresPublishedBriefs:
         """
         if not isinstance(session, UUID) or session.int == 0:
             raise PublishedBriefError("SYNTHETIC_BRIEF_SESSION_DENIED")
-        return self._commit_acknowledgement(target, operation, bearer, session=session)
+        return self._commit_acknowledgement(target, operation, bearer, session=session, decision=None)
+
+    def record_decision(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, session: UUID, decision: BriefDecisionAction,
+    ) -> PublishedBriefAcknowledgement:
+        """提交由会话签发的影子决策动作。
+
+        Args:
+            target: 原应用读回的精确 Q60。
+            operation: 声明绑定的操作键。
+            bearer: 原应用授权凭据。
+            session: 已持久签发的决定会话。
+            decision: 确切的影子动作。
+        Returns:
+            原确认回执，动作在同一事务中持久化。
+        Raises:
+            PublishedBriefError: 动作、会话、授权或提交恢复失败。
+        """
+        if not isinstance(session, UUID) or session.int == 0 or not isinstance(decision, BriefDecisionAction):
+            raise PublishedBriefError("SYNTHETIC_BRIEF_DECISION_INVALID")
+        return self._commit_acknowledgement(target, operation, bearer, session=session, decision=decision)
+
+    def read_decision(self, target: PublishedBrief, operation: UUID, bearer: bytes) -> BriefDecisionAction:
+        """在只读事务核对同主体的历史动作。
+
+        Args:
+            target: 原应用读回的精确 Q60。
+            operation: 原决策操作键。
+            bearer: 当前有效的应用授权凭据。
+        Returns:
+            已提交的原影子动作。
+        Raises:
+            PublishedBriefError: 找不到、未获授权或返回动作无效。
+        """
+        _validate_authority(target.tenant_id, bearer)
+        if not isinstance(operation, UUID) or operation.int == 0:
+            raise PublishedBriefError("SHADOW_REVIEW_ACTION_INVALID")
+        with self._transaction(target.tenant_id, read_only=True) as conn:
+            result = conn.execute(_READ_DECISION, {
+                "tenant": target.tenant_id, "operation": operation, "brief_id": target.brief_key.id,
+                "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
+            }).scalar_one()
+        try:
+            return BriefDecisionAction(result)
+        except ValueError:
+            raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID") from None
 
     def _commit_acknowledgement(
-        self, target: PublishedBrief, operation: UUID, bearer: bytes, *, session: UUID | None,
+        self, target: PublishedBrief, operation: UUID, bearer: bytes, *,
+        session: UUID | None, decision: BriefDecisionAction | None,
     ) -> PublishedBriefAcknowledgement:
         """固定动作和会话键，在独立连接恢复未知提交结果。"""
         _validate_authority(target.tenant_id, bearer)
         if not isinstance(operation, UUID) or operation.int == 0:
             raise PublishedBriefError("SHADOW_REVIEW_ACTION_INVALID")
         try:
-            return self._acknowledge(target, operation, bearer, session=session)
+            return self._acknowledge(target, operation, bearer, session=session, decision=decision)
         except _CommitUnconfirmed as original:
             try:
                 return self._acknowledge(
-                    target, operation, bearer, session=session, expected_actor=original.receipt.actor_id,
+                    target, operation, bearer, session=session, decision=decision, expected_actor=original.receipt.actor_id,
                 )
             except (_CommitUnconfirmed, PublishedBriefError):
                 raise PublishedBriefError("PUBLISHED_BRIEF_ACK_COMMIT_UNCONFIRMED") from None

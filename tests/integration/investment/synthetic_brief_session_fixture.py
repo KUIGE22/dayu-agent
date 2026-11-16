@@ -17,12 +17,14 @@ from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from dayu.investment.storage.postgres_published_briefs import (
+    BriefDecisionAction,
     BriefKey,
     PostgresPublishedBriefs,
     PostgresSyntheticBriefSessionIssuer,
+    PublishedBrief,
     PublishedBriefError,
 )
-from dayu.services.investment_brief_review import SyntheticBriefProviderTrust, SyntheticBriefReviewService
+from dayu.services.investment_brief_review import SyntheticBriefProviderTrust, SyntheticBriefReviewService, _verify_claim
 from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
 from tests.integration.investment import test_b0_human_brief_eligible_pause as publication
 from tests.integration.investment import test_b0_human_brief_external_gate as gate
@@ -36,6 +38,8 @@ _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-own
 _PIN = "8f1205ca5b6d94dbe26c92ce1f874f307a3ffa4b513013b1852b5dfe38c388ed"
 _READ_SOURCE = _SOURCE.with_name("synthetic-brief-session-read.sql")
 _READ_PIN = "b6ddd2a3360e35d211964c6f88d60750a7d6efa5a6efff801be68cd64a1a5e06"
+_DECISION_SOURCE = _SOURCE.with_name("synthetic-brief-decisions.sql")
+_DECISION_PIN = "5ca60289fd0da13fa9eb22318a418d2d817e07f0d7debdf05b3a6913581a6b28"
 _ISSUER = "dayu_synthetic_brief_session_issuer"
 _ISSUE = text("""
     SELECT s.* FROM dayu_shadow_execution.issue_synthetic_brief_session_v1(
@@ -65,7 +69,7 @@ _READ = text("""
     JOIN dayu_shadow_execution.human_review_actions x USING (tenant_id,actor_id,operation_id)
     JOIN dayu_shadow_execution.synthetic_brief_sessions_v1 p USING (tenant_id,session_id,actor_id,operation_id)
     JOIN dayu_shadow_execution.synthetic_brief_subjects_v1 proof USING (tenant_id,approval_id,actor_id)
-    WHERE s.tenant_id=:tenant
+    WHERE s.tenant_id=:tenant AND s.session_id IN (:session,:signed_session)
 """)
 
 
@@ -183,6 +187,65 @@ def _other_actor_bearer(admin: Engine, approved: Row) -> bytes:
     return bearer
 
 
+def _verify_decisions(
+    app: Engine, issuer: Engine, trust: SyntheticBriefProviderTrust,
+    target: PublishedBrief, bearer: bytes, claims: dict[str, JsonValue], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证三种签名动作从原应用授权落盘并支持只读核验。
+
+    Args:
+        app: 原应用连接。
+        issuer: 独立合成签发连接。
+        trust: 已授权合成提供者配置。
+        target: 已发布同一 Q60。
+        bearer: 原应用主体凭据。
+        claims: 用于衍生每个合成动作的完整签名声明模板。
+        monkeypatch: 对实际提交丢弃各自的回执。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 动作、权限、回滚或重放与预期失配。
+    """
+    briefs = PostgresPublishedBriefs(app)
+    signer = PostgresSyntheticBriefSessionIssuer(issuer)
+    service = SyntheticBriefReviewService(trust, signer, briefs)
+    prefix = b"dayu.synthetic-brief-provider.v1\0"
+    for decision in BriefDecisionAction:
+        session, operation = uuid4(), uuid4()
+        raw = canonical_json_bytes({**claims, "session": str(session), "operation": str(operation), "action": decision.value})
+        signature = digest(trust.key, prefix + raw, "sha256")
+        wrong = BriefDecisionAction.REJECT if decision is BriefDecisionAction.DEFER else BriefDecisionAction.DEFER
+        with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_PROVIDER_DENIED"):
+            service.record_decision(target, operation, bearer, wrong, raw, signature)
+        with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_PROVIDER_DENIED"):
+            service.acknowledge(target, operation, bearer, raw, signature)
+
+        if decision is BriefDecisionAction.ACCEPT_SHADOW_RECOMMENDATION:
+            signer.issue(_verify_claim(trust, raw, signature, target, operation, decision=decision))
+            with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_DECISION_REQUIRED"):
+                briefs.acknowledge(target, operation, bearer)
+            with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_DECISION_REQUIRED"):
+                briefs.acknowledge_session(target, operation, bearer, session)
+            with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_DECISION_DENIED"):
+                briefs.record_decision(target, operation, bearer, session, wrong)
+            with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"):
+                briefs.read_session_evidence(target, operation, bearer)
+
+        with monkeypatch.context() as patch:
+            issuer_backends = _lose_first_commit_response(issuer, patch)
+            app_backends = _lose_first_commit_response(app, patch)
+            receipt = service.record_decision(target, operation, bearer, decision, raw, signature)
+        assert len(set(issuer_backends)) == len(issuer_backends) == 2
+        assert len(set(app_backends)) == len(app_backends) == 2
+        assert receipt == service.record_decision(target, operation, bearer, decision, raw, signature)
+        assert briefs.read_decision(target, operation, bearer) is decision
+        retained = briefs.read_session_evidence(target, operation, bearer)
+        assert (retained.receipt, retained.session_id, retained.claim_sha256) == (
+            receipt, session, sha256(prefix + raw + signature).hexdigest(),
+        )
+    assert briefs.read(target.tenant_id, target.input_key, bearer) == target
+
+
 def _verify_signed_provider(
     admin: Engine, app: Engine, issuer: Engine, approved: Row, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[UUID, UUID, str]:
@@ -207,10 +270,8 @@ def _verify_signed_provider(
     briefs = PostgresPublishedBriefs(app)
     target = briefs.read(tenant, BriefKey(input_id, version, source_sha), bearer)
     key = token_bytes(32)
-    service = SyntheticBriefReviewService(
-        SyntheticBriefProviderTrust(issuer_id, approval_id, key),
-        PostgresSyntheticBriefSessionIssuer(issuer), briefs,
-    )
+    trust = SyntheticBriefProviderTrust(issuer_id, approval_id, key)
+    service = SyntheticBriefReviewService(trust, PostgresSyntheticBriefSessionIssuer(issuer), briefs)
     session_id, operation = uuid4(), uuid4()
     now_seconds = int(datetime.now(UTC).timestamp())
     assert isinstance(subject := approved["subject"], str)
@@ -274,6 +335,9 @@ def _verify_signed_provider(
     with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_DENIED"):
         briefs.acknowledge_session(target, operation, bearer, session_id)
     assert briefs.read_session_evidence(target, operation, bearer) == replace(history, revoked_at=revoked)
+    with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_DECISION_NOT_FOUND"):
+        briefs.read_decision(target, operation, bearer)
+    _verify_decisions(app, issuer, trust, target, bearer, claims, monkeypatch)
     return session_id, operation, claim_hash
 
 
@@ -300,7 +364,7 @@ def verify_synthetic_session_ack(
                 "claim_sha": sha256(b"synthetic direct issuer claim").hexdigest()}
     with admin.begin() as conn:
         v6._tenant(conn, approved)
-        for path, pin in ((_SOURCE, _PIN), (_READ_SOURCE, _READ_PIN)):
+        for path, pin in ((_SOURCE, _PIN), (_READ_SOURCE, _READ_PIN), (_DECISION_SOURCE, _DECISION_PIN)):
             conn.exec_driver_sql(codec._pinned(path, pin).decode(), execution_options=archive._NO_PARAMETERS)
         stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(stamp, datetime)
@@ -334,7 +398,7 @@ def verify_synthetic_session_ack(
                     trial.rollback()
             with admin.begin() as conn:
                 v6._tenant(conn, approved)
-                assert conn.execute(_READ, approved).all() == []
+                assert conn.execute(_READ, {**approved, "signed_session": approved["session"]}).all() == []
             ack = publication._commit_replay(app, _ACK, approved, monkeypatch)
             assert (ack["actor_id"], ack["operation_id"], ack["brief_sha256"]) == (
                 approved["actor"], approved["operation"], published["brief_sha256"],
@@ -351,12 +415,15 @@ def verify_synthetic_session_ack(
             signed_id, signed_operation, signed_hash = _verify_signed_provider(admin, app, issuer, approved, monkeypatch)
     with admin.begin() as conn:
         v6._tenant(conn, approved)
-        assert set(conn.execute(_READ, approved).all()) == {
+        assert set(conn.execute(_READ, {**approved, "signed_session": signed_id}).all()) == {
             (approved["session"], approved["actor"], approved["operation"], published["brief_sha256"],
              approved["token"], approved["review"], approved["claim_sha"]),
             (signed_id, approved["actor"], signed_operation, published["brief_sha256"],
              approved["token"], approved["review"], signed_hash),
         }
+        assert conn.execute(text("""
+            SELECT count(*) FROM dayu_shadow_execution.synthetic_brief_decisions_v1 WHERE tenant_id=:tenant
+        """), approved).scalar_one() == 3
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.human_review_actions
             WHERE tenant_id=:tenant AND operation_id=:operation
