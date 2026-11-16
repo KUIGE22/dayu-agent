@@ -74,7 +74,7 @@ from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_S
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_settlement_fixture import (
     install_native_buy_settlement,
-    settle_native_policy_buy,
+    settle_native_policy_buys,
 )
 from tests.integration.investment.o08_native_buy_execution_fixture import (
     NativeBuyMarket,
@@ -1621,7 +1621,7 @@ def _verify_mixed_peer_cap(
 def _verify_assessed_sell_sources(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposals: list[Row],
     configuration: tuple[NativeBuyMarket, int], profile: str,
-    *, bearer: bytes | None = None,
+    *, bearer: bytes | None = None, a1_filled: bool = False,
 ) -> None:
     """以原 Job 验证 A1/A2 研究前驱、准入、持久成交和确认丢失恢复。"""
     market, deadline_us = configuration
@@ -1666,7 +1666,7 @@ def _verify_assessed_sell_sources(
         assert isinstance(raw_bearer, bytes)
         bearer = raw_bearer
     with system.staged_system_engine(admin) as executor:
-        for proposal, head in zip(proposals, (1, 2), strict=True):
+        for proposal, head in zip(proposals, (3 if a1_filled else 1, 2), strict=True):
             with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
                 v6._tenant(writer, proposal)
                 _, sale = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
@@ -1757,24 +1757,25 @@ def _verify_mixed_buy(
         assert isinstance(bearer := credentials["bearer"], bytes)
     store, scope, claim, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "BUY", bearer=bearer)
     if authorized:
-        with sell_admission._lose_ack(app, monkeypatch) as commits:
-            with pytest.raises(DBAPIError, match="synthetic protected SELL commit acknowledgement loss"):
-                with app.begin() as writer:
-                    v6._tenant(writer, params)
-                    writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
-                    writer.execute(v6._EXECUTE, params).one()
-        assert len(commits)==1
-        with admin.begin() as reader:
-            durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
-            assert len(durable["dayu_platform.execution_effect_bundles"])==2
-            assert len(durable["dayu_platform.shadow_settlement_obligations"])==1
-        result = execute_claimed_shadow_request(store, scope, claim)
-        assert result.replayed
-        assert [e["economic_commit_ordinal"] for e in loads(result.document.canonical_bytes)["effects"]]==[2,3]
-        with admin.begin() as reader:
-            assert _read_economic_rows(reader, tenant, buy.fill._TABLES)==durable
-        receipt = complete_shadow_execution_job(store, scope, claim, result)
-        assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+        _verify_mixed_buy_ack(admin, app, monkeypatch, store, scope, claim, params, risk, expected_buys=1)
+        buy_requests = (params,)
+        if peer_proposals is not None:
+            assert bearer is not None
+            a1 = peer_proposals[0]
+            with system.staged_system_engine(admin) as executor:
+                with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
+                    v6._tenant(writer, a1)
+                    assessed, _ = tuple(writer.execute(_MATERIALIZE_O27, a1).mappings())
+            assert (assessed["arm_code"], assessed["security_id"], assessed["accepted_delta_quantity"]) == (
+                "A1", risk["security_id"], risk["accepted_delta_quantity"],
+            )
+            a1_store, a1_scope, a1_claim, a1_params = _issue_mixed_execution_member(
+                admin, app, tenant, a1, assessed, "BUY", bearer=bearer,
+            )
+            _verify_mixed_buy_ack(
+                admin, app, monkeypatch, a1_store, a1_scope, a1_claim, a1_params, assessed, expected_buys=2,
+            )
+            buy_requests += (a1_params,)
         if sibling_sell_market is not None:
             assert settle and sell_profile is not None and bearer is not None
             with admin.begin() as observer:
@@ -1796,9 +1797,9 @@ def _verify_mixed_buy(
             assert sibling_sell_market is not None and sell_profile is not None and bearer is not None
             _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, peer_proposals[1])
             _verify_assessed_sell_sources(admin, app, monkeypatch, tenant, peer_proposals,
-                                          (sibling_sell_market, deadline_us), sell_profile, bearer=bearer)
+                                          (sibling_sell_market, deadline_us), sell_profile, bearer=bearer, a1_filled=True)
         if settle:
-            _settle_mixed_buy(admin, app, monkeypatch, params, sibling_sell=sibling_sell_market is not None)
+            _settle_mixed_buys(admin, app, monkeypatch, buy_requests, sibling_sell=sibling_sell_market is not None)
         return
     with admin.begin() as reader:
         durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
@@ -1813,23 +1814,61 @@ def _verify_mixed_buy(
         assert _read_economic_rows(reader, tenant, buy.fill._TABLES) == durable
 
 
-def _settle_mixed_buy(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, params: Row, *, sibling_sell: bool,
+def _verify_mixed_buy_ack(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, store: PostgresJobStore, scope: TenantScope,
+    claim: JobClaim, params: Row, risk: RowMapping, *, expected_buys: int,
+) -> None:
+    """用原应用角色提交 BUY 后丢确认，复核同一组合效果与原 Job；不符时抛异常。"""
+    assert isinstance(tenant := params["tenant"], UUID)
+    with sell_admission._lose_ack(app, monkeypatch) as commits:
+        with pytest.raises(DBAPIError, match="synthetic protected SELL commit acknowledgement loss"):
+            with app.begin() as writer:
+                v6._tenant(writer, params)
+                writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
+                writer.execute(v6._EXECUTE, params).one()
+    assert len(commits)==1
+    with admin.begin() as reader:
+        durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
+        assert len(durable["dayu_platform.execution_effect_bundles"])==2*expected_buys
+        assert len(durable["dayu_platform.shadow_settlement_obligations"])==expected_buys
+        keys = {**params, "portfolio": risk["portfolio_id"], "risk": risk["risk_verdict_id"]}
+        assert reader.execute(text("""
+            SELECT arm_code,effect_kind,economic_commit_ordinal
+            FROM dayu_platform.execution_effect_bundles
+            WHERE (tenant_id,portfolio_id,risk_verdict_id)=(:tenant,:portfolio,:risk)
+            ORDER BY economic_commit_ordinal
+        """), keys).all() == [(risk["arm_code"], "ADMISSION", 2), (risk["arm_code"], "FILL", 3)]
+    with app.begin() as reader:
+        assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != commits[0]
+    result = execute_claimed_shadow_request(store, scope, claim)
+    assert result.replayed
+    assert [e["economic_commit_ordinal"] for e in loads(result.document.canonical_bytes)["effects"]]==[2,3]
+    with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, buy.fill._TABLES)==durable
+    receipt = complete_shadow_execution_job(store, scope, claim, result)
+    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+
+
+def _settle_mixed_buys(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, requests: tuple[Row, ...], *, sibling_sell: bool,
 ) -> None:
     """从已提交混合 BUY 的原 Q21 接续 O15，校验确认、到期领取与提交确认恢复。
 
     入队、日期、原生结算状态或独立读回不匹配时抛出数据库异常或断言。
     """
     with admin.begin() as conn:
-        v6._tenant(conn, params)
-        pending: Row = dict(conn.execute(settlement._OBLIGATION, params).mappings().one())
-    install_native_buy_settlement(admin, mixed_assessed_buy=pending["arm_code"] == "A1")
-    retained = settle_native_policy_buy(admin, app, pending, monkeypatch, sibling_sell=sibling_sell)
-    assert retained.unit_id == pending["unit_id"] and retained.quantity == pending["quantity"]
-    if retained.arm_code == "A1":
+        v6._tenant(conn, requests[0])
+        pendings: tuple[Row, ...] = tuple(dict(conn.execute(settlement._OBLIGATION, params).mappings().one())
+                                          for params in requests)
+    install_native_buy_settlement(admin, mixed_assessed_buy=any(pending["arm_code"] == "A1" for pending in pendings))
+    settled = settle_native_policy_buys(admin, app, pendings, monkeypatch, sibling_sell=sibling_sell)
+    for pending, retained in zip(pendings, settled, strict=True):
+        assert retained.unit_id == pending["unit_id"] and retained.quantity == pending["quantity"]
+        if retained.arm_code != "A1":
+            continue
         with admin.begin() as conn:
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-            v6._tenant(conn, params)
+            v6._tenant(conn, requests[0])
             assert conn.execute(text("""
                 SELECT q.state,q.consumption_disposition,
                        num_nonnulls(q.assessment_execution_evidence_id,q.evidence_version,q.evidence_sha256),

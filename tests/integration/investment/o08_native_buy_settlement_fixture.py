@@ -10,8 +10,8 @@ from psycopg import Connection as PsycopgConnection
 from psycopg import OperationalError
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 
-from dayu.investment.domain.identifiers import Principal, TenantId
-from dayu.investment.domain.jobs import AttemptReceiptOutcome
+from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
+from dayu.investment.domain.jobs import AttemptReceiptOutcome, JobClaim, JobIdempotencyRecord
 from dayu.investment.storage._settlement_job_dispatch import execute_claimed_settlement
 from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
 from dayu.investment.storage._settlement_job_terminal_readback import read_completed_settlement_job
@@ -123,28 +123,98 @@ def settle_native_policy_buy(
         AssertionError: 义务、时钟、原持久键、恢复行为或账本不符。
         SQLAlchemyError: 原生入口拒绝调用或隔离数据库操作失败。
     """
-    tenant, obligation, identity = (
-        pending["tenant_id"], pending["obligation_id"], pending["continuation_request_identity_sha256"],
+    settled = settle_native_policy_buys(
+        admin, app, (pending,), monkeypatch, p09_terminal_clock=p09_terminal_clock, sibling_sell=sibling_sell,
     )
-    due, deadline = pending["original_available_at"], pending["deadline_at"]
-    assert isinstance(tenant, UUID) and isinstance(obligation, UUID) and isinstance(identity, str)
-    assert isinstance(due, datetime) and isinstance(deadline, datetime) and due < deadline
-    keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation}
+    return settled[0]
+
+
+def settle_native_policy_buys(
+    admin: Engine, app: Engine, pendings: tuple[Row, ...], monkeypatch: pytest.MonkeyPatch,
+    *, p09_terminal_clock: bool = False, sibling_sell: bool = False,
+) -> tuple[ShadowSettlementReadback, ...]:
+    """确认同实验同开盘窗口的原生义务，然后独立恢复每笔 O15 提交。
+
+    admin 和 app 分别用于隔离观察与原应用角色。pendings 为不同组合的初代义务，
+    monkeypatch 用于逐笔模拟丢弃提交确认。p09_terminal_clock 控制读回角色，
+    sibling_sell 表示各义务组合在该窗口都完成另一证券的卖出。
+    返回按传入义务顺序核查的原生结算结果，范围、时钟、原生回执或重放不符时抛异常。
+    """
+    assert pendings
+    first = pendings[0]
+    tenant, due, deadline = first["tenant_id"], first["original_available_at"], first["deadline_at"]
+    assert isinstance(tenant, UUID) and isinstance(due, datetime) and isinstance(deadline, datetime) and due < deadline
+    for field in ("tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256",
+                  "original_available_at", "deadline_at"):
+        assert all(pending[field] == first[field] for pending in pendings)
+    assert len({pending["portfolio_id"] for pending in pendings}) == len(pendings)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
+    sessions = create_platform_session_factory(app)
+    generic = PostgresJobStore(sessions)
+    dedicated = PostgresJobStore(sessions, settlement_only=True)
     prior_effects = ["ADMISSION", "FILL"] * (2 if sibling_sell else 1)
     settlement_ordinal = 6 if sibling_sell else 4
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
+
+    queued_by_job: dict[UUID, tuple[Row, JobIdempotencyRecord]] = {}
+    for pending in pendings:
+        queued = _confirm_native_policy_buy(admin, generic, scope, pending, prior_effects)
+        assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
+        assert queued.job_id not in queued_by_job
+        queued_by_job[queued.job_id] = (pending, queued)
+
+    remaining = (due - chain._clock(admin)).total_seconds()
+    assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
+    stop = monotonic() + remaining + 5
+    while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
+        assert monotonic() < stop
+        sleep(min(remaining, 1))
+    assert chain._clock(admin) < deadline
+    assert generic.claim(scope, _WORKER) is None
+
+    # 每条义务预先写 CREATED 和 ENQUEUE_CONFIRMED，随后每个领取追加 DUE 和 SETTLED。
+    results: dict[UUID, ShadowSettlementReadback] = {}
+    for index in range(len(queued_by_job)):
+        claim = dedicated.claim(scope, _WORKER)
+        assert claim is not None
+        pending, queued = queued_by_job[claim.job_id]
+        assert queued.payload == claim.payload and queued.job_id not in results
+        results[queued.job_id] = _complete_native_policy_buy(
+            admin, app, dedicated, scope, claim, pending, monkeypatch, prior_effects,
+            settlement_ordinal=settlement_ordinal, knowledge_ordinal=2*(len(queued_by_job)+index+1),
+            p09_terminal_clock=p09_terminal_clock,
+        )
+    assert dedicated.claim(scope, _WORKER) is None
+    retained = tuple(results[job_id] for job_id in queued_by_job)
+    # 在知识头推进后，用独立连接再次核对原结算祖先。
+    if len(retained) > 1:
+        with admin.begin() as observer:
+            observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+            v6._tenant(observer, {"tenant": tenant})
+            if p09_terminal_clock:
+                observer.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+            for result in retained:
+                assert read_shadow_settlement(observer, tenant, result.obligation_id) == result
+    return retained
+
+
+def _confirm_native_policy_buy(
+    admin: Engine, generic: PostgresJobStore, scope: TenantScope, pending: Row, prior_effects: list[str],
+) -> JobIdempotencyRecord:
+    """通过应用入队并由 SYSTEM 精确确认 Q21，返回原任务；前史或重放不符时抛异常。"""
+    tenant, obligation, identity = (
+        pending["tenant_id"], pending["obligation_id"], pending["continuation_request_identity_sha256"],
+    )
+    assert isinstance(tenant, UUID) and isinstance(obligation, UUID) and isinstance(identity, str)
+    keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation}
+    with admin.begin() as conn:
         assert conn.execute(chain._CHAIN, keys).one() == (
             "PENDING", "PENDING_T1", None, ["CREATED"], prior_effects, 0,
         )
         assert conn.execute(chain._CHECKPOINT, pending).one() == ("FILLED_SETTLEMENT_PENDING", None, None, None, None, None)
 
-    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
-    sessions = create_platform_session_factory(app)
-    generic = PostgresJobStore(sessions)
-    dedicated = PostgresJobStore(sessions, settlement_only=True)
     queued = enqueue_settlement_job(generic, scope, obligation, identity)
-    assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
     keys["job_id"] = queued.job_id
     with confirmation.staged_system_engine(admin) as executor:
         with executor.begin() as conn:
@@ -159,16 +229,20 @@ def settle_native_policy_buy(
         assert conn.execute(chain._CHAIN, keys).one() == (
             "CONFIRMED", "PENDING_T1", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED"], prior_effects, 1,
         )
-    remaining = (due - chain._clock(admin)).total_seconds()
-    assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
-    stop = monotonic() + remaining + 5
-    while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
-        assert monotonic() < stop
-        sleep(min(remaining, 1))
-    assert chain._clock(admin) < deadline
-    assert generic.claim(scope, _WORKER) is None
-    claim = dedicated.claim(scope, _WORKER)
-    assert claim is not None and claim.job_id == queued.job_id and claim.payload == queued.payload
+    return queued
+
+
+def _complete_native_policy_buy(
+    admin: Engine, app: Engine, dedicated: PostgresJobStore, scope: TenantScope, claim: JobClaim, pending: Row,
+    monkeypatch: pytest.MonkeyPatch, prior_effects: list[str], *, settlement_ordinal: int,
+    knowledge_ordinal: int, p09_terminal_clock: bool,
+) -> ShadowSettlementReadback:
+    """以已领取的任务执行及恢复一笔 O15，返回原生账本验证结果；提交或读回不符时抛异常。"""
+    tenant, obligation = pending["tenant_id"], pending["obligation_id"]
+    due, deadline = pending["original_available_at"], pending["deadline_at"]
+    assert isinstance(tenant, UUID) and isinstance(obligation, UUID)
+    assert isinstance(due, datetime) and isinstance(deadline, datetime)
+    keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation, "job_id": claim.job_id}
 
     commit = app.dialect.do_commit
     backends: list[int] = []
@@ -186,7 +260,10 @@ def settle_native_policy_buy(
                 observer.exec_driver_sql("SET TRANSACTION READ ONLY")
                 assert observer.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one() != backends[0]
                 assert observer.execute(_JOB_STATE, keys).scalar_one() == "leased"
-                o15._assert_committed_settlement(observer, pending, expected_ordinal=settlement_ordinal)
+                o15._assert_committed_settlement(
+                    observer, pending, expected_ordinal=settlement_ordinal,
+                    expected_knowledge_ordinal=knowledge_ordinal,
+                )
                 committed = _read_economic_rows(observer, tenant, _ECONOMIC_TABLES)
             driver.close()
             raise OperationalError("synthetic O08 BUY O15 COMMIT acknowledgement loss")
@@ -197,7 +274,7 @@ def settle_native_policy_buy(
     assert len(backends) == 3 and backends[0] != backends[1] and committed is not None
     assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result is not None
     assert read_completed_settlement_job(
-        dedicated, scope, job_id=queued.job_id, attempt_id=claim.attempt_id,
+        dedicated, scope, job_id=claim.job_id, attempt_id=claim.attempt_id,
         fence=claim.lease.fence, result=receipt.result,
     ) == receipt
     with admin.begin() as observer:
@@ -206,7 +283,7 @@ def settle_native_policy_buy(
         assert _read_economic_rows(observer, tenant, _ECONOMIC_TABLES) == committed
         assert observer.execute(chain._CHECKPOINT, pending).one() == ("SETTLED", None, None, None, None, None)
         assert observer.execute(chain._CHAIN, keys).one() == (
-            "CONFIRMED", "SETTLED", queued.job_id, ["CREATED", "ENQUEUE_CONFIRMED", "DUE", "SETTLED"],
+            "CONFIRMED", "SETTLED", claim.job_id, ["CREATED", "ENQUEUE_CONFIRMED", "DUE", "SETTLED"],
             [*prior_effects, "SETTLEMENT"], 1,
         )
         if p09_terminal_clock:
@@ -216,7 +293,7 @@ def settle_native_policy_buy(
         if p09_terminal_clock:
             observer.exec_driver_sql("RESET ROLE")
         assert (retained.portfolio_id, retained.unit_id) == (pending["portfolio_id"], pending["unit_id"])
-        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == (pending["arm_code"], settlement_ordinal, 4)
+        assert (retained.arm_code, retained.economic_ordinal, retained.knowledge_ordinal) == (pending["arm_code"], settlement_ordinal, knowledge_ordinal)
         assert retained.quantity == pending["quantity"] and due <= retained.settled_at < deadline
         result = loads(receipt.result.canonical_bytes)
         assert result["economic_commit_sha256"] == retained.economic_commit_sha256

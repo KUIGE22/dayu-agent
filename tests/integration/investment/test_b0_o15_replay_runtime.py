@@ -660,7 +660,9 @@ def _assert_history_rejected(
         assert _snapshot(independent, obligation) == before
 
 
-def _assert_committed_settlement(conn: Connection, obligation: _Row, *, expected_ordinal: int = 4) -> None:
+def _assert_committed_settlement(
+    conn: Connection, obligation: _Row, *, expected_ordinal: int = 4, expected_knowledge_ordinal: int = 4,
+) -> None:
     """参数为独立连接和义务。核对已提交的两个头及当前结算，缺少绑定时抛断言。"""
     phase.snapshots._set_tenant(conn, obligation["tenant_id"])
     result = conn.execute(text("""
@@ -687,7 +689,7 @@ def _assert_committed_settlement(conn: Connection, obligation: _Row, *, expected
           AND ROW(e.knowledge_commit_ordinal, e.knowledge_manifest_root_sha256, e.knowledge_commit_sha256)
             = ROW(kh.head_knowledge_commit_ordinal, kh.head_knowledge_manifest_root_sha256, kh.head_knowledge_commit_sha256)
     """), obligation).one()
-    assert tuple(result) == ("SETTLED", "SETTLED", _QUANTITY, expected_ordinal, 4, "SETTLED", "T1_RELEASE")
+    assert tuple(result) == ("SETTLED", "SETTLED", _QUANTITY, expected_ordinal, expected_knowledge_ordinal, "SETTLED", "T1_RELEASE")
 
 
 def _assert_admission_order_events(conn: Connection, obligation: _Row) -> None:
