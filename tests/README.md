@@ -146,7 +146,7 @@
   - `test_b0_o26_eligible_preproposal_sources.py[settled-buy]` 接续同一笔混合 Q0 BUY 的原 Q21。核对 Q77 确认、开盘前拒绝领取、原 O15 在 Q15 CAS 前写 O44 回执，以及实际结算提交确认丢失后恢复原 Job。终态由 Q21、Q74、Q78 和 T1_RELEASE 账本独立读回。
   - `test_b0_o26_eligible_preproposal_sources.py[costed-buy]` 用同一混合批两份 O01/Q31 研究输入和合成 Q52/Q86 最大扣费证据，验证两次原 O23 分摊提交在确认丢失后恢复，Q87 头为 2，随后原 Q0 BUY 经 O15 完成结算和原 Job 恢复。
   - `test_b0_o26_eligible_preproposal_sources.py[costed-buy-sell]` 在同一合成批验证 Q0 BUY、同窗 SELL、A2 零增量 CAP 和次日 O15。SELL 复核开仓 Q74 前驱链及所选 LOT 字节。A2 验证原子回滚、首次提交确认丢失后的跨连接恢复和无订单、无分录。Q0 保留原 T0 时限与 O44 先于 Q15 CAS 的顺序。
-  - `test_b0_o26_eligible_preproposal_sources.py[peer-cap]` 由 SYSTEM 指定同一混合提案的 A2 零增量 CAP 成员，复核完整 O27 人口，拒绝错误摘要及兄弟 SELL。以原 Q48、Q74 和 Q15 验证原子回滚及提交确认丢失后的恢复，独立确认无订单和账本变动。
+  - `test_b0_o26_eligible_preproposal_sources.py[peer-cap]` 由 SYSTEM 指定同一混合提案的 A2 零增量 CAP 成员，复核完整 O27 人口，拒绝错误摘要及兄弟 SELL。以原 Q48、Q74 和 Q15 验证原子回滚及提交确认丢失后的恢复。另为 A1/A2 的减仓成员签发和领取原 Job，核对各自 Q65、原开仓和所选 LOT，确认现行 Q48 拒绝时没有订单、预留或账本变动。
   - `test_b0_o26_eligible_preproposal_sources.py[authorized-buy]` 用实际混合 Q0 BUY 成员和独立批准的 G02 开仓资金执行原组合 BUY。按封存的 R21 参考价锁定准入上限，核对真实准入、成交和 T+1 义务。实际提交后丢失确认，由原运行时恢复相同效果和未改写的经济行，再完成原 Job。
   - `test_b0_o26_eligible_preproposal_sources.py[member-buy]` 用实际混合提案的 BUY 成员通过原应用角色签发并领取，再用原组合 BUY 配置调用公开入口。核对单行人口读取拒绝，及独立连接读回的原经济行、订单、检查点和结算义务仍与调用前相同。
   - `test_b0_o26_eligible_preproposal_sources.py[member-sell]` 使用同一混合提案的 SELL 成员、原 v6 领取、同一 G02 资金工件和开仓时钟。经原公开入口锁定组合、选中原开仓批次并进入 O28。在原资金来源授权守卫失败后，通过独立连接核对订单、预留、账本和检查点的整笔回滚。

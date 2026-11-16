@@ -133,7 +133,7 @@ _PINS = (
 )
 _O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
 _MEMBER_REQUEST_SQL = ("shadow-execution-member-request.sql", "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098")
-_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "1f4f318f12ecfcf3e0b777a2ca40bebab31a5f8f7598a7ac8bbeaa29ff39b00b")
+_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "f657d7e07ef71f8ab91a35110a7ef8ecad96128d8a7f1afaec79ee6f92f671c8")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _FUNDING_AUTH_MISSING = (
     "FUNDING_SOURCE_AUTH_MISSING:investment.shadow-funding-snapshot:"
@@ -1498,9 +1498,12 @@ def _verify_mixed_o26_o27(
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
     elif mode=="peer-cap":
-        _install_mixed_buy_profile(admin, _install_mixed_execution_lanes(admin, authorized=True))
+        assert execution_config is not None
+        sell_profile = _install_mixed_execution_lanes(admin, authorized=True)
+        _install_mixed_buy_profile(admin, sell_profile)
         _authorize_mixed_opening(admin, monkeypatch, drafts[2])
         _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, drafts[2])
+        _verify_assessed_sell_sources(admin, app, monkeypatch, tenant, drafts[1:], execution_config, sell_profile)
     elif mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell"):
         assert execution_config is not None
         if mode in ("costed-buy", "costed-buy-sell"):
@@ -1612,6 +1615,44 @@ def _verify_mixed_peer_cap(
                = (r.tenant_id,r.portfolio_id,r.economic_commit_sha256)
             WHERE p.tenant_id=:tenant AND p.arm_code='A2' AND r.subject_kind='ECONOMIC_COMMIT'
         """), cap_keys).one() == (2, 1, authority["economic_commit_sha256"])
+
+
+def _verify_assessed_sell_sources(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposals: list[Row],
+    configuration: tuple[NativeBuyMarket, int], profile: str,
+) -> None:
+    """用同批 A1/A2 封存提案签发原 Job，核对精确减仓来源和当前 Q48 拒绝的事务回滚。"""
+    market, deadline_us = configuration
+    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
+    credentials, _ = v6._seed_request(admin, retained_proposal=proposals[0], enqueue_job=False)
+    assert isinstance(bearer := credentials["bearer"], bytes)
+    with system.staged_system_engine(admin) as executor:
+        for proposal, head in zip(proposals, (1, 2), strict=True):
+            with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
+                v6._tenant(writer, proposal)
+                _, sale = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
+            _, _, _, params = _issue_mixed_execution_member(admin, app, tenant, proposal, sale, "SELL", bearer=bearer)
+            with admin.begin() as reader:
+                reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+                before = _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS)
+                v6._tenant(reader, params)
+                reader.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                assert reader.execute(text("""
+                    SELECT (m.risk).risk_verdict_id,(m.line).treatment_reason,p.head_economic_commit_ordinal,
+                           o.lot_id IS NOT NULL
+                    FROM dayu_shadow_execution._read_mixed_sell_population_v1(:tenant,:request) m
+                    JOIN dayu_platform.shadow_portfolios p
+                      ON (p.tenant_id,p.portfolio_id,p.portfolio_version,p.portfolio_sha256)=
+                         ((m.risk).tenant_id,(m.risk).portfolio_id,(m.risk).portfolio_version,(m.risk).portfolio_sha256)
+                    CROSS JOIN LATERAL dayu_shadow_execution._read_mixed_sell_opening_v1(m.risk,p) o
+                """), params).one() == (sale["risk_verdict_id"], "RISK_REDUCING", head, True)
+            with pytest.raises(DBAPIError) as denied, app.begin() as writer:
+                v6._tenant(writer, params)
+                writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
+                writer.execute(v6._EXECUTE, params).one()
+            v6.runtime._assert_rejection(denied.value, "23514", "SHADOW_SELL_PROPOSAL_CHECKPOINT_INVALID")
+            with admin.begin() as reader:
+                assert _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS) == before
 
 
 def _verify_mixed_buy(

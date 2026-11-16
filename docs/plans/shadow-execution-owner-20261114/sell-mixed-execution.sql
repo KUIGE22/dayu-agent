@@ -16,7 +16,27 @@ BEGIN
     RETURN QUERY SELECT s.proposal,s.line,s.risk FROM dayu_platform._read_staged_o27_execution_member_v1(
         p_tenant,request_row.proposal_id,request_row.proposal_version,request_row.proposal_sha256,member.proposal_line_ordinal,
         member.proposal_line_sha256,member.risk_verdict_id,member.verdict_sha256,member.side) s
-    WHERE (s.line).arm_code='Q0' AND (s.line).line_disposition='ACTIONABLE' AND (s.risk).verdict='ACCEPT';
+    WHERE (s.line).line_disposition='ACTIONABLE' AND (s.risk).verdict='ACCEPT'
+      AND ((s.line).arm_code='Q0' OR (
+          (s.line).arm_code IN ('A1','A2') AND (s.proposal).expected_line_count>1
+          AND (s.line).treatment_reason='RISK_REDUCING'
+          -- O27 已按 O26 全人口复算原 Q65 和 O29 研究父链。执行入口只接收可消费的具名减仓行。
+          AND EXISTS (
+              SELECT 1 FROM dayu_platform.treatment_lines t
+              WHERE (t.tenant_id,t.experiment_id,t.experiment_version,t.experiment_config_sha256,
+                     t.decision_batch_id,t.decision_batch_version,t.decision_batch_sha256,
+                     t.arm_id,t.arm_code,t.portfolio_id,t.portfolio_version,t.portfolio_sha256,
+                     t.unit_id,t.unit_version,t.unit_sha256,t.candidate_id,t.security_id,
+                     t.treatment_line_id,t.treatment_line_version,t.treatment_line_sha256)
+                 = ((s.line).tenant_id,(s.line).experiment_id,(s.line).experiment_version,(s.line).experiment_config_sha256,
+                    (s.line).decision_batch_id,(s.line).decision_batch_version,(s.line).decision_batch_sha256,
+                    (s.line).arm_id,(s.line).arm_code,(s.line).portfolio_id,(s.line).portfolio_version,(s.line).portfolio_sha256,
+                    (s.line).unit_id,(s.line).unit_version,(s.line).unit_sha256,(s.line).candidate_id,(s.line).security_id,
+                    (s.line).treatment_line_id,(s.line).treatment_line_version,(s.line).treatment_line_sha256)
+                AND (t.treatment_reason,t.evidence_state,t.consumption_disposition,t.assessment_present,t.assessment_state)
+                    =('RISK_REDUCING','VALIDATED','USABLE',true,'SEALED')
+                AND num_nonnulls(t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)=3
+          )));
     IF NOT FOUND THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_SELL_ADMISSION_SOURCE_INVALID';
     END IF;
