@@ -3,6 +3,7 @@
 from base64 import b64encode
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha1, sha256
 from json import dumps, loads
 from pathlib import Path
@@ -78,11 +79,12 @@ _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
     ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "2edc7e573aea32385aa46978adadd7a84498dc0796af5421337c60f2861ae3f6"),
+    ("o16-first-opening-sources.sql", "b042726056f4ff8be430b095c18840a1ad4fe8a74dc3c09dec1b44b380a39afc"),
     ("o16-r21-valuation-source.sql", "62c16bc5770fb1b40d2b6d4de1a2e8c012051d9663afb4390cda0068dae058aa"),
     ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
-    ("o16-r21-opening-settlement-source.sql", "6d7e1a3f619b0ab251579971bfb42cd2798ca1a60658ff352621c29dfa50644e"),
+    ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
+    ("o16-opening-physical-capture.sql", "05ef912f7423cd805fcdd199f1ffa7468c606e0f3e9bb14cc4b6486cfae119e4"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -125,6 +127,15 @@ _O16_CONTEXT = text("""
         :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
     ) c
 """)
+_O16_PHYSICAL_CAPTURE = text("""
+    SELECT * FROM dayu_platform._capture_o16_opening_physical_v1(
+        :tenant_id,:experiment_id,CAST(:experiment_version AS bigint),CAST(:experiment_config_sha256 AS char(64)),
+        :decision_batch_id,CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),
+        :unit_id,CAST(:unit_version AS bigint),CAST(:unit_sha256 AS char(64)),:candidate_id,:security_id,
+        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
+    )
+""")
+_P1_BOOTSTRAP_SHA = "9cd8d7321487a9b1e9c6697b9be7d25c3edb2bfefa5f2fe566688baea3e2a3a6"
 _O16 = text("""
     SELECT to_jsonb(c.unit) AS unit,to_jsonb(c.slot) AS slot,to_jsonb(c.portfolio) AS portfolio,
            to_jsonb(c.opening_commit) AS opening_commit,to_jsonb(c.cash) AS cash,to_jsonb(c.lots) AS lots,
@@ -836,6 +847,114 @@ def _verify_o16_native_baseline_digests(
         assert failure.diag.message_primary == "O16_BASELINE_CONTENT_INVALID"
 
 
+def _physical_oracle_rows(
+    conn: Connection, scope: Row, table: str, ordinal: int, order: str,
+) -> list[JsonValue]:
+    """读取固定原生表与范围并独立构造 P08 行。列序、数值或时间无法编码时抛异常。"""
+    shapes = conn.execute(text("""
+        SELECT attname,format_type(atttypid,atttypmod),NOT attnotnull
+        FROM pg_attribute WHERE attrelid=to_regclass(:relation) AND attnum>0 AND NOT attisdropped ORDER BY attnum
+    """), {"relation": f"dayu_platform.{table}"}).all()
+    layout: list[JsonValue] = [
+        [name, kind.replace("character varying(", "varchar(").replace("character(", "char(")
+                    .replace("timestamp with time zone", "timestamptz"), "true" if nullable else "false"]
+        for name, kind, nullable in shapes
+    ]
+    bindings = codec._domain_hash("DAYU_O16_OPENING_PHYSICAL_LAYOUT_V1", codec._canonical([
+        _P1_BOOTSTRAP_SHA, ordinal, layout,
+    ]))
+    # 关系和顺序只来自下方固定原生表清单，读同一个已锁定事务中的实际行。
+    read = text(f"""
+        SELECT to_json(r)::text FROM dayu_platform.{table} r
+        WHERE (tenant_id,portfolio_id,portfolio_version)=(:tenant_id,:portfolio_id,:portfolio_version)
+        ORDER BY {order}
+    """)
+    tags = {"uuid": "UUID", "bigint": "I64", "integer": "I32", "numeric(38,0)": "NUMERIC38_0",
+            "numeric(38,12)": "NUMERIC38_12", "date": "DATE", "timestamp with time zone": "TIMESTAMPTZ"}
+    rows: list[JsonValue] = []
+    for raw in conn.execute(read, scope).scalars():
+        native = loads(raw, parse_float=Decimal)
+        columns: list[JsonValue] = []
+        for index, (name, sql_type, nullable) in enumerate(shapes):
+            value = native[name]
+            tag = tags.get(sql_type, "TEXT_UTF8")
+            item: dict[str, JsonValue]
+            if value is None:
+                assert nullable
+                item = {"kind": "NULL"}
+            elif tag == "TEXT_UTF8":
+                item = {"kind": tag, "utf8_base64": b64encode(value.encode()).decode()}
+            elif tag == "NUMERIC38_12":
+                numerator, denominator = Decimal(value).as_integer_ratio()
+                unscaled, remainder = divmod(numerator * 10**12, denominator)
+                assert remainder == 0
+                item = {"kind": tag, "unscaled": unscaled}
+            elif tag == "TIMESTAMPTZ":
+                stamp = datetime.fromisoformat(value).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                item = {"kind": tag, "value": stamp}
+            else:
+                item = {"kind": tag, "value": value}
+            columns.append({"ordinal": index, "column_name": name, "value": item})
+        rows.append({"table_ordinal": ordinal, "row_schema_binding_sha256": bindings, "columns": columns})
+    return rows
+
+
+def _verify_o16_physical_capture(conn: Connection, keys: Row, settlement: RowMapping) -> None:
+    """核对持锁的 O16 捕获与独立原生读回、两份已认证工件和规范根，失配时抛异常。"""
+    conn.exec_driver_sql("SET LOCAL TimeZone='Asia/Shanghai'")
+    capture = conn.execute(_O16_PHYSICAL_CAPTURE, keys).mappings().one()
+    assert capture["captured_at"] == conn.exec_driver_sql("SELECT transaction_timestamp()").scalar_one()
+    assert capture["settlement_cash_account_id"] == settlement["settlement_cash_account_id"]
+    for prefix in ("funding", "opening"):
+        assert capture[f"{prefix}_artifact"] == settlement[f"{prefix}_artifact"]
+        raw = conn.execute(text("""
+            SELECT inline_bytes FROM dayu_platform.quant_artifacts
+            WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1 AND state='SEALED'
+        """), {"tenant_id": keys["tenant_id"], "id": keys[f"{prefix}_artifact_id"]}).scalar_one()
+        assert raw == capture[f"{prefix}_bytes"] == settlement[f"{prefix}_bytes"]
+    [head] = _physical_oracle_rows(conn, keys, "shadow_portfolios", 15, "portfolio_id")
+    assert capture["economic_head"] == head
+    native_sets: list[JsonValue] = [head]
+    for label, table, ordinal, order, expected in (
+        ("cash_accounts", "shadow_cash_accounts", 16, "cash_account_id", 1),
+        ("position_lots", "shadow_position_lots", 17, "lot_id", 1),
+        ("transactions", "shadow_ledger_transactions", 19, "economic_transaction_ordinal", 2),
+        ("postings", "shadow_ledger_postings", 20, "posting_ordinal, ledger_transaction_id", 4),
+        ("projection_receipts", "shadow_projection_receipts", 74, "projection_receipt_id, projection_receipt_version", 2),
+    ):
+        rows = _physical_oracle_rows(conn, keys, table, ordinal, order)
+        if label == "postings":
+            # 从原交易的语义顺序还原分录顺序，无法引用其它切片的同额分录。
+            semantic_ids = conn.execute(text("""
+                SELECT ledger_transaction_id FROM dayu_platform.shadow_ledger_transactions
+                WHERE (tenant_id,portfolio_id,portfolio_version)=(:tenant_id,:portfolio_id,:portfolio_version)
+                ORDER BY economic_transaction_ordinal
+            """), keys).scalars().all()
+            by_tx = {str(identifier): position for position, identifier in enumerate(semantic_ids)}
+            rows = sorted(rows, key=lambda row: by_tx[str(_physical_column(row, "ledger_transaction_id"))])
+        assert len(rows) == expected
+        body: dict[str, JsonValue] = {"table_ordinal": ordinal, "declared_count": expected, "rows": rows}
+        root = codec._domain_hash("DAYU_O16_OPENING_ROWSET_V1", codec._canonical(body))
+        whole = {**body, "rows_root_sha256": root}
+        assert capture[label] == whole
+        native_sets.append(whole)
+    assert capture["native_rowsets_root_sha256"] == codec._domain_hash(
+        "DAYU_O16_OPENING_PHYSICAL_CAPTURE_V1", codec._canonical(native_sets),
+    )
+    for kind, value in (("genesis", 0), ("opening", 1)):
+        authority = capture[f"{kind}_authority"]
+        assert _physical_column(authority, "economic_commit_ordinal") == value
+        assert authority in capture["projection_receipts"]["rows"]
+
+
+def _physical_column(row: JsonValue, name: str) -> str | int:
+    """从独立行或 DB 捕获提取指定的 UUID 或整数单元。结构或类型错误时抛异常。"""
+    assert isinstance(row, dict) and isinstance(columns := row["columns"], list)
+    [column] = [item for item in columns if isinstance(item, dict) and item["column_name"] == name]
+    assert isinstance(value := column["value"], dict) and isinstance(atom := value["value"], (str, int))
+    return atom
+
+
 def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -854,6 +973,9 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
     v6._assert_rejected(app, _R21_REFERENCE, keys, "42501", "permission denied for function _read_o16_r21_prior_close_v1")
     v6._assert_rejected(
         app, _O16_IDS, {**keys, "batch": "{}"}, "42501", "permission denied for function _derive_o16_baseline_ids_v2",
+    )
+    v6._assert_rejected(
+        app, _O16_PHYSICAL_CAPTURE, keys, "42501", "permission denied for function _capture_o16_opening_physical_v1",
     )
     v6._assert_rejected(
         app, _R21_SETTLEMENT, keys, "42501", "permission denied for function _resolve_o16_r21_opening_settlement_v1",
@@ -902,6 +1024,7 @@ def test_r21_uses_q03_completed_session_and_q06_without_buy_fill_configuration(
             capture, mark, market.security_id, int(reference["reference_price_minor"]), settlement_account=account,
         )
         _verify_o16_native_baseline_digests(owner, keys, capture["unit"], programme)
+        _verify_o16_physical_capture(owner, keys, settlement)
         with pytest.raises(DBAPIError) as wrong_slot, owner.begin_nested():
             owner.execute(_R21_REFERENCE, {**keys, "decision_slot_id": uuid4()}).one()
         assert isinstance(wrong_slot.value.orig, CheckViolation)
@@ -945,7 +1068,8 @@ def test_r21_rejects_opening_map_cash_uuid_that_differs_from_native_ledger(
         owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
         capture = owner.execute(_O16_CONTEXT, keys).mappings().one()
         assert capture["cash"]["cash_account_id"] != str(unrelated_account)
-        with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
-            owner.execute(_R21_SETTLEMENT, keys).one()
-        assert isinstance(wrong_cash := rejected.value.orig, CheckViolation)
-        assert wrong_cash.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"
+        for source_reader in (_R21_SETTLEMENT, _O16_PHYSICAL_CAPTURE):
+            with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
+                owner.execute(source_reader, keys).one()
+            assert isinstance(wrong_cash := rejected.value.orig, CheckViolation)
+            assert wrong_cash.diag.message_primary == "O16_OPENING_SETTLEMENT_SOURCE_INVALID"

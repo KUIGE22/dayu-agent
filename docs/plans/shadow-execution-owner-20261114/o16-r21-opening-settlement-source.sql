@@ -58,7 +58,8 @@ CREATE FUNCTION dayu_platform._resolve_o16_r21_opening_settlement_v1(
     p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character
 ) RETURNS TABLE (
     settlement_cash_account_id uuid,funding_ordinal bigint,funding_artifact json,
-    opening_artifact json,opening_manifest_sha256 character,opening_commit_sha256 character
+    opening_artifact json,opening_manifest_sha256 character,opening_commit_sha256 character,
+    funding_bytes bytea,opening_bytes bytea
 )
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -184,6 +185,8 @@ BEGIN
     opening_artifact:=opened.identity;
     opening_manifest_sha256:=portfolio.opening_manifest_sha256;
     opening_commit_sha256:=(native_opening.opening).economic_commit_sha256;
+    funding_bytes:=fund.raw_bytes;
+    opening_bytes:=opened.raw_bytes;
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;

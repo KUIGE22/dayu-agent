@@ -21,7 +21,8 @@ CREATE FUNCTION dayu_platform._read_o16_first_opening_context_v1(
     target_weight_ppm integer,
     normalized_weight_plan_sha256 character,
     fee_projection jsonb,
-    lot_size numeric
+    lot_size numeric,
+    genesis_commit dayu_platform.shadow_projection_receipts
 )
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -61,6 +62,7 @@ BEGIN
     END IF;
     portfolio:=opening_source.portfolio;
     opening_commit:=opening_source.opening;
+    genesis_commit:=opening_source.genesis;
     cash:=opening_source.cash;
     lots:=opening_source.lots;
     transactions:=opening_source.transactions;
