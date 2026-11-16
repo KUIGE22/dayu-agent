@@ -38,13 +38,14 @@ BEGIN
     IF source.proowner<>'dayu_platform_function_owner'::regrole OR source.prosecdef OR source.provolatile<>'v'
        OR source.prokind<>'f' OR NOT source.proretset OR source.prorettype<>'record'::regtype
        OR source.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']
-       OR encode(sha256(convert_to(source.prosrc,'UTF8')),'hex')<>'1e9d53a1e2a32f6153924fd322923b1dc88a5961bfc721de91ff9e742150ddfd'
+       OR encode(sha256(convert_to(source.prosrc,'UTF8')),'hex')<>'bbfcd7a18fadcf000cf08812e0aaafc12a9df92601cdd4de45c00a3f1005d056'
        OR EXISTS (SELECT 1 FROM aclexplode(coalesce(source.proacl,acldefault('f',source.proowner))) a
                   WHERE a.grantee<>source.proowner)
        OR to_regprocedure(
            'dayu_platform._build_p09_billing_pause_brief_v6(dayu_platform.human_decision_brief_inputs,timestamptz)') IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
     END IF;
+    -- V6 的账单暂停仍使用原先的截点后失败范围。
     target:=source.prosrc;
     FOR fragment IN SELECT * FROM (VALUES
         (1,2,$before$staged_p09_recovery_registry_reviews_v5$before$,$after$staged_p09_billing_pause_registry_reviews_v6$after$),
@@ -183,7 +184,26 @@ $after$),
         (24,1,$before$'investment.bounded-human-brief','version',5$before$,$after$'investment.bounded-human-brief','version',6$after$),
         (25,1,$before$        'bounded_diagnostic_root_sha256',diagnostic_root,'diagnostics',diagnostics,'traces',trace_manifest,$before$,$after$        'primary_billing_pause',billing_evidence,
         'bounded_diagnostic_root_sha256',diagnostic_root,'diagnostics',diagnostics,'traces',trace_manifest,$after$),
-        (26,1,$before$DAYU_P09_RECOVERY_ROW_V5$before$,$after$DAYU_P09_BILLING_PAUSE_ROW_V6$after$)
+        (26,1,$before$DAYU_P09_RECOVERY_ROW_V5$before$,$after$DAYU_P09_BILLING_PAUSE_ROW_V6$after$),
+        (27,1,$before$        AND EXISTS (
+            SELECT 1 FROM dayu_platform.unit_outcomes u
+            WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
+                   u.outcome_snapshot_id,u.outcome_snapshot_version,u.outcome_snapshot_sha256,
+                   u.arm_id,u.arm_code,u.unit_id,u.unit_version,u.unit_sha256,
+                   u.eligible_observation_receipt_id,u.eligible_observation_receipt_version,u.eligible_observation_receipt_sha256)
+                =(common.tenant_id,common.experiment_id,common.experiment_version,common.experiment_config_sha256,
+                  common.outcome_snapshot_id,common.outcome_snapshot_version,common.outcome_snapshot_sha256,
+                  failed_item.oc_arm_id,failed_item.oc_arm_code,failed_item.oc_unit_id,failed_item.oc_unit_version,
+                  failed_item.oc_unit_sha256,failed_item.oc_checkpoint_observation_receipt_id,
+                  failed_item.oc_checkpoint_observation_receipt_version,failed_item.oc_checkpoint_observation_receipt_sha256)
+              AND CASE WHEN common.as_of_at<failed_item.oc_business_effective_at THEN
+                  (u.itt_state,u.missing_reason,u.eligible_observed_checkpoint_state)
+                    =('OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT','SETTLEMENT_DELEGATED')
+              ELSE
+                  (u.itt_state,u.missing_reason,u.eligible_observed_checkpoint_state)
+                    =('EXECUTION_FAILED','SETTLEMENT_DEADLINE_EXCEEDED','FAILED_CLOSED')
+              END
+        )$before$,$after$        AND common.as_of_at<failed_item.oc_business_effective_at$after$)
     ) e(ordinal,expected,old_text,new_text) ORDER BY e.ordinal LOOP
         IF length(target)-length(replace(target,fragment.old_text,''))<>fragment.expected*length(fragment.old_text) THEN
             RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;

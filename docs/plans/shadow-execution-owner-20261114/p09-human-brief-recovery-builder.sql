@@ -77,7 +77,25 @@ BEGIN
         AND failed_item.oc_observed_as_of_at=p_input.settlement_observation_cutoff_at
         AND common.return_observation_start_at<=failed_item.oc_original_available_at
         AND failed_item.oc_original_available_at<common.return_observation_end_at
-        AND common.as_of_at<failed_item.oc_business_effective_at
+        AND EXISTS (
+            SELECT 1 FROM dayu_platform.unit_outcomes u
+            WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
+                   u.outcome_snapshot_id,u.outcome_snapshot_version,u.outcome_snapshot_sha256,
+                   u.arm_id,u.arm_code,u.unit_id,u.unit_version,u.unit_sha256,
+                   u.eligible_observation_receipt_id,u.eligible_observation_receipt_version,u.eligible_observation_receipt_sha256)
+                =(common.tenant_id,common.experiment_id,common.experiment_version,common.experiment_config_sha256,
+                  common.outcome_snapshot_id,common.outcome_snapshot_version,common.outcome_snapshot_sha256,
+                  failed_item.oc_arm_id,failed_item.oc_arm_code,failed_item.oc_unit_id,failed_item.oc_unit_version,
+                  failed_item.oc_unit_sha256,failed_item.oc_checkpoint_observation_receipt_id,
+                  failed_item.oc_checkpoint_observation_receipt_version,failed_item.oc_checkpoint_observation_receipt_sha256)
+              AND CASE WHEN common.as_of_at<failed_item.oc_business_effective_at THEN
+                  (u.itt_state,u.missing_reason,u.eligible_observed_checkpoint_state)
+                    =('OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT','SETTLEMENT_DELEGATED')
+              ELSE
+                  (u.itt_state,u.missing_reason,u.eligible_observed_checkpoint_state)
+                    =('EXECUTION_FAILED','SETTLEMENT_DEADLINE_EXCEEDED','FAILED_CLOSED')
+              END
+        )
         AND failed_item.oc_deadline_at<=failed_item.oc_business_effective_at
         AND failed_item.oc_business_effective_at<=p_input.settlement_observation_cutoff_at
         AND recovery.matured_count>recovery.successful_count

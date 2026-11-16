@@ -65,18 +65,18 @@ _Row = final._Row
 _DELEGATION_ACK_LOST = "synthetic delegation acknowledgement lost before deadline recovery"
 _DEADLINE_OBSERVATION_PINS = (
     ("p09-deadline-terminal-proof.sql", "be5b1632a39f1f4daa0dfade43f19b5870a5d55809930b6e660e93f48c9404e3"),
-    ("p09-o42-deadline-continuation.sql", "961517bbf5e5da51397f176c6906667e7d482f8bef483dddf500b023a5eb087a"),
-    ("p09-o42-deadline-dispatch.sql", "52168bbf384289032f7a0c3881e9c3223566f633b0abe80259ec3e3f04b0cf38"),
+    ("p09-o42-deadline-continuation.sql", "a1c826f75261ff47237fdc7fcc38f7fb01bf95162f7444e61f09aa3956dc8cde"),
+    ("p09-o42-deadline-dispatch.sql", "381386e3e400c0a3006baaf0adac32d0ae85fbf4b4d7995ed70954fea05f974f"),
     ("staged-o28-deadline-delegation-replay.sql", "247695538ec2baaceb72a5fc5c6e43cc57ee1716488284e295b9ce7f117a953e"),
 )
-_V5_REVIEW_PIN = "4892085726e0903164d84cf092a8485803a6bd0bc012a289d11313f67801ddc5"
-_V5_BUILDER_PIN = "5de8a819df0f770c1bd8342c5a6aaf9b07ebcddea5064b717d154760004af1b8"
+_V5_REVIEW_PIN = "d83a767ef27a5d809ba1b2adfb773d01a0e4eabf0fa5b2e102c5ea1672314246"
+_V5_BUILDER_PIN = "0e6dd4cfd5868eb4b5af6999e76f11bef2e19de5bb8d5ad525e45302347eb3ba"
 _V5_PUBLISH_PIN = "28b05e5ca6ad8ccef1aa4b72bb02d38d4c54515ae2a1d2ea991b4843c00936ec"
 _V5_REVIEW_TABLE = "staged_p09_recovery_registry_reviews_v5"
 _V5_BILLING_MODE = "REQUIRE_ACTUAL_FOR_PROMOTION"
 _V6_BILLING_MODE = "REQUIRE_ACTUAL_ALWAYS"
-_V6_REVIEW_PIN = "fc5d9537158884a55d187bc2ea82567c3103c2c33020a536167d308cfecc834b"
-_V6_BUILDER_PIN = "87ed4e146ed36e3f6fb6c67e34b3cf3bc90947b2227f9f9b9d50b2e6747fd746"
+_V6_REVIEW_PIN = "0b047875c1bbd18b27f114165003d3457d5f572284460a3e2815b8bfe0482ab9"
+_V6_BUILDER_PIN = "cbf960677571723575509d43ef46acf30658350644c50fc98a00566ac8ada644"
 _V6_PUBLISH_PIN = "8e04b92d2f2190ae6d8de17e72decb85afc4235f8aabefb986d906392702bc44"
 _V6_REVIEW_TABLE = "staged_p09_billing_pause_registry_reviews_v6"
 _V5_RECOVERY_LIMITS = {

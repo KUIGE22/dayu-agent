@@ -16,6 +16,7 @@ DECLARE
     cp dayu_platform.unit_arm_checkpoint_observation_receipts%ROWTYPE;
     failure_checkpoint dayu_platform.unit_arm_continuation_checkpoints;
     u dayu_platform.unit_outcomes%ROWTYPE;
+    rebuilt dayu_platform.unit_outcomes%ROWTYPE;
     q77 dayu_platform.settlement_job_request_receipts%ROWTYPE;
     unsealed dayu_platform.settlement_job_request_receipts;
     item dayu_platform.human_decision_brief_input_items;
@@ -45,7 +46,6 @@ BEGIN
         e:=selected.obligation_event;
         IF (e.arm_code='Q0' AND e.event_kind='FAILED_CLOSED' AND e.event_ordinal=2
             AND e.continuation_generation=0 AND e.new_enqueue_state='CONFIRMED'
-            AND p_common.as_of_at<e.created_at
             AND e.original_available_at<e.deadline_at AND e.deadline_at<=e.business_effective_at
             AND e.business_effective_at=e.created_at AND e.created_at<=p_observed_at) IS NOT TRUE THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -83,36 +83,70 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
 
-        -- SEALED 只进入已提交 Q76 的读回路径；以前驱 K 查原 Q56 的委托观察。
-        cp:=dayu_platform._observe_brief_pending_checkpoint_v1(p_common,earlier_cut,e.obligation_id);
-        SELECT x.* INTO STRICT u FROM dayu_platform.unit_outcomes x
-        WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
-               x.outcome_snapshot_id,x.outcome_snapshot_version,x.outcome_snapshot_sha256,
-               x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,
-               x.unit_sha256,x.candidate_id,x.security_id,x.arm_id,x.arm_code)
-            =(p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256,
-              p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256,
-              e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,e.unit_id,e.unit_version,
-              e.unit_sha256,e.candidate_id,e.security_id,e.arm_id,e.arm_code)
-          AND (x.eligible_source_portfolio_id,x.eligible_source_portfolio_version,x.eligible_source_portfolio_sha256,
-               x.eligible_execution_window_id)
-            =(e.portfolio_id,e.portfolio_version,e.portfolio_sha256,e.execution_window_id)
-          AND (x.eligible_checkpoint_id,x.eligible_checkpoint_version,x.eligible_observed_checkpoint_sha256,
-               x.eligible_observation_receipt_id,x.eligible_observation_receipt_version,x.eligible_observation_receipt_sha256)
-            =(cp.checkpoint_id,cp.checkpoint_version,cp.observed_checkpoint_sha256,
-              cp.observation_receipt_id,cp.observation_receipt_version,cp.observation_receipt_sha256)
-          AND (x.eligibility_result,x.itt_state,x.missing_reason,x.eligible_observed_checkpoint_state)
-            =('ELIGIBLE','OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT','SETTLEMENT_DELEGATED')
-          AND x.eligible_observed_failure_code IS NULL;
-        IF ((cp.observed_checkpoint_state,cp.observed_at,cp.created_at)
-            =('SETTLEMENT_DELEGATED',p_common.as_of_at,p_common.cut_sealed_at)
-            AND cp.created_at<=e.created_at AND cp.observed_failure_code IS NULL
-            AND (failure_checkpoint.tenant_id,failure_checkpoint.checkpoint_id,failure_checkpoint.checkpoint_version,
-                 failure_checkpoint.state,failure_checkpoint.failure_code)
-                =(cp.tenant_id,cp.checkpoint_id,cp.checkpoint_version,'FAILED_CLOSED','SETTLEMENT_DEADLINE_EXCEEDED')
-            AND failure_checkpoint.row_version::numeric=cp.observed_row_version::numeric+1
-            AND failure_checkpoint.closed_at<=cp.observed_at) IS NOT TRUE THEN
-            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        IF p_common.as_of_at<e.created_at THEN
+            -- SEALED 只进入已提交 Q76 的读回路径；以前驱 K 查原 Q56 的委托观察。
+            cp:=dayu_platform._observe_brief_pending_checkpoint_v1(p_common,earlier_cut,e.obligation_id);
+            SELECT x.* INTO STRICT u FROM dayu_platform.unit_outcomes x
+            WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
+                   x.outcome_snapshot_id,x.outcome_snapshot_version,x.outcome_snapshot_sha256,
+                   x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,
+                   x.unit_sha256,x.candidate_id,x.security_id,x.arm_id,x.arm_code)
+                =(p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256,
+                  p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256,
+                  e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,e.unit_id,e.unit_version,
+                  e.unit_sha256,e.candidate_id,e.security_id,e.arm_id,e.arm_code)
+              AND (x.eligible_source_portfolio_id,x.eligible_source_portfolio_version,x.eligible_source_portfolio_sha256,
+                   x.eligible_execution_window_id)
+                =(e.portfolio_id,e.portfolio_version,e.portfolio_sha256,e.execution_window_id)
+              AND (x.eligible_checkpoint_id,x.eligible_checkpoint_version,x.eligible_observed_checkpoint_sha256,
+                   x.eligible_observation_receipt_id,x.eligible_observation_receipt_version,x.eligible_observation_receipt_sha256)
+                =(cp.checkpoint_id,cp.checkpoint_version,cp.observed_checkpoint_sha256,
+                  cp.observation_receipt_id,cp.observation_receipt_version,cp.observation_receipt_sha256)
+              AND (x.eligibility_result,x.itt_state,x.missing_reason,x.eligible_observed_checkpoint_state)
+                =('ELIGIBLE','OUTCOME_MISSING','SETTLEMENT_PENDING_AT_CUT','SETTLEMENT_DELEGATED')
+              AND x.eligible_observed_failure_code IS NULL;
+            IF ((cp.observed_checkpoint_state,cp.observed_at,cp.created_at)
+                =('SETTLEMENT_DELEGATED',p_common.as_of_at,p_common.cut_sealed_at)
+                AND cp.created_at<=e.created_at AND cp.observed_failure_code IS NULL
+                AND (failure_checkpoint.tenant_id,failure_checkpoint.checkpoint_id,failure_checkpoint.checkpoint_version,
+                     failure_checkpoint.state,failure_checkpoint.failure_code)
+                    =(cp.tenant_id,cp.checkpoint_id,cp.checkpoint_version,'FAILED_CLOSED','SETTLEMENT_DEADLINE_EXCEEDED')
+                AND failure_checkpoint.row_version::numeric=cp.observed_row_version::numeric+1
+                AND failure_checkpoint.closed_at<=cp.observed_at) IS NOT TRUE THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+        ELSE
+            -- 截点前的失败复验 Q53 已封存 Q56/Q76。该路线不读取委托时的旧观察。
+            IF to_regprocedure('dayu_platform._unit_deadline_failure_expected_v1(dayu_platform.common_outcome_snapshots,uuid,bigint,character)') IS NULL THEN
+                RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_CONTINUATION_INCIDENT_SOURCE_UNAVAILABLE';
+            END IF;
+            SELECT x.* INTO STRICT u FROM dayu_platform.unit_outcomes x
+            WHERE (x.tenant_id,x.experiment_id,x.experiment_version,x.experiment_config_sha256,
+                   x.outcome_snapshot_id,x.outcome_snapshot_version,x.outcome_snapshot_sha256,
+                   x.decision_batch_id,x.decision_batch_version,x.decision_batch_sha256,x.unit_id,x.unit_version,
+                   x.unit_sha256,x.candidate_id,x.security_id,x.arm_id,x.arm_code)
+                =(p_common.tenant_id,p_common.experiment_id,p_common.experiment_version,p_common.experiment_config_sha256,
+                  p_common.outcome_snapshot_id,p_common.outcome_snapshot_version,p_common.outcome_snapshot_sha256,
+                  e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,e.unit_id,e.unit_version,
+                  e.unit_sha256,e.candidate_id,e.security_id,e.arm_id,e.arm_code)
+              AND (x.itt_state,x.missing_reason,x.eligible_observed_checkpoint_state)
+                =('EXECUTION_FAILED','SETTLEMENT_DEADLINE_EXCEEDED','FAILED_CLOSED');
+            rebuilt:=dayu_platform._unit_deadline_failure_expected_v1(p_common,e.unit_id,e.unit_version,e.unit_sha256);
+            IF NOT isfinite(u.created_at) OR u.created_at<rebuilt.created_at OR u.created_at>p_common.sealed_at THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            rebuilt.created_at:=u.created_at;
+            rebuilt.outcome_sha256:=dayu_platform._unit_deadline_failure_hash_v1(rebuilt);
+            IF rebuilt IS DISTINCT FROM u THEN
+                RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+            END IF;
+            SELECT x.* INTO STRICT cp FROM dayu_platform.unit_arm_checkpoint_observation_receipts x
+            WHERE (x.tenant_id,x.observation_receipt_id,x.observation_receipt_version,x.observation_receipt_sha256)
+                =(u.tenant_id,u.eligible_observation_receipt_id,u.eligible_observation_receipt_version,
+                  u.eligible_observation_receipt_sha256)
+              AND (x.checkpoint_id,x.checkpoint_version,x.observed_checkpoint_sha256,x.observed_row_version)
+                =(failure_checkpoint.checkpoint_id,failure_checkpoint.checkpoint_version,
+                  failure_checkpoint.checkpoint_sha256,failure_checkpoint.row_version);
         END IF;
 
         SELECT x.* INTO STRICT q77 FROM dayu_platform.settlement_job_request_receipts x

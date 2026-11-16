@@ -85,6 +85,28 @@ BEGIN
             UNION ALL
             SELECT p AS item FROM dayu_platform._read_brief_failed_deadline_items_v2(common,p_cut,p_observation_clock) p
         ) projection;');
+    continuation_body:=replace(continuation_body,
+        $before$              AND u.eligible_observed_checkpoint_state='SETTLEMENT_DELEGATED'$before$,
+        $after$              AND (u.eligible_observed_checkpoint_state='SETTLEMENT_DELEGATED'
+                   OR (u.itt_state,u.missing_reason,u.eligible_observed_checkpoint_state)
+                       =('EXECUTION_FAILED','SETTLEMENT_DEADLINE_EXCEEDED','FAILED_CLOSED'))$after$);
+    continuation_body:=replace(continuation_body,$before$        IF member.eligible_observed_checkpoint_state='FAILED_CLOSED' THEN
+            RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='BRIEF_CONTINUATION_INCIDENT_SOURCE_UNAVAILABLE';
+        END IF;$before$,$after$        IF member.eligible_observed_checkpoint_state='FAILED_CLOSED' THEN
+            SELECT i.* INTO STRICT pending_item FROM unnest(pending_items) i
+            WHERE (i.continuation_subtype,i.oc_arm_id,i.oc_arm_code,i.oc_unit_id,i.oc_unit_version,i.oc_unit_sha256,
+                   i.oc_checkpoint_observation_receipt_id,i.oc_checkpoint_observation_receipt_version,
+                   i.oc_checkpoint_observation_receipt_sha256)
+                =('FAILED_CLOSED_OBLIGATION',member.arm_id,member.arm_code,member.unit_id,member.unit_version,
+                  member.unit_sha256,member.eligible_observation_receipt_id,member.eligible_observation_receipt_version,
+                  member.eligible_observation_receipt_sha256);
+            matched_pending:=matched_pending+1;
+            RETURN NEXT pending_item;
+            CONTINUE;
+        END IF;$after$);
+    IF encode(sha256(convert_to(continuation_body,'UTF8')),'hex')<>'401a414d4b66339db513e3667e57a4df6d0c83dd9383c49b08b7fb906acfb378' THEN
+        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
+    END IF;
     source_body:=replace(source_body,'_read_brief_continuation_items_v1(common,settlement,common.as_of_at)',
         '_read_brief_deadline_continuation_items_v2(common,settlement,common.as_of_at,observation_clock)');
     v2_body:=replace(v2_body,'_read_brief_source_items_v1(p_common,p_cut,p_incident)',

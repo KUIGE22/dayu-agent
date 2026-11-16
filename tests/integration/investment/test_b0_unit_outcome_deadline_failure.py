@@ -1,6 +1,7 @@
-"""用原生到期事件和较晚共同截点验证 Q56 失败及配对分母。"""
+"""用原生到期事件和较晚共同截点验证失败分母、简报及人工决策。"""
 
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from tests.integration.investment import test_b0_p09_deadline_observation as dea
 from tests.integration.investment import test_b0_settlement_delegation as delegation
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
+from tests.integration.investment.synthetic_brief_session_fixture import verify_synthetic_session_ack
 from tests.integration.investment.o15_deadline_commit_install import (
     approve_staged_settlement_deadline_fixture,
     install_staged_settlement_deadline_commit_fixture,
@@ -50,7 +52,7 @@ _READ = text("""
 def test_deadline_failure_enters_exact_pair_population_at_later_cut(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """用合成 BUY、原委托和 C9 失败生成原生 Q76 与 Q56，再验证 Q58。
+    """用合成 BUY、原委托和 C9 失败验证配对分母与同一人工决策简报。
 
     Args:
         shadow_v6_candidate_pg: 隔离库管理和应用连接。
@@ -76,32 +78,45 @@ def test_deadline_failure_enters_exact_pair_population_at_later_cut(
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         peers = deadline._install_pending_outcome(conn, sources)
+        deadline._install_publisher_predecessors(conn)
 
     with system.staged_system_engine(admin) as executor:
         with executor.begin() as conn:
             v6._tenant(conn, claim)
-            assert conn.execute(system._CONFIRM, unit).mappings().one()["job_run_id"] == queued.job_id
+            q77 = dict(conn.execute(system._CONFIRM, unit).mappings().one())
+            assert q77["job_run_id"] == queued.job_id
         delegated = deadline._delegate_without_ack(executor, keys, monkeypatch)
         assert delegated["state"] == "SETTLEMENT_DELEGATED"
         with admin.begin() as conn:
             v6._tenant(conn, keys)
             population = eligible._freeze_population(conn, unit)
             install_staged_settlement_deadline_commit_fixture(conn)
-            name, pin = deadline._DEADLINE_OBSERVATION_PINS[0]
-            conn.exec_driver_sql(codec._pinned(deadline.p09._SOURCE / name, pin).decode(),
-                                 execution_options=archive._NO_PARAMETERS)
+            for name, pin in (*deadline._DEADLINE_OBSERVATION_PINS,
+                              ("p09-human-brief-recovery-builder.sql", deadline._V5_BUILDER_PIN),
+                              ("p09-human-brief-recovery-publish.sql", deadline._V5_PUBLISH_PIN)):
+                conn.exec_driver_sql(codec._pinned(deadline.p09._SOURCE / name, pin).decode(),
+                                     execution_options=archive._NO_PARAMETERS)
             conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
         assert isinstance(login := executor.url.username, str)
         approve_staged_settlement_deadline_fixture(admin, tenant, login)
         deadline._wait_until(admin, deadline_at)
         with executor.begin() as conn:
             v6._tenant(conn, keys)
-            terminal = dict(conn.execute(deadline_commit._CALL, keys).mappings().one())
-        assert (terminal["event_ordinal"], terminal["knowledge_commit_ordinal"]) == (2, 3)
+            committed = dict(conn.execute(deadline_commit._CALL, keys).mappings().one())
+        assert (committed["event_ordinal"], committed["knowledge_commit_ordinal"]) == (2, 3)
 
         with admin.begin() as conn:
             v6._tenant(conn, keys)
-            actual = eligible._draft(conn, unit, assessment.resolution, population, monkeypatch, None)
+            _, terminal = (dict(row) for row in conn.execute(deadline._CONTINUATION_EVENTS, keys).mappings())
+            assert terminal["event_sha256"] == committed["event_sha256"]
+            prepare = partial(deadline._prepare_recovery_policy, billing_mode=deadline._V5_BILLING_MODE)
+            end = eligible._prepare_evaluation_window(conn, unit, prepare, lead_seconds=12)
+        approval = deadline._approve_recovery_registry(admin, keys, monkeypatch, release=True)
+        with admin.begin() as conn:
+            v6._tenant(conn, keys)
+            actual = eligible._draft(conn, unit, assessment.resolution, population, monkeypatch, None, prepared_end=end)
+            deadline.incident.seed_brief_incident_genesis_fixture(conn, actual)
+        deadline.p09._approve_capacity(admin, actual, settlement_events=3)
         with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, actual)
             cuts = eligible.ingress.owner_cut_rows(conn, actual)
@@ -127,7 +142,7 @@ def test_deadline_failure_enters_exact_pair_population_at_later_cut(
             v6._tenant(conn, actual)
             failed = conn.execute(_READ, actual).one()
             assert tuple(failed[:2]) == ("FAILED_CLOSED", "SETTLEMENT_DEADLINE_EXCEEDED")
-            assert isinstance(terminal_at := terminal["operation_observed_at"], datetime)
+            assert isinstance(terminal_at := committed["operation_observed_at"], datetime)
             assert terminal_at < failed.observed_at <= failed.created_at
             assert failed.outcome_sha256 == retained["outcome_sha256"]
         with stable.begin() as conn:
@@ -152,3 +167,30 @@ def test_deadline_failure_enters_exact_pair_population_at_later_cut(
         with stable.begin() as conn:
             v6._tenant(conn, actual)
             assert dict(conn.execute(_WRITE, actual).mappings().one()) == retained
+
+        with system.staged_system_engine(admin) as observer:
+            assert observer.url.username != login
+            rr = observer.execution_options(isolation_level="REPEATABLE READ")
+            v6._assert_rejected(app, deadline.p09._SEAL, actual, "42501",
+                                f"permission denied for function {deadline.p09._ENTRY}")
+            brief = replay._commit_replay(rr, deadline.p09._SEAL, actual, monkeypatch)
+            assert (brief["state"], brief["brief_input_version"], brief["open_continuation_item_count"]) == ("SEALED", 2, 1)
+            with admin.begin() as conn:
+                v6._tenant(conn, actual)
+                deadline.p09._verify_staged_hashes(conn, brief)
+                items = [dict(row) for row in conn.execute(deadline.brief._READ, brief).mappings()]
+            continuation, = [row for row in items if row["source_kind"] == "OPEN_CONTINUATION"]
+            historical = {
+                f"observation_receipt_{field}": retained[f"eligible_observation_receipt_{field}"]
+                for field in ("id", "version", "sha256")
+            }
+            deadline._assert_failed_item(continuation, brief, terminal, q77, historical, due_at, deadline_at)
+            params = {**actual, **brief}
+            metrics = deadline.opened._read_p09_metrics(admin, params)
+            deadline._assert_recovery_metrics(metrics, terminal, continuation, due_at)
+            publication = deadline._verify_recovery_publication(
+                admin, app, rr, params, continuation, metrics, approval, monkeypatch, release=True,
+            )
+            assert publication is not None
+            written, actor = publication
+            verify_synthetic_session_ack(admin, app, written, actor, monkeypatch)

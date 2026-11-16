@@ -5,7 +5,7 @@ AS $body$
     SELECT '{
       "schema":"investment.bounded-human-brief-registry","version":6,
       "publication_profile":"P09_RECOVERY_BILLING_PAUSE_V6","global_registry_ready":false,
-      "parent_recovery_registry_sha256":"ef40e792326fc9ae8e93e1aade8b96f2b857b47d3fcce74383bed85bfd98fe10",
+      "parent_recovery_registry_sha256":"9f53f5f524c0618687332522572d5455b8a895cd1c5dd6d9689f5a44b7e64034",
       "required_gate":{"gate_code":"LEDGER_CUT_REPLAY_EXACT","source_profile":"NATIVE_LEDGER_PREFIX_V1",
         "condition_group":"PAUSE","scope":"INDEPENDENT_SINGLE_EXPERIMENT_REVIEW"},
       "input_scope":"SEALED_P09_V2_DELEGATED_Q0_DEADLINE_FAILURE_WITH_NATIVE_SENT_BILL",
@@ -178,7 +178,7 @@ BEGIN
                       WHERE a.grantee<>(source.routine).proowner)
     ) OR dayu_platform._outcome_cut_hash_v1('DAYU_P09_RECOVERY_REGISTRY_V5',
               dayu_platform._p09_recovery_registry_manifest_v5())::text
-              IS DISTINCT FROM 'ef40e792326fc9ae8e93e1aade8b96f2b857b47d3fcce74383bed85bfd98fe10' THEN
+              IS DISTINCT FROM '9f53f5f524c0618687332522572d5455b8a895cd1c5dd6d9689f5a44b7e64034' THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
     END IF;
     derived:=replace(validate.prosrc,'P09_RECOVERY_REVIEW_','P09_BILLING_PAUSE_REVIEW_');
