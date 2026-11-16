@@ -4,6 +4,46 @@ RETURNS text[] LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
 BEGIN
     CASE p_table
+        WHEN 10 THEN RETURN ARRAY[
+            ARRAY['tenant_id','uuid','false'],
+            ARRAY['experiment_id','uuid','false'],
+            ARRAY['experiment_version','bigint','false'],
+            ARRAY['experiment_config_sha256','char(64)','false'],
+            ARRAY['policy_snapshot_id','uuid','false'],
+            ARRAY['policy_snapshot_version','bigint','false'],
+            ARRAY['policy_snapshot_sha256','char(64)','false'],
+            ARRAY['cost_base_currency','char(3)','false'],
+            ARRAY['eligibility_sha256','char(64)','false'],
+            ARRAY['assignment_mode','varchar(24)','false'],
+            ARRAY['horizon_id','varchar(48)','false'],
+            ARRAY['minimum_window_seconds','bigint','false'],
+            ARRAY['stop_policy_sha256','char(64)','false'],
+            ARRAY['cost_allocation_policy_version','bigint','false'],
+            ARRAY['cost_allocation_policy_sha256','char(64)','false'],
+            ARRAY['cost_recipient_manifest_sha256','char(64)','false'],
+            ARRAY['shared_pool_recipient_id','uuid','false'],
+            ARRAY['shared_pool_recipient_sha256','char(64)','false'],
+            ARRAY['shared_pool_weight_ppm','integer','false'],
+            ARRAY['positive_cost_weight_recipient_count','integer','false'],
+            ARRAY['frozen_materialized_unit_count','integer','true'],
+            ARRAY['frozen_materialized_unit_manifest_root_sha256','char(64)','true'],
+            ARRAY['state','varchar(12)','false'],
+            ARRAY['row_version','bigint','false'],
+            ARRAY['created_at','timestamptz','false'],
+            ARRAY['sealed_at','timestamptz','true']
+        ];
+        WHEN 11 THEN RETURN ARRAY[
+            ARRAY['tenant_id','uuid','false'],
+            ARRAY['experiment_id','uuid','false'],
+            ARRAY['experiment_version','bigint','false'],
+            ARRAY['experiment_config_sha256','char(64)','false'],
+            ARRAY['arm_id','uuid','false'],
+            ARRAY['arm_code','varchar(2)','false'],
+            ARRAY['treatment_policy_sha256','char(64)','false'],
+            ARRAY['cost_allocation_weight_ppm','integer','false'],
+            ARRAY['cost_recipient_sha256','char(64)','false'],
+            ARRAY['created_at','timestamptz','false']
+        ];
         WHEN 15 THEN RETURN ARRAY[
             ARRAY['tenant_id','uuid','false'],
             ARRAY['experiment_id','uuid','false'],
@@ -438,6 +478,44 @@ BEGIN
 END;
 $body$;
 
+CREATE FUNCTION dayu_platform._o16_opening_empty_rowsets_v1(p_tenant uuid,p_portfolio uuid,p_version bigint)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
+DECLARE
+    family record;
+    result jsonb:='{}';
+BEGIN
+    -- 先证明整个组合无此类行，包括同一组合版本下任何其它批次或错误摘要。
+    FOR family IN SELECT * FROM (VALUES
+        ('reservations',18,EXISTS(SELECT 1 FROM dayu_platform.shadow_reservations
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('settlement_obligations',21,EXISTS(SELECT 1 FROM dayu_platform.shadow_settlement_obligations
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('settlement_events',75,EXISTS(SELECT 1 FROM dayu_platform.shadow_settlement_obligation_events
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('orders',44,EXISTS(SELECT 1 FROM dayu_platform.shadow_orders
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('admissions',43,EXISTS(SELECT 1 FROM dayu_platform.shadow_admission_receipts
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('reservation_memberships',73,EXISTS(SELECT 1 FROM dayu_platform.shadow_admission_reservation_memberships
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('order_events',45,EXISTS(SELECT 1 FROM dayu_platform.shadow_order_events
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('fills',46,EXISTS(SELECT 1 FROM dayu_platform.shadow_fills
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version))),
+        ('fee_accruals',47,EXISTS(SELECT 1 FROM dayu_platform.shadow_fee_accruals
+            WHERE (tenant_id,portfolio_id,portfolio_version)=(p_tenant,p_portfolio,p_version)))
+    ) AS families(field_name,table_ordinal,present) LOOP
+        IF family.present THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_HISTORY_NOT_EMPTY',DETAIL=family.field_name;
+        END IF;
+        result:=result||jsonb_build_object(family.field_name,
+            dayu_platform._o16_opening_rowset_v1(family.table_ordinal,ARRAY[]::json[]));
+    END LOOP;
+    RETURN result;
+END;
+$body$;
+
 -- 仅在同一个所有者事务内从实际冻结范围读取。新布局和摘要域只绑定该私有来源阶段。
 CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
@@ -448,12 +526,21 @@ CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
     transactions json,postings json,projection_receipts json,genesis_authority json,opening_authority json,
     settlement_cash_account_id uuid,funding_artifact json,opening_artifact json,
     funding_bytes bytea,opening_bytes bytea,native_rowsets_root_sha256 character,
-    genesis_manifest json,opening_manifest json)
+    genesis_manifest json,opening_manifest json,capture_document json,capture_bytes bytea)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO, YMD' AS $body$
 DECLARE
     ctx record;
     settlement record;
+    experiment dayu_platform.quant_experiments%ROWTYPE;
+    arm dayu_platform.quant_experiment_arms%ROWTYPE;
+    scope json;
+    profile json;
+    source_set json;
+    sources json[];
+    source_path json[]:=ARRAY[json_build_object('kind','FIELD','name','sources')];
+    schema constant json:='{"schema_name":"investment.own-economic-capture","schema_version":1}';
+    missing_families jsonb;
 BEGIN
     SELECT * INTO STRICT ctx FROM dayu_platform._read_o16_first_opening_context_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
@@ -499,6 +586,47 @@ BEGIN
     native_rowsets_root_sha256:=dayu_platform._economic_hash_v1_internal('DAYU_O16_OPENING_PHYSICAL_CAPTURE_V1',
         dayu_platform.encode_pg_retained_json_value_v1(json_build_array(economic_head,cash_accounts,position_lots,
             transactions,postings,projection_receipts),1));
+    SELECT e.* INTO STRICT experiment FROM dayu_platform.quant_experiments e
+    WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256)
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha);
+    SELECT a.* INTO STRICT arm FROM dayu_platform.quant_experiment_arms a
+    WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,a.arm_id,a.arm_code)
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,(ctx.slot).arm_id,(ctx.slot).arm_code);
+    profile:=json_build_object('profile_name','OWN_ECONOMIC_CAPTURE_V1','profile_version',1,
+        'profile_binding_sha256','c15740c470672341971ad9e5e8d8734fbb26cff8070e8055236766f619366665',
+        'producer_configuration_sha256',dayu_platform._economic_hash_v1_internal('DAYU_STAGED_O16_CAPTURE_SCOPE_V1',
+            dayu_platform.encode_pg_retained_json_value_v1(json_build_array(p_tenant,p_experiment,p_experiment_version,
+                p_experiment_sha,(ctx.slot).arm_id,p_portfolio,p_portfolio_version,p_portfolio_sha),1)));
+    scope:=json_build_object('tenant_id',p_tenant,'portfolio',economic_head,
+        'experiment',dayu_platform._encode_o16_opening_physical_row_v1(10,to_json(experiment)),
+        'arm',dayu_platform._encode_o16_opening_physical_row_v1(11,to_json(arm)));
+    PERFORM dayu_platform._rr_t_economicscopev1_0431fa0d(scope);
+    missing_families:=dayu_platform._o16_opening_empty_rowsets_v1(p_tenant,p_portfolio,p_portfolio_version);
+    -- 创世无 Q19/Q20，原开仓读取已证明整个账本仅含 ordinal=1 的原始开仓交易和分录。
+    sources:=ARRAY[dayu_platform.binding_pg_retained_source_v1(funding_artifact,'FUNDING',0),
+                   dayu_platform.binding_pg_retained_source_v1(opening_artifact,'OPENING',1)];
+    source_set:=json_build_object('declared_count',cardinality(sources),'sources',to_json(sources),'sources_root_sha256',
+        dayu_platform._economic_hash_v1_internal('DAYU_WHOLE_SOURCE_SET_V1',
+            dayu_platform.encode_pg_retained_json_value_v1(json_build_object('tenant_id',p_tenant,
+                'enclosing_schema',schema,'field_path',to_json(source_path),'declared_count',cardinality(sources),
+                'sources',to_json(sources)),1)));
+    PERFORM dayu_platform.check_pg_retained_whole_source_set_v1(source_set,p_tenant,schema,source_path);
+    capture_document:=(jsonb_build_object(
+        'header',json_build_object('schema',schema,'tenant_id',p_tenant,'profile',profile),
+        'scope',scope,'captured_at',to_char(captured_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+        'funding',funding_artifact,'opening',opening_artifact,'economic_head',economic_head,
+        'cash_accounts',cash_accounts,'position_lots',position_lots,'projection_receipts',projection_receipts,
+        'economic_commits',json_build_array(
+            json_build_object('economic_commit_ordinal',0,'authority_receipt',genesis_authority,
+                'complete_manifest',genesis_manifest,'transactions',dayu_platform._o16_opening_rowset_v1(19,ARRAY[]::json[]),
+                'postings',dayu_platform._o16_opening_rowset_v1(20,ARRAY[]::json[]),'supporting_rows','[]'::json),
+            json_build_object('economic_commit_ordinal',1,'authority_receipt',opening_authority,
+                'complete_manifest',opening_manifest,'transactions',transactions,'postings',postings,
+                'supporting_rows',json_build_array(cash_accounts,position_lots))),
+        'supporting_rows','[]'::json,'sources',source_set)||missing_families)::json;
+    PERFORM dayu_platform._rr_t_payloadheaderv1_8ccd490c(capture_document->'header');
+    PERFORM dayu_platform._rr_t_timestampv1_4a121f84(capture_document->'captured_at');
+    capture_bytes:=dayu_platform.encode_pg_retained_json_value_v1(capture_document,1);
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_PHYSICAL_CAPTURE_INVALID';
@@ -523,6 +651,10 @@ FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 ALTER FUNCTION dayu_platform._o16_g02_economic_manifest_v1(dayu_platform.shadow_projection_receipts,json,bytea)
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._o16_g02_economic_manifest_v1(dayu_platform.shadow_projection_receipts,json,bytea)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+ALTER FUNCTION dayu_platform._o16_opening_empty_rowsets_v1(uuid,uuid,bigint) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._o16_opening_empty_rowsets_v1(uuid,uuid,bigint)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 
 ALTER FUNCTION dayu_platform._capture_o16_opening_physical_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character)

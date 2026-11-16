@@ -86,7 +86,7 @@ _PINS = (
     ("o16-r21-reference-source.sql", "417f884d21dbed919e08460aaa4af49174d6c433bcc290c0d542eb4e6865c123"),
     ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
-    ("o16-opening-physical-capture.sql", "8d9e5b4255fb85bf5fa041991ee1995b8b1a5cf6d47a59606f35e5441b09e1bb"),
+    ("o16-opening-physical-capture.sql", "d963a917a0857c7b99666af4e6304f070f05bdd9370e1f3501611ecec829959f"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -981,6 +981,70 @@ def _verify_o16_physical_capture(conn: Connection, keys: Row, settlement: RowMap
         authority = capture[f"{kind}_authority"]
         assert _physical_column(authority, "economic_commit_ordinal") == value
         assert authority in capture["projection_receipts"]["rows"]
+    _verify_o16_own_capture_document(conn, keys, capture)
+
+
+def _verify_o16_own_capture_document(conn: Connection, keys: Row, capture: RowMapping) -> None:
+    """从同一事务独立核对经济捕获全集和规范字节。人口、字段、顺序或字节失配时抛异常。"""
+    doc = capture["capture_document"]
+    assert set(doc) == {
+        "header", "scope", "captured_at", "funding", "opening", "economic_head", "cash_accounts", "position_lots",
+        "reservations", "economic_commits", "settlement_obligations", "settlement_events", "orders", "admissions",
+        "reservation_memberships", "order_events", "fills", "fee_accruals", "projection_receipts", "supporting_rows", "sources",
+    }
+    p08 = loads(_pinned(_P08_ADOPTION, _P08_ADOPTION_SHA))
+    [profile] = [item for item in p08["expectedEntries"] if item["schema_name"] == "investment.own-economic-capture"]
+    scope_names = ("tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256", "arm_id",
+                   "portfolio_id", "portfolio_version", "portfolio_sha256")
+    profile_scope: list[JsonValue] = []
+    for name in scope_names:
+        value = keys[name]
+        assert isinstance(value, (UUID, str, int))
+        profile_scope.append(str(value) if isinstance(value, UUID) else value)
+    assert doc["header"]["profile"] == {
+        "profile_name": "OWN_ECONOMIC_CAPTURE_V1", "profile_version": 1,
+        "profile_binding_sha256": profile["expectedBindingSha256"],
+        "producer_configuration_sha256": codec._domain_hash("DAYU_STAGED_O16_CAPTURE_SCOPE_V1", codec._canonical(profile_scope)),
+    }
+    assert [doc[k] for k in ("funding", "opening")] == [capture["funding_artifact"], capture["opening_artifact"]]
+    assert doc["supporting_rows"] == []
+    assert capture["capture_bytes"] == codec._canonical(doc)
+    assert doc["captured_at"] == capture["captured_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    assert doc["scope"]["tenant_id"] == str(keys["tenant_id"])
+    assert doc["scope"]["portfolio"] == doc["economic_head"] == capture["economic_head"]
+    assert _physical_column(doc["scope"]["experiment"], "experiment_id") == str(keys["experiment_id"])
+    assert _physical_column(doc["scope"]["arm"], "arm_id") == str(keys["arm_id"])
+    genesis, opening = doc["economic_commits"]
+    assert (genesis["economic_commit_ordinal"], opening["economic_commit_ordinal"]) == (0, 1)
+    for label, commit in (("genesis", genesis), ("opening", opening)):
+        assert commit["authority_receipt"] == capture[f"{label}_authority"]
+        assert commit["complete_manifest"] == capture[f"{label}_manifest"]
+    for label in ("cash_accounts", "position_lots", "projection_receipts"):
+        assert doc[label] == capture[label]
+    assert [opening[k] for k in ("transactions", "postings")] == [capture["transactions"], capture["postings"]]
+    assert opening["supporting_rows"] == [capture["cash_accounts"], capture["position_lots"]]
+    for label, table, ordinal in (
+        ("reservations", "shadow_reservations", 18),
+        ("settlement_obligations", "shadow_settlement_obligations", 21),
+        ("settlement_events", "shadow_settlement_obligation_events", 75),
+        ("orders", "shadow_orders", 44), ("admissions", "shadow_admission_receipts", 43),
+        ("reservation_memberships", "shadow_admission_reservation_memberships", 73),
+        ("order_events", "shadow_order_events", 45), ("fills", "shadow_fills", 46),
+        ("fee_accruals", "shadow_fee_accruals", 47),
+        ("transactions", "shadow_ledger_transactions", 19), ("postings", "shadow_ledger_postings", 20),
+    ):
+        if ordinal not in (19, 20):
+            assert conn.execute(text(f"""SELECT count(*) FROM dayu_platform.{table}
+                WHERE (tenant_id,portfolio_id,portfolio_version)=(:tenant_id,:portfolio_id,:portfolio_version)
+            """), keys).scalar_one() == 0
+        body: dict[str, JsonValue] = {"table_ordinal": ordinal, "declared_count": 0, "rows": []}
+        expected = {**body, "rows_root_sha256": codec._domain_hash("DAYU_O16_OPENING_ROWSET_V1", codec._canonical(body))}
+        assert (genesis if ordinal in (19, 20) else doc)[label] == expected
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    assert doc["sources"] == approvals._source_set(tenant, "investment.own-economic-capture", [
+        {**capture["funding_artifact"], "role": "FUNDING", "ordinal": 0},
+        {**capture["opening_artifact"], "role": "OPENING", "ordinal": 1},
+    ])
 
 
 def _physical_column(row: JsonValue, name: str) -> str | int:
