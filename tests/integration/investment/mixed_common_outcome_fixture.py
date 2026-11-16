@@ -19,6 +19,7 @@ from dayu.investment.domain.portfolio_performance import (
     compute_portfolio_metrics_v1,
 )
 from tests.integration.investment import test_b0_common_outcome_calendar_grid as calendar
+from tests.integration.investment import test_b0_common_forward_present as present
 from tests.integration.investment import test_b0_common_outcome_cut as native
 from tests.integration.investment import test_b0_common_outcome_final as final
 from tests.integration.investment import test_b0_common_outcome_held_valuation as held_value
@@ -34,6 +35,11 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment import test_b0_unit_outcome_ineligible as ineligible
+from tests.integration.investment.mixed_unit_outcome_fixture import (
+    approve_mixed_forward_sources,
+    approve_mixed_research_policy,
+    approve_mixed_unit_metric,
+)
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.settled_observation_fixture import install_settled_observation_fixture
 
@@ -131,14 +137,18 @@ def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) ->
             =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
           AND eligibility_result='INELIGIBLE'
     """), keys).scalar_one()
+    tenant = keys["tenant_id"]
+    assert isinstance(tenant, UUID)
+    benchmark = present.seed_forward_benchmark_fixture(conn, tenant)
     prices = ((buy.security_id, _BUY_PRICE, _BUY_CLOSE), (sell.security_id, _SELL_PRICE, _SELL_PRICE),
-              (held, _HELD_PRICE, _HELD_PRICE))
+              (held, _HELD_PRICE, _HELD_PRICE), (benchmark, 100, 105))
     assert all(isinstance(security, UUID) for security, _, _ in prices)
-    assert len({security for security, _, _ in prices}) == 3
+    assert len({security for security, _, _ in prices}) == 4
     marks = tuple((security, point, final_price if point==end else initial_price)
                   for security, initial_price, final_price in prices for point in (start, end))
     approval = calendar.bind_complete_outcome_calendar_fixture(conn, keys, start, end, monkeypatch, marks=marks)
     assert isinstance(conn.execute(calendar._REGISTER, approval).scalar_one(), datetime)
+    approve_mixed_forward_sources(conn, keys, benchmark)
 
 
 def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row]) -> None:
@@ -287,8 +297,11 @@ def verify_mixed_common_outcome(
         conn.exec_driver_sql(codec._pinned(no_effect._SOURCE, no_effect._SHA).decode(), execution_options=archive._NO_PARAMETERS)
         conn.exec_driver_sql(codec._pinned(_NO_EFFECT_CUT_SQL, _NO_EFFECT_CUT_PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
-        keys = shared._make_draft(conn, {name: frozen[name] for name in three._EXPERIMENT}, population, cost)
+        experiment = {name: frozen[name] for name in three._EXPERIMENT}
+        approve_mixed_research_policy(conn, {**experiment, "tenant": experiment["tenant_id"]})
+        keys = shared._make_draft(conn, experiment, population, cost, forward_count=2, label_count=2, calibration_count=16)
         _bind_marks(conn, keys, monkeypatch)
+        approve_mixed_unit_metric(conn, keys)
 
     v6._assert_rejected(app, shared._STAGE, keys, "42501", "permission denied for function stage_held_common_outcome_v2")
     with system.staged_system_engine(admin) as executor:

@@ -7,7 +7,7 @@ from decimal import Decimal
 from hashlib import sha1, sha256
 from json import dumps, loads
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -78,6 +78,7 @@ from tests.integration.investment.mixed_common_outcome_fixture import (
     verify_mixed_common_outcome,
     verify_mixed_ineligible_outcomes,
 )
+from tests.integration.investment.mixed_unit_outcome_fixture import verify_mixed_eligible_outcomes
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_settlement_fixture import (
@@ -1580,6 +1581,7 @@ def _verify_mixed_o26_o27(
             cost = _seal_mixed_cost_cut(admin, app, monkeypatch, frozen)
             snapshot = verify_mixed_common_outcome(admin, app, monkeypatch, frozen, cost)
             verify_mixed_ineligible_outcomes(admin, app, monkeypatch, snapshot)
+            verify_mixed_eligible_outcomes(admin, app, monkeypatch, snapshot)
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
@@ -2231,8 +2233,10 @@ def _authorize_mixed_opening(admin: Engine, monkeypatch: pytest.MonkeyPatch, pro
         assert [p["arm_code"] for p in portfolios]==["Q0","A1","A2"]
         raw, _ = read_typed_opening_manifests(reader, portfolios[0])
         funding = read_typed_funding_identity(reader, portfolios[0])
+    receipt_sha = funding["producer_receipt_sha256"]
+    assert isinstance(receipt_sha, str)
     params = {**portfolios[0], "tenant": proposal["tenant"], "review": uuid4(), "raw_sha": sha256(raw).hexdigest(),
-              "receipt_sha": cast(str, funding["producer_receipt_sha256"])}
+              "receipt_sha": receipt_sha}
     with monkeypatch.context() as fixture:
         fixture.setattr(reviewers, "_ROLE", "dayu_g02_funding_reviewer")
         with reviewers._reviewer(admin) as reviewer, reviewer.begin() as writer:
@@ -3231,7 +3235,14 @@ def _verify_o16_native_baseline_digests(
     spec = loads(_pinned(_O16_PROTOCOL, _O16_PROTOCOL_SHA))["completeFiniteV2SourceRule"][
         "completeEffectiveConstructorHashIdentityRuleV2"
     ]
-    tuples = cast(dict[str, list[dict[str, str]]], spec["literalTupleFieldManifests"])
+    tuples: dict[str, list[dict[str, str]]] = {}
+    for identity, columns in spec["literalTupleFieldManifests"].items():
+        assert isinstance(identity, str) and isinstance(columns, list)
+        tuples[identity] = []
+        for column in columns:
+            name, pg_type = column["name"], column["pg_type"]
+            assert isinstance(name, str) and isinstance(pg_type, str)
+            tuples[identity].append({"name": name, "pg_type": pg_type})
     views: dict[str, list[dict[str, str]]] = {}
     for view in spec["completeHashFieldViews"][:2]:
         views[view["kind"]] = view["completeOrderedBodyFields"]
@@ -3834,12 +3845,12 @@ def _verify_o16_baseline_capture_market(conn: Connection, keys: Row, artifact: R
     assert [entry["artifact_id"] for entry in expected_roster] == [ref["market_artifact"]["artifact_id"],
         str(event_artifact_id), mark["market_artifact"]["artifact_id"]]
     assert [(entry["ordinal"], entry["role"]) for entry in expected_roster] == [(n, "INPUT_SNAPSHOT") for n in range(3)]
-    for field, field_path in (
+    paths: tuple[tuple[str, list[JsonValue]], ...] = (
         ("input_snapshot_sources", [{"kind": "FIELD", "name": "input_snapshot_sources"}]),
         ("unit_source_evidence", [{"kind": "FIELD", "name": "units"},
              {"kind": "INDEX", "ordinal": 0}, {"kind": "FIELD", "name": "source_evidence"}]),
-    ):
-        source_path = cast(list[JsonValue], field_path)
+    )
+    for field, source_path in paths:
         preimage: JsonValue = {"tenant_id": str(keys["tenant_id"]), "enclosing_schema": market["enclosing_schema"],
                                "field_path": source_path, "declared_count": 3, "sources": expected_roster}
         assert baseline[field] == {"declared_count": 3, "sources": expected_roster,
