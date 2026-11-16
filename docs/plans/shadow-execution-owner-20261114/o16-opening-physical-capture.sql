@@ -596,11 +596,10 @@ END;
 $body$;
 
 -- 仅在同一个所有者事务内从实际冻结范围读取。新布局和摘要域只绑定该私有来源阶段。
-CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
+CREATE FUNCTION dayu_platform._capture_o16_portfolio_opening_physical_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
-    p_batch uuid,p_batch_version bigint,p_batch_sha character,
-    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
-    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character
+    p_arm_id uuid,p_arm_code varchar,p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,
+    p_policy dayu_platform.quant_policy_snapshots
 ) RETURNS TABLE (captured_at timestamptz,economic_head json,cash_accounts json,position_lots json,
     transactions json,postings json,projection_receipts json,genesis_authority json,opening_authority json,
     settlement_cash_account_id uuid,funding_artifact json,opening_artifact json,
@@ -609,7 +608,6 @@ CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO, YMD' AS $body$
 DECLARE
-    ctx record;
     settlement record;
     experiment dayu_platform.quant_experiments%ROWTYPE;
     arm dayu_platform.quant_experiment_arms%ROWTYPE;
@@ -621,42 +619,36 @@ DECLARE
     schema constant json:='{"schema_name":"investment.own-economic-capture","schema_version":1}';
     missing_families jsonb;
 BEGIN
-    SELECT * INTO STRICT ctx FROM dayu_platform._read_o16_first_opening_context_v1(
-        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
-        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha);
-    SELECT * INTO STRICT settlement FROM dayu_platform._resolve_o16_r21_opening_settlement_v1(
-        p_tenant,p_unit,p_unit_version,p_unit_sha,(ctx.slot).decision_slot_id,p_portfolio,p_portfolio_version,p_portfolio_sha);
-    IF ROW(settlement.settlement_cash_account_id,settlement.opening_commit_sha256)
-       IS DISTINCT FROM ROW((ctx.cash).cash_account_id,(ctx.opening_commit).economic_commit_sha256) THEN
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_PHYSICAL_CAPTURE_INVALID';
-    END IF;
+    SELECT * INTO STRICT settlement FROM dayu_platform._read_o16_verified_opening_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_arm_id,p_arm_code,
+        p_portfolio,p_portfolio_version,p_portfolio_sha,p_policy);
     genesis_manifest:=dayu_platform._o16_g02_economic_manifest_v1(
-        ctx.genesis_commit,settlement.funding_artifact,settlement.funding_bytes);
+        settlement.genesis_commit,settlement.funding_artifact,settlement.funding_bytes);
     opening_manifest:=dayu_platform._o16_g02_economic_manifest_v1(
-        ctx.opening_commit,settlement.opening_artifact,settlement.opening_bytes);
+        settlement.opening_commit,settlement.opening_artifact,settlement.opening_bytes);
     captured_at:=transaction_timestamp();
-    economic_head:=dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(ctx.portfolio));
+    economic_head:=dayu_platform._encode_o16_opening_physical_row_v1(15,to_json(settlement.portfolio));
     cash_accounts:=dayu_platform._o16_opening_rowset_v1(16,ARRAY[
-        dayu_platform._encode_o16_opening_physical_row_v1(16,to_json(ctx.cash))]);
+        dayu_platform._encode_o16_opening_physical_row_v1(16,to_json(settlement.cash))]);
     position_lots:=dayu_platform._o16_opening_rowset_v1(17,ARRAY(
-        SELECT dayu_platform._encode_o16_opening_physical_row_v1(17,to_json(l)) FROM unnest(ctx.lots) l ORDER BY l.lot_id));
+        SELECT dayu_platform._encode_o16_opening_physical_row_v1(17,to_json(l)) FROM unnest(settlement.position_lots) l ORDER BY l.lot_id));
     -- 事务与分录保留原经济事件序，Q74 全集按原物理主键排序。
     transactions:=dayu_platform._o16_opening_rowset_v1(19,ARRAY(
         SELECT dayu_platform._encode_o16_opening_physical_row_v1(19,to_json(t))
-        FROM unnest(ctx.transactions) t ORDER BY t.economic_transaction_ordinal));
+        FROM unnest(settlement.transactions) t ORDER BY t.economic_transaction_ordinal));
     postings:=dayu_platform._o16_opening_rowset_v1(20,ARRAY(
-        SELECT dayu_platform._encode_o16_opening_physical_row_v1(20,to_json((ctx.postings)[i]))
-        FROM generate_subscripts(ctx.postings,1) i ORDER BY i));
+        SELECT dayu_platform._encode_o16_opening_physical_row_v1(20,to_json((settlement.postings)[i]))
+        FROM generate_subscripts(settlement.postings,1) i ORDER BY i));
     projection_receipts:=dayu_platform._o16_opening_rowset_v1(74,ARRAY(
         SELECT dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(r))
         FROM dayu_platform.shadow_projection_receipts r
         WHERE (r.tenant_id,r.experiment_id,r.experiment_version,r.experiment_config_sha256,r.arm_id,r.arm_code,
                r.portfolio_id,r.portfolio_version,r.portfolio_sha256)
-            =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,(ctx.portfolio).arm_id,(ctx.portfolio).arm_code,
+            =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,(settlement.portfolio).arm_id,(settlement.portfolio).arm_code,
                p_portfolio,p_portfolio_version,p_portfolio_sha)
         ORDER BY r.projection_receipt_id,r.projection_receipt_version));
-    genesis_authority:=dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(ctx.genesis_commit));
-    opening_authority:=dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(ctx.opening_commit));
+    genesis_authority:=dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(settlement.genesis_commit));
+    opening_authority:=dayu_platform._encode_o16_opening_physical_row_v1(74,to_json(settlement.opening_commit));
     settlement_cash_account_id:=settlement.settlement_cash_account_id;
     funding_artifact:=settlement.funding_artifact;
     opening_artifact:=settlement.opening_artifact;
@@ -670,12 +662,12 @@ BEGIN
         =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha);
     SELECT a.* INTO STRICT arm FROM dayu_platform.quant_experiment_arms a
     WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,a.arm_id,a.arm_code)
-        =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,(ctx.slot).arm_id,(ctx.slot).arm_code);
+        =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_arm_id,p_arm_code);
     profile:=json_build_object('profile_name','OWN_ECONOMIC_CAPTURE_V1','profile_version',1,
         'profile_binding_sha256','c15740c470672341971ad9e5e8d8734fbb26cff8070e8055236766f619366665',
         'producer_configuration_sha256',dayu_platform._economic_hash_v1_internal('DAYU_STAGED_O16_CAPTURE_SCOPE_V1',
             dayu_platform.encode_pg_retained_json_value_v1(json_build_array(p_tenant,p_experiment,p_experiment_version,
-                p_experiment_sha,(ctx.slot).arm_id,p_portfolio,p_portfolio_version,p_portfolio_sha),1)));
+                p_experiment_sha,p_arm_id,p_portfolio,p_portfolio_version,p_portfolio_sha),1)));
     scope:=json_build_object('tenant_id',p_tenant,'portfolio',economic_head,
         'experiment',dayu_platform._encode_o16_opening_physical_row_v1(10,to_json(experiment)),
         'arm',dayu_platform._encode_o16_opening_physical_row_v1(11,to_json(arm)));
@@ -707,6 +699,37 @@ BEGIN
     PERFORM dayu_platform._rr_t_timestampv1_4a121f84(capture_document->'captured_at');
     capture_bytes:=dayu_platform.encode_pg_retained_json_value_v1(capture_document,1);
     RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_PHYSICAL_CAPTURE_INVALID';
+END;
+$body$;
+
+ALTER FUNCTION dayu_platform._capture_o16_portfolio_opening_physical_v1(uuid,uuid,bigint,character,uuid,varchar,uuid,bigint,character,dayu_platform.quant_policy_snapshots)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._capture_o16_portfolio_opening_physical_v1(uuid,uuid,bigint,character,uuid,varchar,uuid,bigint,character,dayu_platform.quant_policy_snapshots)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+CREATE FUNCTION dayu_platform._capture_o16_opening_physical_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,
+    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
+    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character
+) RETURNS TABLE (captured_at timestamptz,economic_head json,cash_accounts json,position_lots json,
+    transactions json,postings json,projection_receipts json,genesis_authority json,opening_authority json,
+    settlement_cash_account_id uuid,funding_artifact json,opening_artifact json,
+    funding_bytes bytea,opening_bytes bytea,native_rowsets_root_sha256 character,
+    genesis_manifest json,opening_manifest json,capture_document json,capture_bytes bytea)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO, YMD' AS $body$
+DECLARE
+    ctx record;
+BEGIN
+    SELECT * INTO STRICT ctx FROM dayu_platform._read_o16_first_opening_context_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
+        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha);
+    RETURN QUERY SELECT * FROM dayu_platform._capture_o16_portfolio_opening_physical_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,(ctx.slot).arm_id,(ctx.slot).arm_code,
+        p_portfolio,p_portfolio_version,p_portfolio_sha,ctx.policy);
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_OPENING_PHYSICAL_CAPTURE_INVALID';
 END;

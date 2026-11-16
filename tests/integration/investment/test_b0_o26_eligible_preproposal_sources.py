@@ -91,12 +91,12 @@ _PINS = (
     ("o16-r21-reference-source.sql", "6d09c1b09a386e0f4a9a551847507539ca5c4890f8cdc203e69ad00e08068d96"),
     ("o16-r21-opening-settlement-source.sql", "8b7203cdd01b64ed633f1ce7a52267669730e86b748ead91c2ee5553d93f2d59"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
-    ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
-    ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
+    ("o16-opening-physical-capture.sql", "893d6bd64430eeefe6a86e845024d84f4a3785c0153af6b00a0b1e3d1b581fa9"),
+    ("o16-economic-capture-publication.sql", "70a08c081db27af84dad9a3ef4ce5e670284ffcfd03c5dda5293c9c04cf39d7d"),
     ("o16-baseline-capture-market-context.sql", "fe46949e3fe155891cfd907b9341461145047aa092caa9f33a1f43e17a7abd03"),
     ("o16-baseline-unit-sources.sql", "545818fb6490448535b32f8bb4c4e1c5fc9f38df1693ec490cc7a786020aa22a"),
-    ("o16-baseline-input-document.sql", "45534b3bd56679dc575a4f198ff98d71424a230ab4b2d361810e3026140cd42c"),
-    ("o16-baseline-materialization.sql", "273ad64828e4fefb7a839ede1b6de90bf69f3071a59c91e71edd578effb607e0"),
+    ("o16-baseline-input-document.sql", "d5c0531decc8622d726423f9331ab5d6a071ac22db5919f2b7eff1b4d9b79a03"),
+    ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -226,6 +226,11 @@ _MARKET = text("""
         :baseline_allocation_batch_id,CAST(:baseline_version AS bigint),CAST(:baseline_sha256 AS char(64)),
         CAST(:baseline_line_ordinal AS integer),CAST(:baseline_line_sha256 AS char(64))
     )
+""")
+_MATERIALIZE_O16_COHORT = text("""
+    SELECT * FROM dayu_platform._materialize_staged_o16_cohort_baselines_v1(
+        :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+        :decision_batch_id,:decision_batch_version,:decision_batch_sha256)
 """)
 _O16_COHORT_PLAN = text("""
     SELECT * FROM dayu_platform._plan_staged_o16_cohort_opening_v1(
@@ -927,8 +932,9 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
+@pytest.mark.parametrize("publish", (False, True), ids=("plan", "publish"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, publish: bool,
 ) -> None:
     """经隔离原生快照验证完整混合批与每臂执行槽。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
@@ -1003,28 +1009,37 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         outside = OpeningLot(uuid4(), uuid4(), security_id=uuid4())
         assert outside.security_id is not None
         _seed_security(installer, outside.security_id, "USD")
-        ids = OpeningResourceIds(uuid4(), uuid4(), (outside,))
-        arm_id = installer.execute(text("""
-            SELECT arm_id FROM dayu_platform.quant_experiment_arms
-            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_code)
-                = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,'A1')
-        """), keys).scalar_one()
-        stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-        assert isinstance(stamp, datetime)
-        unvalued = buy_fixture._seed_portfolio(
-            installer, keys, tenant, stamp, first_market, registered_arm_id=arm_id, registered_arm_code="A1",
-            opening_ids=ids,
-        )
-        buy_fixture._seed_opening_lots(installer, unvalued, ids.lots, first_market.security_id,
-                                      first_market.cutoff_at.date().isoformat(), stamp)
-        manifests = read_typed_opening_manifests(installer, unvalued)
-        opening_at = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-        assert isinstance(opening_at, datetime)
-        seed_opening_for_portfolio(
-            installer, unvalued, balance=1000, opening_time=opening_at, cash_account_id=ids.cash,
-            cash_transaction_id=ids.cash_transaction, lot_transactions=((outside.lot, outside.transaction),),
-            opening_manifests=manifests,
-        )
+        portfolios = {"Q0": keys}
+        for arm, quantity in (("A1", 4), ("A2", 8)) if publish else (("A1", 0),):
+            peer_lots = (OpeningLot(uuid4(), uuid4(), quantity=quantity, security_id=securities[0]),) if publish else (outside,)
+            ids = OpeningResourceIds(uuid4(), uuid4(), peer_lots)
+            arm_id = installer.execute(text("""
+                SELECT arm_id FROM dayu_platform.quant_experiment_arms
+                WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_code)
+                    = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:arm)
+            """), {**keys, "arm": arm}).scalar_one()
+            stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            peer = buy_fixture._seed_portfolio(
+                installer, keys, tenant, stamp, first_market, registered_arm_id=arm_id, registered_arm_code=arm,
+                opening_ids=ids,
+            )
+            buy_fixture._seed_opening_lots(installer, peer, ids.lots, first_market.security_id,
+                                          first_market.cutoff_at.date().isoformat(), stamp)
+            manifests = read_typed_opening_manifests(installer, peer)
+            opening_at = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(opening_at, datetime)
+            seed_opening_for_portfolio(
+                installer, peer, balance=1000, opening_time=opening_at, cash_account_id=ids.cash,
+                cash_transaction_id=ids.cash_transaction,
+                lot_transactions=tuple((lot.lot, lot.transaction) for lot in ids.lots),
+                opening_manifests=manifests,
+            )
+            if publish:
+                for lot in ids.lots:
+                    economic._append(installer, peer, economic._OPENING, subject_kind="LOT", subject_id=lot.lot,
+                                     overrides={"manifest": manifests[1], "operation_time": opening_at})
+            portfolios[arm] = peer
         before = _read_economic_rows(installer, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS)
     v6._assert_rejected(app, _O16_COHORT_MARKET, scope, "42501",
                         "permission denied for function _read_o16_cohort_market_evidence_v1")
@@ -1112,16 +1127,120 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             owner.execute(_O16_COHORT_PLAN, {**scope, "arm": "A2"}).one()
         assert isinstance(failure := wrong_arm.value.orig, CheckViolation)
         assert failure.diag.message_primary == "O26_ELIGIBLE_OPENING_SOURCE_INVALID"
-        with pytest.raises(DBAPIError) as missing_mark, owner.begin_nested():
-            owner.execute(_O16_COHORT_PLAN, {**scope, **unvalued, "arm": "A1"}).one()
-        assert isinstance(failure := missing_mark.value.orig, CheckViolation)
-        assert failure.diag.message_primary == "O16_COHORT_OPENING_PLAN_INVALID"
+        if not publish:
+            with pytest.raises(DBAPIError) as missing_mark, owner.begin_nested():
+                owner.execute(_O16_COHORT_PLAN, {**scope, **portfolios["A1"], "arm": "A1"}).one()
+            assert isinstance(failure := missing_mark.value.orig, CheckViolation)
+            assert failure.diag.message_primary == "O16_COHORT_OPENING_PLAN_INVALID"
         with pytest.raises(DBAPIError) as rejected, owner.begin_nested():
             owner.execute(_O16_COHORT_MARKET, {**crossed, "arm": "Q0"}).one()
         assert isinstance(failure := rejected.value.orig, CheckViolation)
         assert failure.diag.message_primary == "O16_R21_REFERENCE_SOURCE_INVALID"
     with admin.begin() as verifier:
         assert _read_economic_rows(verifier, tenant, _INPUTS + _ECONOMIC + _BASELINE_RELS) == before
+    if publish:
+        _verify_o16_mixed_cohort_publication(rr, app, monkeypatch, tenant, scope, portfolios)
+
+
+def _verify_o16_mixed_cohort_publication(
+    rr: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
+    portfolios: dict[str, Row],
+) -> None:
+    """验证整批原生封存、末行失败回滚及提交后确认丢失。持久状态失配时抛异常。"""
+    v6._assert_rejected(app, _MATERIALIZE_O16_COHORT, scope, "42501",
+                        "permission denied for function _materialize_staged_o16_cohort_baselines_v1")
+    relations = _ECONOMIC + _BASELINE_RELS + ("dayu_platform.quant_artifacts",)
+    with rr.begin() as observer:
+        before = _read_economic_rows(observer, tenant, relations)
+    with rr.connect() as operator:
+        transaction = operator.begin()
+        v6._tenant(operator, scope)
+        operator.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform._probe_o16_cohort_last_line() RETURNS trigger LANGUAGE plpgsql
+            SET search_path=pg_catalog,pg_temp AS $probe$
+            BEGIN
+                IF NEW.arm_code='A2' AND NEW.line_ordinal=2 THEN
+                    IF (SELECT count(*) FROM dayu_platform.baseline_allocation_batches b
+                        WHERE b.tenant_id=NEW.tenant_id AND b.state='SEALED'
+                          AND b.expected_line_count=3 AND b.arm_code IN ('Q0','A1'))<>2
+                       OR (SELECT count(*) FROM dayu_platform.baseline_allocation_lines l
+                        WHERE l.tenant_id=NEW.tenant_id AND l.arm_code='A2')<>2 THEN
+                        RAISE EXCEPTION 'O16_COHORT_PREDECESSORS_MISSING';
+                    END IF;
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_COHORT_LAST_LINE_TEST_PROBE';
+                END IF;
+                RETURN NEW;
+            END;
+            $probe$;
+            CREATE TRIGGER o16_cohort_last_line_probe BEFORE INSERT ON dayu_platform.baseline_allocation_lines
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o16_cohort_last_line();
+        """, execution_options=_NO_PARAMETERS)
+        operator.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as rejected:
+            operator.execute(_MATERIALIZE_O16_COHORT, scope).all()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_COHORT_LAST_LINE_TEST_PROBE"
+        transaction.rollback()
+    with rr.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == before
+
+    issued: list[RowMapping] = []
+    original_commit = rr.dialect.do_commit
+    with rr.connect() as owner:
+        driver = owner.connection.driver_connection
+
+        def commit_then_lose_ack(connection: PoolProxiedConnection) -> None:
+            """实际提交合成批，随后注入回执丢失异常。"""
+            original_commit(connection)
+            if connection.driver_connection is driver:
+                raise OSError(_BASELINE_ACK_LOSS)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rr.dialect, "do_commit", commit_then_lose_ack)
+            with pytest.raises(OSError, match=_BASELINE_ACK_LOSS), owner.begin():
+                v6._tenant(owner, scope)
+                owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                issued = list(owner.execute(_MATERIALIZE_O16_COHORT, scope).mappings())
+                assert [batch["arm_code"] for batch in issued] == ["Q0", "A1", "A2"]
+        owner.invalidate()
+    with rr.begin() as observer:
+        assert observer.connection.driver_connection is not driver
+        v6._tenant(observer, scope)
+        artifacts = {row["artifact_id"]: row for row in observer.execute(_READ_BASELINE_Q02, scope).mappings()}
+        captures = {row["artifact_id"]: row for row in observer.execute(_READ_O16_Q02, scope).mappings()}
+        assert len(artifacts) == len(captures) == 3
+        assert {row["baseline_allocation_batch_id"]: row for row in observer.execute(_READ_BASELINE_Q22, scope).mappings()} == {
+            row["baseline_allocation_batch_id"]: row for row in issued
+        }
+        lines = list(observer.execute(_READ_BASELINE_Q23, scope).mappings())
+        assert len(lines) == 9
+        for batch in issued:
+            code = batch["arm_code"]
+            portfolio = portfolios[code]
+            plan_lines = sorted((row for row in lines if row["arm_code"] == code), key=lambda row: row["line_ordinal"])
+            assert batch["state"] == "SEALED" and batch["expected_line_count"] == len(plan_lines) == 3
+            assert batch["portfolio_id"] == portfolio["portfolio_id"]
+            assert [line["line_ordinal"] for line in plan_lines] == [0, 1, 2]
+            assert all(line["baseline_sha256"] == batch["baseline_sha256"] for line in plan_lines)
+            assert plan_lines[2]["no_trade_reason"] == "UNIT_INELIGIBLE"
+            assert plan_lines[2]["reference_price_minor"] is None
+            document = loads(artifacts[batch["baseline_input_artifact_id"]]["inline_bytes"])
+            own = captures[UUID(document["own_economic_capture"]["artifact_id"])]
+            assert _physical_column(document["scope"]["portfolio"], "portfolio_id") == str(portfolio["portfolio_id"])
+            assert _physical_column(loads(own["inline_bytes"])["scope"]["portfolio"], "portfolio_id") == str(portfolio["portfolio_id"])
+            assert [unit["ordinal"] for unit in document["units"]] == [0, 1, 2]
+            assert document["units"][2]["reference"] == {"kind": "NONE"}
+            assert document["derived_nav_minor"] == {"Q0": 4000, "A1": 1800, "A2": 2600}[code]
+            sold = {"Q0": -10, "A1": -4, "A2": -8}[code]
+            assert [(row["side"], row["delta_quantity"], row["required_cash_minor"]) for row in plan_lines] == [
+                ("BUY", 2, 400), ("SELL", sold, 207), ("HOLD", 0, 0),
+            ]
+        stable = _read_economic_rows(observer, tenant, relations)
+        assert all(stable[table] == before[table] for table in _ECONOMIC)
+        observer.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        assert observer.execute(_MATERIALIZE_O16_COHORT, scope).mappings().all() == issued
+    with rr.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == stable
 
 
 def _o16_oracle_fields(row: dict[str, JsonValue], columns: list[dict[str, str]]) -> list[JsonValue]:

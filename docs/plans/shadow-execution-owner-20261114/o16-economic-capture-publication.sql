@@ -49,18 +49,14 @@ FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_platform._write_staged_o16_capture_q02_v1(dayu_platform.quant_artifacts)
 TO dayu_platform_function_owner;
 
-CREATE FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
-    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
-    p_batch uuid,p_batch_version bigint,p_batch_sha character,
-    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
-    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,p_publish boolean DEFAULT true
+-- 只有已核验的组合捕获才由内部调用方送入原 Q02 写入及重放。
+CREATE FUNCTION dayu_platform._seal_staged_o16_capture_document_v1(
+    p_tenant uuid,p_capture json,scope_bytes bytea,p_publish boolean
 ) RETURNS dayu_platform.quant_artifacts LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
 DECLARE
-    capture record;
     waiting dayu_platform.quant_artifacts%ROWTYPE;
     expected dayu_platform.quant_artifacts%ROWTYPE;
-    scope_bytes bytea;
     document json;
     stamp text;
     present boolean;
@@ -70,14 +66,7 @@ DECLARE
     profile json;
     receipt json;
 BEGIN
-    -- 原 C13 和 Q15 锁先行。签发参数只引用原生范围，内容、工件身份和授权前像由服务器构造。
-    SELECT * INTO STRICT capture FROM dayu_platform._capture_o16_opening_physical_v1(
-        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
-        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha);
     PERFORM dayu_o08_policy_source._assert_native_q02_guard_v1();
-    scope_bytes:=dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
-        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
-        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha),1);
     scope_sha:=dayu_platform._economic_hash_v1_internal('DAYU_STAGED_O16_CAPTURE_ISSUANCE_V1',scope_bytes);
     expected.tenant_id:=p_tenant;
     expected.artifact_id:=dayu_platform._economic_uuid_v1_internal(convert_to('O16_OWN_ECONOMIC_CAPTURE_V1:'||scope_sha,'UTF8'));
@@ -90,12 +79,12 @@ BEGIN
     IF NOT present AND p_publish IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_SEALED_CAPTURE_REQUIRED';
     END IF;
-    expected.created_at:=CASE WHEN present THEN waiting.created_at ELSE capture.captured_at END;
-    IF expected.created_at IS NULL OR expected.created_at>capture.captured_at THEN
+    expected.created_at:=CASE WHEN present THEN waiting.created_at ELSE transaction_timestamp() END;
+    IF expected.created_at IS NULL OR expected.created_at>transaction_timestamp() THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_CAPTURE_Q02_INVALID';
     END IF;
     stamp:=to_char(expected.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
-    document:=jsonb_set(capture.capture_document::jsonb,ARRAY['captured_at'],to_jsonb(stamp),false)::json;
+    document:=jsonb_set(p_capture::jsonb,ARRAY['captured_at'],to_jsonb(stamp),false)::json;
     profile:=document->'header'->'profile';
     source_refs:=ARRAY(SELECT value FROM json_array_elements(document->'sources'->'sources') WITH ORDINALITY s ORDER BY s.ordinality);
     expected.state:='SEALED';
@@ -138,6 +127,31 @@ BEGIN
         RETURN waiting;
     END IF;
     RETURN dayu_platform._write_staged_o16_capture_q02_v1(expected);
+END;
+$body$;
+ALTER FUNCTION dayu_platform._seal_staged_o16_capture_document_v1(uuid,json,bytea,boolean)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._seal_staged_o16_capture_document_v1(uuid,json,bytea,boolean)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+CREATE FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,
+    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid,
+    p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,p_publish boolean DEFAULT true
+) RETURNS dayu_platform.quant_artifacts LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    capture record;
+    scope_bytes bytea;
+BEGIN
+    SELECT * INTO STRICT capture FROM dayu_platform._capture_o16_opening_physical_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
+        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha);
+    scope_bytes:=dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
+        p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,p_portfolio,p_portfolio_version,p_portfolio_sha),1);
+    RETURN dayu_platform._seal_staged_o16_capture_document_v1(p_tenant,capture.capture_document,scope_bytes,p_publish);
 END;
 $body$;
 ALTER FUNCTION dayu_platform._seal_staged_o16_economic_capture_v1(
