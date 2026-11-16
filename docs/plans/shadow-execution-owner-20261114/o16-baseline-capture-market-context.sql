@@ -29,7 +29,8 @@ CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     funding json,opening json,settlement_account json,policy json,strategy_weights json,knowledge json,
     mark_selection json,reference_selection json,historical_instrument json,execution_instrument json,
     market_sources json,derived_nav_minor numeric,first_capture_at timestamptz,programme json,currency_unit json,
-    declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric)
+    declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric,
+    input_snapshot_sources json,unit_source_evidence json,unit_population json)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
 DECLARE
@@ -41,6 +42,7 @@ DECLARE
     mark record;
     ref record;
     settlement record;
+    population record;
     sources json[];
     direct_roster json[];
     programme_path json[]:=ARRAY[json_build_object('kind','FIELD','name','programme'),
@@ -144,6 +146,11 @@ BEGIN
     sources:=dayu_platform.firstunique_pg_retained_roster_v1(direct_roster);
     market_sources:=dayu_platform._staged_o16_baseline_source_set_v1(p_tenant,
         ARRAY[json_build_object('kind','FIELD','name','market_sources')],sources);
+    SELECT * INTO STRICT population FROM dayu_platform._read_staged_o16_unit_sources_v1(ctx.unit,
+        ref.market_artifact,ref.data_snapshot_sha256,mark.market_artifact,mark.valuation_snapshot_sha256,knowledge);
+    input_snapshot_sources:=population.input_snapshot_sources;
+    unit_source_evidence:=population.unit_source_evidence;
+    unit_population:=population.unit_population;
     RETURN NEXT;
 EXCEPTION WHEN no_data_found OR too_many_rows THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_BASELINE_CAPTURE_MARKET_INVALID';

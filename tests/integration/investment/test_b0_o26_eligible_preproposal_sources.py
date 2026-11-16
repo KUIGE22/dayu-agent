@@ -28,6 +28,7 @@ from dayu.investment.domain.baseline_programme import (
 )
 from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.domain.execution_math import ExecutionPrice, FeeSchedule
+from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
@@ -42,6 +43,7 @@ from tests.integration.investment import test_b0_shadow_fill_source_selection as
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
+from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_execution_fixture import (
     NativeBuyMarket,
     _activate_buy_config,
@@ -89,7 +91,8 @@ _PINS = (
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
-    ("o16-baseline-capture-market-context.sql", "a090ccde31ffc443d07c242c29c5b0d636812ee2340acde4faeffbfee2276489"),
+    ("o16-baseline-capture-market-context.sql", "05acafdd0152114ae348da709ba88d7fd98065159fc12e1f41b8d799a54f12eb"),
+    ("o16-baseline-unit-sources.sql", "1bd07afd84e22155a178c45a690949e518890e6a0032412b5f5b32a57ea84553"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -311,6 +314,8 @@ def _stage_preproposal(
         conn.exec_driver_sql(_pinned(batch_guard._SOURCE, batch_guard._SOURCE_SHA256).decode(),
                              execution_options=_NO_PARAMETERS)
         o49.install_ineligible_treatment_fixture(conn)
+        if forward_reference:
+            install_native_buy_evidence_guards(conn)
         conn.execute(text("""
             INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
             VALUES (:tenant,:slug,'Synthetic O26 source','active')
@@ -1270,6 +1275,45 @@ def _verify_o16_baseline_capture_market(conn: Connection, keys: Row, artifact: R
     assert baseline["market_sources"] == {"declared_count": len(roster), "sources": roster,
                                          "sources_root_sha256": codec._domain_hash("DAYU_WHOLE_SOURCE_SET_V1", codec._canonical(market))}
 
+    population = baseline["unit_population"]
+    native_unit = conn.execute(_READ_UNIT, keys).mappings().one()
+    for prefix in ("input_snapshot", "market_event_snapshot", "valuation_snapshot", "evidence_bundle"):
+        assert population[prefix] == [str(native_unit[f"{prefix}_id"]), native_unit[f"{prefix}_version"],
+                                      native_unit[f"{prefix}_sha256"]]
+    assert population["data_snapshot"][2] == ref["data_snapshot_sha256"]
+    assert population["valuation_snapshot"][2] == mark["valuation_snapshot_sha256"]
+    evidence = conn.execute(text("""
+        SELECT b.manifest_bytes,b.evidence_bundle_sha256,i.item_sha256,i.artifact_id
+        FROM dayu_platform.quant_experiment_units u JOIN dayu_platform.quant_evidence_bundles b
+         USING (tenant_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256)
+        JOIN dayu_platform.quant_evidence_bundle_items i
+         USING (tenant_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256)
+        WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(:tenant_id,:unit_id,:unit_version,:unit_sha256)
+    """), keys).one()
+    assert evidence.item_sha256 == population["evidence_item_sha256"]
+    assert str(evidence.artifact_id) == ref["market_artifact"]["artifact_id"]
+    assert evidence.evidence_bundle_sha256 == codec._domain_hash("DAYU_STAGED_O16_UNIT_EVIDENCE_BUNDLE_V1", evidence.manifest_bytes)
+    expected_roster = baseline["input_snapshot_sources"]["sources"]
+    assert len(expected_roster) == 3
+    event_artifact_id = conn.execute(text("""SELECT artifact_id FROM dayu_platform.quant_market_event_snapshots
+        WHERE (tenant_id,market_event_snapshot_id,market_event_snapshot_version,market_event_snapshot_sha256)
+            =(:tenant_id,:market_event_snapshot_id,:market_event_snapshot_version,:market_event_snapshot_sha256)
+    """), {name: native_unit[name] for name in ("tenant_id", "market_event_snapshot_id",
+                                          "market_event_snapshot_version", "market_event_snapshot_sha256")}).scalar_one()
+    assert [entry["artifact_id"] for entry in expected_roster] == [ref["market_artifact"]["artifact_id"],
+        str(event_artifact_id), mark["market_artifact"]["artifact_id"]]
+    assert [(entry["ordinal"], entry["role"]) for entry in expected_roster] == [(n, "INPUT_SNAPSHOT") for n in range(3)]
+    for field, field_path in (
+        ("input_snapshot_sources", [{"kind": "FIELD", "name": "input_snapshot_sources"}]),
+        ("unit_source_evidence", [{"kind": "FIELD", "name": "units"},
+             {"kind": "INDEX", "ordinal": 0}, {"kind": "FIELD", "name": "source_evidence"}]),
+    ):
+        source_path = cast(list[JsonValue], field_path)
+        preimage: JsonValue = {"tenant_id": str(keys["tenant_id"]), "enclosing_schema": market["enclosing_schema"],
+                               "field_path": source_path, "declared_count": 3, "sources": expected_roster}
+        assert baseline[field] == {"declared_count": 3, "sources": expected_roster,
+            "sources_root_sha256": codec._domain_hash("DAYU_WHOLE_SOURCE_SET_V1", codec._canonical(preimage))}
+
 
 def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
@@ -1357,3 +1401,36 @@ def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
                 WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1
             """), {"tenant_id": tenant, "id": row["artifact_id"]}).scalar_one() == first_xmin
             assert _read_economic_rows(observer, tenant, _ECONOMIC + _BASELINE_RELS) == before
+
+
+def test_o16_rejects_sealed_evidence_with_wrong_security(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """原 Q07/Q08 封存摘要自洽时，O16 仍拒绝另一证券的提取身份。"""
+    admin, _ = shadow_v6_candidate_pg
+    original = policy_parents.seal_o16_prior_close_evidence
+
+    def seal_other_security(conn: Connection, tenant: UUID, security: UUID, source: Row, stamp: datetime) -> Row:
+        """用另一证券真实封存同一报价证据；数据库拒绝时传播异常。"""
+        other = uuid4()
+        assert other != security
+        return original(conn, tenant, other, source, stamp)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy_parents, "seal_o16_prior_close_evidence", seal_other_security)
+        keys, _, _, mark_source, reference_source = _stage_preproposal(admin, patch, forward_reference=True)
+    assert reference_source is not None
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        o11._complete_inputs(installer, keys)
+        approve_r21_mark(installer, keys, mark_source)
+        approve_r21_prior_close(installer, keys, reference_source)
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        assert owner.execute(_SEAL_O16_CAPTURE, keys).mappings().one()["state"] == "SEALED"
+        with pytest.raises(DBAPIError) as error, owner.begin_nested():
+            owner.execute(_O16_BASELINE_CAPTURE_MARKET, keys).one()
+        assert isinstance(failure := error.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_UNIT_SOURCE_POPULATION_INVALID"

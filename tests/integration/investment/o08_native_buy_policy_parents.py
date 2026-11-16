@@ -18,6 +18,7 @@ from tests.integration.investment import test_b0_snapshot_storage_guards as snap
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment.o08_native_buy_evidence_fixture import seal_native_buy_evidence_fixture
 from tests.integration.investment.o08_native_buy_m1_assessment_fixture import validate_retained_m1_bundle
+from tests.integration.investment.o16_native_unit_source_fixture import seal_o16_prior_close_evidence, seal_o16_unit_snapshot
 from tests.integration.investment.o28_research_parent import Row
 
 _POLICY_KEY = ("tenant_id", "policy_snapshot_id", "policy_snapshot_version", "policy_snapshot_sha256")
@@ -281,6 +282,8 @@ def _seed_unit(
     """
     assert isinstance(artifact_id := artifact["artifact_id"], UUID)
     snapshot_keys: Row = {}
+    source_keys: dict[str, list[JsonValue]] = {}
+    physical_keys: Row = {}
     for table, draft in zip(snapshots._TABLES, snapshots._rows(tenant, artifact_id), strict=True):
         sealed = {**snapshots._sealed(table, draft), "created_at": stamp, "sealed_at": stamp}
         if "artifact_content_sha256" in sealed:
@@ -290,6 +293,8 @@ def _seed_unit(
                 sealed.update(quote_knowledge)
         if "currency" in sealed:
             sealed["currency"] = currency
+        if reference_selection is not None:
+            sealed.update({key: value for key, value in physical_keys.items() if key in sealed})
         if table.key_prefix == "valuation_snapshot" and valuation_selection is not None:
             sealed = _seal_valuation_selection(conn, sealed, valuation_selection, stamp)
         elif table.key_prefix == "data_snapshot" and reference_selection is not None:
@@ -297,8 +302,29 @@ def _seed_unit(
             sealed.update({key: reference[key] for key in _ARTIFACT_KEY[1:]}, manifest_bytes=manifest)
             snapshots._insert(conn, table.name, {**sealed, "state": "DRAFT", "row_version": 0, "sealed_at": None})
             sealed = dict(conn.execute(_SEAL_DATA, sealed).mappings().one())
+        elif reference_selection is not None and table.key_prefix == "market_event_snapshot":
+            sealed = seal_o16_unit_snapshot(conn, table.name, table.key_prefix, sealed, {
+                "schema_name": "investment.staged-o16-market-event-selection", "schema_version": 1,
+                "tenant_id": str(tenant), "snapshot_id": str(sealed["market_event_snapshot_id"]),
+                "artifact": [str(artifact["artifact_id"]), 1, str(artifact["artifact_content_sha256"])],
+                "event_policy_sha256": str(sealed["event_policy_sha256"]),
+            })
+        elif reference_selection is not None and table.key_prefix == "input_snapshot":
+            sealed.update(input_schema_name="investment.staged-o16-input-parent-selection", input_schema_version=1)
+            sealed = seal_o16_unit_snapshot(conn, table.name, table.key_prefix, sealed, {
+                "schema_name": "investment.staged-o16-input-parent-selection", "schema_version": 1,
+                "tenant_id": str(tenant), "snapshot_id": str(sealed["input_snapshot_id"]),
+                "security_id": str(security_id), "data_snapshot": source_keys["data_snapshot"],
+                "market_event_snapshot": source_keys["market_event_snapshot"],
+            })
         else:
             snapshots._insert(conn, table.name, sealed)
+        if reference_selection is not None and table.key_prefix != "valuation_snapshot":
+            prefix = table.key_prefix
+            version = sealed[f"{prefix}_version"]
+            assert isinstance(version, int)
+            source_keys[prefix] = [str(sealed[f"{prefix}_id"]), version, str(sealed[f"{prefix}_sha256"])]
+            physical_keys.update({f"{prefix}_{tail}": sealed[f"{prefix}_{tail}"] for tail in ("id", "version", "sha256")})
         snapshot_keys.update((key, value) for key, value in sealed.items() if key.startswith(_SNAPSHOT_PREFIXES))
     batch = {**{key: experiment[key] for key in phase._EXPERIMENT_KEY}, **snapshots._ids("decision_batch")}
     unit_ids = snapshots._ids("unit")
@@ -322,6 +348,8 @@ def _seed_unit(
             "tenant_id", "evidence_bundle_id", "evidence_bundle_version", "evidence_bundle_sha256",
         }
         evidence = retained_evidence
+    elif reference_selection is not None and assessment_funding is None:
+        evidence = seal_o16_prior_close_evidence(conn, tenant, security_id, reference_selection[0], stamp)
     elif assessment_funding is None:
         evidence = {"tenant_id": tenant, **snapshots._ids("evidence_bundle")}
         phase._insert(conn, phase._EVIDENCE, {
