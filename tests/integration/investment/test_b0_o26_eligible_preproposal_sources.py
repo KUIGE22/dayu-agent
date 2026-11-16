@@ -110,7 +110,7 @@ _PINS = (
     ("o16-baseline-input-document.sql", "d5c0531decc8622d726423f9331ab5d6a071ac22db5919f2b7eff1b4d9b79a03"),
     ("o16-baseline-materialization.sql", "2aec8c92efe914f278dd581fc305edee903cc9d02e1728700cab568a7746c712"),
 )
-_O27_SQL = ("o27-opening-risk.sql", "6970569af02193e51c3e444ed273a0a6348bffcf2e7114e258cad7350f99a0ed")
+_O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
@@ -247,6 +247,14 @@ _MATERIALIZE_O27 = text("""
         :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
         :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
         :proposal_id,:proposal_version,:proposal_sha256)
+""")
+_O27_EXECUTION_MEMBER = text("""
+    SELECT to_jsonb(x.proposal) AS proposal,to_jsonb(x.line) AS line,
+           (x.risk).risk_verdict_id AS risk_id,(x.risk).verdict_sha256 AS verdict_sha,
+           (x.slot).unit_id AS slot_unit_id,(x.slot).execution_window_id AS execution_window_id
+    FROM dayu_platform._read_staged_o27_execution_member_v1(
+        :tenant_id,:proposal_id,:proposal_version,:proposal_sha256,
+        :proposal_line_ordinal,:proposal_line_sha256,:risk_verdict_id,:verdict_sha256,:side) x
 """)
 _BUILD_MIXED_PROPOSAL = text("""
     SELECT * FROM dayu_platform.build_staged_o26_proposal_range_v1(
@@ -1481,6 +1489,60 @@ def _verify_staged_o27_risk(
         assert sum(map(len, issued)) == 6
         assert len(_read_economic_rows(reader, tenant, q42)[q42[0]]) == 6
         assert _read_economic_rows(reader, tenant, immutable) == before
+    _verify_staged_o27_execution_member(admin, app, tenant, issued)
+
+
+def _verify_staged_o27_execution_member(
+    admin: Engine, app: Engine, tenant: UUID, issued: list[list[Row]],
+) -> None:
+    """验证原受保护 owner 可按 Q41/Q42 完整键读取混合成员，禁止请求串接及副作用。"""
+    buy, sell = ({**row, "tenant": tenant, "side": side} for row, side in zip(issued[0], ("BUY", "SELL"), strict=True))
+    function = "_read_staged_o27_execution_member_v1"
+    v6._assert_rejected(app, _O27_EXECUTION_MEMBER, buy, "42501", f"permission denied for function {function}")
+    # 原 O28 路径用 READ COMMITTED，在获取经济资源锁前后读同一不可变来源。
+    with admin.execution_options(isolation_level="READ COMMITTED").begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, buy)
+        reader.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        for params in (buy, sell):
+            source = reader.execute(_O27_EXECUTION_MEMBER, params).mappings().one()
+            assert source["proposal"]["expected_line_count"] == 3
+            assert source["line"]["line_ordinal"] == params["proposal_line_ordinal"]
+            assert source["line"]["line_sha256"] == params["proposal_line_sha256"]
+            assert (source["risk_id"], source["verdict_sha"], source["slot_unit_id"]) == (
+                params["risk_verdict_id"], params["verdict_sha256"], params["unit_id"],
+            )
+            assert isinstance(source["execution_window_id"], UUID)
+        with pytest.raises(DBAPIError) as wrong_tenant, reader.begin_nested():
+            reader.execute(_O27_EXECUTION_MEMBER, {**buy, "tenant_id": uuid4()}).one()
+        v6.runtime._assert_rejection(wrong_tenant.value, "42501", "SHADOW_AUTHORIZATION_DENIED")
+        for wrong in (
+            {**buy, "risk_verdict_id": sell["risk_verdict_id"], "verdict_sha256": sell["verdict_sha256"]},
+            {**buy, "proposal_line_sha256": sell["proposal_line_sha256"]},
+            {**sell, "side": "BUY"},
+            {**issued[2][0], "side": "BUY"},
+        ):
+            with pytest.raises(DBAPIError) as denied, reader.begin_nested():
+                reader.execute(_O27_EXECUTION_MEMBER, wrong).one()
+            assert isinstance(failure := denied.value.orig, CheckViolation)
+            assert failure.diag.message_primary == "O27_EXECUTION_MEMBER_INVALID"
+
+    # 单条正额 Q42 尚不足以授权。观察缺失兄弟判定后回滚合成故障。
+    with admin.begin() as owner:
+        v6._tenant(owner, buy)
+        with pytest.raises(DBAPIError) as missing, owner.begin_nested():
+            owner.exec_driver_sql("""
+                ALTER TABLE dayu_platform.risk_verdicts DISABLE TRIGGER staged_o27_risk_immutable_v1
+            """)
+            removed = owner.execute(text("""
+                DELETE FROM dayu_platform.risk_verdicts
+                WHERE (tenant_id,risk_verdict_id)=(:tenant_id,:risk_verdict_id) RETURNING risk_verdict_id
+            """), sell).scalar_one()
+            assert removed == sell["risk_verdict_id"]
+            owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            owner.execute(_O27_EXECUTION_MEMBER, buy).one()
+        assert isinstance(failure := missing.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O27_EXECUTION_MEMBER_INVALID"
 
 
 def _verify_o27_snapshot_drift(admin: Engine, proposal: Row) -> None:

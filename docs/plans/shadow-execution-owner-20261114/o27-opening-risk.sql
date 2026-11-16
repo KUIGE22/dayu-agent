@@ -289,6 +289,114 @@ WHEN serialization_failure OR lock_not_available OR unique_violation THEN
 END;
 $body$;
 
+-- 执行层按显式 Q41/Q42 身份取一名成员。只读已封存的人口，保留原执行层的锁顺序。
+CREATE FUNCTION dayu_platform._read_staged_o27_execution_member_v1(
+    p_tenant uuid,p_proposal uuid,p_version bigint,p_proposal_sha character,
+    p_ordinal integer,p_line_sha character,p_risk uuid,p_risk_sha character,p_side text
+) RETURNS TABLE (proposal dayu_platform.trade_proposals,line dayu_platform.trade_proposal_lines,
+    risk dayu_platform.risk_verdicts,slot dayu_platform.quant_decision_slots)
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    batch dayu_platform.quant_decision_batches%ROWTYPE;
+    baseline dayu_platform.baseline_allocation_batches%ROWTYPE;
+    policy_sha character(64);
+    member dayu_platform.risk_verdicts%ROWTYPE;
+    sibling dayu_platform.trade_proposal_lines%ROWTYPE;
+    checked record;
+    population_count bigint;
+    invalid constant text:='O27_EXECUTION_MEMBER_INVALID';
+BEGIN
+    IF current_user<>'dayu_platform_function_owner' OR p_tenant IS NULL OR pg_my_temp_schema()<>0
+       OR current_setting('app.tenant_id',true) IS DISTINCT FROM p_tenant::text THEN
+        RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='SHADOW_AUTHORIZATION_DENIED';
+    END IF;
+    SELECT v.* INTO STRICT risk FROM dayu_platform.risk_verdicts v
+    WHERE (v.tenant_id,v.proposal_id,v.proposal_version,v.proposal_sha256,
+           v.proposal_line_ordinal,v.proposal_line_sha256,v.risk_verdict_id,v.verdict_sha256)
+        =(p_tenant,p_proposal,p_version,p_proposal_sha,p_ordinal,p_line_sha,p_risk,p_risk_sha)
+      AND v.verdict IN ('ACCEPT','REDUCE')
+      AND CASE p_side WHEN 'BUY' THEN v.accepted_delta_quantity>0 WHEN 'SELL' THEN v.accepted_delta_quantity<0 ELSE false END;
+    SELECT p.* INTO STRICT proposal FROM dayu_platform.trade_proposals p
+    WHERE (p.tenant_id,p.proposal_id,p.proposal_version,p.proposal_sha256,p.state,p.row_version)
+        =(p_tenant,p_proposal,p_version,p_proposal_sha,'SEALED',1);
+    SELECT b.* INTO STRICT batch FROM dayu_platform.quant_decision_batches b
+    WHERE (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
+           b.decision_batch_id,b.decision_batch_version,b.decision_batch_sha256)
+        =(proposal.tenant_id,proposal.experiment_id,proposal.experiment_version,proposal.experiment_config_sha256,
+          proposal.decision_batch_id,proposal.decision_batch_version,proposal.decision_batch_sha256)
+      AND b.ineligible_finalization_state='SEALED'
+      AND b.ineligible_finalized_at>=proposal.sealed_at;
+    SELECT * INTO STRICT checked FROM dayu_platform._assert_staged_o26_prefix_v1(batch,proposal);
+    line:=(checked.stored_lines)[p_ordinal+1];
+    SELECT b.* INTO STRICT baseline FROM dayu_platform.baseline_allocation_batches b
+    WHERE (b.tenant_id,b.baseline_allocation_batch_id,b.baseline_version,b.baseline_sha256)
+        =(p_tenant,proposal.baseline_allocation_batch_id,proposal.baseline_version,proposal.baseline_sha256);
+    SELECT p.risk_t1_fallback_sha256 INTO STRICT policy_sha FROM dayu_platform.quant_policy_snapshots p
+    WHERE (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256,p.state)
+        =(p_tenant,baseline.policy_snapshot_id,baseline.policy_snapshot_version,baseline.policy_snapshot_sha256,'SEALED');
+    SELECT s.* INTO STRICT slot FROM dayu_platform.quant_decision_slots s
+    WHERE (s.tenant_id,s.experiment_id,s.experiment_version,s.experiment_config_sha256,
+           s.decision_batch_id,s.decision_batch_version,s.decision_batch_sha256,
+           s.unit_id,s.unit_version,s.unit_sha256,s.candidate_id,s.security_id,s.arm_id,s.arm_code)
+        =(line.tenant_id,line.experiment_id,line.experiment_version,line.experiment_config_sha256,
+          line.decision_batch_id,line.decision_batch_version,line.decision_batch_sha256,
+          line.unit_id,line.unit_version,line.unit_sha256,line.candidate_id,line.security_id,line.arm_id,line.arm_code);
+
+    -- 每条 Q42 以原生完整外键引用对应的 Q41。额外验证只有可判定行进入风险人口。
+    population_count:=0;
+    FOR member IN
+        SELECT v.* FROM dayu_platform.risk_verdicts v
+        WHERE (v.tenant_id,v.proposal_id,v.proposal_version)=(p_tenant,p_proposal,p_version)
+        ORDER BY v.proposal_line_ordinal
+    LOOP
+        sibling:=(checked.stored_lines)[member.proposal_line_ordinal+1];
+        IF (sibling.line_disposition IN ('ACTIONABLE','FALLBACK')
+            AND (member.proposal_sha256,member.proposal_line_sha256,member.current_quantity)
+                =(proposal.proposal_sha256,sibling.line_sha256,sibling.current_quantity)
+            AND (member.baseline_allocation_batch_id,member.baseline_version,member.baseline_sha256,
+                 member.baseline_line_ordinal,member.baseline_line_sha256,
+                 member.treatment_line_id,member.treatment_line_version,member.treatment_line_sha256)
+                =(sibling.baseline_allocation_batch_id,sibling.baseline_version,sibling.baseline_sha256,
+                  sibling.baseline_line_ordinal,sibling.baseline_line_sha256,
+                  sibling.treatment_line_id,sibling.treatment_line_version,sibling.treatment_line_sha256)
+            AND (member.portfolio_snapshot_sha256,member.risk_policy_sha256)
+                =(baseline.baseline_input_artifact_content_sha256,policy_sha)
+            AND EXISTS (
+                SELECT 1 FROM dayu_platform.baseline_allocation_lines l
+                JOIN dayu_platform.quant_experiment_units u USING (
+                    tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+                    decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id
+                )
+                WHERE (l.tenant_id,l.baseline_allocation_batch_id,l.baseline_version,l.baseline_sha256,l.line_ordinal,l.line_sha256,
+                       l.lot_size,u.market_event_snapshot_sha256,u.eligibility_result)
+                    =(p_tenant,member.baseline_allocation_batch_id,member.baseline_version,member.baseline_sha256,
+                      member.baseline_line_ordinal,member.baseline_line_sha256,member.lot_size,member.market_snapshot_sha256,'ELIGIBLE')
+            )
+            AND member.accepted_target_quantity BETWEEN least(sibling.current_quantity,sibling.proposed_target_quantity)
+                                                    AND greatest(sibling.current_quantity,sibling.proposed_target_quantity)
+            AND CASE member.verdict
+                WHEN 'ACCEPT' THEN member.accepted_target_quantity=sibling.proposed_target_quantity
+                WHEN 'REDUCE' THEN member.accepted_target_quantity NOT IN (sibling.current_quantity,sibling.proposed_target_quantity)
+                WHEN 'REJECT' THEN member.accepted_target_quantity=sibling.current_quantity
+            END
+            AND member.created_at BETWEEN batch.ineligible_finalized_at AND statement_timestamp()
+            AND member.verdict_sha256=dayu_platform._ineligible_proposal_digest_v1('risk-content',
+                to_jsonb(member)-ARRAY['verdict_sha256','created_at'])) IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        population_count:=population_count+1;
+    END LOOP;
+    IF population_count<>(SELECT count(*) FROM unnest(checked.stored_lines) AS item
+                          WHERE item.line_disposition IN ('ACTIONABLE','FALLBACK')) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN NEXT;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+
 ALTER FUNCTION dayu_platform._read_staged_o27_retained_v1(uuid,uuid,bigint,character,text)
 OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._assert_staged_o27_opening_current_v1(
@@ -299,11 +407,14 @@ ALTER FUNCTION dayu_platform._bound_staged_o27_opening_v1(
 OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform.materialize_staged_o27_opening_risk_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character)
 OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._read_staged_o27_execution_member_v1(uuid,uuid,bigint,character,integer,character,uuid,character,text)
+OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._read_staged_o27_retained_v1(uuid,uuid,bigint,character,text),
     dayu_platform._assert_staged_o27_opening_current_v1(dayu_platform.baseline_allocation_batches,dayu_platform.quant_policy_snapshots,json),
     dayu_platform._bound_staged_o27_opening_v1(dayu_platform.trade_proposal_lines,dayu_platform.baseline_allocation_lines,
         dayu_platform.quant_policy_snapshots,json,numeric),
-    dayu_platform.materialize_staged_o27_opening_risk_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character)
+    dayu_platform.materialize_staged_o27_opening_risk_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character),
+    dayu_platform._read_staged_o27_execution_member_v1(uuid,uuid,bigint,character,integer,character,uuid,character,text)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION
     dayu_platform.materialize_staged_o27_opening_risk_v1(uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character)
