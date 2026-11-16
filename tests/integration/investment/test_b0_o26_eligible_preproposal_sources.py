@@ -47,6 +47,7 @@ from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
+from tests.integration.investment import test_b0_human_brief_external_gate as reviewers
 from tests.integration.investment import test_b0_ineligible_checkpoints as o49_checkpoints
 from tests.integration.investment import test_b0_ineligible_proposal_finalization as proposal_fixture
 from tests.integration.investment import test_b0_ineligible_treatment_lines as o49
@@ -128,6 +129,7 @@ _FUNDING_AUTH_MISSING = (
     "FUNDING_SOURCE_AUTH_MISSING:investment.shadow-funding-snapshot:"
     "independent_fixed_producer_caller_config_context_authorization_bytes_unbound"
 )
+_G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
 _O29_SQL = ("o29-eligible-treatment.sql", "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b")
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -1588,6 +1590,106 @@ def _verify_mixed_member_request(
     assert not expected
     with admin.begin() as reader:
         assert _read_economic_rows(reader, tenant, _ECONOMIC)==economic_before
+
+
+def test_g02_funding_approval_binds_exact_native_bytes_and_experiment(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """经独立登录批准原生封存资金，在私有 Q15 读取中检验范围和完整字节。"""
+    admin, app = shadow_v6_candidate_pg
+    lot = OpeningLot(uuid4(), uuid4())
+    keys, market, _, _, _ = _stage_preproposal(
+        admin, monkeypatch, forward_reference=True, opening_lots=(lot,), observe_opening_lot=True,
+    )
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    approve = text("""
+        SELECT dayu_g02_funding.approve_funding_v1(
+            :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:policy_snapshot_sha256,
+            :funding_artifact_id,:funding_artifact_version,:funding_artifact_content_sha256,:raw_sha,:receipt_sha,:review)
+    """)
+    read = text("""
+        SELECT * FROM dayu_platform._read_authorized_g02_funding_v1(
+            :tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256)
+    """)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        name, digest = _G02_AUTH_SQL
+        installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        v6._tenant(installer, keys)
+        funding = read_typed_funding_identity(installer, keys)
+        raw, _ = read_typed_opening_manifests(installer, keys)
+        arm_rows = installer.execute(text("""
+            SELECT arm_code,arm_id FROM dayu_platform.quant_experiment_arms
+            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+        """), keys).mappings()
+        arms = {row["arm_code"]: row["arm_id"] for row in arm_rows}
+        peers: dict[str, Row] = {}
+        stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        assert isinstance(stamp, datetime)
+        for arm in ("A1", "A2"):
+            peer = buy_fixture._seed_portfolio(
+                installer, keys, tenant, stamp, market, registered_arm_id=arms[arm], registered_arm_code=arm,
+                opening_ids=OpeningResourceIds(uuid4(), uuid4(), (replace(lot, lot=uuid4(), transaction=uuid4()),)),
+                shared_funding=funding if arm=="A1" else None,
+            )
+            peers[arm] = {**peer, "tenant": tenant}
+        original = _read_economic_rows(installer, tenant, (*_INPUTS, *_ECONOMIC, "dayu_platform.quant_artifacts"))
+    assert isinstance(receipt_sha := funding["producer_receipt_sha256"], str)
+    params = {**keys, "raw_sha": sha256(raw).hexdigest(), "receipt_sha": receipt_sha, "review": uuid4()}
+    v6._assert_rejected(app, approve, params, "42501", "permission denied for schema dayu_g02_funding")
+    v6._assert_rejected(app, read, keys, "42501", "permission denied for function _read_authorized_g02_funding_v1")
+    with admin.begin() as owner:
+        v6._tenant(owner, keys)
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as missing, owner.begin_nested():
+            owner.execute(read, keys).one()
+        v6.runtime._assert_rejection(missing.value, "23514", "G02_FUNDING_APPROVAL_INVALID")
+    with monkeypatch.context() as fixture:
+        fixture.setattr(reviewers, "_ROLE", "dayu_g02_funding_reviewer")
+        with reviewers._reviewer(admin) as reviewer:
+            v6._assert_rejected(reviewer, approve, {**params, "tenant_id": uuid4()}, "42501", "G02_FUNDING_AUTHORIZATION_DENIED")
+            for field in ("raw_sha", "receipt_sha", "policy_snapshot_sha256"):
+                v6._assert_rejected(reviewer, approve, {**params, field: "f"*64}, "23514", "G02_FUNDING_APPROVAL_INVALID")
+            accepted: str | None = None
+            ack = "synthetic G02 funding approval acknowledgement loss"
+            original_commit = reviewer.dialect.do_commit
+            with reviewer.connect() as writer:
+                backend = writer.connection.driver_connection
+
+                def lose_ack(conn: PoolProxiedConnection) -> None:
+                    """在第一次实际提交批准后丢弃客户端确认。"""
+                    original_commit(conn)
+                    if conn.driver_connection is backend:
+                        raise OSError(ack)
+
+                with monkeypatch.context() as lost_ack:
+                    lost_ack.setattr(reviewer.dialect, "do_commit", lose_ack)
+                    with pytest.raises(OSError, match=ack), writer.begin():
+                        v6._tenant(writer, params)
+                        accepted = writer.execute(approve, params).scalar_one()
+                writer.invalidate()
+            assert isinstance(accepted, str) and len(accepted)==64
+            with reviewer.begin() as retry:
+                v6._tenant(retry, params)
+                assert retry.connection.driver_connection is not backend
+                assert retry.execute(approve, params).scalar_one()==accepted
+            v6._assert_rejected(reviewer, approve, {**params, "review": uuid4()}, "23505", "G02_FUNDING_APPROVAL_CONFLICT")
+    with admin.begin() as owner:
+        v6._tenant(owner, keys)
+        approval = owner.execute(text("""
+            SELECT to_jsonb(a) FROM dayu_g02_funding.approvals_v1 a WHERE a.tenant_id=:tenant
+        """), keys).scalar_one()
+        assert approval.pop("approval_sha256")==accepted
+        assert codec._domain_hash("DAYU_STAGED_G02_FUNDING_APPROVAL_V1", codec._canonical(approval))==accepted
+        assert _read_economic_rows(owner, tenant, (*_INPUTS, *_ECONOMIC, "dayu_platform.quant_artifacts"))==original
+        owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        for binding in (keys, peers["A1"]):
+            retained = owner.execute(read, binding).mappings().one()
+            assert (retained["identity"], retained["raw_bytes"], retained["approval_sha256"]) == (funding, raw, accepted)
+        with pytest.raises(DBAPIError) as swapped, owner.begin_nested():
+            owner.execute(read, peers["A2"]).one()
+        v6.runtime._assert_rejection(swapped.value, "23514", "G02_FUNDING_APPROVAL_INVALID")
 
 
 def test_staged_o27_uses_original_policy_and_lot_cash_bounds(
