@@ -1,12 +1,13 @@
 """通过隔离签发登录验收 Q60 确认的合成会话绑定。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from hmac import digest
 from pathlib import Path
 from queue import Queue
-from secrets import token_bytes
+from secrets import token_bytes, token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
@@ -33,6 +34,8 @@ from tests.integration.investment.o28_research_parent import Row
 
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/synthetic-brief-session.sql"
 _PIN = "8f1205ca5b6d94dbe26c92ce1f874f307a3ffa4b513013b1852b5dfe38c388ed"
+_READ_SOURCE = _SOURCE.with_name("synthetic-brief-session-read.sql")
+_READ_PIN = "b6ddd2a3360e35d211964c6f88d60750a7d6efa5a6efff801be68cd64a1a5e06"
 _ISSUER = "dayu_synthetic_brief_session_issuer"
 _ISSUE = text("""
     SELECT s.* FROM dayu_shadow_execution.issue_synthetic_brief_session_v1(
@@ -147,12 +150,46 @@ def _lose_first_commit_response(engine: Engine, patch: pytest.MonkeyPatch) -> li
     return backends
 
 
+def _other_actor_bearer(admin: Engine, approved: Row) -> bytes:
+    """为隔离用例建立同租户、同应用角色但不同主体的凭据。
+
+    Args:
+        admin: 合成库管理连接。
+        approved: 原已授权应用主体的定位。
+    Returns:
+        仅供隔离测试传输的随机凭据。
+    Raises:
+        AssertionError: 无法复制对应的原合成角色授权。
+    """
+    bearer = token_urlsafe(32).encode()
+    params = {**approved, "other": uuid4(), "other_token": uuid4(), "user_role": uuid4(),
+              "token_digest": sha256(bearer).hexdigest()}
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        conn.execute(text("""
+            INSERT INTO dayu_platform.users (id,tenant_id,subject,display_name,status)
+            VALUES (:other,:tenant,'synthetic-different-review-subject','Synthetic different reviewer','active')
+        """), params)
+        assert conn.execute(text("""
+            INSERT INTO dayu_platform.user_roles (id,tenant_id,user_id,role_id)
+            SELECT :user_role,tenant_id,:other,role_id FROM dayu_platform.user_roles
+            WHERE (tenant_id,user_id)=(:tenant,:actor)
+        """), params).rowcount == 1
+        conn.execute(text("""
+            INSERT INTO dayu_platform.api_tokens (id,tenant_id,user_id,name,token_hash,status,expires_at)
+            VALUES (:other_token,:tenant,:other,'Synthetic different bearer',:token_digest,
+                'active',clock_timestamp()+interval '10 minutes')
+        """), params)
+    return bearer
+
+
 def _verify_signed_provider(
-    app: Engine, issuer: Engine, approved: Row, monkeypatch: pytest.MonkeyPatch,
+    admin: Engine, app: Engine, issuer: Engine, approved: Row, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[UUID, UUID, str]:
     """验证合成提供者声明经服务端验签并通过原应用入口恢复。
 
     Args:
+        admin: 隔离合成库管理引擎。
         app: 原应用引擎。
         issuer: 实际独立签发登录。
         approved: 已审批映射和原精确 Q60。
@@ -211,7 +248,33 @@ def _verify_signed_provider(
     changed = canonical_json_bytes({**claims, "issued_at": now_seconds - 1})
     with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_CONFLICT"):
         service.acknowledge(target, operation, bearer, changed, digest(key, prefix + changed, "sha256"))
-    return session_id, operation, sha256(prefix + raw + signature).hexdigest()
+    claim_hash = sha256(prefix + raw + signature).hexdigest()
+    history = briefs.read_session_evidence(target, operation, bearer)
+    assert (history.receipt, history.session_id, history.approval_id, history.issuer_id,
+            history.claim_sha256, history.review_sha256, history.revoked_at) == (
+        receipt, session_id, approval_id, issuer_id, claim_hash, approved["review"], None,
+    )
+    assert isinstance(bare_operation := approved["bare_operation"], UUID)
+    for locator in (uuid4(), bare_operation):
+        with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"):
+            briefs.read_session_evidence(target, locator, bearer)
+    wrong_brief = replace(target, brief_key=replace(target.brief_key, sha256="0" * 64))
+    with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"):
+        briefs.read_session_evidence(wrong_brief, operation, bearer)
+    with pytest.raises(PublishedBriefError, match="SHADOW_AUTHORIZATION_DENIED"):
+        briefs.read_session_evidence(replace(target, tenant_id=uuid4()), operation, bearer)
+    other_bearer = _other_actor_bearer(admin, approved)
+    assert briefs.read(tenant, target.input_key, other_bearer) == target
+    with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"):
+        briefs.read_session_evidence(target, operation, other_bearer)
+    with issuer.begin() as conn:
+        v6._tenant(conn, approved)
+        revoked = conn.execute(_REVOKE, {**approved, "session": session_id}).scalar_one()
+        assert isinstance(revoked, datetime)
+    with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_SESSION_DENIED"):
+        briefs.acknowledge_session(target, operation, bearer, session_id)
+    assert briefs.read_session_evidence(target, operation, bearer) == replace(history, revoked_at=revoked)
+    return session_id, operation, claim_hash
 
 
 def verify_synthetic_session_ack(
@@ -232,12 +295,13 @@ def verify_synthetic_session_ack(
     """
     approved = {**published, **actor, "approval": uuid4(), "issuer": uuid4(), "session": uuid4(),
                 "audience": "dayu-shadow-brief",
-                "operation": uuid4(), "subject": sha256(b"synthetic identity subject").hexdigest(),
+                "operation": uuid4(), "bare_operation": actor["operation"], "subject": sha256(b"synthetic identity subject").hexdigest(),
                 "review": sha256(b"synthetic issuer reviewed mapping").hexdigest(),
                 "claim_sha": sha256(b"synthetic direct issuer claim").hexdigest()}
     with admin.begin() as conn:
         v6._tenant(conn, approved)
-        conn.exec_driver_sql(codec._pinned(_SOURCE, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+        for path, pin in ((_SOURCE, _PIN), (_READ_SOURCE, _READ_PIN)):
+            conn.exec_driver_sql(codec._pinned(path, pin).decode(), execution_options=archive._NO_PARAMETERS)
         stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(stamp, datetime)
     approved["expires"] = stamp + timedelta(minutes=5)
@@ -284,7 +348,7 @@ def verify_synthetic_session_ack(
             _issue(issuer, revoked)
             v6._assert_rejected(other, _REVOKE, revoked, "42501", "SYNTHETIC_BRIEF_ISSUER_DENIED")
             _revoke_while_ack_waits(admin, issuer, app, revoked)
-            signed_id, signed_operation, signed_hash = _verify_signed_provider(app, issuer, approved, monkeypatch)
+            signed_id, signed_operation, signed_hash = _verify_signed_provider(admin, app, issuer, approved, monkeypatch)
     with admin.begin() as conn:
         v6._tenant(conn, approved)
         assert set(conn.execute(_READ, approved).all()) == {

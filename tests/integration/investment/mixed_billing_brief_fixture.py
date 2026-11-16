@@ -26,6 +26,7 @@ from tests.integration.investment import test_b0_staged_o15_t1_confirmation as s
 from tests.integration.investment.held_buy_veto_o42_fixture import approve_held_buy_veto_ledger_gate_fixture
 from tests.integration.investment.mixed_brief_inputs_fixture import install_mixed_brief_inputs
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.synthetic_brief_session_fixture import verify_synthetic_session_ack
 from tests.integration.investment.test_b0_brief_precedence_evidence import (
     assert_same_cut_precedence,
     install_precedence_evidence,
@@ -174,3 +175,4 @@ def publish_and_acknowledge_mixed_billing_brief(
         actor, _ = human._review_actor(conn, tenant)
     threshold._verify_application_adapter(admin, app, written, actor, monkeypatch)
     assert_same_cut_precedence(admin, app, scope, written)
+    verify_synthetic_session_ack(admin, app, written, actor, monkeypatch)

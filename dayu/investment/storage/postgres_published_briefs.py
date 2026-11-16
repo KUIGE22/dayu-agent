@@ -11,6 +11,7 @@ from psycopg import Connection as PsycopgConnection
 from psycopg import Cursor as PsycopgCursor
 from psycopg import Error as PsycopgError
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from dayu.investment.storage.db import PLATFORM_APP_ROLE, TENANT_CONTEXT_SETTING
@@ -32,6 +33,10 @@ _SESSION_ACK = text("""
            a.brief_id,a.brief_version,a.brief_sha256
     FROM dayu_shadow_execution.record_synthetic_session_brief_ack_v1(
         :tenant,:session,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) a
+""")
+_READ_SESSION_EVIDENCE = text("""
+    SELECT e.* FROM dayu_shadow_execution.read_synthetic_session_brief_ack_v1(
+        :tenant,:operation,:brief_id,:brief_version,CAST(:brief_sha AS char(64)),:bearer) e
 """)
 _ISSUE_SESSION = text("""
     SELECT s.tenant_id,s.approval_id,s.session_id,s.operation_id,
@@ -55,6 +60,7 @@ _REJECTED = frozenset({
     ("42501", "SYNTHETIC_BRIEF_ISSUER_DENIED"),
     ("42501", "SYNTHETIC_BRIEF_SESSION_DENIED"),
     ("23514", "SYNTHETIC_BRIEF_SESSION_INVALID"),
+    ("23514", "SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND"),
     ("23505", "SYNTHETIC_BRIEF_SESSION_CONFLICT"),
 })
 
@@ -99,6 +105,21 @@ class PublishedBriefAcknowledgement:
     operation_id: UUID
     actor_id: UUID
     recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticBriefSessionEvidence:
+    """原应用确认及签发会话的可持久核验摘要。"""
+
+    receipt: PublishedBriefAcknowledgement
+    session_id: UUID
+    approval_id: UUID
+    issuer_id: UUID
+    review_sha256: str
+    claim_sha256: str
+    issued_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +184,35 @@ def _database_failure(error: DBAPIError) -> PublishedBriefError:
         if key in _REJECTED:
             return PublishedBriefError(key[1])
     return PublishedBriefError("PUBLISHED_BRIEF_STORAGE_FAILURE")
+
+
+def _ack_receipt(
+    row: RowMapping, target: PublishedBrief, operation: UUID, *, expected_actor: UUID | None = None,
+) -> PublishedBriefAcknowledgement:
+    """校验写回或只读结果的完整简报键、主体与时间。
+
+    Args:
+        row: 原 PostgreSQL 入口返回的行。
+        target: 调用方已读回的同一 Q60。
+        operation: 持久确认的语义操作键。
+        expected_actor: 提交丢失前已知的原主体。
+    Returns:
+        精确持久确认的应用投影。
+    Raises:
+        PublishedBriefError: 结果与调用方已知身份失配。
+    """
+    source = BriefKey(row["brief_input_id"], row["brief_input_version"], row["brief_input_sha256"])
+    key = BriefKey(row["brief_id"], row["brief_version"], row["brief_sha256"])
+    actor, timestamp = row["actor_id"], row["recorded_at"]
+    if (
+        (row["tenant_id"], row["operation_id"], source, key)
+        != (target.tenant_id, operation, target.input_key, target.brief_key)
+        or not isinstance(actor, UUID) or actor.int == 0
+        or (expected_actor is not None and expected_actor != actor)
+        or not isinstance(timestamp, datetime) or timestamp.utcoffset() is None
+    ):
+        raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
+    return PublishedBriefAcknowledgement(target.tenant_id, source, key, operation, actor, timestamp)
 
 
 def _validate_authority(tenant_id: UUID, bearer: bytes) -> None:
@@ -303,23 +353,54 @@ class PostgresPublishedBriefs:
                 "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
                 "session": session,
             }).mappings().one()
-            source = BriefKey(row["brief_input_id"], row["brief_input_version"], row["brief_input_sha256"])
-            key = BriefKey(row["brief_id"], row["brief_version"], row["brief_sha256"])
-            actor, timestamp = row["actor_id"], row["recorded_at"]
-            if (
-                (row["tenant_id"], row["operation_id"], source, key)
-                != (target.tenant_id, operation, target.input_key, target.brief_key)
-                or not isinstance(actor, UUID) or actor.int == 0
-                or (expected_actor is not None and expected_actor != actor)
-                or not isinstance(timestamp, datetime) or timestamp.utcoffset() is None
-            ):
-                raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
-            receipt = PublishedBriefAcknowledgement(target.tenant_id, source, key, operation, actor, timestamp)
+            receipt = _ack_receipt(row, target, operation, expected_actor=expected_actor)
             try:
                 _commit(conn)
             except _CommitOutcomeUnknown:
                 raise _CommitUnconfirmed(receipt) from None
             return receipt
+
+    def read_session_evidence(
+        self, target: PublishedBrief, operation: UUID, bearer: bytes,
+    ) -> SyntheticBriefSessionEvidence:
+        """在只读事务核验当前主体的已提交会话确认。
+
+        Args:
+            target: 原应用读回的精确 Q60。
+            operation: 原确认操作键。
+            bearer: 需要当前角色授权的应用凭据。
+        Returns:
+            历史确认、签发摘要、原有效期与后续撤销时间。
+        Raises:
+            PublishedBriefError: 目标、授权或持久证据不匹配。
+        """
+        _validate_authority(target.tenant_id, bearer)
+        if not isinstance(operation, UUID) or operation.int == 0:
+            raise PublishedBriefError("SHADOW_REVIEW_ACTION_INVALID")
+        with self._transaction(target.tenant_id, read_only=True) as conn:
+            row = conn.execute(_READ_SESSION_EVIDENCE, {
+                "tenant": target.tenant_id, "operation": operation, "brief_id": target.brief_key.id,
+                "brief_version": target.brief_key.version, "brief_sha": target.brief_key.sha256, "bearer": bearer,
+            }).mappings().one()
+            receipt = _ack_receipt(row, target, operation)
+            session, approval, issuer = row["session_id"], row["approval_id"], row["issuer_id"]
+            review, claim = row["review_sha256"], row["claim_sha256"]
+            issued, expires, revoked = row["issued_at"], row["expires_at"], row["revoked_at"]
+            if (
+                not isinstance(session, UUID) or session.int == 0
+                or not isinstance(approval, UUID) or approval.int == 0
+                or not isinstance(issuer, UUID) or issuer.int == 0
+                or not isinstance(review, str) or fullmatch("[0-9a-f]{64}", review) is None
+                or not isinstance(claim, str) or fullmatch("[0-9a-f]{64}", claim) is None
+                or not isinstance(issued, datetime) or issued.utcoffset() is None
+                or not isinstance(expires, datetime) or expires.utcoffset() is None
+                or not issued <= receipt.recorded_at < expires
+                or (revoked is not None and (
+                    not isinstance(revoked, datetime) or revoked.utcoffset() is None or revoked < receipt.recorded_at
+                ))
+            ):
+                raise PublishedBriefError("PUBLISHED_BRIEF_RESPONSE_INVALID")
+            return SyntheticBriefSessionEvidence(receipt, session, approval, issuer, review, claim, issued, expires, revoked)
 
     def acknowledge(self, target: PublishedBrief, operation: UUID, bearer: bytes) -> PublishedBriefAcknowledgement:
         """由应用显式确认，提交回执未知时用相同操作键恢复一次。"""
