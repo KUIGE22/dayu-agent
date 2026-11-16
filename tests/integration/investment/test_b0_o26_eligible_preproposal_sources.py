@@ -15,6 +15,7 @@ from psycopg.errors import ActiveSqlTransaction, CheckViolation, InsufficientPri
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.investment.domain.baseline_programme import (
     BaselineProgrammeResult,
@@ -87,6 +88,7 @@ _PINS = (
     ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "d963a917a0857c7b99666af4e6304f070f05bdd9370e1f3501611ecec829959f"),
+    ("o16-economic-capture-publication.sql", "660ac3c75a756afb86cfd74e855408b0514bf53bc1e0b6229a31f7ea01330135"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -137,6 +139,14 @@ _O16_PHYSICAL_CAPTURE = text("""
         :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))
     )
 """)
+_SEAL_O16_CAPTURE = text(str(_O16_PHYSICAL_CAPTURE).replace(
+    "_capture_o16_opening_physical_v1", "_seal_staged_o16_economic_capture_v1",
+))
+_READ_O16_Q02 = text("""
+    SELECT * FROM dayu_platform.quant_artifacts
+    WHERE tenant_id=:tenant_id AND schema_name='investment.own-economic-capture'
+""")
+_CAPTURE_ACK_LOSS = "synthetic O16 capture COMMIT acknowledgement loss"
 _P1_BOOTSTRAP_SHA = "9cd8d7321487a9b1e9c6697b9be7d25c3edb2bfefa5f2fe566688baea3e2a3a6"
 _P08_ADOPTION = Path(__file__).resolve().parents[6] / "docs/reviews" / (
     "root-business-P08-V1a-dual0-final600-Root-finite-complete17-rule-adoption-v7390a-20261019.json"
@@ -1204,3 +1214,77 @@ def test_o16_rejects_q74_committed_with_other_opening_manifest(
         assert isinstance(failure := rejected.value.orig, CheckViolation)
         assert failure.diag.message_primary == "O16_OPENING_ECONOMIC_MANIFEST_INVALID"
         assert owner.execute(_ABSENT, keys).one() == (0, 0, 0, 0)
+
+
+def test_o16_seals_real_q02_capture_and_recovers_commit_ack_loss(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证原 Q02 事务回滚、真实 COMMIT 后 ACK 丢失及精确持久读回。"""
+    admin, app = shadow_v6_candidate_pg
+    keys, _, _, _, _ = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        o11._complete_inputs(installer, keys)
+        before = _read_economic_rows(installer, tenant, _ECONOMIC + _BASELINE_RELS)
+    v6._assert_rejected(app, _SEAL_O16_CAPTURE, keys, "42501",
+                        "permission denied for function _seal_staged_o16_economic_capture_v1")
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with rr.connect() as operator:
+        transaction = operator.begin()
+        v6._tenant(operator, keys)
+        operator.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        abandoned = operator.execute(_SEAL_O16_CAPTURE, keys).mappings().one()
+        transaction.rollback()
+    with admin.begin() as observer:
+        assert observer.execute(_READ_O16_Q02, keys).one_or_none() is None
+
+    issued: RowMapping | None = None
+    original_commit = rr.dialect.do_commit
+    with rr.connect() as operator, rr.connect() as observer:
+        operator_driver = operator.connection.driver_connection
+        assert observer.connection.driver_connection is not operator_driver
+
+        def commit_then_lose_ack(connection: PoolProxiedConnection) -> None:
+            """实际提交后向首次调用端丢弃本地返回。驱动或合成传输失败时抛异常。"""
+            original_commit(connection)
+            if connection.driver_connection is operator_driver:
+                raise OSError(_CAPTURE_ACK_LOSS)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rr.dialect, "do_commit", commit_then_lose_ack)
+            with pytest.raises(OSError, match=_CAPTURE_ACK_LOSS), operator.begin():
+                v6._tenant(operator, keys)
+                operator.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                captured = operator.execute(_O16_PHYSICAL_CAPTURE, keys).mappings().one()
+                issued = operator.execute(_SEAL_O16_CAPTURE, keys).mappings().one()
+                assert issued["inline_bytes"] == captured["capture_bytes"]
+                assert issued["artifact_id"] == abandoned["artifact_id"]
+        operator.invalidate()
+        with observer.begin():
+            v6._tenant(observer, keys)
+            row = observer.execute(_READ_O16_Q02, keys).mappings().one()
+            assert issued is not None and row == issued and (row["state"], row["row_version"]) == ("SEALED", 2)
+            assert row["sealed_at"] == row["created_at"]
+            body = loads(row["inline_bytes"])
+            receipt = loads(row["producer_receipt_bytes"])
+            assert sha256(row["producer_receipt_bytes"]).hexdigest() == row["producer_receipt_sha256"]
+            assert receipt["source_refs"] == body["sources"]["sources"]
+            assert body["captured_at"] == approvals._wire_timestamp(row["created_at"])
+            prefix: JsonValue = {**body["header"]["schema"], "profile_name": "OWN_ECONOMIC_CAPTURE_V1", "profile_version": 1}
+            preimage: JsonValue = {"logical_document": body, "storage": {"kind": "INLINE"},
+                                   "source_refs": receipt["source_refs"]}
+            digest = codec._domain_hash("DAYU_PG_RETAINED_BUSINESS_CONTENT_V1",
+                                        codec._canonical(prefix) + b"\x00" + codec._canonical(preimage))
+            assert digest == row["artifact_content_sha256"] == receipt["artifact"]["artifact_content_sha256"]
+            first_xmin = observer.execute(text("""SELECT xmin::text FROM dayu_platform.quant_artifacts
+                WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1
+            """), {"tenant_id": tenant, "id": row["artifact_id"]}).scalar_one()
+            observer.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+            assert observer.execute(_SEAL_O16_CAPTURE, keys).mappings().one() == row
+        with observer.begin():
+            assert observer.execute(text("""SELECT xmin::text FROM dayu_platform.quant_artifacts
+                WHERE tenant_id=:tenant_id AND artifact_id=:id AND artifact_version=1
+            """), {"tenant_id": tenant, "id": row["artifact_id"]}).scalar_one() == first_xmin
+            assert _read_economic_rows(observer, tenant, _ECONOMIC + _BASELINE_RELS) == before
