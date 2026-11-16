@@ -73,13 +73,16 @@ def _market_document(
     return document, roster, calendar_digest
 
 
-def prepare_native_buy_market(admin: Engine, policy: Row, *, security_id: UUID | None = None) -> NativeBuyMarket:
+def prepare_native_buy_market(
+    admin: Engine, policy: Row, *, security_id: UUID | None = None, quote_price_minor: int | None = None,
+) -> NativeBuyMarket:
     """按提交 Q09 的真实知识窗、证券映射和日历提交独立合成 Q02 报价及可交易性。
 
     Args:
         admin: 已安装原物理约束的隔离管理引擎。
         policy: 原 O08 公开入口提交的精确 Q09 整行。
         security_id: 使用原 QP 中的指定证券。省略时使用首项。
+        quote_price_minor: 可选合成成交单价。省略时沿用原报价夹具。
     Returns:
         用于首写 Q03/Q04 和原应用执行的完整持久来源。
     Raises:
@@ -129,7 +132,11 @@ def prepare_native_buy_market(admin: Engine, policy: Row, *, security_id: UUID |
 
         def selected(scope: Row, deviation: str) -> tuple[dict[str, JsonValue], list[JsonValue], str]:
             """将既有报价构造器限定为本策略的单一执行窗口。"""
-            return _market_document(scope, deviation, knowledge, unit)
+            document, roster, calendar_digest = _market_document(scope, deviation, knowledge, unit)
+            if quote_price_minor is not None:
+                assert isinstance(quotes := document["quotes"], list) and isinstance(quote := quotes[0], dict)
+                quote["price_minor"] = quote_price_minor
+            return document, roster, calendar_digest
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(sources, "_STAMP", cutoff_at)
