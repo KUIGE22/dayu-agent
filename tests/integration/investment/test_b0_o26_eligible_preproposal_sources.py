@@ -46,6 +46,7 @@ from tests.integration.investment import o08_native_buy_policy_parents as policy
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
 from tests.integration.investment import test_b0_buy_combined_public_deployment as buy
+from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_decision_batch_storage_guard as batch_guard
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_human_brief_external_gate as reviewers
@@ -67,6 +68,10 @@ from tests.integration.investment import test_b0_staged_sell_admission_job as se
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
+from tests.integration.investment.o08_native_buy_settlement_fixture import (
+    install_native_buy_settlement,
+    settle_native_policy_buy,
+)
 from tests.integration.investment.o08_native_buy_execution_fixture import (
     NativeBuyMarket,
     _activate_buy_config,
@@ -419,7 +424,7 @@ def _stage_preproposal(
     opening_lots: tuple[OpeningLot, ...] | None = None, sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
     reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
-    protected_execution_inputs: bool = False,
+    protected_execution_inputs: bool = False, next_open_lead: timedelta | None = None,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -438,6 +443,7 @@ def _stage_preproposal(
         incomplete_reference_coverage: 从覆盖期中故意移除原已收盘时点。
         misproject_reference: 原记录为前收盘，但投影故意改成较晚时点。
         protected_execution_inputs: 使用原账本的共同开仓时钟和有效成交报价窗口。
+        next_open_lead: 从隔离数据库时钟到合成下一开盘的间隔。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -466,7 +472,7 @@ def _stage_preproposal(
         now = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(now, datetime)
     now = now.astimezone(timezone.utc)
-    due = now + timedelta(minutes=20 if protected_execution_inputs else 2)
+    due = now + (next_open_lead if next_open_lead is not None else timedelta(minutes=20 if protected_execution_inputs else 2))
     cutoff = min(now.replace(microsecond=0) - timedelta(seconds=1),
                  due.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1))
     if forward_reference:
@@ -1008,15 +1014,15 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
     all_portfolios = mode != "plan"
-    protected_mode = mode in ("member-buy", "authorized-buy", "member-sell", "authorized-sell")
+    protected_mode = mode in ("member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell")
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
     semantic_order = securities[1], securities[0], securities[2]
     weights = tuple(zip(securities, (0, 300_000, 0), strict=True))
@@ -1032,6 +1038,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
         prior_close_minor=137 if protected_mode else 100,
         protected_execution_inputs=protected_mode,
+        next_open_lead=timedelta(minutes=7) if mode=="settled-buy" else None,
     )
     assert first_ref is not None
     assert isinstance(tenant := keys["tenant_id"], UUID)
@@ -1045,7 +1052,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     quotes = {securities[0]: (first_market, first_mark, first_ref)}
     for security in securities[1:]:
         market = prepare_native_buy_market(
-            admin, policy, security_id=security, quote_price_minor=200 if mode=="authorized-buy" and security==securities[1] else None,
+            admin, policy, security_id=security, quote_price_minor=200 if mode in ("authorized-buy", "settled-buy") and security==securities[1] else None,
         )
         quotes[security] = (
             market, stage_r21_market_mark(admin, market),
@@ -1153,7 +1160,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     with admin.begin() as reviewer:
         v6._tenant(reviewer, scope)
         approve_r21_prior_close(reviewer, absent, quotes[securities[-1]][2])
-    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"):
+    if mode in ("treatment", "eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"):
         with rr.begin() as owner:
             v6._tenant(owner, scope)
             owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
@@ -1165,7 +1172,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             admin, app, monkeypatch, tenant, {**absent, "tenant": tenant}, {**crossed, "tenant": tenant},
             shared_opening=protected_mode,
         )
-        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"):
+        if mode in ("eligible-treatment", "proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"):
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
@@ -1178,11 +1185,11 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                 for security, decision in zip(semantic_order[:2], (AssessmentDecisionV1.CAUTION, AssessmentDecisionV1.REJECT),
                                               strict=True)
             ]
-            if mode in ("proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"):
+            if mode in ("proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"):
                 _verify_mixed_o26_o27(
                     admin, app, monkeypatch, tenant, scope, list(issued), {**absent, "tenant": tenant}, mode=mode,
                     execution_config=(
-                        (quotes[securities[1]][0] if mode in ("member-buy", "authorized-buy") else first_market, _settlement_deadline_us(policy))
+                        (quotes[securities[1]][0] if mode in ("member-buy", "authorized-buy", "settled-buy") else first_market, _settlement_deadline_us(policy))
                         if protected_mode else None
                     ),
                 )
@@ -1277,7 +1284,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def _verify_mixed_o26_o27(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row,
-    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-buy", "authorized-buy", "member-sell", "authorized-sell"],
+    baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "member-sell", "authorized-sell"],
     execution_config: tuple[NativeBuyMarket, int] | None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
@@ -1414,9 +1421,12 @@ def _verify_mixed_o26_o27(
         _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs)
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
-    elif mode in ("member-buy", "authorized-buy"):
+    elif mode in ("member-buy", "authorized-buy", "settled-buy"):
         assert execution_config is not None
-        _verify_mixed_buy(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-buy")
+        _verify_mixed_buy(
+            admin, app, monkeypatch, tenant, drafts[0], execution_config,
+            authorized=mode!="member-buy", settle=mode=="settled-buy",
+        )
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
@@ -1451,9 +1461,20 @@ def _issue_mixed_execution_member(
     return store, scope, claim, params
 
 
+def _install_mixed_buy_profile(admin: Engine, sell_profile: str) -> str:
+    """在隔离库共装混合 BUY，返回新发行摘要。旧发行或固定安装字节漂移时抛异常。"""
+    name, digest = _MIXED_BUY_SQL
+    with admin.begin() as installer:
+        installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
+        assert installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()").scalar_one() == sell_profile
+        profile = installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_mixed_buy_deployment_v1()").scalar_one()
+        assert isinstance(profile, str) and profile not in (buy._COMBINED_BODY_SHA, sell_profile)
+        return profile
+
+
 def _verify_mixed_buy(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
-    configuration: tuple[NativeBuyMarket, int], *, authorized: bool,
+    configuration: tuple[NativeBuyMarket, int], *, authorized: bool, settle: bool,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -1461,12 +1482,8 @@ def _verify_mixed_buy(
     """
     profile = buy._COMBINED_BODY_SHA
     if authorized:
-        _install_mixed_execution_lanes(admin, authorized=True)
-        with admin.begin() as installer:
-            installer.exec_driver_sql(_pinned(_SQL / _MIXED_BUY_SQL[0], _MIXED_BUY_SQL[1]).decode(),
-                                      execution_options=_NO_PARAMETERS)
-            profile = installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_mixed_buy_deployment_v1()").scalar_one()
-        assert isinstance(profile, str) and profile != buy._COMBINED_BODY_SHA
+        sell_profile = _install_mixed_execution_lanes(admin, authorized=True)
+        profile = _install_mixed_buy_profile(admin, sell_profile)
         _authorize_mixed_opening(admin, monkeypatch, proposal)
     else:
         with admin.begin() as installer:
@@ -1506,6 +1523,8 @@ def _verify_mixed_buy(
             assert _read_economic_rows(reader, tenant, buy.fill._TABLES)==durable
         receipt = complete_shadow_execution_job(store, scope, claim, result)
         assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+        if settle:
+            _settle_mixed_buy(admin, app, monkeypatch, params)
         return
     with admin.begin() as reader:
         durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
@@ -1518,6 +1537,19 @@ def _verify_mixed_buy(
     assert "_read_single_buy_population_v1" in (failure.diag.context or "")
     with admin.begin() as reader:
         assert _read_economic_rows(reader, tenant, buy.fill._TABLES) == durable
+
+
+def _settle_mixed_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, params: Row) -> None:
+    """从已提交混合 BUY 的原 Q21 接续 O15，校验确认、到期领取与提交确认恢复。
+
+    入队、日期、原生结算状态或独立读回不匹配时抛出数据库异常或断言。
+    """
+    install_native_buy_settlement(admin)
+    with admin.begin() as conn:
+        v6._tenant(conn, params)
+        pending: Row = dict(conn.execute(settlement._OBLIGATION, params).mappings().one())
+    retained = settle_native_policy_buy(admin, app, pending, monkeypatch)
+    assert retained.unit_id == pending["unit_id"] and retained.quantity == pending["quantity"]
 
 
 def _install_mixed_execution_lanes(admin: Engine, *, authorized: bool) -> str:
@@ -1548,6 +1580,7 @@ def _verify_mixed_sell(
     """从实际混合 Q42 执行原 SELL，核对资金拒绝回滚或授权后的成交。"""
     profile = _install_mixed_execution_lanes(admin, authorized=authorized)
     if authorized:
+        _install_mixed_buy_profile(admin, profile)
         v6._assert_rejected(app, text("""
             UPDATE dayu_platform.unit_arm_continuation_checkpoints SET last_effect_kind='FILL'
             WHERE tenant_id=:tenant
