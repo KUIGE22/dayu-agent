@@ -35,6 +35,7 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment import test_b0_unit_outcome_ineligible as ineligible
+from tests.integration.investment.mixed_billing_brief_fixture import approve_mixed_billing_brief, install_mixed_billing_brief
 from tests.integration.investment.mixed_unit_outcome_fixture import (
     approve_mixed_forward_sources,
     approve_mixed_research_policy,
@@ -279,8 +280,8 @@ def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: py
 
 def verify_mixed_common_outcome(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row,
-) -> Row:
-    """共装原阶段入口，提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回原 Q53 键；失配时抛异常。"""
+) -> tuple[Row, Row]:
+    """提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回 Q53 键及预先批准的简报身份。"""
     population = {
         "materialized_unit_count": frozen["frozen_materialized_unit_count"],
         "materialized_unit_manifest_root_sha256": frozen["frozen_materialized_unit_manifest_root_sha256"],
@@ -297,7 +298,10 @@ def verify_mixed_common_outcome(
         conn.exec_driver_sql(codec._pinned(no_effect._SOURCE, no_effect._SHA).decode(), execution_options=archive._NO_PARAMETERS)
         conn.exec_driver_sql(codec._pinned(_NO_EFFECT_CUT_SQL, _NO_EFFECT_CUT_PIN).decode(),
                              execution_options=archive._NO_PARAMETERS)
-        experiment = {name: frozen[name] for name in three._EXPERIMENT}
+        install_mixed_billing_brief(conn)
+    experiment = {name: frozen[name] for name in three._EXPERIMENT}
+    approval = approve_mixed_billing_brief(admin, {**experiment, "tenant": experiment["tenant_id"]}, monkeypatch)
+    with admin.begin() as conn:
         approve_mixed_research_policy(conn, {**experiment, "tenant": experiment["tenant_id"]})
         keys = shared._make_draft(conn, experiment, population, cost, forward_count=2, label_count=2, calibration_count=16)
         _bind_marks(conn, keys, monkeypatch)
@@ -372,4 +376,4 @@ def verify_mixed_common_outcome(
             source = reader.execute(shared._TERMINAL_SOURCE, receipt).mappings().one()
             assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
             assert source["effect_kind"] in ("FILL", "SETTLEMENT")
-    return keys
+    return keys, approval

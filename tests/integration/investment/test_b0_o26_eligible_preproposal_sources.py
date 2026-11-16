@@ -73,6 +73,7 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
+from tests.integration.investment.mixed_billing_brief_fixture import LEDGER_GATE, publish_and_acknowledge_mixed_billing_brief
 from tests.integration.investment.mixed_brief_inputs_fixture import seal_mixed_brief_inputs
 from tests.integration.investment.mixed_common_outcome_fixture import (
     verify_mixed_common_outcome,
@@ -515,6 +516,7 @@ def _stage_preproposal(
     policy, security, _ = usd._commit_policy(
         admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
         security_weights=security_weights, execution_at_cutoff=protected_execution_inputs,
+        required_external_gate_codes=(LEDGER_GATE,) if mixed_templates is not None else (),
         return_window_seconds=int(timedelta(days=2).total_seconds()) if mixed_templates is not None else 1,
     )
     market = prepare_native_buy_market(admin, policy)
@@ -1583,7 +1585,7 @@ def _verify_mixed_o26_o27(
             _freeze_mixed_execution_batch(admin, app, monkeypatch, proposal)
             frozen = _freeze_mixed_experiment_population(admin, app, monkeypatch, proposal)
             cost = _seal_mixed_cost_cut(admin, app, monkeypatch, frozen)
-            snapshot = verify_mixed_common_outcome(admin, app, monkeypatch, frozen, cost)
+            snapshot, brief_approval = verify_mixed_common_outcome(admin, app, monkeypatch, frozen, cost)
             verify_mixed_ineligible_outcomes(admin, app, monkeypatch, snapshot)
             verify_mixed_eligible_outcomes(admin, app, monkeypatch, snapshot)
             install_mixed_evaluation_fixture(admin, app, snapshot)
@@ -1592,7 +1594,8 @@ def _verify_mixed_o26_o27(
             with admin.begin() as reader:
                 reader.exec_driver_sql("SET TRANSACTION READ ONLY")
                 economics = _read_economic_rows(reader, tenant, _ECONOMIC)
-            seal_mixed_brief_inputs(admin, app, snapshot, sealed, monkeypatch)
+            brief_input = seal_mixed_brief_inputs(admin, app, snapshot, sealed, monkeypatch)
+            publish_and_acknowledge_mixed_billing_brief(admin, app, brief_input, brief_approval, monkeypatch)
             with admin.begin() as reader:
                 reader.exec_driver_sql("SET TRANSACTION READ ONLY")
                 assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics

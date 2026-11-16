@@ -6,7 +6,7 @@ from json import loads
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, PoolProxiedConnection, text
+from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 
 from dayu.investment.domain.evidence import JsonValue
 from tests.integration.investment import test_b0_human_brief_assessment_claim_items as claims
@@ -80,15 +80,19 @@ _PHYSICAL_ROWS = text("""
 """)
 
 
-def _install_for_brief(admin: Engine, keys: Row) -> None:
-    """装配原 Q68/Q72 和独立 P09 容量审批，原终态时钟或计数异常时抛断言。"""
+def install_mixed_brief_inputs(conn: Connection) -> None:
+    """装配原 Q68/Q72 和同批验证器，来源字节失配时抛异常。"""
+    conn.exec_driver_sql(codec._pinned(outcomes._SQL, outcomes._PIN).decode(), execution_options=archive._NO_PARAMETERS)
+    legacy.install_human_brief_input_seal_fixture(conn)
+    conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
+    p09.install_p09_brief_input_fixture(conn)
+    metrics.install_p09_brief_recovery_metrics_fixture(conn)
+
+
+def _prepare_knowledge(admin: Engine, keys: Row) -> None:
+    """以原知识头和独立 P09 容量审批准备封存。"""
     with admin.begin() as conn:
         v6._tenant(conn, keys)
-        conn.exec_driver_sql(codec._pinned(outcomes._SQL, outcomes._PIN).decode(), execution_options=archive._NO_PARAMETERS)
-        legacy.install_human_brief_input_seal_fixture(conn)
-        conn.exec_driver_sql(codec._pinned(_SQL, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
-        p09.install_p09_brief_input_fixture(conn)
-        metrics.install_p09_brief_recovery_metrics_fixture(conn)
         incident.seed_brief_incident_genesis_fixture(conn, keys)
         knowledge = list(conn.execute(_EVENT, keys).mappings())
         assert {event["arm_code"] for event in knowledge} == {"Q0", "A1"}
@@ -201,7 +205,7 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row) -> None:
 
 def seal_mixed_brief_inputs(admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch) -> Row:
     """以原 SYSTEM O42 生成同批 Q68/Q72，验证真实提交确认丢失及精确重放。"""
-    _install_for_brief(admin, keys)
+    _prepare_knowledge(admin, keys)
     v6._assert_rejected(app, p09._SEAL, keys, "42501", f"permission denied for function {p09._ENTRY}")
     written: Row = {}
     with system.staged_system_engine(admin) as executor:
