@@ -47,7 +47,7 @@ DECLARE
     records_after json;
     invalid constant text:='SHADOW_SELL_FILL_EFFECT_MANIFEST_INVALID';
 BEGIN
-    IF (effect.arm_code='Q0' AND (effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version)=('FILL',0,1)
+    IF (effect.arm_code IN ('Q0','A1','A2') AND (effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version)=('FILL',0,1)
         AND num_nonnulls(effect.effect_bundle_sha256,effect.child_manifest_bytes,effect.child_manifest_root_sha256,
                          effect.cash_projection_before_root_sha256,effect.cash_projection_after_root_sha256,
                          effect.lot_projection_before_root_sha256,effect.lot_projection_after_root_sha256)=0

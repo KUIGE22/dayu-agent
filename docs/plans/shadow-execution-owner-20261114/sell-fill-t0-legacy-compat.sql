@@ -11,7 +11,7 @@ AS $body$
         ('dayu_platform.guard_q048_storage_v1()',
          '0fe1b749cd09a801cdbe7153b3f054c9e8bada65cc8c35f26ba37a5cdebf56db','cfd7cf4020d36df0c710d7c662333082fee4dbcff9f98cb1797dd4960710f568'),
         ('dayu_platform.fee_positive_population_exact_v1(dayu_platform.shadow_fee_accruals,dayu_platform.shadow_fills,dayu_platform.shadow_orders,dayu_platform.quant_policy_snapshots)',
-         '4ed23411f23000f0e68d9fe536d15ecebb9be24e84b7e924cbc6008fe11b8606','c375572eb7028b923567e2960194ae172c199181b472801ed610e43fac61c829'),
+         '4ed23411f23000f0e68d9fe536d15ecebb9be24e84b7e924cbc6008fe11b8606','e3a6bea8c4ac065829c6f8aedb8dc8a8fac320382d0e87418eae559af897152b'),
         ('dayu_shadow_execution._verify_buy_producer_deployment_v1()',
          'f064dbe8bf844a4549d371a4203ec23d33a088bc85375c4df082eede48ff1a12','d430b874c8557f29c2f2481fdda9c285bb1e2dd1e32062be7890905510856fcd'),
         ('dayu_shadow_execution._verify_buy_combined_deployment_v1()',

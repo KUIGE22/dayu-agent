@@ -33,11 +33,11 @@ pytestmark = pytest.mark.integration
 _PINS = (
     (fees._SQL, fees._PIN),
     (fees._Q48_SQL, fees._Q48_PIN),
-    ("sell-fill-effect-manifest.sql", "edb1d34bbf9971186462a2f5e2c2c1b31359c6eb580a25f57c547c255b6459b1"),
-    ("sell-fill-t0-positive-native.sql", "74d200d26d599a166390478cce7b912b710352d51f8b9d9e63c32deef405376f"),
+    ("sell-fill-effect-manifest.sql", "4cc12c7697341aa0fbc6d480d01a66fc7547e74f859880c5dc4530ebb2796f4c"),
+    ("sell-fill-t0-positive-native.sql", "eca5e4eb5bff8a8f1695bdbed74037ca3a79e31ffc9463984c2163ab04e12608"),
     (fees._Q18_SQL, fees._Q18_PIN),
-    ("sell-fill-t0-surplus-native.sql", "34a2432e320c166a7118e38bfb6b0fa061877ecc04a4b800b52afa5d4beee15e"),
-    ("sell-fill-t0-native-install.sql", "e8403e7dd100de1fde63704875bb82a2b9bbb09334332d6256f51ea91badf6fa"),
+    ("sell-fill-t0-surplus-native.sql", "4285a4611dff5ce83b1fbe63e27a854c72bf0479c64b63bed055f45036ac68df"),
+    ("sell-fill-t0-native-install.sql", "01291045fcfc61034c6b5ab4f363a0755c7fe98b104cb27f19f95978504a95c1"),
     ("sell-fill-t0-write.sql", "112900fda11adf12c54905e3c844e12ba1acd3b48c451088e4b050def1eddc2b"),
 )
 _Q18_ARCHIVE = "full88-P2a-C9-transition-authoring-20261024/q018-storage.sql"

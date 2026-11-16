@@ -61,7 +61,7 @@ DECLARE
     cumulative_fee numeric;
     invalid constant text:='SHADOW_SELL_FILL_NATIVE_LEAF_INVALID';
 BEGIN
-    IF (p_order.arm_code='Q0' AND p_order.side='SELL' AND p_order.state='ACCEPTED'
+    IF (p_order.arm_code IN ('Q0','A1','A2') AND p_order.side='SELL' AND p_order.state='ACCEPTED'
         AND p_order.order_version=1 AND p_order.row_version=2 AND p_order.filled_quantity=0
         AND p_order.closed_at IS NULL AND p_order.created_effect_kind='ADMISSION' AND p_order.created_effect_ordinal=0
         AND (p_order.last_effect_bundle_id,p_order.last_effect_bundle_version,p_order.last_effect_bundle_sha256,

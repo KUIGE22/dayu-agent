@@ -94,7 +94,7 @@ BEGIN
     ) OR EXISTS (
         SELECT 1 FROM (VALUES
             ('dayu_shadow_execution._plan_sell_fill_t0_checkpoint_v1(dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.execution_effect_bundles,dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders,dayu_platform.shadow_fills)',
-             '57277247483dc2a13e903fa122351a138776799f8db0ab06c6057d970c5ef4a4','i',false,true,'plpgsql','pg_catalog.record'),
+             'f7a0fbd0598c97221d984fd4f695c4b3a9a92aabb285c1100fbc657ff5c7ac53','i',false,true,'plpgsql','pg_catalog.record'),
             ('dayu_shadow_execution._read_sell_fill_t0_native_evidence_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders)',
              '4aeca2f1c5fe444dbc54360e4620c12d39b754ae07f5d25bb5ce308bca0a723a','s',false,true,'plpgsql','pg_catalog.record'),
             ('dayu_shadow_execution._sell_fill_t0_witness_hash_v1(dayu_shadow_execution.sell_fill_t0_checkpoint_witnesses_v1,json)',
@@ -106,7 +106,7 @@ BEGIN
             ('dayu_shadow_execution._record_sell_fill_t0_checkpoint_witness_v1(dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.execution_effect_bundles,dayu_platform.execution_effect_bundles,dayu_platform.shadow_orders,dayu_platform.shadow_fills,bytea)',
              '75516b35e6abb892e786642838c74585b9e43abd4b8d89f622be5a1db1d1b006','v',false,false,'plpgsql','dayu_platform.unit_arm_continuation_checkpoints'),
             ('dayu_shadow_execution._assert_sell_fill_t0_checkpoint_child_v1(dayu_platform.execution_effect_bundles,json)',
-             'f2ac6194a4cf4b63ebb224ee8f0d86c846d57b8315366a1bccd2a533b90c739e','s',false,false,'plpgsql','pg_catalog.void'),
+             '642bee7ae1c3dd3e973fae17e4626c25b1a1eaae35479539c51da4652d271d81','s',false,false,'plpgsql','pg_catalog.void'),
             ('dayu_shadow_execution._assert_sell_fill_t0_checkpoint_cas_v1(dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.unit_arm_continuation_checkpoints)',
              '11859bf1ec2e7afe373bf8702b57a9f2ac6dd45d6a30f57bc531e4d2a468bf02','s',false,false,'plpgsql','pg_catalog.void'),
             ('dayu_shadow_execution._require_sell_fill_t0_witness_commit_v1()',

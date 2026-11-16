@@ -88,7 +88,7 @@ END;
     RETURN '"' || p_value || '"';
   END IF;
   v_length := pg_catalog.char_length(p_value);$after$))),
-        ('dayu_shadow_execution._sell_t0_legacy_routines_v1()','05295c35e22bc3e4d288641a9a5667ca7ee9ded8b1aeec339b9ab3e4d4847879','870ffe6d1124d86658f4915a313479c322f79cb77c56080f078d909a3f8ab2b8',
+        ('dayu_shadow_execution._sell_t0_legacy_routines_v1()','dc904b128bb649e3040fd533cb91249bb6d3bc3f66bcd02cd5b95d899e734dc0','36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39',
          jsonb_build_array(jsonb_build_array($before$    VALUES
 $before$,$after$    VALUES
         ('dayu_platform._ledger_opening_plan_v2(uuid,uuid,bigint)','58b2a131d88e29d7a767463edf2b2f9464894b222ca75c992af4f856c93d1e63','97b54e42f14187be1b76852f2e1df8f0cdcdc10c8da74a260253e5f910b4a9b9'),
@@ -102,11 +102,11 @@ $after$))),
       AND ((n.nspname='dayu_shadow_execution' AND c.relname IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1','request_members_v1'))
            OR (n.nspname='dayu_g02_funding' AND c.relname='approvals_v1'));$after$),jsonb_build_array($before$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 3$before$,$after$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 4$after$))),
         ('dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-         '266f1e4f98704664303d5ea4eec60e2afaade47daaa3a5d8d9601f1516ce4eb8',
-         '9ca326bad721204d5d5ea8a5163eb3c0e9183f1e4b38eb76a4a541e182298f05',
+         'f3c924077ae71a6f2ea9ac439f184838e2c77e157cfe5b269f49fbaef9683d73',
+         'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
          jsonb_build_array(
-             jsonb_build_array('05295c35e22bc3e4d288641a9a5667ca7ee9ded8b1aeec339b9ab3e4d4847879',
-                 '870ffe6d1124d86658f4915a313479c322f79cb77c56080f078d909a3f8ab2b8'),
+             jsonb_build_array('dc904b128bb649e3040fd533cb91249bb6d3bc3f66bcd02cd5b95d899e734dc0',
+                 '36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39'),
              jsonb_build_array('985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e',
                  '6fb72f4de7c4c5c4cf6de175a0a50907d46f7cbaee792e83d985c4748f4d2204')))
     ) entries(signature,predecessor_sha256,successor_sha256,changes)

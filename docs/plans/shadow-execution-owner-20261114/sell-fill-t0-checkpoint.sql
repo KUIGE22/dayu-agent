@@ -26,7 +26,7 @@ BEGIN
         SELECT 1 FROM pg_catalog.jsonb_each(dayu_shadow_execution._buy_fill_transition_last_fx_v1(p_admission)) s
         WHERE s.value='null'::jsonb OR s.value IS DISTINCT FROM order_doc->s.key
            OR s.value IS DISTINCT FROM order_doc->('created_'||pg_catalog.substr(s.key,6))
-    ) OR (p_effect.arm_code='Q0' AND (p_effect.effect_kind,p_effect.effect_ordinal,p_effect.effect_bundle_version)=('FILL',0,1)
+    ) OR (p_effect.arm_code IN ('Q0','A1','A2') AND (p_effect.effect_kind,p_effect.effect_ordinal,p_effect.effect_bundle_version)=('FILL',0,1)
         AND (p_admission.effect_kind,p_admission.effect_ordinal,p_admission.effect_bundle_version)=('ADMISSION',0,1)
         AND p_admission.effect_bundle_sha256=dayu_platform._economic_hash_v1_internal(
             'DAYU_EFFECT_BUNDLE_SOURCE_V1',pg_catalog.convert_to(dayu_platform._economic_q066_hash_json_v1_internal(p_admission),'UTF8'))
@@ -58,6 +58,15 @@ BEGIN
     expected_before:=pg_catalog.jsonb_populate_record(NULL::dayu_platform.unit_arm_continuation_checkpoints,
         checkpoint_identity||pg_catalog.jsonb_build_object('state','PROPOSAL_INCLUDED','row_version',2,
             'supersession_version',0,'created_at',p_before.created_at));
+    IF p_effect.arm_code IN ('A1','A2') THEN
+        IF (p_before.consumption_disposition='USABLE'
+            AND num_nonnulls(p_before.assessment_execution_evidence_id,p_before.evidence_version,p_before.evidence_sha256)=3)
+            IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
+        expected_before.assessment_execution_evidence_id:=p_before.assessment_execution_evidence_id;
+        expected_before.evidence_version:=p_before.evidence_version;
+        expected_before.evidence_sha256:=p_before.evidence_sha256;
+        expected_before.consumption_disposition:='USABLE';
+    END IF;
     expected_before.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected_before);
     IF p_before IS DISTINCT FROM expected_before THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
@@ -396,6 +405,20 @@ BEGIN
     SELECT w.* INTO STRICT witness FROM dayu_shadow_execution.sell_fill_t0_checkpoint_witnesses_v1 w
     WHERE (w.tenant_id,w.effect_bundle_id,w.effect_bundle_version,w.effect_bundle_sha256)
           =(p_effect.tenant_id,p_effect.execution_effect_bundle_id,p_effect.effect_bundle_version,p_effect.effect_bundle_sha256);
+    IF p_effect.arm_code IN ('A1','A2') AND NOT EXISTS (
+        SELECT 1 FROM dayu_platform.risk_verdicts r
+        JOIN dayu_platform.treatment_lines t USING (
+            tenant_id,experiment_id,experiment_version,experiment_config_sha256,decision_batch_id,decision_batch_version,
+            decision_batch_sha256,arm_id,arm_code,portfolio_id,portfolio_version,portfolio_sha256,unit_id,unit_version,
+            unit_sha256,candidate_id,security_id,treatment_line_id,treatment_line_version,treatment_line_sha256)
+        WHERE (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_sha256,r.risk_verdict_id,r.verdict_sha256,r.arm_id,r.arm_code)
+             =(p_effect.tenant_id,p_effect.proposal_id,p_effect.proposal_version,p_effect.proposal_sha256,
+               p_effect.risk_verdict_id,p_effect.verdict_sha256,p_effect.arm_id,p_effect.arm_code)
+          AND (t.treatment_reason,t.evidence_state,t.consumption_disposition)=('RISK_REDUCING','VALIDATED','USABLE')
+          AND (t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)
+             =((witness.checkpoint_before).assessment_execution_evidence_id,(witness.checkpoint_before).evidence_version,
+               (witness.checkpoint_before).evidence_sha256)
+    ) THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
     anchor:=dayu_shadow_execution._read_sell_fill_t0_anchor_v1(p_effect);
     SELECT e.* INTO STRICT evidence FROM dayu_shadow_execution._read_sell_fill_t0_native_evidence_v1(
         p_effect,witness.order_before) e;

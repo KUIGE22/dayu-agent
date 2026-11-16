@@ -163,13 +163,13 @@ $old_route$;
     new_route constant text:=$new_route$ IF EXISTS (
   SELECT 1 FROM (VALUES
     ('dayu_shadow_execution._sell_t0_legacy_routines_v1()',
-     '05295c35e22bc3e4d288641a9a5667ca7ee9ded8b1aeec339b9ab3e4d4847879','sql',true,0,ARRAY['search_path=pg_catalog, pg_temp']),
+     'dc904b128bb649e3040fd533cb91249bb6d3bc3f66bcd02cd5b95d899e734dc0','sql',true,0,ARRAY['search_path=pg_catalog, pg_temp']),
     ('dayu_shadow_execution._assert_sell_fill_t0_native_v1(boolean)',
-     '9f77887766067a392790bc494a1a79df1622179c97a2300f983c0478f53d6119','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
+     '1bdc5954dc9dc215ceb6ad07f83440badbef056aeed71b2e12e84c9fe5ba73c4','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
     ('dayu_shadow_execution._assert_sell_fill_positive_native_v1()',
-     '1ba5f616ca491b9d4b0c80f81de5f2ceed57b538f6eed25ea91ce0799e9cfdd7','plpgsql',false,0,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
+     '6b64e4fa467a3f3f657ab7319a4f5319ad495d7ca7cf43c7e657ede20eb2221d','plpgsql',false,0,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
     ('dayu_shadow_execution._assert_sell_fill_t0_surplus_native_v1(boolean)',
-     '83ee03304f5eb4577f4126a17e545c68800572b3e491c0770dc8a201fdb4c3e5','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC'])
+     '5854a17bd5124cbb9f55afcb5fd84f0ebc31e66a9032387b1dab7dc0bdc43fd1','plpgsql',false,1,ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC'])
   ) s(signature,digest,routine_language,retset,defaults,settings)
   LEFT JOIN pg_catalog.pg_proc f ON f.oid=pg_catalog.to_regprocedure(s.signature)
   WHERE f.oid IS NULL OR f.prokind<>'f' OR f.proretset IS DISTINCT FROM s.retset
@@ -245,7 +245,7 @@ BEGIN
     WHERE p.oid='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)'::regprocedure;
     successor:=replace(original.prosrc,old_route,new_route);
     IF encode(sha256(convert_to(original.prosrc,'UTF8')),'hex') IS DISTINCT FROM '4bc1860e857c1538bb8346403a024da3f9e66696ef9e7e9b2ae9454675a3d2f4'
-       OR encode(sha256(convert_to(successor,'UTF8')),'hex') IS DISTINCT FROM '62f0cb8b629f1475d555455efa0797e4cffa1d052ef609c85cc486c18dc6d407'
+       OR encode(sha256(convert_to(successor,'UTF8')),'hex') IS DISTINCT FROM '7c41403377e5c74baa8e04a5a88d690b71ec7d8f27782b1e54c8d0ea07620aa3'
        OR length(original.prosrc)-length(replace(original.prosrc,old_route,''))<>length(old_route)
        OR original.prokind<>'f' OR original.proretset OR original.proisstrict OR NOT original.prosecdef
        OR original.provolatile<>'v' OR original.proparallel<>'u' OR original.pronargdefaults<>0

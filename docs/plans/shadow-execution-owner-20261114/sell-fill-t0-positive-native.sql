@@ -56,10 +56,11 @@ BEGIN
             convert_to(dayu_platform._economic_q066_hash_json_v1_internal(effect),'UTF8'))
         AND effect.child_manifest_root_sha256=dayu_platform._economic_hash_v1_internal(
             'DAYU_EFFECT_CHILD_MANIFEST_V2',effect.child_manifest_bytes)
-        AND (effect.arm_code,effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version,
+        AND effect.arm_code IN ('Q0','A1','A2')
+        AND (effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version,
              effect.expected_fill_count,effect.expected_fee_accrual_count,effect.expected_order_event_count,
              effect.expected_checkpoint_count,effect.expected_settlement_obligation_count,effect.expected_reservation_delta_count)
-            =('Q0','FILL',0,1,1,1,1,1,0,2)
+            =('FILL',0,1,1,1,1,1,0,2)
         AND effect.expected_ledger_transaction_count IN (4,5)
         AND effect.expected_ledger_posting_count=2*effect.expected_ledger_transaction_count
         AND (array_lower(p_population.transaction_rows,1),cardinality(p_population.transaction_rows),
@@ -311,7 +312,7 @@ DECLARE
     branch constant text:=$branch$
 BEGIN
  IF (p_fee.incremental_fee_minor>0 AND p_order.side='SELL' AND p_fill.fill_side='SELL'
-     AND p_fee.arm_code='Q0' AND (p_fee.bundle_effect_kind,p_fee.bundle_effect_ordinal,p_fee.effect_bundle_version,
+     AND p_fee.arm_code IN ('Q0','A1','A2') AND (p_fee.bundle_effect_kind,p_fee.bundle_effect_ordinal,p_fee.effect_bundle_version,
           p_fee.fill_ordinal,p_fee.fee_ordinal)=('FILL',0,1,0,0)
      AND p_fill.quantity=p_order.ordered_quantity
      AND EXISTS (
@@ -412,11 +413,11 @@ BEGIN
              AND NOT EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',owner_oid))) a
                              WHERE a.grantee<>owner_oid)
              AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')
-                 ='c375572eb7028b923567e2960194ae172c199181b472801ed610e43fac61c829'
+                 ='e3a6bea8c4ac065829c6f8aedb8dc8a8fac320382d0e87418eae559af897152b'
        ) OR EXISTS (
            SELECT 1 FROM (VALUES
                ('dayu_shadow_execution._assert_sell_fill_positive_fee_plan_v1(dayu_shadow_execution.sell_fill_fee_population_v1,dayu_platform.quant_policy_snapshots)',
-                '639b8b4f662e52f7a6b660c42691e70106334e39a9afdc5a93fd47a63281ed0a','s',false,'pg_catalog.void'),
+                '255fe0c245e97c6b580f3cb10898987eaeee7d5e70afb7da45084fa2f59d5e07','s',false,'pg_catalog.void'),
                ('dayu_shadow_execution._register_sell_fill_positive_fee_v1(dayu_shadow_execution.sell_fill_fee_population_v1,dayu_platform.quant_policy_snapshots)',
                 '076e23fa6679dce0eb44c48d936627427a736c4518fd22214631b481ebc2e5f7','v',false,'pg_catalog.void'),
                ('dayu_shadow_execution._read_sell_fill_positive_fee_population_v1(dayu_platform.shadow_fee_accruals,dayu_platform.shadow_fills,dayu_platform.shadow_orders,dayu_platform.quant_policy_snapshots)',

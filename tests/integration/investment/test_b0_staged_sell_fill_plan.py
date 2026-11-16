@@ -51,7 +51,7 @@ pytestmark = pytest.mark.integration
 
 _PINS = (
     ("sell-fill-source.sql", "f938d46a913f36bf4ea4d397d069508cc7900fcac9300a43f8e23f5702d0ff44"),
-    ("sell-fill-native-leaves.sql", "1af8c406e8cad67001d2ba36175e91b66fceece453a206a77acd6d9cd8aa3464"),
+    ("sell-fill-native-leaves.sql", "ea16dde0e9a1bdf86ddccee6e7f349318764cfdb8dbe8ccdc89e89693374fbcc"),
     ("sell-fill-ledger-plan.sql", "a3c7db7d9bdba6bcac1f2180023ec8367a50d2c31dbf5f6b6f9bb0f3bd1101f5"),
     ("sell-fill-locked-plan.sql", "dabdc26d8c39d2ce0d5af89001517ee2ed0bace56b73ac7a15229039afdb141c"),
     ("sell-fill-candidate.sql", "0238757c078fb3a25f7a4335e0fd7229e5da4ffd6dc3b33b44018df2da8f85fc"),

@@ -340,8 +340,8 @@ BEGIN
             '_read_request_member_v1','_member_request_id_v1','_guard_mixed_request_member_v1',$after$),jsonb_build_array($before$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1'))$before$,$after$'guard_q016_storage_v1','guard_q017_storage_v1','guard_q048_storage_v1',
             '_read_staged_o27_execution_member_v1','_read_staged_o27_retained_v1','_assert_staged_o26_prefix_v1'))$after$),jsonb_build_array($before$IS DISTINCT FROM 24 THEN$before$,$after$IS DISTINCT FROM 32 THEN$after$),jsonb_build_array($before$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1')$before$,$after$IN ('sell_admission_replay_v1','sell_admission_job_receipts_v1','request_members_v1')$after$),jsonb_build_array($before$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 2$before$,$after$IF jsonb_array_length(relation_catalog) IS DISTINCT FROM 3$after$)))
         ,('dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-          '62f0cb8b629f1475d555455efa0797e4cffa1d052ef609c85cc486c18dc6d407',
-          '266f1e4f98704664303d5ea4eec60e2afaade47daaa3a5d8d9601f1516ce4eb8',
+          '7c41403377e5c74baa8e04a5a88d690b71ec7d8f27782b1e54c8d0ea07620aa3',
+          'f3c924077ae71a6f2ea9ac439f184838e2c77e157cfe5b269f49fbaef9683d73',
           jsonb_build_array(jsonb_build_array(
               'e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535',
               '985a0ccc2521dc86e2849c756972f63386875bf7b5320f1fe31661911eabe28e')))

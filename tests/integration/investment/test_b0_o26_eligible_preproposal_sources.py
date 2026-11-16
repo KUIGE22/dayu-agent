@@ -133,15 +133,15 @@ _PINS = (
 )
 _O27_SQL = ("o27-opening-risk.sql", "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9")
 _MEMBER_REQUEST_SQL = ("shadow-execution-member-request.sql", "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098")
-_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "3e6d2de64f705868961bac95c233ae56960b6b4cda9b403c487bbee9fcb93cfc")
+_MIXED_SELL_SQL = ("sell-mixed-execution.sql", "943d3c11ae239ba1aefcd79b59208fd15480ef23874b4568e82a59a499dc840a")
 _O26_MIXED_SQL = ("o26-mixed-proposal.sql", "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d")
 _FUNDING_AUTH_MISSING = (
     "FUNDING_SOURCE_AUTH_MISSING:investment.shadow-funding-snapshot:"
     "independent_fixed_producer_caller_config_context_authorization_bytes_unbound"
 )
 _G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
-_G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0b702cb0ed3f4f40161c31c5a8005e367f9215adf5b280654c78862fdf2de419")
-_MIXED_BUY_SQL = ("buy-mixed-execution.sql", "8a047591a628f46c33efa2136f904a44958b4f8696d84007e3cbd8f585f68fdf")
+_G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0d87ba18037bdfe787a15f23d35b7a8bc9325d2b98d05d9081f5b942a6796c4f")
+_MIXED_BUY_SQL = ("buy-mixed-execution.sql", "7fe9cce0187450691fac83395d538b6cff3ac712aa7fb91cac2c26ba89d82961")
 _APPROVE_G02 = text("""
     SELECT dayu_g02_funding.approve_funding_v1(
         :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:policy_snapshot_sha256,
@@ -1512,7 +1512,7 @@ def _verify_mixed_o26_o27(
             admin, app, monkeypatch, tenant, drafts[0], execution_config,
             authorized=mode!="member-buy", settle=mode in ("settled-buy", "costed-buy", "costed-buy-sell"),
             sibling_sell_market=sibling_sell_market,
-            peer_cap_proposal=drafts[2] if mode=="costed-buy-sell" else None,
+            peer_proposals=drafts[1:] if mode=="costed-buy-sell" else None,
         )
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
@@ -1620,8 +1620,9 @@ def _verify_mixed_peer_cap(
 def _verify_assessed_sell_sources(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposals: list[Row],
     configuration: tuple[NativeBuyMarket, int], profile: str,
+    *, bearer: bytes | None = None,
 ) -> None:
-    """以原 Job 验证 A1/A2 研究前驱和准入，并检查失败时的事务回滚。"""
+    """以原 Job 验证 A1/A2 研究前驱、准入、持久成交和确认丢失恢复。"""
     market, deadline_us = configuration
     with admin.begin() as installer:
         installer.exec_driver_sql("DROP TRIGGER fixture_peer_cas_proof ON dayu_platform.shadow_portfolios")
@@ -1657,18 +1658,29 @@ def _verify_assessed_sell_sources(
             GRANT EXECUTE ON FUNCTION dayu_platform.fixture_assessed_sell_admission(uuid,uuid,uuid,uuid,bigint,text,uuid,uuid)
             TO dayu_platform_app;
         """, execution_options=_NO_PARAMETERS)
-    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
-    credentials, _ = v6._seed_request(admin, retained_proposal=proposals[0], enqueue_job=False)
-    assert isinstance(bearer := credentials["bearer"], bytes)
+    if bearer is None:
+        _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch, producer_body_sha256=profile)
+        credentials, _ = v6._seed_request(admin, retained_proposal=proposals[0], enqueue_job=False)
+        raw_bearer = credentials["bearer"]
+        assert isinstance(raw_bearer, bytes)
+        bearer = raw_bearer
     with system.staged_system_engine(admin) as executor:
         for proposal, head in zip(proposals, (1, 2), strict=True):
             with executor.execution_options(isolation_level="REPEATABLE READ").begin() as writer:
                 v6._tenant(writer, proposal)
                 _, sale = tuple(writer.execute(_MATERIALIZE_O27, proposal).mappings())
-            _, _, _, params = _issue_mixed_execution_member(admin, app, tenant, proposal, sale, "SELL", bearer=bearer)
+            store, scope, claim, params = _issue_mixed_execution_member(
+                admin, app, tenant, proposal, sale, "SELL", bearer=bearer,
+            )
+            keys = {**params, "portfolio": sale["portfolio_id"], "unit": sale["unit_id"]}
             with admin.begin() as reader:
                 reader.exec_driver_sql("SET TRANSACTION READ ONLY")
                 before = _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS)
+                cash = reader.execute(text("""
+                    SELECT balance_minor::bigint FROM dayu_platform.shadow_cash_accounts
+                    WHERE (tenant_id,portfolio_id)=(:tenant,:portfolio)
+                """), keys).scalar_one()
+                assert isinstance(cash, int)
                 v6._tenant(reader, params)
                 reader.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
                 assert reader.execute(text("""
@@ -1680,7 +1692,6 @@ def _verify_assessed_sell_sources(
                          ((m.risk).tenant_id,(m.risk).portfolio_id,(m.risk).portfolio_version,(m.risk).portfolio_sha256)
                     CROSS JOIN LATERAL dayu_shadow_execution._read_mixed_sell_opening_v1(m.risk,p) o
                 """), params).one() == (sale["risk_verdict_id"], "RISK_REDUCING", head, True)
-            keys = {**params, "portfolio": sale["portfolio_id"], "unit": sale["unit_id"]}
             with app.connect() as writer:
                 tx = writer.begin()
                 v6._tenant(writer, params)
@@ -1690,21 +1701,26 @@ def _verify_assessed_sell_sources(
                 """), keys).one() == ("PROPOSAL_INCLUDED", 2, "USABLE", True, head+1, head,
                                       ["SELL_FEE_CASH_CEILING", "SELL_QUANTITY"])
                 tx.rollback()
-            with pytest.raises(DBAPIError) as denied, app.begin() as writer:
-                v6._tenant(writer, params)
-                writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
-                writer.execute(v6._EXECUTE, params).one()
-            assert isinstance(failure := denied.value.orig, CheckViolation)
-            assert "_plan_sell_fill" in (failure.diag.context or ""), failure.diag.message_primary
             with admin.begin() as reader:
                 assert _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS) == before
+            _verify_mixed_sell_ack(admin, app, monkeypatch, store, scope, claim, params, sale, _MIXED_SELL_RELATIONS,
+                                   predecessor=head, expected_cash=cash+137*10-207)
+            with admin.begin() as reader:
+                assert reader.execute(text("""
+                    SELECT q.state,q.consumption_disposition,
+                           (q.assessment_execution_evidence_id,q.evidence_version,q.evidence_sha256)=
+                           (t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)
+                    FROM dayu_platform.unit_arm_continuation_checkpoints q
+                    JOIN dayu_platform.treatment_lines t USING (tenant_id,portfolio_id,portfolio_version,unit_id,arm_id,arm_code)
+                    WHERE (q.tenant_id,q.portfolio_id,q.unit_id)=(:tenant,:portfolio,:unit)
+                """), keys).one()==("SETTLED","USABLE",True)
 
 
 def _verify_mixed_buy(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row,
     configuration: tuple[NativeBuyMarket, int], *, authorized: bool, settle: bool,
     sibling_sell_market: NativeBuyMarket | None = None,
-    peer_cap_proposal: Row | None = None,
+    peer_proposals: list[Row] | None = None,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -1775,8 +1791,11 @@ def _verify_mixed_buy(
             )
             _verify_mixed_sell_ack(admin, app, monkeypatch, sell_store, sell_scope, sell_claim, sell_params, sell_risk,
                                    _MIXED_SELL_RELATIONS, predecessor=3, expected_cash=cash+137*10-207)
-        if peer_cap_proposal is not None:
-            _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, peer_cap_proposal)
+        if peer_proposals is not None:
+            assert sibling_sell_market is not None and sell_profile is not None and bearer is not None
+            _verify_mixed_peer_cap(admin, app, monkeypatch, tenant, peer_proposals[1])
+            _verify_assessed_sell_sources(admin, app, monkeypatch, tenant, peer_proposals,
+                                          (sibling_sell_market, deadline_us), sell_profile, bearer=bearer)
         if settle:
             _settle_mixed_buy(admin, app, monkeypatch, params, sibling_sell=sibling_sell_market is not None)
         return
@@ -1981,8 +2000,8 @@ def _verify_mixed_sell_ack(
         """), keys).scalar_one()==207
         assert reader.execute(text("""
             SELECT balance_minor,reserved_minor FROM dayu_platform.shadow_cash_accounts
-            WHERE (tenant_id,arm_code)=(:tenant,'Q0')
-        """), params).one()==(expected_cash,0)
+            WHERE (tenant_id,portfolio_id)=(:tenant,:portfolio)
+        """), keys).one()==(expected_cash,0)
         assert reader.execute(text("""
             SELECT economic_commit_ordinal,prior_commit_ordinal FROM dayu_platform.shadow_projection_receipts
             WHERE (tenant_id,portfolio_id)=(:tenant,:portfolio)

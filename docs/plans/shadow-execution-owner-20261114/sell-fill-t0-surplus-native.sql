@@ -25,13 +25,15 @@ BEGIN
       AND w.writer_xid=pg_current_xact_id_if_assigned();
     effect:=(witness.population).effect;
     fee_row:=(witness.population).fee_row;
-    IF (p_before.arm_code,p_before.reservation_purpose,p_before.resource_kind,p_before.state,p_after.state)
-         IS DISTINCT FROM ('Q0','SELL_FEE_CASH_CEILING','CASH','HELD','RELEASED')
+    IF p_before.arm_code NOT IN ('Q0','A1','A2')
+       OR p_before.arm_code IS DISTINCT FROM effect.arm_code
+       OR (p_before.reservation_purpose,p_before.resource_kind,p_before.state,p_after.state)
+         IS DISTINCT FROM ('SELL_FEE_CASH_CEILING','CASH','HELD','RELEASED')
        OR (effect.tenant_id,effect.execution_effect_bundle_id,effect.effect_bundle_version,effect.effect_bundle_sha256)
          IS DISTINCT FROM (witness.tenant_id,witness.effect_id,witness.effect_version,witness.effect_sha256)
-       OR (effect.arm_code,effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version,
+       OR (effect.effect_kind,effect.effect_ordinal,effect.effect_bundle_version,
             effect.expected_reservation_delta_count,effect.expected_ledger_transaction_count,effect.expected_ledger_posting_count)
-         IS DISTINCT FROM ('Q0','FILL',0,1,2,5,10)
+         IS DISTINCT FROM ('FILL',0,1,2,5,10)
        OR ((p_before.remaining_amount>fee_row.incremental_fee_minor AND fee_row.incremental_fee_minor>0)
             AND (p_after.filled_amount,p_after.released_amount) =
                 (fee_row.incremental_fee_minor,p_before.remaining_amount-fee_row.incremental_fee_minor)
@@ -72,11 +74,11 @@ BEGIN
        OR EXISTS (
            SELECT 1 FROM (VALUES
                ('dayu_platform.guard_q018_storage_v1()',
-                CASE WHEN p_successor THEN 'c67f51d2699ab9d57ee948be339784ea01caf3515cb5afd9cff7614b05453487'
+                CASE WHEN p_successor THEN '4454aa584721981c3f61b5d5de74415d8dccc1aaed49a270c608d1825af05f8e'
                      ELSE '262c22a338bafd7f5c5e5b54effd47774a1a1ff36a45a3e1cb264b8ac2458273' END,
                 'v',true,'pg_catalog.trigger',ARRAY['search_path=pg_catalog, dayu_platform','row_security=on']),
                ('dayu_shadow_execution._assert_sell_fill_t0_surplus_cas_v1(dayu_platform.shadow_reservations,dayu_platform.shadow_reservations)',
-                '14df089a0a3b15a5161ae2a9c17038822443dc5595ac0e9de78be5e0037ae36d','v',false,'pg_catalog.void',
+                'b6f9387acb18e52f7f25f2066db43f0cc86986695fbe0e0e94d68681abadd8ff','v',false,'pg_catalog.void',
                 ARRAY['search_path=pg_catalog, pg_temp','row_security=on','TimeZone=UTC']),
                ('dayu_shadow_execution._assert_sell_fee_fill_reservation_close_v1(dayu_platform.execution_effect_bundles,dayu_platform.shadow_reservations,dayu_platform.shadow_reservations)',
                 'b2e2a121e605980e64737354a99ab37f23abaeee5bc8d81f2a58ef833fc60c0d','v',false,'pg_catalog.void',
@@ -113,7 +115,7 @@ DECLARE
     original pg_catalog.pg_proc%ROWTYPE;
     installed pg_catalog.pg_proc%ROWTYPE;
     old_marker constant text:='    -- R_CLOSE_OR_INVERSE';
-    branch constant text:=$branch$    IF (OLD.state='HELD' AND NEW.state='RELEASED' AND OLD.arm_code='Q0'
+    branch constant text:=$branch$    IF (OLD.state='HELD' AND NEW.state='RELEASED' AND OLD.arm_code IN ('Q0','A1','A2')
         AND OLD.reservation_purpose='SELL_FEE_CASH_CEILING' AND OLD.resource_kind='CASH'
         AND (NEW.last_effect_kind,NEW.last_effect_ordinal,NEW.last_effect_bundle_version)=('FILL',0,1)) IS TRUE THEN
         PERFORM dayu_shadow_execution._assert_sell_fill_t0_surplus_cas_v1(OLD,NEW);

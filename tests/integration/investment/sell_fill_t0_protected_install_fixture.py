@@ -6,9 +6,9 @@ from tests.integration.investment import test_b0_staged_late_no_send as staged
 from tests.integration.investment import test_b0_staged_sell_fill_plan as prior
 from tests.integration.investment import test_b0_staged_sell_fill_t0_write as writer
 
-_LEGACY = ("sell-fill-t0-legacy-compat.sql", "0b877b0bd0115b8e4d53a2b9cac48eb20b8b46aa891a3c00c7d961a8eb213ef8")
+_LEGACY = ("sell-fill-t0-legacy-compat.sql", "05cc5baf8e55d948b71322b3aeff74dc74a8800ab2ee6f7d3957f3b3d0064872")
 _COMBINED = ("sell-admission-fill-t0-combined.sql", "9ec808282163b63a13263bb7f0dfa446cbc3bf0d704e92d2bb6e7a6acf54637b")
-_DEPLOYMENT = ("sell-protected-fill-t0-deployment.sql", "bc34acfb59aeb6fa67c73072e02e6acf55e06d5029dcce6479e528dcabeda620")
+_DEPLOYMENT = ("sell-protected-fill-t0-deployment.sql", "1d4c4f0d15a15f0214a5f170f12d3054dab3952a3b8e5402444257c106f474e8")
 _LEGACY_PROFILE = "SELECT dayu_shadow_execution._verify_sell_admission_deployment_v1()"
 _PROTECTED_PROFILE = "SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()"
 

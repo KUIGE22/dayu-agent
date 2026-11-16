@@ -196,7 +196,7 @@ BEGIN
     END IF;
     SELECT * INTO STRICT registry FROM pg_proc WHERE oid=to_regprocedure(registrar_sig);
     IF encode(sha256(convert_to(registry.prosrc,'UTF8')),'hex')
-       IS DISTINCT FROM '870ffe6d1124d86658f4915a313479c322f79cb77c56080f078d909a3f8ab2b8'
+       IS DISTINCT FROM '36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39'
        OR length(registry.prosrc)-length(replace(registry.prosrc,registrar_anchor,''))<>length(registrar_anchor) THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid,DETAIL=registrar_sig;
     END IF;
@@ -299,11 +299,11 @@ BEGIN
     END IF;
     RETURN dayu_shadow_execution._execute_locked_sell_admission_fill_t0_v1$after$))),
         (9,'dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)',
-         '9ca326bad721204d5d5ea8a5163eb3c0e9183f1e4b38eb76a4a541e182298f05',
+         'ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222',
          jsonb_build_array(
              jsonb_build_array('c3db2685bdaaa2301d874acb67516b93ca0a6455edcde513bbdb9606c6b41d45',8),
              jsonb_build_array('08cf06d3e2a8c57d932842e468733bb9d03956d1dfeb98d60418c323698db35f',7),
-             jsonb_build_array('870ffe6d1124d86658f4915a313479c322f79cb77c56080f078d909a3f8ab2b8',0)))
+             jsonb_build_array('36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39',0)))
     ) entries(sequence,signature,predecessor,edits) ORDER BY sequence
     LOOP
         IF item.sequence=9 THEN
@@ -361,11 +361,11 @@ BEGIN
     IF p_oid='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)'::regprocedure THEN
         routine_signature:='dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)';
         expected_live:='@SUCCESSOR@';
-        expected_prior:='9ca326bad721204d5d5ea8a5163eb3c0e9183f1e4b38eb76a4a541e182298f05';
+        expected_prior:='ef84eaf444a51aa1a5f86a5f7f839a8e1948129610729fdeccceaccfd85fc222';
     ELSIF p_oid='dayu_shadow_execution._sell_t0_legacy_routines_v1()'::regprocedure THEN
         routine_signature:='dayu_shadow_execution._sell_t0_legacy_routines_v1()';
         expected_live:='@REGISTRY@';
-        expected_prior:='870ffe6d1124d86658f4915a313479c322f79cb77c56080f078d909a3f8ab2b8';
+        expected_prior:='36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39';
     ELSE
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='SHADOW_MIXED_BUY_INSTALL_CONFLICT';
     END IF;
