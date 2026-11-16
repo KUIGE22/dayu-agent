@@ -1,5 +1,6 @@
 """使用原生 O39 和 O33 完成已截取的 BUY/VETO 同批结果。"""
 
+from collections.abc import Callable
 from datetime import datetime
 
 import pytest
@@ -62,7 +63,10 @@ def _observe_final_row(admin: Engine, keys: Row, writer_pid: int) -> Row:
         return dict(observer.execute(publication._ROW, keys).mappings().one())
 
 
-def publish_held_buy_veto_outcome(admin: Engine, keys: Row, monkeypatch: pytest.MonkeyPatch) -> Row:
+def publish_held_buy_veto_outcome(
+    admin: Engine, keys: Row, monkeypatch: pytest.MonkeyPatch, *,
+    write_metrics: Callable[[Connection, Row], None] = _write_remaining_metrics,
+) -> Row:
     """提交真实合成批次的十六条度量和七根，丢失确认后独立读回并重放。"""
     before: Row = {}
     receipt: Row = {}
@@ -71,7 +75,7 @@ def publish_held_buy_veto_outcome(admin: Engine, keys: Row, monkeypatch: pytest.
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
         with rr.begin() as metrics:
             v6._tenant(metrics, keys)
-            _write_remaining_metrics(metrics, keys)
+            write_metrics(metrics, keys)
         commit = rr.dialect.do_commit
         with rr.connect() as writer:
             backend = writer.connection.driver_connection

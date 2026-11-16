@@ -79,6 +79,7 @@ from tests.integration.investment.mixed_common_outcome_fixture import (
     verify_mixed_ineligible_outcomes,
 )
 from tests.integration.investment.mixed_unit_outcome_fixture import verify_mixed_eligible_outcomes
+from tests.integration.investment.mixed_outcome_publication_fixture import publish_mixed_outcome
 from tests.integration.investment.o08_genesis8_coinstall import GENESIS_VERIFY_SHA256, install_genesis8_for_protected_buy
 from tests.integration.investment.o08_native_buy_evidence_fixture import install_native_buy_evidence_guards
 from tests.integration.investment.o08_native_buy_settlement_fixture import (
@@ -1582,6 +1583,7 @@ def _verify_mixed_o26_o27(
             snapshot = verify_mixed_common_outcome(admin, app, monkeypatch, frozen, cost)
             verify_mixed_ineligible_outcomes(admin, app, monkeypatch, snapshot)
             verify_mixed_eligible_outcomes(admin, app, monkeypatch, snapshot)
+            publish_mixed_outcome(admin, app, monkeypatch, snapshot)
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")

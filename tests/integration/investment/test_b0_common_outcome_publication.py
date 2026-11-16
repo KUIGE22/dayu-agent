@@ -46,13 +46,17 @@ _ROW = text("""
     SELECT * FROM dayu_platform.common_outcome_snapshots
     WHERE tenant_id=:tenant_id AND outcome_snapshot_id=:outcome_snapshot_id
 """)
+_UNIT_ORDER = "decision_batch_id,unit_id,unit_version"
 _ROOTS = (
     ("portfolio_snapshot", "PORTFOLIO_SNAPSHOTS", "shadow_portfolio_snapshots", "CASE arm_code WHEN 'Q0' THEN 0 WHEN 'A1' THEN 1 ELSE 2 END"),
     ("portfolio_outcome", "PORTFOLIO_OUTCOMES", "portfolio_outcomes", "CASE arm_code WHEN 'Q0' THEN 0 WHEN 'A1' THEN 1 ELSE 2 END"),
-    ("unit_outcome", "UNIT_OUTCOMES", "unit_outcomes", "CASE arm_code WHEN 'Q0' THEN 0 WHEN 'A1' THEN 1 ELSE 2 END"),
-    ("forward_snapshot", "FORWARD_SNAPSHOTS", "common_forward_return_snapshots", "unit_id"),
-    ("label", "CORRECTNESS_LABELS", "assessment_correctness_labels", "unit_id"),
-    ("pair_comparison", "PAIR_COMPARISONS", "pair_deltas", "CASE left_arm_code WHEN 'Q0' THEN 0 ELSE 1 END,right_arm_code ASC"),
+    ("unit_outcome", "UNIT_OUTCOMES", "unit_outcomes",
+     f"{_UNIT_ORDER},CASE arm_code WHEN 'Q0' THEN 0 WHEN 'A1' THEN 1 ELSE 2 END"),
+    ("forward_snapshot", "FORWARD_SNAPSHOTS", "common_forward_return_snapshots",
+     f"{_UNIT_ORDER},forward_snapshot_id,forward_snapshot_version"),
+    ("label", "CORRECTNESS_LABELS", "assessment_correctness_labels", f"{_UNIT_ORDER},assessment_id,assessment_version"),
+    ("pair_comparison", "PAIR_COMPARISONS", "pair_deltas",
+     f"{_UNIT_ORDER},CASE left_arm_code WHEN 'Q0' THEN 0 ELSE 1 END,right_arm_code"),
     ("calibration_metric", "CALIBRATION_METRICS", "assessment_calibration_metrics",
      'metric_code COLLATE "C",decision_bucket COLLATE "C",confidence_lower_ppm,confidence_upper_ppm,bucket_key_sha256 COLLATE "C"'),
 )
@@ -108,12 +112,15 @@ def _install_and_seed(
 def _verify_roots(engine: Engine, keys: final._Row, receipt: final._Row) -> None:
     """独立用 Python 复算同截面七个封存根。过程不修改任何状态。"""
     with engine.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
         v6._tenant(conn, keys)
         for column, domain, relation, ordering in _ROOTS:
             rows: list[JsonValue] = list(conn.execute(text(f"""
                 SELECT dayu_platform._outcome_projection_json_v1(to_jsonb(c)) FROM dayu_platform.{relation} c
-                WHERE c.tenant_id=:tenant_id AND c.outcome_snapshot_id=:outcome_snapshot_id ORDER BY {ordering}
+                WHERE (c.tenant_id,c.outcome_snapshot_id,c.outcome_snapshot_version,c.outcome_snapshot_sha256)
+                    =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+                ORDER BY {ordering}
             """), keys).scalars())
             assert receipt[f"{column}_manifest_root_sha256"] == codec._domain_hash(
                 f"DAYU_OUTCOME_{domain}_V1", codec._canonical(rows),
