@@ -148,16 +148,17 @@ def prepare_native_buy_market(admin: Engine, policy: Row) -> NativeBuyMarket:
 def _seed_portfolio(
     conn: Connection, experiment: Row, tenant: UUID, stamp: datetime, market: NativeBuyMarket,
     *, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
-    opening_ids: OpeningResourceIds | None = None,
+    opening_ids: OpeningResourceIds | None = None, registered_arm_code: str = "Q0",
 ) -> Row:
     """在指定事务、实验及时间写入 Q0/Q15，返回 Q15，父键或资金来源失配时报错。"""
     experiment_key = {name: experiment[name] for name in phase._EXPERIMENT_KEY}
     if registered_arm_id is None:
+        assert registered_arm_code == "Q0"
         arm = {**phase._arm(experiment_key), "created_at": stamp}
         phase._insert(conn, phase._ARMS, arm)
         registered_arm_id = arm["arm_id"]
         assert isinstance(registered_arm_id, UUID)
-    identity = {**experiment_key, "arm_id": registered_arm_id, "arm_code": "Q0",
+    identity = {**experiment_key, "arm_id": registered_arm_id, "arm_code": registered_arm_code,
                 **phase.snapshots._ids("portfolio")}
     root, commit = phase._named_digest("o08-genesis-manifest"), phase._named_digest("o08-genesis-commit")
     if opening_ids is None:
@@ -188,6 +189,25 @@ def _seed_portfolio(
     return portfolio
 
 
+def _seed_opening_lots(
+    conn: Connection, portfolio: Row, entries: tuple[OpeningLot, ...], security: UUID, market_date: str, stamp: datetime,
+) -> list[Row]:
+    """按组合与开仓清单写入合成 Q17 后像并返回原顺序。原表守卫拒绝时传播异常。"""
+    lots: list[Row] = []
+    for entry in entries:
+        lot: Row = {
+            **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": entry.lot,
+            "security_id": security, "acquired_market_date": entry.acquired_on(market_date),
+            "creation_origin": "OPENING", "quantity": entry.quantity, "settled_quantity": entry.quantity,
+            "reserved_quantity": 0, "unit_cost_minor": 137, "currency": "USD", "row_version": 0,
+            "lot_creation_sha256": phase._named_digest(f"o08-opening-lot-creation:{entry.lot}"),
+            "projection_sha256": phase._named_digest(f"o08-opening-lot-projection:{entry.lot}"), "created_at": stamp,
+        }
+        opening._insert_resource(conn, opening._LOT, lot)
+        lots.append(lot)
+    return lots
+
+
 def prepare_native_buy_preproposal_scope(
     conn: Connection, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
     *, slot_sha256: str, assessment_funding: Row | None = None, registered_arm_id: UUID | None = None,
@@ -204,18 +224,7 @@ def prepare_native_buy_preproposal_scope(
         opening_ids=opening_ids,
     )
     entries = (OpeningLot(uuid4(), uuid4()),) if opening_ids is None else opening_ids.lots
-    lots: list[Row] = []
-    for entry in entries:
-        lot: Row = {
-            **{name: portfolio[name] for name in genesis._IDENTITY}, "lot_id": entry.lot,
-            "security_id": market.security_id, "acquired_market_date": entry.acquired_on(market.cutoff_at.date().isoformat()),
-            "creation_origin": "OPENING", "quantity": entry.quantity, "settled_quantity": entry.quantity,
-            "reserved_quantity": 0, "unit_cost_minor": 137, "currency": "USD", "row_version": 0,
-            "lot_creation_sha256": phase._named_digest(f"o08-opening-lot-creation:{entry.lot}"),
-            "projection_sha256": phase._named_digest(f"o08-opening-lot-projection:{entry.lot}"), "created_at": stamp,
-        }
-        opening._insert_resource(conn, opening._LOT, lot)
-        lots.append(lot)
+    lots = _seed_opening_lots(conn, portfolio, entries, market.security_id, market.cutoff_at.date().isoformat(), stamp)
     phase._seed_unit_eligibility(conn, unit, "ELIGIBLE")
     unit_key = {name: unit[name] for name in phase._UNIT_KEY}
     assert isinstance(window := market.window["execution_window_id"], str)

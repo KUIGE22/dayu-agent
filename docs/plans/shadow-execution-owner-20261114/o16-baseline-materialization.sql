@@ -8,11 +8,11 @@ WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true)
     AND (schema_name,schema_version,artifact_version,content_mode,media_type)
         =('investment.baseline-input-snapshot',1,1,'INLINE','application/json'));
 CREATE POLICY o16_baseline_q22_writer ON dayu_platform.baseline_allocation_batches
-FOR ALL TO dayu_o16_capture_writer USING (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code='Q0')
-WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code='Q0');
+FOR ALL TO dayu_o16_capture_writer USING (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code IN ('Q0','A1','A2'))
+WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code IN ('Q0','A1','A2'));
 CREATE POLICY o16_baseline_q23_writer ON dayu_platform.baseline_allocation_lines
-FOR ALL TO dayu_o16_capture_writer USING (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code='Q0')
-WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code='Q0');
+FOR ALL TO dayu_o16_capture_writer USING (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code IN ('Q0','A1','A2'))
+WITH CHECK (tenant_id::text=current_setting('app.tenant_id',true) AND arm_code IN ('Q0','A1','A2'));
 GRANT SELECT,INSERT,UPDATE (state,row_version,sealed_at) ON dayu_platform.baseline_allocation_batches TO dayu_o16_capture_writer;
 GRANT SELECT,INSERT ON dayu_platform.baseline_allocation_lines TO dayu_o16_capture_writer;
 GRANT SELECT ON dayu_platform.baseline_allocation_batches,dayu_platform.baseline_allocation_lines TO dayu_platform_function_owner;
@@ -170,9 +170,8 @@ BEGIN
     scope_identity:=json_build_object('tenant_id',p_tenant,'experiment_id',p_experiment,
         'experiment_version',p_experiment_version,'experiment_config_sha256',p_experiment_sha,
         'decision_batch_id',p_batch,'decision_batch_version',p_batch_version,'decision_batch_sha256',p_batch_sha,
-        'arm_id',(SELECT (c.value->'value'->>'value')::uuid
-                  FROM json_array_elements(input.document->'scope'->'arm'->'columns') c WHERE c.value->>'column_name'='arm_id'),
-        'arm_code','Q0','portfolio_id',p_portfolio,'portfolio_version',p_portfolio_version,'portfolio_sha256',p_portfolio_sha,
+        'arm_id',(input.native_portfolio).arm_id,'arm_code',(input.native_portfolio).arm_code,
+        'portfolio_id',p_portfolio,'portfolio_version',p_portfolio_version,'portfolio_sha256',p_portfolio_sha,
         'baseline_allocation_batch_id',input.document->'scope'->'baseline_allocation_batch_id','baseline_version',1);
     expected:=json_populate_record(NULL::dayu_platform.baseline_allocation_batches,scope_identity);
     SELECT b.* INTO existing FROM dayu_platform.baseline_allocation_batches b
@@ -269,4 +268,59 @@ ALTER FUNCTION dayu_platform._materialize_staged_o16_baseline_v1(
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._materialize_staged_o16_baseline_v1(
     uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid,uuid,bigint,character)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+
+-- 三个自己的组合共用原 C13 锁顺序。完整取得 Q15 锁后才进入捕获或写入。
+CREATE FUNCTION dayu_platform._materialize_staged_o16_opening_batch_v1(
+    p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
+    p_batch uuid,p_batch_version bigint,p_batch_sha character,
+    p_unit uuid,p_unit_version bigint,p_unit_sha character,p_candidate uuid,p_security uuid
+) RETURNS SETOF dayu_platform.baseline_allocation_batches
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
+DECLARE
+    population record;
+    slot dayu_platform.quant_decision_slots%ROWTYPE;
+    portfolio dayu_platform.shadow_portfolios%ROWTYPE;
+    portfolios dayu_platform.shadow_portfolios[]:=ARRAY[]::dayu_platform.shadow_portfolios[];
+    invalid constant text:='O16_BASELINE_ARM_POPULATION_INVALID';
+BEGIN
+    SELECT * INTO STRICT population FROM dayu_platform._read_o26_eligible_population_v1(
+        p_tenant,p_experiment,p_experiment_version,p_experiment_sha,
+        p_batch,p_batch_version,p_batch_sha,p_unit,p_unit_version,p_unit_sha,p_candidate,p_security);
+    IF (population.batch).expected_unit_count IS DISTINCT FROM 1 OR cardinality(population.slots) IS DISTINCT FROM 3 THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    -- O26 已核实并按 Q0、A1、A2 顺序返回三个同单元原生槽。
+    FOREACH slot IN ARRAY population.slots LOOP
+        SELECT p.* INTO STRICT portfolio FROM dayu_platform.shadow_portfolios p
+        WHERE (p.tenant_id,p.experiment_id,p.experiment_version,p.experiment_config_sha256,p.arm_id,p.arm_code)
+            =(p_tenant,p_experiment,p_experiment_version,p_experiment_sha,slot.arm_id,slot.arm_code)
+        ORDER BY p.portfolio_id,p.portfolio_version FOR UPDATE;
+        IF (portfolio.state,portfolio.head_economic_commit_ordinal) IS DISTINCT FROM ('OPEN',1) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        portfolios:=array_append(portfolios,portfolio);
+    END LOOP;
+    FOREACH portfolio IN ARRAY portfolios LOOP
+        PERFORM dayu_platform._seal_staged_o16_economic_capture_v1(
+            p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
+            p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,
+            portfolio.portfolio_id,portfolio.portfolio_version,portfolio.portfolio_sha256);
+        RETURN NEXT dayu_platform._materialize_staged_o16_baseline_v1(
+            p_tenant,p_experiment,p_experiment_version,p_experiment_sha,p_batch,p_batch_version,p_batch_sha,
+            p_unit,p_unit_version,p_unit_sha,p_candidate,p_security,
+            portfolio.portfolio_id,portfolio.portfolio_version,portfolio.portfolio_sha256);
+    END LOOP;
+    RETURN;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._materialize_staged_o16_opening_batch_v1(
+    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._materialize_staged_o16_opening_batch_v1(
+    uuid,uuid,bigint,character,uuid,bigint,character,uuid,bigint,character,uuid,uuid)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;

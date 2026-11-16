@@ -1,4 +1,4 @@
--- 首次合成 Q0 基线需要已封存的经济捕获以及同一原生决策范围内的行情来源。
+-- 首次合成开仓基线需要已封存的经济捕获以及同一原生决策范围内的行情来源。
 CREATE FUNCTION dayu_platform._staged_o16_baseline_source_set_v1(p_tenant uuid,p_path json[],p_sources json[])
 RETURNS json LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on AS $body$
@@ -97,6 +97,7 @@ CREATE FUNCTION dayu_platform._read_staged_o16_baseline_capture_market_v1(
     declared_weight json,current_settled_quantity numeric,economic_target_quantity numeric,raw_settled_target_quantity numeric,
     input_snapshot_sources json,unit_source_evidence json,unit_population json,retained_capture json,selected_sell_lot json,
     native_policy dayu_platform.quant_policy_snapshots,native_unit dayu_platform.quant_experiment_units,
+    native_portfolio dayu_platform.shadow_portfolios,
     lot_size numeric,reference_price_minor numeric,available_cash_minor numeric)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' SET DateStyle='ISO,YMD' AS $body$
@@ -224,6 +225,7 @@ BEGIN
     unit_population:=population.unit_population;
     native_policy:=ctx.policy;
     native_unit:=ctx.unit;
+    native_portfolio:=ctx.portfolio;
     lot_size:=ctx.lot_size;
     reference_price_minor:=ref.reference_price_minor;
     available_cash_minor:=(ctx.cash).balance_minor-(ctx.cash).reserved_minor;

@@ -1,4 +1,4 @@
--- 复核首次单证券 Q0 开仓的输入来源。
+-- 按原生组合匹配决策槽，复核首次单证券开仓的输入来源。
 CREATE FUNCTION dayu_platform._read_o16_first_opening_context_v1(
     p_tenant uuid,p_experiment uuid,p_experiment_version bigint,p_experiment_sha character,
     p_batch uuid,p_batch_version bigint,p_batch_sha character,
@@ -53,7 +53,11 @@ BEGIN
     END IF;
     unit:=population.unit;
     batch:=population.batch;
-    slot:=population.slots[1];
+    SELECT s.* INTO STRICT slot
+    FROM unnest(population.slots) s
+    JOIN dayu_platform.shadow_portfolios p USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_id,arm_code)
+    WHERE (p.portfolio_id,p.portfolio_version,p.portfolio_sha256)=(p_portfolio,p_portfolio_version,p_portfolio_sha);
     SELECT * INTO STRICT opening_source FROM dayu_platform._read_o26_eligible_opening_v1(
         p_tenant,p_experiment,p_experiment_version,p_experiment_sha,slot.arm_id,slot.arm_code,
         p_portfolio,p_portfolio_version,p_portfolio_sha);

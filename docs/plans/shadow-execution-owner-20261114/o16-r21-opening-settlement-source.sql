@@ -101,7 +101,7 @@ BEGIN
        = (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
       AND r.sealed_policy IS NOT DISTINCT FROM p
     WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
-      AND s.decision_slot_id=p_slot AND s.arm_code='Q0' AND p.state='SEALED'
+      AND s.decision_slot_id=p_slot AND s.arm_code IN ('Q0','A1','A2') AND p.state='SEALED'
       AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE';
     -- 与前置组合读取共享 Q15 锁、原 Q74 和原 Q19/Q20 精确读回。
     SELECT * INTO STRICT native_opening FROM dayu_platform._read_o26_eligible_opening_v1(

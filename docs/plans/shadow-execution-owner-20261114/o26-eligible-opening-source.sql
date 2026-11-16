@@ -41,7 +41,7 @@ BEGIN
     IF current_setting('transaction_isolation')<>'repeatable read' THEN
         RAISE EXCEPTION USING ERRCODE='25001',MESSAGE='O26_ELIGIBLE_OPENING_REQUIRES_REPEATABLE_READ';
     END IF;
-    IF p_arm_code IS DISTINCT FROM 'Q0' THEN
+    IF (p_arm_code IN ('Q0','A1','A2')) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 

@@ -6,6 +6,7 @@ CREATE FUNCTION dayu_platform._build_staged_o16_baseline_input_v1(
     p_portfolio uuid,p_portfolio_version bigint,p_portfolio_sha character,p_expected_bytes bytea DEFAULT NULL
 ) RETURNS TABLE (input_artifact_id uuid,document json,canonical_bytes bytea,input_fingerprint character,
     native_policy dayu_platform.quant_policy_snapshots,native_unit dayu_platform.quant_experiment_units,
+    native_portfolio dayu_platform.shadow_portfolios,
     lot_size numeric,reference_price_minor numeric,available_cash_minor numeric)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC' AS $body$
@@ -112,6 +113,7 @@ BEGIN
     input_artifact_id:=ctx.input_artifact_id;
     native_policy:=ctx.native_policy;
     native_unit:=ctx.native_unit;
+    native_portfolio:=ctx.native_portfolio;
     lot_size:=ctx.lot_size;
     reference_price_minor:=ctx.reference_price_minor;
     available_cash_minor:=ctx.available_cash_minor;

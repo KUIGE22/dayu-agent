@@ -103,7 +103,7 @@ BEGIN
        = (p.tenant_id,p.policy_snapshot_id,p.policy_snapshot_version,p.policy_snapshot_sha256)
      AND sealed.sealed_policy IS NOT DISTINCT FROM p
     WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(p_tenant,p_unit,p_unit_version,p_unit_sha)
-      AND s.decision_slot_id=p_slot AND s.arm_code='Q0'
+      AND s.decision_slot_id=p_slot AND s.arm_code IN ('Q0','A1','A2')
       AND u.unit_state='ELIGIBLE' AND u.eligibility_result='ELIGIBLE'
       AND d.state='SEALED' AND i.state='SEALED' AND p.state='SEALED'
       AND d.sealed_at<=i.sealed_at AND d.sealed_at<=a.approved_at AND p.sealed_at<=i.sealed_at;

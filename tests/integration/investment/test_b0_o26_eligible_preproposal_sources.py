@@ -83,19 +83,19 @@ pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _PINS = (
     ("o26-eligible-population-source.sql", "96df2c823700d3ae0bf74c9c90e3746c6e894fe00a907cfeaf1cca8bb84c16ab"),
-    ("o26-eligible-opening-source.sql", "169f8aa449698e777a61c08a88a8bd5c2ba28c9a21cd4d689249be9c98ec28d0"),
+    ("o26-eligible-opening-source.sql", "b43dfefe7b507f34dabfa77dd7814b600d88efe2b6aeaa928139fe2462cb1ad2"),
     ("o26-eligible-market-source.sql", "2a3fb3173b3d17be1f4fbce7fbda937697a217d8a8ec501f2c6d0728c70903a1"),
-    ("o16-first-opening-sources.sql", "dd47385863e4fbc822f4636d00e361b298a6652abe9d73fb9320b187329a40ff"),
+    ("o16-first-opening-sources.sql", "534c74d100b5957c0a9bfc2cc9116cd7e71de20cc09e24b9371be23b74cfdafc"),
     ("o16-r21-valuation-source.sql", "b82d2233a0d8c95c372b4febfbc0fa9ac8864e37156becce68155b518a4c20b8"),
-    ("o16-r21-reference-source.sql", "8d8d13c34e91e901704b8a5c0a665865421760a26c30569b36b164b9a7933e54"),
-    ("o16-r21-opening-settlement-source.sql", "7ef8b308ee2a9484a7e7b6b51c90e63efa033f8deeafd1f07461091f5ff66039"),
+    ("o16-r21-reference-source.sql", "ba01378a0935fd50a9b0e037672b407f12458d5afff471b52d0fe698373cdd92"),
+    ("o16-r21-opening-settlement-source.sql", "62e8ad426dbd9b13b57223e43bece86dcbb29ecf2d433001b0a12136e86131eb"),
     ("o16-baseline-v2-content.sql", "ba1095184bfa719e6202362c08d3a1351fc4635ab9a7cbc99d6cebc08b1b913b"),
     ("o16-opening-physical-capture.sql", "f4857e7e144580f1bf2fbc314f1a6e70bef35a1c7ca09474bcabf2004828358e"),
     ("o16-economic-capture-publication.sql", "0cb18704038bd8d8279010bc178ffe442d4e4ca429f506de84ea41efd7bedf0b"),
-    ("o16-baseline-capture-market-context.sql", "f01892a134c516f6e035b6e003728b9fbd8907caea262b8af4f739e14275dcda"),
+    ("o16-baseline-capture-market-context.sql", "195f11d8b0fe8d46c9e9ddfe949cfcf792d1cf935bcae400164d11f6854b3d08"),
     ("o16-baseline-unit-sources.sql", "1bd07afd84e22155a178c45a690949e518890e6a0032412b5f5b32a57ea84553"),
-    ("o16-baseline-input-document.sql", "1d7f0a37fbb9e862f5a628388833c6cd12bdf9584acc9e99028a5d80b4ae1ed6"),
-    ("o16-baseline-materialization.sql", "1933cef3f9a378e5ffdfe3a1aedd110c9b15ccebdf9caccf02e8fce6ca767fa7"),
+    ("o16-baseline-input-document.sql", "45534b3bd56679dc575a4f198ff98d71424a230ab4b2d361810e3026140cd42c"),
+    ("o16-baseline-materialization.sql", "fac71c217d4589b5b078ad39ee04b95960e413df80fb75eb643f11c65edcaaf1"),
 )
 _O16_IDS = text("""
     SELECT * FROM dayu_platform._derive_o16_baseline_ids_v2(
@@ -157,6 +157,12 @@ _BUILD_O16_INPUT = text(str(_O16_PHYSICAL_CAPTURE).replace(
 ).replace("    )\n", ", CAST(:expected_input AS bytea)\n    )\n"))
 _MATERIALIZE_O16 = text(str(_O16_PHYSICAL_CAPTURE).replace(
     "_capture_o16_opening_physical_v1", "_materialize_staged_o16_baseline_v1",
+))
+_MATERIALIZE_O16_BATCH = text(str(_MATERIALIZE_O16).replace(
+    "_materialize_staged_o16_baseline_v1", "_materialize_staged_o16_opening_batch_v1",
+).replace(
+    ",:candidate_id,:security_id,\n        :portfolio_id,CAST(:portfolio_version AS bigint),CAST(:portfolio_sha256 AS char(64))",
+    ",:candidate_id,:security_id",
 ))
 _BASELINE_ACK_LOSS = "synthetic O16 baseline COMMIT acknowledgement loss"
 _READ_BASELINE_Q02 = text("""
@@ -1630,6 +1636,157 @@ def test_o16_baseline_materialization_rolls_back_and_recovers_commit_ack_loss(
             assert observer.execute(_MATERIALIZE_O16, keys).mappings().one() == batch
         with observer.begin():
             assert _read_economic_rows(observer, tenant, relations) == committed
+
+
+def test_o16_materializes_three_owned_baselines_as_one_transaction(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """参数为独占 PostgreSQL 和合成夹具。验证三臂事务、原生身份及重放。证据不一致时抛异常。"""
+    admin, app = shadow_v6_candidate_pg
+    keys, market, _, mark, reference = _stage_preproposal(admin, monkeypatch, forward_reference=True)
+    assert reference is not None
+    assert isinstance(tenant := keys["tenant_id"], UUID)
+    portfolios = {"Q0": keys}
+    with admin.begin() as installer:
+        _install_sources(installer)
+        v6._tenant(installer, keys)
+        for code, quantity in (("A1", 5), ("A2", 15)):
+            arm_id = installer.execute(text("""
+                SELECT arm_id FROM dayu_platform.quant_experiment_arms
+                WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,arm_code)
+                    = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:code)
+            """), {**keys, "code": code}).scalar_one()
+            stamp = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(stamp, datetime)
+            lot = OpeningLot(uuid4(), uuid4(), quantity=quantity)
+            ids = OpeningResourceIds(uuid4(), uuid4(), (lot,))
+            portfolio = buy_fixture._seed_portfolio(
+                installer, keys, tenant, stamp, market, registered_arm_id=arm_id, registered_arm_code=code,
+                opening_ids=ids,
+            )
+            buy_fixture._seed_opening_lots(installer, portfolio, ids.lots, market.security_id,
+                                          market.cutoff_at.date().isoformat(), stamp)
+            raw = read_typed_opening_manifests(installer, portfolio)
+            opening_at = installer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            assert isinstance(opening_at, datetime)
+            seed_opening_for_portfolio(
+                installer, portfolio, balance=1000, opening_time=opening_at, cash_account_id=ids.cash,
+                cash_transaction_id=ids.cash_transaction, lot_transactions=((lot.lot, lot.transaction),),
+                opening_manifests=raw,
+            )
+            portfolios[code] = portfolio
+        o11._complete_inputs(installer, keys)
+        approve_r21_mark(installer, keys, mark)
+        approve_r21_prior_close(installer, keys, reference)
+        relations = _ECONOMIC + _BASELINE_RELS + ("dayu_platform.quant_artifacts",)
+        before = _read_economic_rows(installer, tenant, relations)
+    v6._assert_rejected(app, _MATERIALIZE_O16_BATCH, keys, "42501",
+                        "permission denied for function _materialize_staged_o16_opening_batch_v1")
+    rr = admin.execution_options(isolation_level="REPEATABLE READ")
+    with admin.begin() as blocker, rr.connect() as operator:
+        assert blocker.execute(text("""
+            SELECT portfolio_id FROM dayu_platform.shadow_portfolios
+            WHERE (tenant_id,portfolio_id,portfolio_version,portfolio_sha256)
+                = (:tenant_id,:portfolio_id,:portfolio_version,:portfolio_sha256)
+            FOR UPDATE
+        """), portfolios["A2"]).scalar_one() == portfolios["A2"]["portfolio_id"]
+        transaction = operator.begin()
+        v6._tenant(operator, keys)
+        operator.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform._probe_o16_before_q15_fence() RETURNS trigger LANGUAGE plpgsql
+            SET search_path=pg_catalog,pg_temp AS $probe$
+            BEGIN
+                RAISE EXCEPTION 'O16_CAPTURE_BEFORE_ARM_LOCKS';
+            END;
+            $probe$;
+            CREATE TRIGGER o16_early_capture_probe BEFORE INSERT ON dayu_platform.quant_artifacts
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o16_before_q15_fence();
+        """, execution_options=_NO_PARAMETERS)
+        operator.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        operator.exec_driver_sql("SET LOCAL lock_timeout='250ms'")
+        with pytest.raises(DBAPIError) as locked:
+            operator.execute(_MATERIALIZE_O16_BATCH, keys).all()
+        assert isinstance(failure := locked.value.orig, LockNotAvailable)
+        assert failure.diag.context is not None and 'shadow_portfolios' in failure.diag.context
+        transaction.rollback()
+    with rr.connect() as operator:
+        transaction = operator.begin()
+        v6._tenant(operator, keys)
+        operator.exec_driver_sql("""
+            CREATE FUNCTION dayu_platform._probe_o16_third_arm() RETURNS trigger LANGUAGE plpgsql
+            SET search_path=pg_catalog,pg_temp AS $probe$
+            BEGIN
+                IF NEW.arm_code='A2' THEN
+                    IF (SELECT count(*) FROM dayu_platform.baseline_allocation_batches b
+                        WHERE b.tenant_id=NEW.tenant_id AND b.state='SEALED' AND b.arm_code IN ('Q0','A1'))<>2 THEN
+                        RAISE EXCEPTION 'O16_THIRD_ARM_PREDECESSORS_MISSING';
+                    END IF;
+                    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='O16_THIRD_ARM_TEST_PROBE';
+                END IF;
+                RETURN NEW;
+            END;
+            $probe$;
+            CREATE TRIGGER o16_third_arm_probe BEFORE INSERT ON dayu_platform.baseline_allocation_lines
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform._probe_o16_third_arm();
+        """, execution_options=_NO_PARAMETERS)
+        operator.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        with pytest.raises(DBAPIError) as rejected:
+            operator.execute(_MATERIALIZE_O16_BATCH, keys).all()
+        assert isinstance(failure := rejected.value.orig, CheckViolation)
+        assert failure.diag.message_primary == "O16_THIRD_ARM_TEST_PROBE"
+        transaction.rollback()
+    with admin.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == before
+
+    issued: list[RowMapping] = []
+    original_commit = rr.dialect.do_commit
+    with rr.connect() as owner:
+        driver = owner.connection.driver_connection
+
+        def commit_then_lose_ack(connection: PoolProxiedConnection) -> None:
+            """实际提交指定连接后丢失整批回执。驱动或合成传输失败时抛异常。"""
+            original_commit(connection)
+            if connection.driver_connection is driver:
+                raise OSError(_BASELINE_ACK_LOSS)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rr.dialect, "do_commit", commit_then_lose_ack)
+            with pytest.raises(OSError, match=_BASELINE_ACK_LOSS), owner.begin():
+                v6._tenant(owner, keys)
+                owner.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                issued = list(owner.execute(_MATERIALIZE_O16_BATCH, keys).mappings())
+                assert [batch["arm_code"] for batch in issued] == ["Q0", "A1", "A2"]
+        owner.invalidate()
+    with rr.begin() as observer:
+        assert observer.connection.driver_connection is not driver
+        v6._tenant(observer, keys)
+        artifacts = {row["artifact_id"]: row for row in observer.execute(_READ_BASELINE_Q02, keys).mappings()}
+        captures = {row["artifact_id"]: row for row in observer.execute(_READ_O16_Q02, keys).mappings()}
+        assert len(artifacts) == len(captures) == 3
+        assert {row["baseline_allocation_batch_id"]: row for row in observer.execute(_READ_BASELINE_Q22, keys).mappings()} == {
+            row["baseline_allocation_batch_id"]: row for row in issued
+        }
+        lines = {row["arm_code"]: row for row in observer.execute(_READ_BASELINE_Q23, keys).mappings()}
+        assert set(lines) == set(portfolios)
+        for batch in issued:
+            code = batch["arm_code"]
+            portfolio = portfolios[code]
+            assert batch["state"] == "SEALED" and batch["portfolio_id"] == portfolio["portfolio_id"]
+            line = lines[code]
+            current = {"Q0": 10, "A1": 5, "A2": 15}[code]
+            assert (line["current_quantity"], line["baseline_target_quantity"], line["side"]) == (current, current + 10, "BUY")
+            assert (line["baseline_sha256"], line["portfolio_id"]) == (batch["baseline_sha256"], portfolio["portfolio_id"])
+            artifact = artifacts[batch["baseline_input_artifact_id"]]
+            document = loads(artifact["inline_bytes"])
+            own = captures[UUID(document["own_economic_capture"]["artifact_id"])]
+            assert _physical_column(document["scope"]["portfolio"], "portfolio_id") == str(portfolio["portfolio_id"])
+            assert _physical_column(loads(own["inline_bytes"])["scope"]["portfolio"], "portfolio_id") == str(portfolio["portfolio_id"])
+        stable = _read_economic_rows(observer, tenant, relations)
+        assert all(stable[table] == before[table] for table in _ECONOMIC)
+        observer.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+        assert observer.execute(_MATERIALIZE_O16_BATCH, keys).mappings().all() == issued
+    with admin.begin() as observer:
+        assert _read_economic_rows(observer, tenant, relations) == stable
 
 
 def test_o16_sell_multi_lot_preserves_fifo_and_positive_fee(
