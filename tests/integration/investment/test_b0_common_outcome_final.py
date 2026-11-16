@@ -43,7 +43,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "369f76c3b4fac2de342662520ad3daafbad53a9b60e28b0153aaf9f8078022a2"
+_PIN = "3dcaf6fee8962aa624ac493a80123041193acf27dce4add03a2f9d24da03b9be"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
 _UNIT_OUTCOME_PIN = "210b1f45706d1265cf96f452fe428401bf17887736225b09204a788e3d04e02d"
 _UNIT_OUTCOME = text(f"""
