@@ -22,7 +22,7 @@ from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.investment.domain import treatment_reducer
 from dayu.investment.domain.agent_assessment import (
-    AssessmentDecisionV1, AssessmentRejectionCode,
+    AssessmentDecisionV1, AssessmentRejectionCode, ParsedAgentAssessmentV1,
 )
 from dayu.investment.domain.baseline_programme import (
     BaselineProgrammeResult,
@@ -1303,6 +1303,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                         mode in ("cancelled-buy-batch", "cancelled-sell-batch") and decision is not None
                     ),
                     rejected_payload=rejected_payload if mode == "rejected-buy-outcome" and decision is None else None,
+                    native_accepted=mode == "rejected-buy-outcome" and decision is not None,
                 )
                 for security, decision in zip(semantic_order[:2], (first_decision, second_decision),
                                               strict=True)
@@ -3152,6 +3153,7 @@ def _verify_o29_on_published_o16(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, reference: R21ReferenceFixture,
     decision: AssessmentDecisionV1 | None, *, shared_opening: bool = False, cancelled_binding: Row | None = None,
     native_billing: bool = False, rejected_payload: rejected_assessment.RejectedPayload | None = None,
+    native_accepted: bool = False,
 ) -> tuple[Row, list[Row]]:
     """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
     with admin.begin() as reader:
@@ -3178,7 +3180,7 @@ def _verify_o29_on_published_o16(
             )
             if rejected_payload is not None:
                 assert decision is None
-                keys, _, _, _ = rejected_assessment.commit_rejection_test_payload(
+                keys, _, _, _ = rejected_assessment.commit_research_test_payload(
                     admin, app, executor, unit, payload_case=rejected_payload, expected_market=expected_market,
                     monkeypatch=monkeypatch,
                     guarded_hold=native_billing, build_outcome=build_outcome,
@@ -3190,6 +3192,20 @@ def _verify_o29_on_published_o16(
                 )
                 assert retained.assessment is expected_rejection and retained.result_sha256 == keys["result_sha256"]
                 binding = cost_writers._commit_and_replay(executor, rejected_assessment._REJECTION, keys, monkeypatch)
+            elif native_accepted:
+                assert decision is not None
+                keys, _, _, _ = rejected_assessment.commit_research_test_payload(
+                    admin, app, executor, unit, payload_case=decision, expected_market=expected_market,
+                    monkeypatch=monkeypatch, guarded_hold=native_billing, build_outcome=build_outcome,
+                )
+                retained = rejected_assessment.read_assessment(executor, keys)
+                assert isinstance(retained.assessment, ParsedAgentAssessmentV1)
+                assert retained.assessment.assessment.decision is decision
+                accepted = rejected_assessment.persist_accepted_assessment(executor, retained)
+                binding = {
+                    "assessment_execution_evidence_id": accepted.assessment_execution_evidence_id,
+                    "binding_sha256": accepted.binding_sha256, "invocation_id": retained.invocation.invocation_id,
+                }
             else:
                 assert decision is not None
                 binding, _, _, parsed, _ = research.commit_fixture_assessment(

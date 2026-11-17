@@ -160,7 +160,7 @@
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-outcome]` 在原混合买卖链中保留 A1/A2 SELL 的弃权回退。验证 Q61 回退原因、Q56 的真实费后收益、Q58 精确配对与 O33 同截点的封存，并从 Q60 读回同一回退身份和费后收益。弃权在 Q57 为不适用，Q59 分别核对覆盖、弃权和实际收益统计。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-buy-outcome]` 对同一合成批执行三臂 BUY 和 SELL。A1/A2 BUY 经原 O15 完成结算，并保留 Q61 的弃权回退原因。共同截点独立复核六份 Q76、Q56 中两条 100,000 ppm 的回退收益、三组同单位 BUY 的 Q58 及 Q59 弃权统计。Q68/Q72 核对三笔原义务的十二条知识事件，Q60 披露同一回退结果，并验证应用确认在实际提交响应丢失后可重放。
   - `test_b0_o26_eligible_preproposal_sources.py[rejected-buy-outcome]` 从真实提交的合成 C1 空对象得到原模式拒绝，持久化原生 Q34/Q39。A1/A2 按 `OUTPUT_REJECTED` 回退到基准 BUY，使用原成交、O15 和费用写入。Q56/Q58 保留真实回退收益及比较，Q59 核对覆盖、标签及弃权人口，Q60 保留回退结果、两条待定账单及可重放的应用与会话确认。
-  - `test_b0_o26_eligible_preproposal_sources.py[citation-rejected-buy-outcome]` 用受限 O30 入口从原 O01 写入拒绝分支的 Q31。运行时仓储从封存 Q07/Q08 读取上下文并用原解析器判定合成 C1 的单条引用摘要错误，原生写入例程从同一来源复核。持久化的 `assessment_citation_invalid` 进入 BUY 回退链，核对模拟成交、原 O15、同一截点的收益比较、待定费用，以及丢失提交响应后的应用与会话确认重放。
+  - `test_b0_o26_eligible_preproposal_sources.py[citation-rejected-buy-outcome]` 用受限 O30 入口从原 O01 写入两条 Q31。运行时仓储和原生写入例程从封存 Q07/Q08 复核同一批次的有效 REJECT 结论及单条引用摘要错误。有效结论经原生封存进入 SELL，`assessment_citation_invalid` 进入 BUY 回退链。核对模拟成交、原 O15、同一截点的收益比较、待定费用，以及丢失提交响应后的应用与会话确认重放。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-sell]` 在 A1/A2 分别通过各自的封存弃权提案执行原 SELL。先回滚准入探针，核对数量与费用预留及原 LOT 前驱，再实际提交成交，验证正费用、原账本、原 Job 和提交响应丢失恢复。终态 Q48 保留各臂原有的 `ABSTAINED/USABLE` 证据。
   - `test_b0_o26_eligible_preproposal_sources.py[authorized-sell]` 共装新版混合 BUY 后使用原 SELL 配置，由独立审核角色批准同一合成资金，核对原三臂开仓计划，再用原公开入口完成混合 Q0 SELL 准入和 T0 成交。验证原生费用、过账、Q48、Q74 前驱，以及真实 COMMIT 确认丢失后由新连接重放并完成原 Job。应用角色直接改写 Q48 和 LOT 仍被拒绝。
   - `test_b0_staged_sell_admission_legacy_after_t0.py` 共装新旧 SELL 配置后，用原入口验证旧配置的准入回执、预留和重放字节。
@@ -265,6 +265,7 @@
     合成 Q31 使用已持久化的 Q29 和实际 O01 父键。独立连接核对结果字节；分别换用另一实际 Job 的 sink、信封摘要和错误结果摘要时，原生外键拒绝。Q31 由测试夹具写入，Q29 仍处于 `BOUND_HOLD_COMMITTED`。
   - `test_b0_native_assessment_lineage.py` 通过实际 JobStore、ARC 和 O01 提交并读回合成 C1 结果，再以原 `AgentAssessmentV1` 解析器核对独立读出的 Q07/Q08 来源。Q34/Q39 等研究行由夹具写入，实库验证评估与来源、风险引文、A1/A2 键、草稿拒绝，以及应用角色的 RLS 和直接写拒绝。
   - `test_b0_staged_assessment_rejection.py` 用受限 SYSTEM 入口从原 O01 物化 Q31，独立核对 C1 原结果字节和终态回执用量摘要。覆盖原 Job 取消、截止、锁重试和不同字节显示设置下的确认丢失重放。运行时仓储用原 O01/Q31 和同一快照的封存 Q07/Q08 调用原评估解析器，核对合法输出、正确引用、空对象、错误引用摘要和身份回显错误。应用角色、跨租户和错误调用摘要均无法读取源。隔离数据库另核对已支持的拒绝原因可驱动 Q34/Q39 原子写入和跨连接重放。
+  - 同一用例组覆盖四种合法评估结论。受限写入重验解析重放摘要、引用及证据覆盖，从原父链派生并原子封存 Q34/Q37/Q38/Q39/Q63/Q64。独立连接核对所有引用、风险项、论点、回滚和实际提交确认丢失后的重放。缺少风险引用的评估无法凭正确摘要通过写入。
   - `test_b0_native_treatment_lineage.py` 从留存 CAUTION、三臂基线和 Q09 调用原分配及处理算法。独立事务复算 Q65 摘要，按已提交的 A2 CAP 组装并复核 C0 提案和风险父键。Q65/Q40/Q41/Q42 由合成夹具写入，原生外键拒绝错接处理摘要。
     留存 A2 提案通过原 v6 请求入口签发、重放和领取。执行入口在 producer 缺失时拒绝，经济表快照一致。另一个合成 ADMISSION 事务按该裁决调用原 O44 和私有 O14，验证 40 个最小货币单位的现金预留、平衡分录、重放及应用角色直调拒绝。
     A2 的合成成交沿同一裁决写入数量 2、单价 20。原 O14 写入两笔新成交事务和六条分录，其中 T1_CREATE 父行由夹具按原摘要预置。原 O15 写入 T1_RELEASE 并推进经济头，独立重放返回同一结果。

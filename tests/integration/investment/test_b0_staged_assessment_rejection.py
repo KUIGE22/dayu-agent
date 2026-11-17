@@ -16,6 +16,7 @@ from dayu.investment.domain.agent_assessment import (
     AssessmentExpectedContext,
     AssessmentParseError,
     AssessmentRejectionCode,
+    ParsedAgentAssessmentV1,
     parse_agent_assessment_v1,
 )
 from dayu.investment.domain.identifiers import Principal, TenantId
@@ -23,6 +24,7 @@ from dayu.investment.domain.jobs import JobCancellationRequest
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from dayu.investment.storage.postgres_research_assessments import (
+    AcceptedResearchBinding,
     PostgresResearchAssessments,
     ResearchAssessmentReadError,
     ResearchInvocationKey,
@@ -52,6 +54,14 @@ _REJECTION_SQL = Path(__file__).resolve().parents[3] / (
 )
 _REJECTION_PIN = "35760addb7c1dcdd0845c972ba9d4c13eca6e0938217d6e089d511765773728b"
 _COMMITTED_RESULT_SQL = _REJECTION_SQL.with_name("staged-o30-committed-research-result.sql")
+_ACCEPTED_SQL = _REJECTION_SQL.with_name("staged-o34-accepted-assessment.sql")
+_ACCEPTED_PIN = "f7fb2ac184be230e5c4d677d1bcc59904e35ad6984c6d5282f4ca83274bf6bcc"
+_ACCEPTED = text("""
+    SELECT b.* FROM dayu_platform.stage_accepted_assessment_v1(
+        :tenant_id,:invocation_id,:invocation_version,:intent_sha256,
+        :result_id,:result_version,:result_sha256,:replay_sha256) b
+""")
+_ACCEPTED_INVALID = "STAGED_ACCEPTED_ASSESSMENT_INVALID"
 _COMMITTED_RESULT_PIN = "75c849f9adb3dbf5c073353e927cd66ba7bafd199c960828bce3fc8432770337"
 _ASSESSMENT_SOURCE_SQL = _REJECTION_SQL.with_name("staged-o34-assessment-source.sql")
 _ASSESSMENT_SOURCE_PIN = "bd35df6636ee864b52c3864dd2c8716cddde2e86ca9aaee34439582322054fd7"
@@ -66,7 +76,9 @@ _REJECTION = text("""
 """)
 _REJECTION_INVALID = "STAGED_ASSESSMENT_SOURCE_INVALID"
 RejectedPayload = Literal["empty", "citation-digest"]
-AssessmentPayload = RejectedPayload | Literal["valid-assessment", "matching-citation", "wrong-echo"]
+AssessmentPayload = RejectedPayload | Literal[
+    "valid-assessment", "matching-citation", "wrong-echo", "uncovered-risk",
+]
 
 
 def install_assessment_rejection(conn: Connection) -> None:
@@ -76,6 +88,7 @@ def install_assessment_rejection(conn: Connection) -> None:
     conn.exec_driver_sql(_pinned(_REJECTION_SQL, _REJECTION_PIN).decode(), execution_options=archive._NO_PARAMETERS)
     conn.exec_driver_sql(_pinned(_ASSESSMENT_SOURCE_SQL, _ASSESSMENT_SOURCE_PIN).decode(),
                          execution_options=archive._NO_PARAMETERS)
+    conn.exec_driver_sql(_pinned(_ACCEPTED_SQL, _ACCEPTED_PIN).decode(), execution_options=archive._NO_PARAMETERS)
 
 
 def read_assessment(executor: Engine, keys: Row, *, tenant: UUID | None = None) -> ValidatedResearchResult:
@@ -87,12 +100,20 @@ def read_assessment(executor: Engine, keys: Row, *, tenant: UUID | None = None) 
     return PostgresResearchAssessments(executor).read(principal, ResearchInvocationKey(invocation, version, digest))
 
 
-def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayload) -> bytes:
+def persist_accepted_assessment(executor: Engine, parsed: ValidatedResearchResult) -> AcceptedResearchBinding:
+    """经 SYSTEM 运行仓储写入原解析结果。父链、解析结果或提交失配时抛异常。"""
+    principal = Principal(tenant_id=TenantId(str(parsed.tenant_id)), user_id="synthetic-primary-research").to_scope()
+    return PostgresResearchAssessments(executor).persist_accepted(principal, parsed)
+
+
+def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayload | AssessmentDecisionV1) -> bytes:
     """按解析上下文构造合成载荷并返回规范字节。来源条目缺失或编码失败时抛异常。"""
     if case == "empty":
         return b"{}"
     if case == "valid-assessment":
         return research._fixture_raw(context, AssessmentDecisionV1.SUPPORT)
+    if isinstance(case, AssessmentDecisionV1):
+        return research._fixture_raw(context, case)
     item = context.bundle_items[0]
     other_digest = sha256(("synthetic citation " + item.evidence_sha256).encode()).hexdigest()
     assert other_digest != item.evidence_sha256
@@ -103,7 +124,7 @@ def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayl
         "candidate_id": str(context.candidate_id), "security_id": context.security_id,
         "evidence_bundle_id": str(context.evidence_bundle_id), "evidence_bundle_version": context.evidence_bundle_version,
         "evidence_bundle_sha256": context.evidence_bundle_sha256, "horizon_id": context.horizon_id,
-        "decision": "ABSTAIN", "confidence_ppm": 0, "risk_flags": [],
+        "decision": "ABSTAIN", "confidence_ppm": 0, "risk_flags": ["EVENT_RISK"] if case == "uncovered-risk" else [],
         "claims": [{
             "claim_ordinal": 0, "claim_id": "C0000", "kind": "UNCERTAINTY",
             "display_text": "合成证据不足以支持判断", "citation_ordinals": [0],
@@ -111,14 +132,14 @@ def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayl
         "citations": [{
             "citation_ordinal": 0, "bundle_item_ordinal": item.item_ordinal,
             "evidence_id": str(item.evidence_id), "evidence_version": item.evidence_version,
-            "evidence_sha256": item.evidence_sha256 if case == "matching-citation" else other_digest,
+            "evidence_sha256": item.evidence_sha256 if case in ("matching-citation", "uncovered-risk") else other_digest,
             "claim_target": "CLAIM:C0000",
         }],
     })
 
 
-def commit_rejection_test_payload(
-    admin: Engine, app: Engine, executor: Engine, scope: Row, *, payload_case: AssessmentPayload,
+def commit_research_test_payload(
+    admin: Engine, app: Engine, executor: Engine, scope: Row, *, payload_case: AssessmentPayload | AssessmentDecisionV1,
     monkeypatch: pytest.MonkeyPatch,
     expected_market: tuple[str, str] | None = None, guarded_hold: bool = False,
     build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = research._typed_outcome,
@@ -166,12 +187,16 @@ def _install_rejection_fixture(admin: Engine) -> None:
     ("empty", AssessmentRejectionCode.SCHEMA_INVALID),
     ("citation-digest", AssessmentRejectionCode.CITATION_INVALID),
     ("valid-assessment", None),
+    (AssessmentDecisionV1.CAUTION, None),
+    (AssessmentDecisionV1.REJECT, None),
     ("matching-citation", None),
     ("wrong-echo", AssessmentRejectionCode.ECHO_MISMATCH),
-], ids=["empty-assessment", "citation-digest", "valid-assessment", "matching-citation", "wrong-echo"])
+    ("uncovered-risk", AssessmentRejectionCode.COVERAGE_INCOMPLETE),
+], ids=["empty-assessment", "citation-digest", "valid-assessment", "valid-caution", "valid-reject",
+        "matching-citation", "wrong-echo", "uncovered-risk"])
 def test_staged_assessment_rejection_reads_exact_committed_payload(
     shadow_v6_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    payload_case: AssessmentPayload, rejection_code: AssessmentRejectionCode | None,
+    payload_case: AssessmentPayload | AssessmentDecisionV1, rejection_code: AssessmentRejectionCode | None,
 ) -> None:
     """以隔离引擎和合成变体验证 C1 拒绝优先级、原库双写和重放。父键、结果或权限失配时抛断言。"""
     admin, app = shadow_v6_pg
@@ -184,7 +209,7 @@ def test_staged_assessment_rejection_reads_exact_committed_payload(
           (SELECT count(*) FROM dayu_platform.agent_assessments WHERE tenant_id=:tenant)
     """)
     with system.staged_system_engine(admin) as executor:
-        keys, result, raw, context = commit_rejection_test_payload(
+        keys, result, raw, context = commit_research_test_payload(
             admin, app, executor, scope, payload_case=payload_case, monkeypatch=monkeypatch,
         )
         v6._assert_rejected(app, _REJECTION, keys, "42501", "permission denied for function stage_assessment_rejection_v1")
@@ -199,17 +224,24 @@ def test_staged_assessment_rejection_reads_exact_committed_payload(
         with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
             read_assessment(executor, {**keys, "intent_sha256": "0"*64})
         if rejection_code is None:
-            decision = AssessmentDecisionV1.SUPPORT if payload_case == "valid-assessment" else AssessmentDecisionV1.ABSTAIN
+            decision = (
+                payload_case if isinstance(payload_case, AssessmentDecisionV1)
+                else AssessmentDecisionV1.ABSTAIN if payload_case == "matching-citation" else AssessmentDecisionV1.SUPPORT
+            )
             expected = parse_agent_assessment_v1(raw, context)
             assert expected.assessment.decision is decision and retained.assessment == expected
         else:
             with pytest.raises(AssessmentParseError) as rejected:
                 parse_agent_assessment_v1(raw, context)
             assert retained.assessment is rejected.value.code is rejection_code
+            forged = _domain_hash("DAYU_LOCAL_AGENT_ASSESSMENT_V1_PARSE", raw)
+            v6._assert_rejected(executor, _ACCEPTED, {**keys, "replay_sha256": forged}, "23514", _ACCEPTED_INVALID)
         if payload_case not in ("empty", "citation-digest"):
             v6._assert_rejected(executor, _REJECTION, keys, "23514", _REJECTION_INVALID)
             with admin.begin() as reader:
                 assert reader.execute(counts, keys).one() == (0, 0, 0)
+            if isinstance(retained.assessment, ParsedAgentAssessmentV1):
+                _verify_accepted_assessment(admin, app, executor, keys, retained, monkeypatch)
             return
         assert rejection_code is not None
         v6._assert_rejected(executor, _REJECTION, {**keys, "result_sha256": "0"*64}, "23514", _REJECTION_INVALID)
@@ -252,6 +284,67 @@ def test_staged_assessment_rejection_reads_exact_committed_payload(
     v6._assert_rejected(admin, text("""
         DELETE FROM dayu_platform.agent_research_invocation_results WHERE tenant_id=:tenant_id
     """), keys, "55000", "SHADOW_REQUEST_IMMUTABLE")
+
+
+def _verify_accepted_assessment(
+    admin: Engine, app: Engine, executor: Engine, keys: Row, retained: ValidatedResearchResult, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证六表原子提交、不可变和 ACK 恢复。与原解析器的结果不一致时抛断言。"""
+    parsed = retained.assessment
+    assert isinstance(parsed, ParsedAgentAssessmentV1)
+    keys = {**keys, "replay_sha256": parsed.parse_replay_sha256}
+    v6._assert_rejected(app, _ACCEPTED, keys, "42501", "permission denied for function stage_accepted_assessment_v1")
+    v6._assert_rejected(executor, _ACCEPTED, {**keys, "replay_sha256": "0"*64}, "23514", _ACCEPTED_INVALID)
+    tables = (research._Q34, research._Q37, research._Q38, research._Q39, research._Q63, research._Q64)
+    counts = text("SELECT " + ",".join(
+        f"(SELECT count(*) FROM dayu_platform.{table} WHERE tenant_id=:tenant_id)" for table in tables
+    ))
+    with executor.connect() as writer, writer.begin() as trial:
+        v6._tenant(writer, keys)
+        writer.execute(_ACCEPTED, keys).one()
+        with admin.begin() as observer:
+            assert observer.execute(counts, keys).one() == (0, 0, 0, 0, 0, 0)
+        trial.rollback()
+    binding = writers._commit_and_replay(executor, _ACCEPTED, keys, monkeypatch)
+    replay = persist_accepted_assessment(executor, retained)
+    assert (replay.binding_id, replay.binding_sha256, replay.assessment_id, replay.evidence_sha256) == tuple(
+        binding[name] for name in ("binding_id", "binding_sha256", "assessment_id", "evidence_sha256")
+    )
+    model = parsed.assessment
+    with admin.begin() as reader:
+        assert reader.execute(counts, keys).one() == (1, 1, len(model.citations), 1, len(model.claims), len(model.risk_flags))
+        actual = reader.execute(text("""
+            SELECT a.decision,a.confidence_ppm,a.content_root_sha256,a.state,a.expected_citation_count,e.raw_result_sha256
+            FROM dayu_platform.agent_assessments a
+            JOIN dayu_platform.agent_assessment_execution_evidence e
+              USING (tenant_id,assessment_execution_evidence_id,evidence_version,evidence_sha256)
+            WHERE a.tenant_id=:tenant_id AND a.assessment_id=:assessment_id
+        """), binding).one()
+        assert actual == (model.decision.value, model.confidence_ppm, parsed.parse_replay_sha256,
+                          "SEALED", len(model.citations), retained.raw_result_sha256)
+        assert [tuple(row) for row in reader.execute(text("""
+            SELECT claim_id,claim_kind,display_text FROM dayu_platform.agent_assessment_claims
+            WHERE tenant_id=:tenant_id AND assessment_id=:assessment_id ORDER BY claim_ordinal
+        """), binding)] == [(claim.claim_id, claim.kind.value, claim.display_text) for claim in model.claims]
+        assert reader.execute(text("""
+            SELECT risk_flag FROM dayu_platform.agent_assessment_risk_flags
+            WHERE tenant_id=:tenant_id AND assessment_id=:assessment_id ORDER BY flag_ordinal
+        """), binding).scalars().all() == [flag.value for flag in model.risk_flags]
+        stored_citations = reader.execute(text("""
+            SELECT bundle_item_ordinal,artifact_id,artifact_version,artifact_content_sha256,
+                   CASE target_kind WHEN 'CLAIM' THEN 'CLAIM:'||target_claim_id
+                   WHEN 'RISK' THEN 'RISK_FLAG:'||target_risk_flag ELSE target_kind END
+            FROM dayu_platform.agent_assessment_citations
+            WHERE tenant_id=:tenant_id AND assessment_id=:assessment_id ORDER BY citation_ordinal
+        """), binding).all()
+        assert [tuple(row) for row in stored_citations] == [
+            (citation.bundle_item_ordinal,citation.evidence_id,citation.evidence_version,citation.evidence_sha256,citation.claim_target)
+            for citation in model.citations
+        ]
+    for table in tables:
+        if table != research._Q64 or model.risk_flags:
+            v6._assert_rejected(admin, text(f"DELETE FROM dayu_platform.{table} WHERE tenant_id=:tenant_id"),
+                                keys, "55000", "SHADOW_REQUEST_IMMUTABLE")
 
 
 @pytest.mark.parametrize("close_reason", ["cancelled", "deadline"])
