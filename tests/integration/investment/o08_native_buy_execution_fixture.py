@@ -29,33 +29,14 @@ from tests.integration.investment import test_b0_shadow_buy_claim_economic_input
 from tests.integration.investment import test_b0_shadow_fill_source_selection as sources
 from tests.integration.investment.o16_opening_map_fixture import OpeningLot, OpeningResourceIds, stage_typed_opening_map
 from tests.integration.investment.o28_research_parent import Row
-from tests.integration.investment.shadow_execution_cli_fixture import run_shadow_execution_cli
+from tests.integration.investment.shadow_execution_cli_fixture import (
+    assert_cli_execution_references,
+    run_shadow_execution_cli,
+)
 
 _PG_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 _MARKET_DOCUMENT = sources.market._market_document
 _ACK_LOSS = "synthetic O08-native BUY commit acknowledgement loss"
-
-_CLI_EFFECT_REFERENCES = text("""
-    SELECT e.effect_kind,e.economic_commit_ordinal,r.economic_operation_key_sha256,e.economic_manifest_root_sha256,
-           e.economic_commit_sha256,e.execution_effect_bundle_id::text AS effect_id,
-           e.effect_bundle_version AS effect_version,e.effect_bundle_sha256 AS effect_sha256
-    FROM dayu_platform.execution_effect_bundles e
-    JOIN dayu_platform.shadow_projection_receipts r USING (
-        tenant_id,portfolio_id,portfolio_version,economic_commit_ordinal,economic_manifest_root_sha256,economic_commit_sha256
-    )
-    WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version,e.unit_id)=(:tenant_id,:portfolio_id,:portfolio_version,:unit_id)
-      AND r.subject_kind='ECONOMIC_COMMIT'
-    ORDER BY e.economic_commit_ordinal
-""")
-_CLI_TRANSACTION_REFERENCES = text("""
-    SELECT economic_commit_ordinal,economic_transaction_ordinal,ledger_transaction_id::text AS ledger_transaction_id,
-           transaction_version,transaction_fingerprint
-    FROM dayu_platform.shadow_ledger_transactions
-    WHERE (tenant_id,portfolio_id,portfolio_version)=(:tenant_id,:portfolio_id,:portfolio_version)
-      AND economic_commit_ordinal BETWEEN 2 AND 3
-    ORDER BY economic_commit_ordinal,economic_transaction_ordinal
-""")
-
 
 @dataclass(frozen=True)
 class NativeBuyMarket:
@@ -507,12 +488,6 @@ def execute_native_buy_using_cli(
     with admin.begin() as observer:
         assert observer.execute(settlement_chain._OBLIGATION, params).one_or_none() is None
     document = run_shadow_execution_cli(admin, app, issued, workspace)
-    result: JsonValue = loads(document.canonical_bytes)
-    assert isinstance(result, dict)
-    assert (result["tenant_id"], result["request_id"], result["job_run_id"], result["proposal_id"],
-            result["proposal_version"], result["proposal_sha256"]) == (
-        str(tenant), str(request_id), str(issued.job.job_id), str(proposal_id), version, digest,
-    )
     with admin.begin() as observer:
         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
         sources.v6._tenant(observer, params)
@@ -521,12 +496,6 @@ def execute_native_buy_using_cli(
         assert (obligation["enqueue_state"], obligation["economic_state"]) == ("PENDING", "PENDING_T1")
         assert parents._read_policy(observer, policy) == predecessor
         assert _read_source(observer, tenant, market.quote_source) == market.quote
-        effects = observer.execute(_CLI_EFFECT_REFERENCES, obligation).mappings().all()
-        transactions = observer.execute(_CLI_TRANSACTION_REFERENCES, obligation).mappings().all()
-    assert [(row["effect_kind"], row["economic_commit_ordinal"]) for row in effects] == [("ADMISSION", 2), ("FILL", 3)]
-    assert [(row["economic_commit_ordinal"], row["economic_transaction_ordinal"]) for row in transactions] == [
-        (2, 0), (3, 0), (3, 1), (3, 2),
-    ]
-    assert result["effects"] == [{key: row[key] for key in row if key != "effect_kind"} for row in effects]
-    assert result["transactions"] == [dict(row) for row in transactions]
+        positions = assert_cli_execution_references(observer, document, obligation, predecessor=1)
+    assert positions == ((2, 0), (3, 0), (3, 1), (3, 2))
     return obligation

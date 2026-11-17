@@ -41,7 +41,7 @@ from dayu.investment.domain.jobs import AttemptReceiptOutcome, JobClaim, JobRepo
 from dayu.investment.domain.native_proposal_constructor import (
     PopulationLineInputV1, ProposalConstructionV1, construct_proposal_v1, construct_risk_content_v1, construct_treatment_content_v1,
 )
-from dayu.investment.storage._shadow_execution_issue import ShadowExecutionMember, issue_shadow_execution_request
+from dayu.investment.storage._shadow_execution_issue import IssuedShadowExecution, ShadowExecutionMember, issue_shadow_execution_request
 from dayu.investment.storage._shadow_execution_runtime import complete_shadow_execution_job, execute_claimed_shadow_request
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
@@ -134,6 +134,8 @@ from tests.integration.investment.test_b0_shadow_buy_claim_economic_inputs impor
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
+
+from tests.integration.investment.shadow_execution_cli_fixture import assert_cli_execution_references, run_shadow_execution_cli
 
 from tests.investment import test_treatment_reducer as treatment_oracle
 
@@ -1716,6 +1718,7 @@ def _verify_mixed_o26_o27(
             buy_all_peers=mode in ("fallback-buy-outcome", "rejected-buy-outcome"), cancelled_lines=cancelled_lines,
             cancelled_side=cancelled_side, job_routines_installed=rejected_buy or bool(cancelled_lines),
             settlement_cli_workspace=settlement_cli_workspace,
+            execution_workspace=settlement_cli_workspace.with_name("execution") if settlement_cli_workspace is not None else None,
             sell_treatment=("FALLBACK", "ABSTAINED") if mode == "fallback-outcome" else ("RISK_REDUCING", "VALIDATED"),
             assessed_treatment=("FALLBACK", "OUTPUT_REJECTED") if rejected_buy else ("FALLBACK", "ABSTAINED") if mode in ("fallback-buy", "fallback-a2-buy", "fallback-buy-outcome", "rejected-buy-outcome") else ("BASELINE", "VALIDATED"),
         )
@@ -1969,15 +1972,11 @@ def _seal_mixed_cost_cut(
     return cost
 
 
-def _issue_mixed_execution_member(
+def _issue_mixed_execution_request(
     admin: Engine, app: Engine, tenant: UUID, proposal: Row, risk: RowMapping, side: Literal["BUY", "SELL"],
     *, bearer: bytes | None = None,
-) -> tuple[PostgresJobStore, TenantScope, JobClaim, Row]:
-    """以合成租户、封存的提案与风险成员签发，返回仓储、作用域、领取和执行参数。
-
-    签发、领取或无效令牌拒绝失配时抛出数据库异常或断言。
-    """
-    worker = f"synthetic-mixed-{side.lower()}"
+) -> tuple[PostgresJobStore, TenantScope, IssuedShadowExecution]:
+    """以合成租户和封存的提案及风险成员签发。返回仓储、范围和真实签发回执，失配时抛异常。"""
     if bearer is None:
         credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
         raw_bearer = credentials["bearer"]
@@ -1986,7 +1985,7 @@ def _issue_mixed_execution_member(
     assert isinstance(proposal_id := proposal["proposal_id"], UUID)
     assert isinstance(version := proposal["proposal_version"], int)
     assert isinstance(proposal_sha := proposal["proposal_sha256"], str)
-    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=worker).to_scope()
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=f"synthetic-mixed-{side.lower()}").to_scope()
     store = PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True)
     issued = issue_shadow_execution_request(
         store, scope, request_id=uuid4(), proposal_id=proposal_id, proposal_version=version,
@@ -1994,11 +1993,28 @@ def _issue_mixed_execution_member(
             risk["proposal_line_ordinal"], risk["proposal_line_sha256"], risk["risk_verdict_id"], risk["verdict_sha256"], side,
         ),
     )
-    claim = store.claim(scope, worker)
-    assert claim is not None and claim.job_id==issued.job.job_id
-    params = {"tenant": tenant, "request": issued.request_id, "job": claim.job_id, "attempt": claim.attempt_id,
-              "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
-    v6._assert_rejected(app, v6._EXECUTE, {**params, "lease_token": "0"*64}, "55000", "SHADOW_CLAIM_LOST")
+    return store, scope, issued
+
+
+def _claim_mixed_execution_member(
+    app: Engine, store: PostgresJobStore, scope: TenantScope, issued: IssuedShadowExecution, side: Literal["BUY", "SELL"],
+) -> tuple[JobClaim, Row]:
+    """在隔离应用仓储领取同一已签发成员，再核对无效令牌拒绝。返回领取及调用键，失配时抛断言。"""
+    claim = store.claim(scope, f"synthetic-mixed-{side.lower()}")
+    assert claim is not None and claim.job_id == issued.job.job_id
+    params: Row = {"tenant": UUID(scope.tenant_id.value), "request": issued.request_id, "job": claim.job_id,
+                   "attempt": claim.attempt_id, "fence": claim.lease.fence, "lease_token": claim.lease.raw_token}
+    v6._assert_rejected(app, v6._EXECUTE, {**params, "lease_token": "0" * 64}, "55000", "SHADOW_CLAIM_LOST")
+    return claim, params
+
+
+def _issue_mixed_execution_member(
+    admin: Engine, app: Engine, tenant: UUID, proposal: Row, risk: RowMapping, side: Literal["BUY", "SELL"],
+    *, bearer: bytes | None = None,
+) -> tuple[PostgresJobStore, TenantScope, JobClaim, Row]:
+    """签发、领取并返回直接原生故障注入所需的调用键。成员或授权失配时抛异常。"""
+    store, scope, issued = _issue_mixed_execution_request(admin, app, tenant, proposal, risk, side, bearer=bearer)
+    claim, params = _claim_mixed_execution_member(app, store, scope, issued, side)
     return store, scope, claim, params
 
 
@@ -2074,6 +2090,7 @@ def _verify_assessed_sell_sources(
     configuration: tuple[NativeBuyMarket, int], profile: str,
     *, bearer: bytes | None = None, assessed_treatment: tuple[str, str] = ("RISK_REDUCING", "VALIDATED"),
     prior_heads: tuple[int, int] = (1, 2),
+    execution_workspace: Path | None = None,
 ) -> None:
     """以原 Job 验证 A1/A2 研究前驱、准入、持久成交和确认丢失恢复。"""
     market, deadline_us = configuration
@@ -2123,9 +2140,9 @@ def _verify_assessed_sell_sources(
                 v6._tenant(writer, proposal)
                 sale, = (row for row in writer.execute(_MATERIALIZE_O27, proposal).mappings()
                          if row["accepted_delta_quantity"] < 0)
-            store, scope, claim, params = _issue_mixed_execution_member(
-                admin, app, tenant, proposal, sale, "SELL", bearer=bearer,
-            )
+            store, scope, issued = _issue_mixed_execution_request(admin, app, tenant, proposal, sale, "SELL", bearer=bearer)
+            claimed = _claim_mixed_execution_member(app, store, scope, issued, "SELL") if execution_workspace is None else None
+            params: Row = {"tenant": tenant, "request": issued.request_id, "job": issued.job.job_id}
             keys = {**params, "portfolio": sale["portfolio_id"], "unit": sale["unit_id"]}
             with admin.begin() as reader:
                 reader.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -2146,19 +2163,26 @@ def _verify_assessed_sell_sources(
                          ((m.risk).tenant_id,(m.risk).portfolio_id,(m.risk).portfolio_version,(m.risk).portfolio_sha256)
                     CROSS JOIN LATERAL dayu_shadow_execution._read_mixed_sell_opening_v1(m.risk,p) o
                 """), params).one() == (sale["risk_verdict_id"], assessed_treatment[0], head, True)
-            with app.connect() as writer:
-                tx = writer.begin()
-                v6._tenant(writer, params)
-                assert writer.execute(text("""
-                    SELECT * FROM dayu_platform.fixture_assessed_sell_admission(
-                        :tenant,:request,:job,:attempt,CAST(:fence AS bigint),:lease_token,:portfolio,:unit)
-                """), keys).one() == ("PROPOSAL_INCLUDED", 2, "USABLE", True, head+1, head,
-                                      ["SELL_FEE_CASH_CEILING", "SELL_QUANTITY"])
-                tx.rollback()
-            with admin.begin() as reader:
-                assert _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS) == before
-            _verify_mixed_sell_ack(admin, app, monkeypatch, store, scope, claim, params, sale, _MIXED_SELL_RELATIONS,
-                                   predecessor=head, expected_cash=cash+137*10-207)
+            if execution_workspace is None:
+                assert claimed is not None
+                claim, claimed_params = claimed
+                with app.connect() as writer:
+                    tx = writer.begin()
+                    v6._tenant(writer, claimed_params)
+                    assert writer.execute(text("""
+                        SELECT * FROM dayu_platform.fixture_assessed_sell_admission(
+                            :tenant,:request,:job,:attempt,CAST(:fence AS bigint),:lease_token,:portfolio,:unit)
+                    """), {**keys, **claimed_params}).one() == ("PROPOSAL_INCLUDED", 2, "USABLE", True, head+1, head,
+                                          ["SELL_FEE_CASH_CEILING", "SELL_QUANTITY"])
+                    tx.rollback()
+                with admin.begin() as reader:
+                    assert _read_economic_rows(reader, tenant, _MIXED_SELL_RELATIONS) == before
+                _verify_mixed_sell_ack(admin, app, monkeypatch, store, scope, claim, claimed_params, sale, _MIXED_SELL_RELATIONS,
+                                       predecessor=head, expected_cash=cash+137*10-207)
+            else:
+                _verify_mixed_sell_cli(
+                    admin, app, tenant, issued, sale, execution_workspace, predecessor=head, expected_cash=cash + 137 * 10 - 207,
+                )
             with admin.begin() as reader:
                 assert reader.execute(text("""
                     SELECT q.state,q.consumption_disposition,
@@ -2183,6 +2207,7 @@ def _verify_mixed_buy(
     assessed_treatment: tuple[str, str] = ("BASELINE", "VALIDATED"),
     sell_treatment: tuple[str, str] = ("RISK_REDUCING", "VALIDATED"),
     settlement_cli_workspace: Path | None = None,
+    execution_workspace: Path | None = None,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -2218,9 +2243,11 @@ def _verify_mixed_buy(
     if sibling_sell_market is not None:
         credentials, _ = v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
         assert isinstance(bearer := credentials["bearer"], bytes)
-    store, scope, claim, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "BUY", bearer=bearer)
     if authorized:
-        _verify_mixed_buy_ack(admin, app, monkeypatch, store, scope, claim, params, risk, expected_buys=1)
+        params = _execute_mixed_buy_member(
+            admin, app, monkeypatch, tenant, proposal, risk,
+            bearer=bearer, expected_buys=1, execution_workspace=execution_workspace,
+        )
         buy_requests = (params,)
         if peer_proposals is not None and cancelled_side != "BUY":
             assert bearer is not None
@@ -2234,14 +2261,11 @@ def _verify_mixed_buy(
                     assert (assessed["arm_code"], assessed["security_id"], assessed["accepted_delta_quantity"]) == (
                         arm, risk["security_id"], risk["accepted_delta_quantity"],
                     )
-                    peer_store, peer_scope, peer_claim, peer_params = _issue_mixed_execution_member(
-                        admin, app, tenant, peer, assessed, "BUY", bearer=bearer,
+                    peer_params = _execute_mixed_buy_member(
+                        admin, app, monkeypatch, tenant, peer, assessed, bearer=bearer,
+                        expected_buys=len(buy_requests) + 1, execution_workspace=execution_workspace,
                     )
                     buy_requests += (peer_params,)
-                    _verify_mixed_buy_ack(
-                        admin, app, monkeypatch, peer_store, peer_scope, peer_claim, peer_params, assessed,
-                        expected_buys=len(buy_requests),
-                    )
         if sibling_sell_market is not None:
             assert settle and sell_profile is not None and bearer is not None
             with admin.begin() as observer:
@@ -2254,11 +2278,17 @@ def _verify_mixed_buy(
                 assert prior_head == 3 and isinstance(cash, int)
             _activate_buy_config(admin, tenant, sibling_sell_market, deadline_us, monkeypatch,
                                  producer_body_sha256=sell_profile, expected=(1, 1, 1))
-            sell_store, sell_scope, sell_claim, sell_params = _issue_mixed_execution_member(
-                admin, app, tenant, proposal, sell_risk, "SELL", bearer=bearer,
-            )
-            _verify_mixed_sell_ack(admin, app, monkeypatch, sell_store, sell_scope, sell_claim, sell_params, sell_risk,
-                                   _MIXED_SELL_RELATIONS, predecessor=3, expected_cash=cash+137*10-207)
+            if execution_workspace is None:
+                sell_store, sell_scope, sell_claim, sell_params = _issue_mixed_execution_member(
+                    admin, app, tenant, proposal, sell_risk, "SELL", bearer=bearer,
+                )
+                _verify_mixed_sell_ack(admin, app, monkeypatch, sell_store, sell_scope, sell_claim, sell_params, sell_risk,
+                                       _MIXED_SELL_RELATIONS, predecessor=3, expected_cash=cash + 137 * 10 - 207)
+            else:
+                _, _, issued = _issue_mixed_execution_request(admin, app, tenant, proposal, sell_risk, "SELL", bearer=bearer)
+                _verify_mixed_sell_cli(
+                    admin, app, tenant, issued, sell_risk, execution_workspace, predecessor=3, expected_cash=cash + 137 * 10 - 207,
+                )
         if peer_proposals is not None:
             assert sibling_sell_market is not None and sell_profile is not None and bearer is not None
             if cancelled_side != "BUY" and not buy_all_peers:
@@ -2270,6 +2300,7 @@ def _verify_mixed_buy(
                 _verify_assessed_sell_sources(
                     admin, app, monkeypatch, tenant, peer_proposals, (sibling_sell_market, deadline_us), sell_profile,
                     bearer=bearer, assessed_treatment=sell_treatment, prior_heads=prior_heads,
+                    execution_workspace=execution_workspace,
                 )
         if settle:
             _settle_mixed_buys(
@@ -2279,6 +2310,7 @@ def _verify_mixed_buy(
                 settlement_cli_workspace=settlement_cli_workspace,
             )
         return
+    _, _, _, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "BUY", bearer=bearer)
     with admin.begin() as reader:
         durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
     with pytest.raises(DBAPIError) as denied, app.begin() as writer:
@@ -2305,17 +2337,7 @@ def _verify_mixed_buy_ack(
                 writer.exec_driver_sql("SET LOCAL statement_timeout='24s'")
                 writer.execute(v6._EXECUTE, params).one()
     assert len(commits)==1
-    with admin.begin() as reader:
-        durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
-        assert len(durable["dayu_platform.execution_effect_bundles"])==2*expected_buys
-        assert len(durable["dayu_platform.shadow_settlement_obligations"])==expected_buys
-        keys = {**params, "portfolio": risk["portfolio_id"], "risk": risk["risk_verdict_id"]}
-        assert reader.execute(text("""
-            SELECT arm_code,effect_kind,economic_commit_ordinal
-            FROM dayu_platform.execution_effect_bundles
-            WHERE (tenant_id,portfolio_id,risk_verdict_id)=(:tenant,:portfolio,:risk)
-            ORDER BY economic_commit_ordinal
-        """), keys).all() == [(risk["arm_code"], "ADMISSION", 2), (risk["arm_code"], "FILL", 3)]
+    durable = _assert_mixed_buy_projection(admin, tenant, risk, expected_buys)
     with app.begin() as reader:
         assert reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() != commits[0]
     result = execute_claimed_shadow_request(store, scope, claim)
@@ -2325,6 +2347,55 @@ def _verify_mixed_buy_ack(
         assert _read_economic_rows(reader, tenant, buy.fill._TABLES)==durable
     receipt = complete_shadow_execution_job(store, scope, claim, result)
     assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+
+
+def _assert_mixed_buy_projection(
+    admin: Engine, tenant: UUID, risk: RowMapping, expected_buys: int,
+) -> dict[str, tuple[str, ...]]:
+    """核对原 BUY 义务数量与风险对应的效果顺序，返回经济快照。账本行失配时抛断言。"""
+    with admin.begin() as reader:
+        durable = _read_economic_rows(reader, tenant, buy.fill._TABLES)
+        assert len(durable["dayu_platform.execution_effect_bundles"])==2*expected_buys
+        assert len(durable["dayu_platform.shadow_settlement_obligations"])==expected_buys
+        keys = {"tenant": tenant, "portfolio": risk["portfolio_id"], "risk": risk["risk_verdict_id"]}
+        assert reader.execute(text("""
+            SELECT arm_code,effect_kind,economic_commit_ordinal
+            FROM dayu_platform.execution_effect_bundles
+            WHERE (tenant_id,portfolio_id,risk_verdict_id)=(:tenant,:portfolio,:risk)
+            ORDER BY economic_commit_ordinal
+        """), keys).all() == [(risk["arm_code"], "ADMISSION", 2), (risk["arm_code"], "FILL", 3)]
+    return durable
+
+
+def _execute_mixed_buy_member(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, proposal: Row, risk: RowMapping,
+    *, bearer: bytes | None, expected_buys: int, execution_workspace: Path | None,
+) -> Row:
+    """签发并执行单个 BUY。返回可独立定位原 Q21 的请求键，回执或经济投影失配时抛断言。"""
+    if execution_workspace is None:
+        store, scope, claim, params = _issue_mixed_execution_member(admin, app, tenant, proposal, risk, "BUY", bearer=bearer)
+        _verify_mixed_buy_ack(admin, app, monkeypatch, store, scope, claim, params, risk, expected_buys=expected_buys)
+        return params
+    _, _, issued = _issue_mixed_execution_request(admin, app, tenant, proposal, risk, "BUY", bearer=bearer)
+    document = run_shadow_execution_cli(admin, app, issued, execution_workspace / issued.request_id.hex)
+    _assert_mixed_buy_projection(admin, tenant, risk, expected_buys)
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        assert assert_cli_execution_references(observer, document, risk, predecessor=1) == ((2, 0), (3, 0), (3, 1), (3, 2))
+    return {"tenant": tenant, "request": issued.request_id, "job": issued.job.job_id}
+
+
+def _verify_mixed_sell_cli(
+    admin: Engine, app: Engine, tenant: UUID, issued: IssuedShadowExecution, risk: RowMapping,
+    workspace: Path, *, predecessor: int, expected_cash: int,
+) -> None:
+    """从真实 CLI 完成 SELL，独立核对原生流水、回执和经济投影。失配时抛断言。"""
+    document = run_shadow_execution_cli(admin, app, issued, workspace / issued.request_id.hex)
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        assert_cli_execution_references(observer, document, risk, predecessor=predecessor)
+    keys: Row = {"tenant": tenant, "unit_id": risk["unit_id"], "portfolio": risk["portfolio_id"], "predecessor": predecessor}
+    _assert_mixed_sell_projection(admin, keys, risk, (predecessor + 1, predecessor + 2), expected_cash)
 
 
 def _settle_mixed_buys(
@@ -2534,7 +2605,22 @@ def _verify_mixed_sell_ack(
     payload = loads(result.document.canonical_bytes)
     assert [e["economic_commit_ordinal"] for e in payload["effects"]]==list(ordinals)
     with admin.begin() as reader:
+        assert _read_economic_rows(reader, tenant, native_rows) == durable
+    assert _assert_mixed_sell_projection(admin, keys, risk, ordinals, expected_cash) == [
+        t["transaction_fingerprint"] for t in payload["transactions"]
+    ]
+    assert execute_claimed_shadow_request(store, scope, claim)==result
+    with admin.begin() as reader:
         assert _read_economic_rows(reader, tenant, native_rows)==durable
+    receipt = complete_shadow_execution_job(store, scope, claim, result)
+    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+
+
+def _assert_mixed_sell_projection(
+    admin: Engine, keys: Row, risk: RowMapping, ordinals: tuple[int, int], expected_cash: int,
+) -> list[str]:
+    """核对原 SELL 裁决、订单、费用、现金、前驱与检查点，返回有序流水摘要。失配时抛断言。"""
+    with admin.begin() as reader:
         effects = reader.execute(text("""
             SELECT effect_kind,unit_id,risk_verdict_id,verdict_sha256,economic_commit_ordinal
             FROM dayu_platform.execution_effect_bundles
@@ -2568,17 +2654,13 @@ def _verify_mixed_sell_ack(
                 =(c.tenant_id,c.last_effect_bundle_id,c.last_effect_bundle_version)
             WHERE (c.tenant_id,c.portfolio_id,c.unit_id)=(:tenant,:portfolio,:unit_id) AND e.effect_kind='FILL'
         """), keys).one()==("SETTLED",3,"FILL",True)
-        transactions = reader.execute(text("""
+        transactions = list(reader.execute(text("""
             SELECT transaction_fingerprint FROM dayu_platform.shadow_ledger_transactions
             WHERE (tenant_id,portfolio_id)=(:tenant,:portfolio) AND economic_commit_ordinal>:predecessor
             ORDER BY economic_commit_ordinal,economic_transaction_ordinal
-        """), keys).scalars()
-        assert list(transactions)==[t["transaction_fingerprint"] for t in payload["transactions"]]
-    assert execute_claimed_shadow_request(store, scope, claim)==result
-    with admin.begin() as reader:
-        assert _read_economic_rows(reader, tenant, native_rows)==durable
-    receipt = complete_shadow_execution_job(store, scope, claim, result)
-    assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result==result.document
+        """), keys).scalars())
+    return transactions
+
 
 
 def _verify_mixed_member_request(
