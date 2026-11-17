@@ -60,7 +60,7 @@ from tests.integration.investment import test_b0_common_outcome_cut as native_cu
 from tests.integration.investment import test_b0_ineligible_unit_transitions as ineligible_transitions
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_staged_assessment_rejection as rejected_assessment
-from tests.integration.investment.test_b0_shadow_research_continuation_worker import run_research_continuation_job
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import run_research_cli_continuation_job
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -1096,7 +1096,7 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
 
 @pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
@@ -1305,6 +1305,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                     ),
                     rejected_payload=rejected_payload if mode == "rejected-buy-outcome" and decision is None else None,
                     native_accepted=mode == "rejected-buy-outcome" and decision is not None,
+                    research_cli_workspace=tmp_path / str(security),
                 )
                 for security, decision in zip(semantic_order[:2], (first_decision, second_decision),
                                               strict=True)
@@ -3155,6 +3156,7 @@ def _verify_o29_on_published_o16(
     decision: AssessmentDecisionV1 | None, *, shared_opening: bool = False, cancelled_binding: Row | None = None,
     native_billing: bool = False, rejected_payload: rejected_assessment.RejectedPayload | None = None,
     native_accepted: bool = False,
+    research_cli_workspace: Path,
 ) -> tuple[Row, list[Row]]:
     """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
     with admin.begin() as reader:
@@ -3186,7 +3188,7 @@ def _verify_o29_on_published_o16(
                     admin, app, executor, unit, payload_case=case, expected_market=expected_market,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
-                completed = run_research_continuation_job(admin, app, executor, keys)
+                completed = run_research_cli_continuation_job(admin, app, executor, keys, research_cli_workspace)
                 retained = rejected_assessment.read_assessment(executor, keys)
                 assert retained.raw_result_sha256 == sha256(raw).hexdigest()
                 assert completed["result_sha256"] == retained.result_sha256

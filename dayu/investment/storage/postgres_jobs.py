@@ -679,6 +679,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
 
         self._settlement_only = settlement_only
         self._shadow_execution_only = shadow_execution_only
+        self._research_continuation_only = research_continuation_only
         descriptor = SHADOW_EXECUTION_JOB_DESCRIPTOR
         self._queue_parameters = {
             "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
@@ -730,7 +731,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 driver = session.connection().connection.driver_connection
                 if not isinstance(driver, PsycopgConnection) or driver.autocommit:
                     raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
-            if self._shadow_execution_only or require_owned_transaction:
+            if self._shadow_execution_only or self._research_continuation_only or require_owned_transaction:
                 session.connection().exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
             _set_tenant_local(session, tenant_id)
             root_result: Result[tuple[str]] = session.execute(

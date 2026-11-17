@@ -590,6 +590,7 @@ def run_platform_command(args: DayuCliArguments) -> int:
             runtime_label=invocation.process_id,
             log_module=_MODULE,
             shadow_execution_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_EXECUTION,
+            shadow_research_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_RESEARCH,
         )
     except Exception:
         print("platform 配置或启动准入失败", file=sys.stderr)

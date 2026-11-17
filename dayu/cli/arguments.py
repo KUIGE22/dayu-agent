@@ -27,10 +27,11 @@ class PlatformDispatchArguments(Protocol):
 
 
 class PlatformWorkerQueue(StrEnum):
-    """Worker 可显式选择的两条队列。"""
+    """Worker 可显式选择的队列。"""
 
     ORDINARY = "ordinary"
     SHADOW_EXECUTION = "shadow-execution"
+    SHADOW_RESEARCH = "shadow-research"
 
 
 class WriteDispatchArguments(Protocol):

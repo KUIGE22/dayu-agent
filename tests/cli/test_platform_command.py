@@ -540,6 +540,7 @@ def _prepare_worker_subprocess_runtime(
     runtime_label: str,
     log_module: str,
     shadow_execution_worker: bool = False,
+    shadow_research_worker: bool = False,
 ) -> _SubprocessWorkerPreparedRuntime:
     """替代外部 infra admission，只保留真实 CLI + Host loop。
 
@@ -550,6 +551,7 @@ def _prepare_worker_subprocess_runtime(
         runtime_label: 最终 Worker process id。
         log_module: platform 安全日志模块。
         shadow_execution_worker: 本信号夹具使用普通 Worker。
+        shadow_research_worker: 本信号夹具使用普通 Worker。
 
     Returns:
         subprocess 专属 prepared runtime。
@@ -559,7 +561,7 @@ def _prepare_worker_subprocess_runtime(
     """
 
     del workspace_root, config_root, execution_options, log_module
-    if runtime_label != WORKER_ID or shadow_execution_worker:
+    if runtime_label != WORKER_ID or shadow_execution_worker or shadow_research_worker:
         raise ValueError("worker runtime label 漂移")
     cooperative = os.environ["DAYU_TEST_PLATFORM_HANDLER_MODE"] == "cooperative"
     return _SubprocessWorkerPreparedRuntime(cooperative=cooperative)
@@ -573,6 +575,7 @@ def _prepare_scheduler_subprocess_runtime(
     runtime_label: str,
     log_module: str,
     shadow_execution_worker: bool = False,
+    shadow_research_worker: bool = False,
 ) -> _SubprocessSchedulerPreparedRuntime:
     """替代外部 infra admission，只保留真实 CLI + Scheduler loop。
 
@@ -583,6 +586,7 @@ def _prepare_scheduler_subprocess_runtime(
         runtime_label: 最终 Scheduler process id。
         log_module: platform 安全日志模块。
         shadow_execution_worker: Scheduler 固定不装配专用 Worker。
+        shadow_research_worker: Scheduler 固定不装配专用 Worker。
 
     Returns:
         subprocess 专属 scheduler prepared runtime。
@@ -592,7 +596,7 @@ def _prepare_scheduler_subprocess_runtime(
     """
 
     del workspace_root, config_root, execution_options, log_module
-    if runtime_label != "scheduler-test" or shadow_execution_worker:
+    if runtime_label != "scheduler-test" or shadow_execution_worker or shadow_research_worker:
         raise ValueError("scheduler runtime label 漂移")
     return _SubprocessSchedulerPreparedRuntime()
 
@@ -906,6 +910,26 @@ def test_platform_worker_selects_explicit_shadow_queue(monkeypatch: pytest.Monke
         assert run_platform_command(args) == 0
     assert prepare.call_args.kwargs["shadow_execution_worker"] is True
     assert worker.call_args.kwargs["gateway"] is gateway
+    assert prepared.close_calls == 1
+
+
+@pytest.mark.unit
+def test_platform_worker_selects_isolated_research_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """经真实 parser 选择隔离研究队列并装配原 Worker。路由或关闭失配时抛断言。"""
+    monkeypatch.setattr(sys, "argv", [
+        "dayu-cli", "platform", "worker", "--tenant-id", _TENANT_ID, "--queue", "shadow-research",
+    ])
+    args = parse_arguments()
+    assert args.platform_worker_queue is PlatformWorkerQueue.SHADOW_RESEARCH
+    prepared = _UnitPreparedRuntime()
+    with (
+        patch("dayu.cli.commands.platform.prepare_platform_queue_runtime_dependencies", return_value=prepared) as prepare,
+        patch("dayu.cli.commands.platform.PlatformWorker", return_value=_UnitPlatformProcess()) as worker,
+    ):
+        assert run_platform_command(args) == 0
+    assert prepare.call_args.kwargs["shadow_research_worker"] is True
+    assert prepare.call_args.kwargs["shadow_execution_worker"] is False
+    assert worker.call_args.kwargs["gateway"] is prepared.job_service
     assert prepared.close_calls == 1
 
 

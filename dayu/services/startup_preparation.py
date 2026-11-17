@@ -31,12 +31,14 @@ from __future__ import annotations
 import atexit
 import os
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from dayu.contracts.infrastructure import ModelCatalogProtocol, PromptAssetStoreProtocol
@@ -439,6 +441,7 @@ class PreparedPlatformQueueRuntime:
     schedule_service: ScheduleService
     queue_admission: _PreparedQueueAdmission = field(repr=False)
     queue_settings: PlatformQueueSettings
+    _owned_research_engine: Engine | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         """验证 direct refs 与 existing runtime 逐字段闭合。
@@ -485,8 +488,12 @@ class PreparedPlatformQueueRuntime:
             ValueError: concrete Redis adapter 报告程序值错误时传播。
         """
 
-        self.queue_admission.close()
-        self.existing_runtime.close()
+        try:
+            self.queue_admission.close()
+            self.existing_runtime.close()
+        finally:
+            if self._owned_research_engine is not None:
+                self._owned_research_engine.dispose()
 
 
 def _read_postgres_dsn(settings: PlatformSettings) -> str:
@@ -511,6 +518,36 @@ def _read_postgres_dsn(settings: PlatformSettings) -> str:
     if not dsn or not dsn.strip():
         raise PlatformSettingsError(f"环境变量 {settings.postgres_dsn_env} 缺失或为空")
     return dsn
+
+
+def _prepare_cli_research_system_engine(settings: PlatformSettings) -> Engine:
+    """校验 CLI 的隔离数据库目标和受限 SYSTEM 来源。失败时关闭连接池并抛安全启动错误。"""
+    dsn = os.environ.get("DAYU_SHADOW_RESEARCH_SYSTEM_DSN", "")
+    engine: Engine | None = None
+    try:
+        app_url, system_url = make_url(_read_postgres_dsn(settings)), make_url(dsn)
+        if (
+            app_url.get_backend_name() != "postgresql" or system_url.get_backend_name() != "postgresql"
+            or not app_url.host or not app_url.database
+            or (app_url.host, app_url.port or 5432, app_url.database) != (
+                system_url.host, system_url.port or 5432, system_url.database,
+            )
+            or (set(app_url.query) | set(system_url.query)) & {"host", "hostaddr", "port", "dbname", "service", "options"}
+        ):
+            raise ValueError("研究续接数据库目标不一致")
+        engine = create_platform_engine(dsn)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            probe_tenant = uuid4()
+            conn.execute(text("SELECT pg_catalog.set_config('app.tenant_id',:tenant,true)"), {"tenant": str(probe_tenant)})
+            conn.execute(text("""
+                SELECT count(*) FROM dayu_platform.list_staged_research_continuations_v1(:tenant,1)
+            """), {"tenant": probe_tenant}).scalar_one()
+        return engine
+    except Exception:
+        if engine is not None:
+            engine.dispose()
+        raise PlatformCompositionError("隔离研究 SYSTEM 数据库准入失败") from None
 
 
 def _probe_production_engine(engine: Engine) -> None:
@@ -1335,6 +1372,7 @@ def prepare_platform_queue_runtime_dependencies(
     runtime_label: str,
     log_module: str,
     shadow_execution_worker: bool = False,
+    shadow_research_worker: bool = False,
     research_system_engine: Engine | None = None,
 ) -> PreparedPlatformQueueRuntime:
     """准备 Worker/Scheduler 共用的 durable platform queue runtime。
@@ -1350,6 +1388,7 @@ def prepare_platform_queue_runtime_dependencies(
         runtime_label: startup recovery 的运行时标签。
         log_module: recovery 日志模块名。
         shadow_execution_worker: 是否为显式选择的专用 Worker 装配网关。
+        shadow_research_worker: 是否从 CLI 配置创建并持有隔离 SYSTEM 引擎。
         research_system_engine: 只接受 integration profile 的显式、调用方持有的 SYSTEM 引擎。
 
     Returns:
@@ -1371,7 +1410,9 @@ def prepare_platform_queue_runtime_dependencies(
         PlatformDeploymentProfile.INTEGRATION,
     ):
         raise PlatformSettingsError("platform queue runtime 只接受 production / integration profile")
-    if research_system_engine is not None and (
+    if shadow_research_worker and research_system_engine is not None:
+        raise PlatformSettingsError("研究续接只能使用一个 SYSTEM 引擎来源")
+    if (shadow_research_worker or research_system_engine is not None) and (
         platform_settings.profile is not PlatformDeploymentProfile.INTEGRATION or shadow_execution_worker
     ):
         raise PlatformSettingsError("研究续接要求使用 integration profile 的普通 Worker")
@@ -1381,40 +1422,40 @@ def prepare_platform_queue_runtime_dependencies(
     )
     if queue_settings is None:
         raise PlatformSettingsError("platform queue runtime 缺少 queue settings")
-    queue_admission = _prepare_queue_admission(
-        platform_settings,
-        queue_settings,
-    )
-    existing_runtime = _prepare_host_runtime_after_queue_admission(
-        platform_settings=platform_settings,
-        queue_admission=queue_admission,
-        request=_HostRuntimePreparationRequest(
-            workspace_root=workspace_root,
-            config_root=config_root,
-            execution_options=execution_options,
-            runtime_label=runtime_label,
-            log_module=log_module,
-            platform_provider=None,
-            shadow_execution_worker=shadow_execution_worker,
-            research_system_engine=research_system_engine,
-        ),
-    )
-    job_service = existing_runtime.job_service
-    schedule_service = existing_runtime.schedule_service
-    if job_service is None or schedule_service is None:
-        existing_runtime.close()
-        raise PlatformCompositionError("platform queue runtime direct services 缺失")
-    try:
-        return PreparedPlatformQueueRuntime(
+    with ExitStack() as rollback:
+        owned_research_engine = _prepare_cli_research_system_engine(platform_settings) if shadow_research_worker else None
+        if owned_research_engine is not None:
+            rollback.callback(owned_research_engine.dispose)
+        queue_admission = _prepare_queue_admission(platform_settings, queue_settings)
+        existing_runtime = _prepare_host_runtime_after_queue_admission(
+            platform_settings=platform_settings,
+            queue_admission=queue_admission,
+            request=_HostRuntimePreparationRequest(
+                workspace_root=workspace_root,
+                config_root=config_root,
+                execution_options=execution_options,
+                runtime_label=runtime_label,
+                log_module=log_module,
+                platform_provider=None,
+                shadow_execution_worker=shadow_execution_worker,
+                research_system_engine=owned_research_engine if owned_research_engine is not None else research_system_engine,
+            ),
+        )
+        rollback.callback(existing_runtime.close)
+        job_service = existing_runtime.job_service
+        schedule_service = existing_runtime.schedule_service
+        if job_service is None or schedule_service is None:
+            raise PlatformCompositionError("platform queue runtime direct services 缺失")
+        prepared = PreparedPlatformQueueRuntime(
             existing_runtime=existing_runtime,
             job_service=job_service,
             schedule_service=schedule_service,
             queue_admission=queue_admission,
             queue_settings=queue_settings,
+            _owned_research_engine=owned_research_engine,
         )
-    except Exception:
-        existing_runtime.close()
-        raise
+        rollback.pop_all()
+        return prepared
 
 
 def _prepare_host_runtime_after_queue_admission(

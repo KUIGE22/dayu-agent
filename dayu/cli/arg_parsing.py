@@ -1711,7 +1711,7 @@ def _register_platform_subcommands(
         type=PlatformWorkerQueue,
         choices=tuple(PlatformWorkerQueue),
         default=PlatformWorkerQueue.ORDINARY,
-        help="选择普通作业或专用影子执行队列",
+        help="选择普通作业、影子执行或隔离研究续接队列",
     )
 
     scheduler_parser = platform_subparsers.add_parser(

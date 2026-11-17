@@ -2,11 +2,19 @@
 
 import asyncio
 from json import loads
+from os import defpath, environ
+from pathlib import Path
+from signal import SIGTERM
+from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
+from sys import executable
+from time import monotonic, sleep
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
 from psycopg import Connection as PsycopgConnection
 from sqlalchemy import Engine, text
+from sqlalchemy.engine import URL
 from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.host.process_intake import ProcessIntakeGate
@@ -257,3 +265,92 @@ def test_research_worker_recovers_lost_o01_and_enqueue_acknowledgements(
         with admin.begin() as reader:
             final = reader.execute(queued, params).one()
         assert (final.id, final.state) == (first.id, "succeeded")
+
+
+def _research_cli_args(workspace: Path, tenant: UUID) -> list[str]:
+    """构造测试隔离 Worker 的原 CLI 入参。无外部 I/O。"""
+    return [executable, "-m", "dayu", "platform", "worker", "--tenant-id", str(tenant),
+            "--queue", "shadow-research", "--base", str(workspace)]
+
+
+def _research_cli_env(app: Engine, system_url: URL) -> dict[str, str]:
+    """仅传入测试启动所需环境，不继承其他平台凭据。DSN 仅置于进程环境。"""
+    return {
+        "PATH": environ.get("PATH", defpath), "PYTHONDONTWRITEBYTECODE": "1",
+        "DAYU_PLATFORM_ENABLED": "1", "DAYU_PLATFORM_PROFILE": "integration",
+        "DAYU_PLATFORM_POSTGRES_DSN": app.url.render_as_string(hide_password=False),
+        "DAYU_SHADOW_RESEARCH_SYSTEM_DSN": system_url.render_as_string(hide_password=False),
+    }
+
+
+def run_research_cli_continuation_job(admin: Engine, app: Engine, executor: Engine, keys: Row, workspace: Path) -> Row:
+    """从真实 CLI 自动完成续接，返回独立读取的回执。进程、信号或回执失配时抛断言。"""
+    tenant, source = keys["tenant_id"], keys["job_run_id"]
+    assert isinstance(tenant, UUID) and isinstance(source, UUID)
+    workspace.mkdir(parents=True, exist_ok=True)
+    output = workspace / "research-worker.log"
+    with output.open("w", encoding="utf-8") as log:
+        process = Popen(
+            _research_cli_args(workspace, tenant), stdin=DEVNULL, stdout=log, stderr=STDOUT,
+            env=_research_cli_env(app, executor.url), text=True,
+        )
+        completed: tuple[Row, ...] = ()
+        until = monotonic() + 45
+        try:
+            while process.poll() is None and monotonic() < until:
+                completed = _read_continuation_receipts(admin, tenant, source)
+                if completed:
+                    break
+                sleep(0.05)
+        finally:
+            if process.poll() is None:
+                process.send_signal(SIGTERM)
+            try:
+                exit_code = process.wait(timeout=20)
+            except TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+    assert exit_code == 0, output.read_text()
+    assert len(completed) == 1 and completed[0]["outcome"] == "succeeded", output.read_text()
+    raw = completed[0]["result_bytes"]
+    assert isinstance(raw, bytes)
+    result: Row = loads(raw)
+    assert result["source_job_id"] == str(source)
+    return result
+
+
+@pytest.mark.parametrize("payload_case", ["valid-assessment", "citation-digest"])
+def test_cli_shadow_research_worker_starts_on_fresh_isolated_database(
+    shadow_v6_pg: tuple[Engine, Engine], tmp_path: Path, payload_case: Literal["valid-assessment", "citation-digest"],
+) -> None:
+    """由空隔离库上的候选和真实 CLI 运行续接。启动、收据或关闭失配时抛断言。"""
+    admin, app = shadow_v6_pg
+    _, _, unit, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
+    assessment._install_rejection_fixture(admin)
+    with system.staged_system_engine(admin) as executor:
+        keys, _, _, _, _ = assessment.commit_research_source(admin, app, executor, unit, payload_case=payload_case)
+        tenant, source = keys["tenant_id"], keys["job_run_id"]
+        assert isinstance(tenant, UUID) and isinstance(source, UUID)
+        assert not _read_continuation_receipts(admin, tenant, source)
+        result = run_research_cli_continuation_job(admin, app, executor, keys, tmp_path)
+        assert result["rejection_code"] == ("assessment_citation_invalid" if payload_case == "citation-digest" else None)
+
+
+def test_cli_shadow_research_worker_refuses_wrong_database_and_role(
+    shadow_v6_pg: tuple[Engine, Engine], tmp_path: Path,
+) -> None:
+    """对不同数据库名和普通应用登录验证启动拒绝。状态或安全诊断失配时抛断言。"""
+    admin, app = shadow_v6_pg
+    _, _, unit, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
+    assessment._install_rejection_fixture(admin)
+    tenant = unit["tenant_id"]
+    assert isinstance(tenant, UUID)
+    with system.staged_system_engine(admin) as executor:
+        for candidate in (executor.url.set(database="postgres"), app.url):
+            rejected = run(
+                _research_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+                text=True, env=_research_cli_env(app, candidate), timeout=15,
+            )
+            assert rejected.returncode == 2
+            assert rejected.stdout == "" and rejected.stderr == "platform 配置或启动准入失败\n"

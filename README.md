@@ -364,6 +364,12 @@ dayu-cli platform scheduler \
 在已安装 v6 影子执行数据库入口的隔离环境，使用 `platform worker --queue shadow-execution --tenant-id <租户 UUID>`
 启动专用 Worker。省略 `--queue` 时领取普通作业。
 
+在已安装 O30/O34 研究续接例程的隔离数据库中，设置 `DAYU_PLATFORM_ENABLED=1` 和
+`DAYU_PLATFORM_PROFILE=integration`。将应用登录 DSN 放在 `DAYU_PLATFORM_POSTGRES_DSN`，
+将受限 SYSTEM 登录 DSN 放在 `DAYU_SHADOW_RESEARCH_SYSTEM_DSN`。两条 DSN 使用同一 PostgreSQL 主机、端口和数据库名。
+运行 `dayu-cli platform worker --queue shadow-research --tenant-id <租户 UUID>`，
+由专用 Worker 从已提交的 O01 自动发现并处理研究续接。
+
 production 模式需在进程启动前设置：
 
 ```bash
