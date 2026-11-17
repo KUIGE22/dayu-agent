@@ -746,7 +746,23 @@ def identify_legacy_host_store_catalog(connection: sqlite3.Connection) -> Legacy
         HostStoreSchemaError: 版本、目录或对象定义不受支持。
         sqlite3.Error: SQLite 无法读取库。
     """
-    cursor = _tuple_cursor(connection)
+    variant, _ = _identify_legacy_catalog(_tuple_cursor(connection))
+    return variant
+
+
+def _identify_legacy_catalog(cursor: sqlite3.Cursor) -> tuple[LegacyHostStoreCatalog, bytes]:
+    """在同一快照中匹配旧库目录并取得内容帧使用的目录身份。
+
+    Args:
+        cursor: 采用 SQLite 原生元组的游标。
+
+    Returns:
+        唯一允许的结构枚举和 32 字节目录摘要。
+
+    Raises:
+        HostStoreSchemaError: 旧库版本或目录不受支持。
+        sqlite3.Error: SQLite 无法读取库。
+    """
     if cursor.execute("PRAGMA main.user_version").fetchone() != (_LEGACY_USER_VERSION,):
         raise HostStoreSchemaError(_MIGRATION_CONFLICT)
     digest = _catalog_sha256(cursor)
@@ -755,7 +771,7 @@ def identify_legacy_host_store_catalog(connection: sqlite3.Connection) -> Legacy
     variant = _LEGACY_CATALOG_VARIANTS.get(digest)
     if variant is None:
         raise HostStoreSchemaError(_MIGRATION_CONFLICT)
-    return variant
+    return variant, bytes.fromhex(digest)
 
 
 def verify_host_store_v3_catalog(connection: sqlite3.Connection) -> None:
