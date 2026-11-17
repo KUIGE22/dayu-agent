@@ -46,6 +46,8 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 `preflight_legacy_host_store` 在计算同一快照的五表内容根时，逐行检查旧 Host 的枚举、时间、交付 JSON、恢复快照、租约和父链。活动 run 携带的旧取消请求单独拒绝。精确旧库预检只读，调用者持有维护事务。
 
+`normalize_legacy_run_cancel_columns` 在调用者的维护写事务中先运行原始旧库预检，再通过保存点补齐三列。它核验中间目录、三列的初始 NULL 和全量旧列投影。返回的同代证明可用于独立连接核验中间态，事务提交和证明持久化由维护所有者负责。
+
 ---
 
 ## 3. 公共入口与装配

@@ -193,6 +193,7 @@ def _table_content_root(
     primary_key: str,
     catalog_sha256: bytes,
     validate_row: _LegacyRowValidator | None,
+    omitted_columns: tuple[str, ...] = (),
 ) -> LegacyHostStoreTableRoot:
     """在同一 SQLite 快照中按主键顺序计算表内容摘要。
 
@@ -202,6 +203,7 @@ def _table_content_root(
         primary_key: 完整的单列主键。
         catalog_sha256: 已匹配的数据库逻辑目录 SHA-256。
         validate_row: 可选的同快照语义校验。
+        omitted_columns: 仅补列前后证明允许略去已知的新列。
 
     Returns:
         按域和版本分隔的独立表内容摘要。
@@ -216,6 +218,7 @@ def _table_content_root(
         for _, name, declared_type, not_null, _, pk_order, _ in cursor.execute(
             f"PRAGMA main.table_xinfo({quoted_table})"
         )
+        if name not in omitted_columns
     )
     if not columns or columns[0].name != primary_key:
         raise LegacyHostStoreContentError(table, None, primary_key, "PRIMARY_KEY")
@@ -282,14 +285,59 @@ def _scan_legacy_host_store(
         HostStoreSchemaError: 旧库版本或目录不受支持。
         sqlite3.Error: SQLite 读操作失败。
     """
+    cursor = _open_legacy_snapshot(connection)
+    catalog, catalog_sha256 = _identify_legacy_catalog(cursor)
+    tables = _snapshot_table_roots(cursor, catalog_sha256, validate_row)
+    return LegacyHostStoreContentRoots(catalog, catalog_sha256, tables)
+
+
+def _open_legacy_snapshot(connection: sqlite3.Connection) -> sqlite3.Cursor:
+    """检查旧库快照的事务和编码。
+
+    Args:
+        connection: 所有者持有的 SQLite 连接。
+
+    Returns:
+        同一事务的 SQLite 元组游标。
+
+    Raises:
+        LegacyHostStoreContentError: 事务未开启或数据库编码不是 UTF-8。
+        sqlite3.Error: SQLite 读操作失败。
+    """
     if not connection.in_transaction:
         raise LegacyHostStoreContentError("main", None, "transaction", "SNAPSHOT_REQUIRED")
     cursor = _tuple_cursor(connection)
     if cursor.execute("PRAGMA main.encoding").fetchone() != _SQLITE_UTF8:
         raise LegacyHostStoreContentError("main", None, "encoding", "UTF8_REQUIRED")
-    catalog, catalog_sha256 = _identify_legacy_catalog(cursor)
-    tables = tuple(
-        _table_content_root(cursor, table, primary_key, catalog_sha256, validate_row)
+    return cursor
+
+
+def _snapshot_table_roots(
+    cursor: sqlite3.Cursor,
+    catalog_sha256: bytes,
+    validate_row: _LegacyRowValidator | None,
+    *,
+    omitted_run_columns: tuple[str, ...] = (),
+) -> tuple[LegacyHostStoreTableRoot, ...]:
+    """对已验证目录计算五表摘要。
+
+    Args:
+        cursor: 旧库快照的 SQLite 元组游标。
+        catalog_sha256: 帧绑定的目录身份。
+        validate_row: 可选的同快照语义校验。
+        omitted_run_columns: 补列一致性证明使用的 runs 投影。
+
+    Returns:
+        五张表的独立摘要。
+
+    Raises:
+        LegacyHostStoreContentError: 数据不可无损表示。
+        sqlite3.Error: SQLite 读操作失败。
+    """
+    return tuple(
+        _table_content_root(
+            cursor, table, primary_key, catalog_sha256, validate_row,
+            omitted_run_columns if table == "runs" else (),
+        )
         for table, primary_key in _TABLES
     )
-    return LegacyHostStoreContentRoots(catalog, catalog_sha256, tables)
