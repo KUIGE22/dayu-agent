@@ -73,6 +73,21 @@ if fault == 'prefix':
         os.fsync(fd)
         os._exit(31)
     os.write = stop_after_prefix
+if fault in ('private_short_pread', 'private_missing_eof', 'target_short_pread', 'target_missing_eof'):
+    fault_path = scope.marker_path
+    if fault.startswith('private_'):
+        fault_path = fault_path.with_name(scope.marker_basename + f'.publish-{marker.marker_sha256}.pending-v1')
+    fault_inode = fault_path.stat().st_ino
+    pread = os.pread
+    def interrupt_protocol_read(fd, count, offset):
+        info = os.fstat(fd)
+        if info.st_ino == fault_inode:
+            if fault.endswith('short_pread'):
+                return pread(fd, min(count, 17), offset)
+            if offset == info.st_size:
+                return b'x'
+        return pread(fd, count, offset)
+    os.pread = interrupt_protocol_read
 if fault in ('pair', 'completion_pair'):
     link = os.link
     def stop_after_link(src, dst, **kwargs):
@@ -358,6 +373,47 @@ def test_transient_mac_lock_create_miss_retries_same_path(scope: HostStoreMainte
     result = _invoke(scope, marker, operation="publish", fault="lock_miss")
     assert result.returncode == 0 and result.stdout.strip() == "PUBLISHED", result.stderr + result.stdout
     assert read_host_store_maintenance_marker(scope) == marker
+
+
+@pytest.mark.parametrize("fault", (
+    "private_short_pread", "private_missing_eof", "target_short_pread", "target_missing_eof",
+))
+def test_incomplete_protocol_reads_preserve_existing_inode_and_bytes(
+    scope: HostStoreMaintenanceScopeV1, fault: str,
+) -> None:
+    """短读和缺失 EOF 均保留原对象，防止误删被截断观察的分歧尾部。
+
+    Args:
+        scope: 独立合成槽位。
+        fault: 作用于 private 或目标同一 inode 的异常读取。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 异常读取被接受、文件被解除或字节被改写。
+    """
+    marker = _marker(scope)
+    if fault.startswith("private_"):
+        path = scope.marker_path.with_name(scope.marker_basename + f".publish-{marker.marker_sha256}.pending-v1")
+        path.touch(mode=0o600)
+        content = encode_host_store_maintenance_marker_v1(marker)[:17] + b"not-the-requested-marker"
+        if fault.endswith("missing_eof"):
+            content = encode_host_store_maintenance_marker_v1(marker)[:17]
+        path.write_bytes(content)
+        detail = "PRIVATE_STATE_INVALID"
+    else:
+        assert _invoke(scope, marker, operation="publish").returncode == 0
+        path = scope.marker_path
+        content = path.read_bytes()
+        detail = "TARGET_STATE_INVALID"
+    inode = path.stat().st_ino
+    result = _invoke(scope, marker, operation="publish", fault=fault)
+    assert result.returncode == 11 and detail in result.stdout, result.stdout + result.stderr
+    assert path.stat().st_ino == inode
+    assert path.read_bytes() == content
+    if fault.startswith("private_"):
+        assert not scope.marker_path.exists()
 
 
 def test_removal_codecs_match_frozen_semantic_vectors() -> None:

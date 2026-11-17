@@ -1874,7 +1874,7 @@ def _open_protocol_file(
 
 
 def _pread_protocol_bytes(file: _ProtocolFile) -> bytes:
-    """从已经检查过能力的同一个 FD 读取至 EOF。
+    """从已检查能力的同一个 FD 核对完整大小、EOF 和稳定元数据。
 
     Args:
         file: 已打开的协议文件。
@@ -1883,14 +1883,26 @@ def _pread_protocol_bytes(file: _ProtocolFile) -> bytes:
         封闭上限内的完整字节。
 
     Raises:
-        HostStoreMaintenancePersistenceError: 读失败或数据超出上限。
+        HostStoreMaintenancePersistenceError: 短读、EOF 缺失、元数据漂移或读取失败。
     """
     detail = "PRIVATE_STATE_INVALID" if file.private else "TARGET_STATE_INVALID"
     try:
+        before = os.fstat(file.fd)
+        if not 0 <= before.st_size <= _MARKER_CONTENT_CAP:
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
         content = os.pread(file.fd, _MARKER_CONTENT_CAP + 1, 0)
+        # 短读不能充当崩溃留下的合法前缀，否则会解除仍含分歧尾部的文件。
+        if len(content) != before.st_size or os.pread(file.fd, 1, before.st_size) != b"":
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
+        after = os.fstat(file.fd)
     except OSError:
         raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail) from None
-    if len(content) > _MARKER_CONTENT_CAP:
+    if (
+        _stat_identity(before) != _stat_identity(after)
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
         raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
     return content
 
