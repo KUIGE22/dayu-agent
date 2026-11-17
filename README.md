@@ -396,9 +396,10 @@ dayu-cli platform worker --queue shadow-research --tenant-id "$SHADOW_TENANT_ID"
 #### 运行隔离影子结算
 
 使用同一隔离库的 `DAYU_PLATFORM_ENABLED=1`、`DAYU_PLATFORM_PROFILE=integration` 和
-`DAYU_PLATFORM_POSTGRES_DSN`。数据库需已安装原 O15 结算入口及对应的影子执行写入例程，
-并由独立 SYSTEM 登录确认待处理的合成 T+1 义务。Worker 使用应用登录，按原 O15
-领取并完成到期的已确认结算 Job。
+`DAYU_PLATFORM_POSTGRES_DSN`。数据库需已安装原 O15 结算入口及对应的影子执行写入例程。
+如需让 Worker 自动处理待结算的合成 T+1 义务，将同一数据库的独立受限 SYSTEM 登录
+DSN 放在 `DAYU_SHADOW_SETTLEMENT_SYSTEM_DSN`。Worker 先用应用登录按义务身份入队，
+再用 SYSTEM 登录独立确认。没有配置该变量时，Worker 领取并完成已由 SYSTEM 确认的到期 Job。
 
 ```bash
 dayu-cli platform worker --queue shadow-settlement --tenant-id "$SHADOW_TENANT_ID"

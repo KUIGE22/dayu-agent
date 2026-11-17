@@ -152,7 +152,8 @@ import Host 协议。这是 `Service -> Host` 的稳定装配边界，而不是�
 显式选择 `--queue shadow-execution` 时，startup 用同一受管 PostgreSQL session factory
 装配 `ShadowExecutionWorkerGateway` 并将其注入 Worker。隔离 `shadow-settlement` 路径在
 只读事务内核对原 O15 领取和提交入口，再用同一 session factory 装配 `ShadowSettlementWorkerGateway`。
-它复用原 Job 生命周期和 O15 写入，持久完成回执绑定原生账本结果。
+配置同库受限 SYSTEM 登录时，网关通过原应用 RLS 扫描待确认 Q21，复用原 JobStore 入队，
+再通过原 O15 确认函数提交独立的 SYSTEM 事务。领取和完成沿用原 Job 生命周期，持久完成回执绑定原生账本结果。
 
 PostgreSQL 保持 durable job/schedule truth；Redis adapter 只经上层注入的窄协议提供 wake-up
 hint，Host Worker 不 import concrete Redis adapter。Scheduler 只调用 Service-owned 的高层

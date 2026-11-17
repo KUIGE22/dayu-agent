@@ -1,5 +1,6 @@
 """从受保护的 Q21 重建真实结算 Job 请求并核对持久身份。"""
 
+from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import Row, text
@@ -41,6 +42,39 @@ _SELECT = text("""
       AND continuation_request_identity_sha256=:identity
       AND (enqueue_state='CONFIRMED' OR (enqueue_state='PENDING' AND economic_state='PENDING_T1'))
 """)
+
+_PENDING = text("""
+    SELECT obligation_id, continuation_request_identity_sha256
+    FROM dayu_platform.shadow_settlement_obligations
+    WHERE tenant_id=:tenant AND continuation_generation=0
+      AND enqueue_state='PENDING' AND economic_state='PENDING_T1'
+      AND deadline_at > pg_catalog.statement_timestamp()
+    ORDER BY deadline_at, original_available_at, obligation_id
+    LIMIT :batch_limit
+""")
+_PENDING_BATCH_LIMIT = 8
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSettlementRequest:
+    """应用可见的待确认初代义务定位键。"""
+
+    obligation_id: UUID
+    request_identity_sha256: str
+
+
+def discover_pending_settlement_requests(
+    store: PostgresJobStore, scope: TenantScope,
+) -> tuple[PendingSettlementRequest, ...]:
+    """参数为专用应用仓储及租户。读回未到截止时点的待确认义务，读取失败时传播异常。"""
+    session, tenant = store._session(scope)
+    try:
+        rows = session.execute(_PENDING, {"tenant": tenant.value, "batch_limit": _PENDING_BATCH_LIMIT})
+        return tuple(PendingSettlementRequest(
+            _rv_uuid(row, "obligation_id"), _rv_str(row, "continuation_request_identity_sha256"),
+        ) for row in rows)
+    finally:
+        store._rollback_and_close(session)
 
 
 class SettlementJobIdentityError(ValueError):

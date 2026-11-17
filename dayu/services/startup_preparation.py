@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import atexit
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,6 +86,7 @@ from dayu.investment.connectors.source import FinsSourceConnector, SourceConnect
 from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobHandlerDescriptor
 from dayu.investment.domain.source_sync import SOURCE_SYNC_JOB_DESCRIPTOR
 from dayu.investment.domain.workspace_import import WorkspaceImportRepositoryFailureError
+from dayu.investment.storage._settlement_job_confirmation import probe_settlement_system_engine
 from dayu.investment.storage.db import (
     PLATFORM_APP_ROLE,
     create_platform_engine,
@@ -444,7 +445,7 @@ class PreparedPlatformQueueRuntime:
     schedule_service: ScheduleService
     queue_admission: _PreparedQueueAdmission = field(repr=False)
     queue_settings: PlatformQueueSettings
-    _owned_research_engine: Engine | None = field(default=None, kw_only=True, repr=False)
+    _owned_system_engine: Engine | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         """验证 direct refs 与 existing runtime 逐字段闭合。
@@ -495,8 +496,8 @@ class PreparedPlatformQueueRuntime:
             self.queue_admission.close()
             self.existing_runtime.close()
         finally:
-            if self._owned_research_engine is not None:
-                self._owned_research_engine.dispose()
+            if self._owned_system_engine is not None:
+                self._owned_system_engine.dispose()
 
 
 def _read_postgres_dsn(settings: PlatformSettings) -> str:
@@ -523,9 +524,19 @@ def _read_postgres_dsn(settings: PlatformSettings) -> str:
     return dsn
 
 
-def _prepare_cli_research_system_engine(settings: PlatformSettings) -> Engine:
-    """校验 CLI 的隔离数据库目标和受限 SYSTEM 来源。失败时关闭连接池并抛安全启动错误。"""
-    dsn = os.environ.get("DAYU_SHADOW_RESEARCH_SYSTEM_DSN", "")
+def _probe_research_system_engine(engine: Engine) -> None:
+    """参数为隔离 SYSTEM 引擎。只读探测原研究来源例程，入库或授权失败时抛异常。"""
+    with engine.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        probe_tenant = uuid4()
+        conn.execute(text("SELECT pg_catalog.set_config('app.tenant_id',:tenant,true)"), {"tenant": str(probe_tenant)})
+        conn.execute(text("""
+            SELECT count(*) FROM dayu_platform.list_staged_research_continuations_v1(:tenant,1)
+        """), {"tenant": probe_tenant}).scalar_one()
+
+
+def _prepare_cli_system_engine(settings: PlatformSettings, dsn: str, probe: Callable[[Engine], None]) -> Engine:
+    """参数为平台配置、SYSTEM DSN 和队列准入。返回独立连接池，失败时关闭并抛脱敏异常。"""
     engine: Engine | None = None
     try:
         app_url, system_url = make_url(_read_postgres_dsn(settings)), make_url(dsn)
@@ -537,20 +548,14 @@ def _prepare_cli_research_system_engine(settings: PlatformSettings) -> Engine:
             )
             or (set(app_url.query) | set(system_url.query)) & {"host", "hostaddr", "port", "dbname", "service", "options"}
         ):
-            raise ValueError("研究续接数据库目标不一致")
+            raise ValueError("应用和 SYSTEM 数据库目标不一致")
         engine = create_platform_engine(dsn)
-        with engine.begin() as conn:
-            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-            probe_tenant = uuid4()
-            conn.execute(text("SELECT pg_catalog.set_config('app.tenant_id',:tenant,true)"), {"tenant": str(probe_tenant)})
-            conn.execute(text("""
-                SELECT count(*) FROM dayu_platform.list_staged_research_continuations_v1(:tenant,1)
-            """), {"tenant": probe_tenant}).scalar_one()
+        probe(engine)
         return engine
     except Exception:
         if engine is not None:
             engine.dispose()
-        raise PlatformCompositionError("隔离研究 SYSTEM 数据库准入失败") from None
+        raise PlatformCompositionError("隔离 SYSTEM 数据库准入失败") from None
 
 
 def _probe_shadow_settlement_engine(engine: Engine) -> None:
@@ -1054,6 +1059,7 @@ class _HostRuntimePreparationRequest:
         shadow_execution_worker: 是否装配专用影子执行网关。
         shadow_settlement_worker: 是否装配隔离影子结算网关。
         research_system_engine: 可选的隔离研究续接 SYSTEM 引擎。
+        settlement_system_engine: 可选的隔离结算确认 SYSTEM 引擎。
     """
 
     workspace_root: Path
@@ -1065,6 +1071,7 @@ class _HostRuntimePreparationRequest:
     shadow_execution_worker: bool = False
     shadow_settlement_worker: bool = False
     research_system_engine: Engine | None = None
+    settlement_system_engine: Engine | None = None
 
 
 class _OwnedLifecycleRegistration:
@@ -1459,9 +1466,15 @@ def prepare_platform_queue_runtime_dependencies(
     if queue_settings is None:
         raise PlatformSettingsError("platform queue runtime 缺少 queue settings")
     with ExitStack() as rollback:
-        owned_research_engine = _prepare_cli_research_system_engine(platform_settings) if shadow_research_worker else None
-        if owned_research_engine is not None:
-            rollback.callback(owned_research_engine.dispose)
+        owned_system_engine = None
+        if shadow_research_worker:
+            owned_system_engine = _prepare_cli_system_engine(
+                platform_settings, os.environ.get("DAYU_SHADOW_RESEARCH_SYSTEM_DSN", ""), _probe_research_system_engine,
+            )
+        elif shadow_settlement_worker and (settlement_dsn := os.environ.get("DAYU_SHADOW_SETTLEMENT_SYSTEM_DSN")) is not None:
+            owned_system_engine = _prepare_cli_system_engine(platform_settings, settlement_dsn, probe_settlement_system_engine)
+        if owned_system_engine is not None:
+            rollback.callback(owned_system_engine.dispose)
         queue_admission = _prepare_queue_admission(platform_settings, queue_settings)
         existing_runtime = _prepare_host_runtime_after_queue_admission(
             platform_settings=platform_settings,
@@ -1475,7 +1488,8 @@ def prepare_platform_queue_runtime_dependencies(
                 platform_provider=None,
                 shadow_execution_worker=shadow_execution_worker,
                 shadow_settlement_worker=shadow_settlement_worker,
-                research_system_engine=owned_research_engine if owned_research_engine is not None else research_system_engine,
+                research_system_engine=owned_system_engine if shadow_research_worker else research_system_engine,
+                settlement_system_engine=owned_system_engine if shadow_settlement_worker else None,
             ),
         )
         rollback.callback(existing_runtime.close)
@@ -1489,7 +1503,7 @@ def prepare_platform_queue_runtime_dependencies(
             schedule_service=schedule_service,
             queue_admission=queue_admission,
             queue_settings=queue_settings,
-            _owned_research_engine=owned_research_engine,
+            _owned_system_engine=owned_system_engine,
         )
         rollback.pop_all()
         return prepared
@@ -1572,7 +1586,9 @@ def _prepare_host_runtime_after_queue_admission(
             if platform_preparation is None:
                 raise PlatformCompositionError("影子结算队列缺少 PostgreSQL 装配")
             _probe_shadow_settlement_engine(platform_preparation.engine)
-            settlement_gateway = ShadowSettlementWorkerGateway(platform_preparation.session_factory)
+            settlement_gateway = ShadowSettlementWorkerGateway(
+                platform_preparation.session_factory, system_engine=request.settlement_system_engine,
+            )
         platform_composition: PlatformComposition[PlatformServiceProtocol]
         if resolved_provider is not None:
             # 显式注入 / 平台禁用路径：composition 可在任何 Host 副作用前构建。

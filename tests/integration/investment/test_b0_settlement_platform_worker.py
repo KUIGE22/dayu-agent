@@ -8,6 +8,8 @@ from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import Connection as PsycopgConnection
+from psycopg import OperationalError
 from psycopg.errors import LockNotAvailable
 from sqlalchemy import Connection, Engine, event, text
 from sqlalchemy.engine import ExceptionContext
@@ -36,7 +38,7 @@ from tests.integration.investment import test_b0_staged_o15_t1_confirmation as c
 from tests.integration.investment.o15_worker_cli_fixture import (
     SETTLEMENT_CLI_WORKER,
     assert_worker_settlement_receipt,
-    run_settlement_cli_jobs,
+    run_settlement_cli_for_obligations,
     settlement_cli_args,
     settlement_cli_env,
 )
@@ -309,7 +311,7 @@ def test_cli_shadow_settlement_consumes_only_confirmed_jobs(
         ),
         now - timedelta(seconds=1), now + timedelta(minutes=5),
     )).job_id
-    run_settlement_cli_jobs(admin, app, tenant, (job.job_id,), tmp_path)
+    assert run_settlement_cli_for_obligations(admin, app, tenant, (obligation,), tmp_path) == (job.job_id,)
     assert _committed_states(admin, tenant, job.job_id, obligation) == ("succeeded", "SETTLED")
     with admin.begin() as conn:
         o15._assert_committed_settlement(conn, staged.obligation)
@@ -339,4 +341,96 @@ def test_cli_shadow_settlement_rejects_missing_candidates_and_system_login(
             settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
             text=True, env=settlement_cli_env(system), timeout=15,
         )
+        for system_url in (app.url, system.url.set(database="postgres")):
+            denied_system = run(
+                settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+                text=True, env=settlement_cli_env(app, system_url=system_url), timeout=15,
+            )
+            assert denied_system.returncode == 2 and denied_system.stderr == "platform 配置或启动准入失败\n"
     assert wrong_login.returncode == 2 and wrong_login.stderr == "platform 配置或启动准入失败\n"
+
+
+
+_INTAKE_STATE = text("""
+    SELECT o.enqueue_state, o.economic_state, j.id,
+           (SELECT count(*) FROM dayu_platform.settlement_job_request_receipts r
+            WHERE (r.tenant_id,r.job_run_id)=(j.tenant_id,j.id))
+    FROM dayu_platform.shadow_settlement_obligations o
+    LEFT JOIN dayu_platform.job_runs j ON
+         (j.tenant_id,j.definition_id,j.idempotency_key)=
+         (o.tenant_id,o.continuation_job_definition_id,o.continuation_job_idempotency_key)
+    WHERE (o.tenant_id,o.obligation_id)=(:tenant,:obligation)
+""")
+
+
+def test_cli_shadow_settlement_discovers_and_confirms_native_obligation(
+    installed_research_pg: tuple[Engine, Engine], tmp_path: Path,
+) -> None:
+    """从未入队的原 Q21 启动真实 Worker，核对应用入队、SYSTEM 确认和账本终态。失配时抛断言。"""
+    admin, app, staged, generic, scope = stage_pending_settlement_job(*installed_research_pg, research_installed=True)
+    obligation, identity = _keys(staged)
+    tenant = staged.obligation["tenant_id"]
+    assert isinstance(tenant, UUID)
+    keys = {"tenant": tenant, "obligation": obligation}
+    with admin.begin() as conn:
+        assert conn.execute(_INTAKE_STATE, keys).one() == ("PENDING", "PENDING_T1", None, 0)
+        o15._assert_order_at_cas(conn)
+    with confirmation.staged_system_engine(admin) as system:
+        (job,) = run_settlement_cli_for_obligations(admin, app, tenant, (obligation,), tmp_path, system_url=system.url)
+    with admin.begin() as conn:
+        assert conn.execute(_INTAKE_STATE, keys).one() == ("CONFIRMED", "SETTLED", job, 1)
+        o15._assert_committed_settlement(conn, staged.obligation)
+        _assert_completed_settlement_job(conn, tenant, job, obligation)
+    assert enqueue_settlement_job(generic, scope, obligation, identity).job_id == job
+
+
+def test_settlement_intake_recovers_application_and_system_commit_responses(
+    installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """应用和 SYSTEM 各真实提交后丢失响应，验证原 Job/Q77 重放及后续领取。身份失配则抛断言。"""
+    admin, app, staged, _, scope = stage_pending_settlement_job(*installed_research_pg, research_installed=True)
+    obligation, _ = _keys(staged)
+    tenant = staged.obligation["tenant_id"]
+    assert isinstance(tenant, UUID)
+    keys = {"tenant": tenant, "obligation": obligation}
+    discarded: list[UUID] = []
+    system_backends: list[int] = []
+
+    def lose_application_ack(connection: PoolProxiedConnection) -> None:
+        """提交应用事务后读回首次入队并丢弃其确认。其他提交返回正常结果。"""
+        commit_application(connection)
+        if discarded:
+            return
+        with admin.begin() as observer:
+            enqueue_state, state, job, receipts = observer.execute(_INTAKE_STATE, keys).one()
+            assert (enqueue_state, state, receipts) == ("PENDING", "PENDING_T1", 0) and isinstance(job, UUID)
+        discarded.append(job)
+        raise OperationalError("synthetic settlement enqueue commit response loss")
+
+    def lose_system_ack(connection: PoolProxiedConnection) -> None:
+        """提交 SYSTEM 事务后核对同一 Job 的 Q77，只丢掉首次确认响应。"""
+        driver = connection.driver_connection
+        assert isinstance(driver, PsycopgConnection)
+        system_backends.append(driver.info.backend_pid)
+        commit_system(connection)
+        if len(discarded) != 1:
+            return
+        with admin.begin() as observer:
+            assert observer.execute(_INTAKE_STATE, keys).one() == ("CONFIRMED", "PENDING_T1", discarded[0], 1)
+        discarded.append(discarded[0])
+        raise OperationalError("synthetic settlement confirmation commit response loss")
+
+    with confirmation.staged_system_engine(admin) as system, monkeypatch.context() as patch:
+        commit_application = app.dialect.do_commit
+        commit_system = system.dialect.do_commit
+        patch.setattr(app.dialect, "do_commit", lose_application_ack)
+        patch.setattr(system.dialect, "do_commit", lose_system_ack)
+        gateway = ShadowSettlementWorkerGateway(create_platform_session_factory(app), system_engine=system)
+        claim = gateway.claim(scope, SETTLEMENT_CLI_WORKER)
+    assert claim is not None and discarded == [claim.job_id, claim.job_id]
+    assert len(system_backends) == 2 and system_backends[0] != system_backends[1]
+    with admin.begin() as conn:
+        assert conn.execute(_INTAKE_STATE, keys).one() == ("CONFIRMED", "PENDING_T1", claim.job_id, 1)
+        assert conn.execute(_JOB_STATE, {"tenant": tenant, "job": claim.job_id}).one() == (
+            "leased", 1, ["job_created", "job_claimed"], 1, 1, 0,
+        )

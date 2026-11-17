@@ -6,6 +6,7 @@ from typing import Final
 from uuid import UUID
 
 from psycopg.errors import LockNotAvailable, ObjectNotInPrerequisiteState, SerializationFailure
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -26,6 +27,8 @@ from dayu.investment.domain.jobs import (
     JobRepositoryFailureError,
     JobStateConflictError,
 )
+from dayu.investment.storage._settlement_job_confirmation import confirm_settlement_job
+from dayu.investment.storage._settlement_job_enqueue import discover_pending_settlement_requests, enqueue_settlement_job
 from dayu.investment.storage._settlement_job_dispatch import complete_settlement_job, settle_claimed_job
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 
@@ -68,17 +71,19 @@ async def _settle_in_owned_thread(store: PostgresJobStore, scope: TenantScope, c
 class ShadowSettlementWorkerGateway:
     """使用专用仓储承接原 PlatformWorker 协议的结算入口。"""
 
-    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+    def __init__(self, session_factory: sessionmaker[Session], *, system_engine: Engine | None = None) -> None:
         """固定此网关的专用结算范围。
 
         Args:
             session_factory: 已安装结算候选、进入事务时使用 app 角色的工厂。
+            system_engine: 隔离 SYSTEM 引擎，配置时启用待结算扫描和独立确认。
         Returns:
             无。
         Raises:
             无。
         """
         self._store = PostgresJobStore(session_factory, settlement_only=True)
+        self._system_engine = system_engine
         self._attempt_lock = Lock()
         self._active: tuple[TenantId, UUID, UUID, int] | None = None
         self._completion: JobCompletion | None = None
@@ -106,6 +111,8 @@ class ShadowSettlementWorkerGateway:
         Raises:
             RuntimeError: 原仓储无法领取。
         """
+        if self._system_engine is not None:
+            self._prepare_pending(scope, self._system_engine)
         claim = self._store.claim(scope, worker_id)
         with self._attempt_lock:
             self._active = None if claim is None else (
@@ -113,6 +120,22 @@ class ShadowSettlementWorkerGateway:
             )
             self._completion = None
         return claim
+
+    def _prepare_pending(self, scope: TenantScope, system_engine: Engine) -> None:
+        """参数为本租户与受限 SYSTEM 引擎。入队与确认分别提交，永久性失败向 Worker 传播。"""
+        for pending in discover_pending_settlement_requests(self._store, scope):
+            try:
+                queued = enqueue_settlement_job(self._store, scope, pending.obligation_id, pending.request_identity_sha256)
+            except JobRepositoryFailureError:
+                # 应用提交响应不明时用完全相同的义务身份恢复原 Job。
+                queued = enqueue_settlement_job(self._store, scope, pending.obligation_id, pending.request_identity_sha256)
+            try:
+                confirm_settlement_job(system_engine, pending, queued)
+            except DBAPIError as error:
+                if not isinstance(error.orig, (LockNotAvailable, SerializationFailure)):
+                    raise
+                # 保留已提交的应用 Job，下一轮扫描时按原身份重新确认。
+                continue
 
     async def execute_claim(
         self, scope: TenantScope, claim: JobClaim, cancellation: JobCancellationSignalProtocol,

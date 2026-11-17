@@ -9,15 +9,18 @@ from time import monotonic, sleep
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.engine import URL
 
 from dayu.investment.domain.jobs import build_canonical_document
 from dayu.investment.storage._shadow_settlement_readback import ShadowSettlementReadback
 
 SETTLEMENT_CLI_WORKER = "synthetic-platform-settlement"
-_READY_JOB_STATES = ("ready", "leased", "succeeded")
+_READY_JOB_STATES = (None, "ready", "leased", "succeeded")
 _JOB_STATES = text("""
-    SELECT id,state FROM dayu_platform.job_runs
-    WHERE tenant_id=:tenant AND id=ANY(CAST(:jobs AS uuid[]))
+    SELECT o.obligation_id,j.id,j.state
+    FROM dayu_platform.shadow_settlement_obligations o
+    LEFT JOIN dayu_platform.job_runs j ON (j.tenant_id,j.id)=(o.tenant_id,o.continuation_job_run_id)
+    WHERE o.tenant_id=:tenant AND o.obligation_id=ANY(CAST(:obligations AS uuid[]))
 """)
 
 
@@ -27,40 +30,48 @@ def settlement_cli_args(workspace: Path, tenant: UUID) -> list[str]:
             "--queue", "shadow-settlement", "--worker-id", SETTLEMENT_CLI_WORKER, "--base", str(workspace)]
 
 
-def settlement_cli_env(app: Engine) -> dict[str, str]:
-    """参数为受限应用引擎。返回隔离进程环境，连接地址只在环境传递。"""
-    return {
+def settlement_cli_env(app: Engine, *, system_url: URL | None = None) -> dict[str, str]:
+    """参数为受限应用引擎及可选 SYSTEM 目标。返回隔离进程环境，连接地址仅通过环境传递。"""
+    env = {
         "PATH": environ.get("PATH", defpath), "PYTHONDONTWRITEBYTECODE": "1",
         "DAYU_PLATFORM_ENABLED": "1", "DAYU_PLATFORM_PROFILE": "integration",
         "DAYU_PLATFORM_POSTGRES_DSN": app.url.render_as_string(hide_password=False),
     }
+    if system_url is not None:
+        env["DAYU_SHADOW_SETTLEMENT_SYSTEM_DSN"] = system_url.render_as_string(hide_password=False)
+    return env
 
 
-def run_settlement_cli_jobs(
-    admin: Engine, app: Engine, tenant: UUID, jobs: tuple[UUID, ...], workspace: Path,
-) -> None:
+def run_settlement_cli_for_obligations(
+    admin: Engine, app: Engine, tenant: UUID, obligations: tuple[UUID, ...], workspace: Path,
+    *, system_url: URL | None = None,
+) -> tuple[UUID, ...]:
     """运行一个真实 CLI Worker，直到独立连接读回指定任务的成功状态。
 
-    参数为隔离管理与应用引擎、合成租户、已确认 Job 和进程工作区。无返回值。
-    Job 不存在、超时、失败或进程未正常停止时抛断言或进程异常。
+    参数为隔离管理与应用引擎、合成租户、原义务、进程工作区及可选 SYSTEM 目标。
+    按义务顺序返回已完成的实际 Job ID。义务缺失、超时、失败或停机异常时抛异常。
     """
-    assert jobs and len(set(jobs)) == len(jobs)
+    assert obligations and len(set(obligations)) == len(obligations)
     workspace.mkdir(parents=True, exist_ok=True)
     output = workspace / "settlement-worker.log"
-    completed = False
+    completed: dict[UUID, UUID] = {}
     with output.open("w", encoding="utf-8") as log:
         process = Popen(
             settlement_cli_args(workspace, tenant), stdin=DEVNULL, stdout=log, stderr=STDOUT,
-            env=settlement_cli_env(app), text=True,
+            env=settlement_cli_env(app, system_url=system_url), text=True,
         )
         try:
             until = monotonic() + 90
             while process.poll() is None and monotonic() < until:
                 with admin.connect() as observer:
-                    states = observer.execute(_JOB_STATES, {"tenant": tenant, "jobs": list(jobs)}).all()
-                assert len(states) == len(jobs) and all(state in _READY_JOB_STATES for _, state in states), states
-                if all(state == "succeeded" for _, state in states):
-                    completed = True
+                    states = observer.execute(_JOB_STATES, {
+                        "tenant": tenant, "obligations": list(obligations),
+                    }).all()
+                assert len(states) == len(obligations) and all(state in _READY_JOB_STATES for _, _, state in states), states
+                if all(state == "succeeded" for _, _, state in states):
+                    for obligation, job, _ in states:
+                        assert isinstance(obligation, UUID) and isinstance(job, UUID)
+                        completed[obligation] = job
                     break
                 sleep(0.05)
         finally:
@@ -73,6 +84,7 @@ def run_settlement_cli_jobs(
                 process.wait(timeout=5)
                 raise
     assert completed and exit_code == 0, output.read_text()
+    return tuple(completed[obligation] for obligation in obligations)
 
 
 def assert_worker_settlement_receipt(

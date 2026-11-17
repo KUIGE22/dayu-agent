@@ -27,7 +27,7 @@ from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
 from tests.integration.investment.o08_native_buy_execution_fixture import _read_economic_rows
-from tests.integration.investment.o15_worker_cli_fixture import assert_worker_settlement_receipt, run_settlement_cli_jobs
+from tests.integration.investment.o15_worker_cli_fixture import assert_worker_settlement_receipt, run_settlement_cli_for_obligations
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
 from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_staged_o15_dispatch_fixture
@@ -187,7 +187,14 @@ def settle_native_policy_buys(
     assert generic.claim(scope, _WORKER) is None
 
     if settlement_cli_workspace is not None:
-        run_settlement_cli_jobs(admin, app, tenant, tuple(queued_by_job), settlement_cli_workspace)
+        obligations: list[UUID] = []
+        for pending in pendings:
+            obligation = pending["obligation_id"]
+            assert isinstance(obligation, UUID)
+            obligations.append(obligation)
+        assert run_settlement_cli_for_obligations(
+            admin, app, tenant, tuple(obligations), settlement_cli_workspace,
+        ) == tuple(queued_by_job)
         with admin.begin() as observer:
             observer.exec_driver_sql("SET TRANSACTION READ ONLY")
             cli_results: list[ShadowSettlementReadback] = []
