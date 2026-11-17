@@ -1,5 +1,6 @@
 """为原 P1 测试连接真实 Job/ARC/O01 与受控 PRIMARY Q29/Q31。"""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from hashlib import sha256
 from json import dumps, loads
@@ -190,7 +191,9 @@ def _seed_pricing_budget(conn: Connection, tenant: SqlScalar, now: datetime, cur
     return {**billing, **model, **pricing, **budget, **hold}
 
 
-def seed_bound_research_invocation(conn: Connection, unit: Row, arc: Row) -> Row:
+def seed_bound_research_invocation(
+    conn: Connection, unit: Row, arc: Row, *, intent_digest: Callable[[Connection, Row], str] | None = None,
+) -> Row:
     """参数为真实 Q12/ARC 键。按归档形状持久化 BOUND Q29，数据库失败时传播异常。"""
     parent = dict(conn.execute(text(f"""
         SELECT {', '.join((*phase._UNIT_KEY, *_EVIDENCE))}, e.cost_base_currency
@@ -211,6 +214,8 @@ def seed_bound_research_invocation(conn: Connection, unit: Row, arc: Row) -> Row
         "model_policy_version": 1, "sink_key_sha256": _outcome_parameters(arc)["sink_key_sha256"], "binding_fingerprint": _hash("bound"),
         "state": "BOUND_HOLD_COMMITTED", "row_version": 0, "created_at": now,
     }
+    if intent_digest is not None:
+        row["intent_sha256"] = intent_digest(conn, row)
     return insert_fixture_invocation(conn, row)
 
 

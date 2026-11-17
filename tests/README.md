@@ -212,6 +212,7 @@
   - `test_b0_p09_successive_cost_evaluations.py` 将独立提交的估算和实际费用截点接入同一市场窗口和三臂经济账本，核对 Q53/Q55 收益风险、Q72 费用来源和两份审核简报。覆盖合成到期失败、发布与应用 ACK 丢失恢复及跨评估键拒绝。
   - `test_b0_staged_no_send_cost.py` 通过应用角色取消已领取的合成 Job，再由两个独立 SYSTEM 登录执行 O20 未签发关闭和 O32 零费用释放。验证同一事务提前释放回滚、两次提交 ACK 丢失恢复、O01 单独不能证明关闭及已提交发送结果的拒绝。持锁测试观察 O32 等待 Q87 时 O01 仍被同一 Job 阻塞。旧 Q88 截点和后续 Q70/Q71 零费用人口均可独立核对。
   - `test_b0_staged_late_no_send.py` 在隔离库并装 O01 迟到入库保护，按已提交的 Q30 重建 C1 无发送证据及空收据集。原 O01 拒绝矛盾结果和证明偏离，接受正确回调。SYSTEM 写入 Q31 审计并独立复算零计数摘要，O01、Q31 与原 O32 回执均可重放。安装前已有迟到结果时，候选 DDL 整体回滚。
+  - `test_b0_staged_late_no_send.py[native-o01-and-cancel-binding]` 从原 O01 无发送回执、O32 零费用和 Q31 取消记录生成 Q34、Q39。重验真实 Q29 绑定的合成调用意图原字节与各父键，独立复算摘要，确认 A1/A2 共享 `NO_USABLE_RESULT/AUDIT_ONLY_CANCELLED` 且 Q37 为空。覆盖缺少 Q31、意图摘要错误、跨租户和应用角色拒绝、整笔回滚、实际提交确认丢失、新连接重放及原 O29 父链读取。
   - `test_b0_p09_deadline_observation.py` 从合成 BUY、原 Q77 确认和真实委托生成早期 Q76/Q56。提交到期失败后恢复委托 ACK，并由另一 SYSTEM 登录封存 Q68/Q72。测试覆盖 V5 继续影子评估，以及实际账单缺失或合成账单冲突时 V6 的序号 0 暂停。O31/O32 分别在 MAX 和 COMPLETE 估算用例写入 `PENDING → CONFLICT`。估算用例复核 Q33、Q88 选中的 Q52、Q71 分摊和同一 Q53 的三臂费用。发布、人工确认及共装后的既有 V5 简报均可重放。
   - `test_b0_p09_human_brief_publication.py` 用合成 BUY、O15 和 Q84/O45 验证事故暂停简报。账本恢复精确回放后，Q69/Q60 原子发布同一封存截点的收益、风险、费用和 P09 恢复证据，覆盖独立审核、应用读回及两次提交 ACK 丢失恢复。
   - `test_b0_human_brief_assessment_claim_items.py` 验证仅引用完整证据链的评估主张、无 eligible 的可证明空集及合法评估状态推进后的同截点重读。

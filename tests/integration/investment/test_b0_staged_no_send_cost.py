@@ -1,6 +1,7 @@
 """验收真实无发送关闭、原生零费用结算和独立连接的提交恢复。"""
 
 from ast import Call, Name, literal_eval, parse, walk
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal
@@ -142,6 +143,7 @@ def _install_no_send_guards(conn: Connection) -> None:
 
 def _prepare(
     admin: Engine, app: Engine, *, o01_outcome: Literal["NO_SEND_PROVEN", "RESULT_COMMITTED"] | None,
+    intent_digest: Callable[[Connection, Row], str] | None = None,
 ) -> tuple[Row, Row]:
     """在旧知识截点保存真实已领取 Job 和未发行调用。"""
     system_login.install_staged_o15_confirmation_fixture(admin)
@@ -160,7 +162,7 @@ def _prepare(
         phase._set_batch_phase(conn, unit, "FROZEN")
     arc = enqueue_and_reserve(admin, app, unit)
     with admin.begin() as conn:
-        invocation = seed_bound_research_invocation(conn, unit, arc)
+        invocation = seed_bound_research_invocation(conn, unit, arc, intent_digest=intent_digest)
         writers._seed_budget_hold(conn, invocation)
     if o01_outcome == "NO_SEND_PROVEN":
         committed = commit_generic_fixture(app, arc)

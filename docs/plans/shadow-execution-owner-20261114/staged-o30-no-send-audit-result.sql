@@ -105,10 +105,10 @@ BEGIN
 END;
 $body$;
 
-CREATE FUNCTION dayu_platform.insert_staged_no_send_invocation_result_v1(
-    p_tenant uuid,p_invocation uuid,p_invocation_version bigint,p_intent_sha character
+CREATE FUNCTION dayu_platform._staged_no_send_invocation_result_v1(
+    p_tenant uuid,p_invocation uuid,p_invocation_version bigint,p_intent_sha character,p_write boolean
 ) RETURNS dayu_platform.agent_research_invocation_results
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
@@ -226,6 +226,9 @@ BEGIN
     WHERE (r.tenant_id,r.invocation_id,r.invocation_version,r.intent_sha256)
         =(p_tenant,p_invocation,p_invocation_version,p_intent_sha);
     IF NOT FOUND THEN
+        IF p_write IS NOT TRUE THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_O30_NO_SEND_RESULT_NOT_COMMITTED';
+        END IF;
         INSERT INTO dayu_platform.agent_research_invocation_results SELECT (expected).* RETURNING * INTO STRICT stored;
     END IF;
     IF stored IS DISTINCT FROM expected THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=source_invalid; END IF;
@@ -235,21 +238,47 @@ EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
 END;
 $body$;
 
+CREATE FUNCTION dayu_platform.insert_staged_no_send_invocation_result_v1(
+    p_tenant uuid,p_invocation uuid,p_invocation_version bigint,p_intent_sha character
+) RETURNS dayu_platform.agent_research_invocation_results
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+    SELECT dayu_platform._staged_no_send_invocation_result_v1($1,$2,$3,$4,true)
+$body$;
+
+-- 下游取消证据沿同一锁顺序重验既有 Q31，缺少事务可见的 Q31 时拒绝。
+CREATE FUNCTION dayu_platform.read_staged_no_send_invocation_result_v1(
+    p_tenant uuid,p_invocation uuid,p_invocation_version bigint,p_intent_sha character
+) RETURNS dayu_platform.agent_research_invocation_results
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+    SELECT dayu_platform._staged_no_send_invocation_result_v1($1,$2,$3,$4,false)
+$body$;
+
 ALTER FUNCTION dayu_platform._staged_o30_no_send_usage_v1(dayu_platform.agent_research_invocations,
     dayu_platform.agent_research_invocation_events,dayu_platform.agent_run_outcome_commits)
     OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._staged_o30_no_send_result_preimage_v1(dayu_platform.agent_research_invocation_results,
     dayu_platform.model_invocation_cost_resolutions) OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform._assert_staged_o30_no_send_sources_v1() OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._staged_no_send_invocation_result_v1(uuid,uuid,bigint,character,boolean)
+    OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform.insert_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
+    OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform.read_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
     OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._staged_o30_no_send_usage_v1(dayu_platform.agent_research_invocations,
         dayu_platform.agent_research_invocation_events,dayu_platform.agent_run_outcome_commits),
     dayu_platform._staged_o30_no_send_result_preimage_v1(dayu_platform.agent_research_invocation_results,
         dayu_platform.model_invocation_cost_resolutions),
     dayu_platform._assert_staged_o30_no_send_sources_v1(),
-    dayu_platform.insert_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
+    dayu_platform._staged_no_send_invocation_result_v1(uuid,uuid,bigint,character,boolean),
+    dayu_platform.insert_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character),
+    dayu_platform.read_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
-GRANT EXECUTE ON FUNCTION dayu_platform.insert_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
+GRANT EXECUTE ON FUNCTION dayu_platform.insert_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character),
+    dayu_platform.read_staged_no_send_invocation_result_v1(uuid,uuid,bigint,character)
 TO dayu_platform_system_executor;
 GRANT SELECT,INSERT ON dayu_platform.agent_research_invocation_results TO dayu_platform_function_owner;

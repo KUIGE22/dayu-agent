@@ -3,15 +3,19 @@
 from ast import Call, Name, literal_eval, parse, walk
 from base64 import b64encode
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from hashlib import sha256
-from uuid import UUID
+from json import loads
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.contracts import agent_execution as contracts
+from dayu.investment.domain import agent_jobs
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_f0_outcome_owner as o01
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -30,9 +34,31 @@ _O01_FILE = "staged-o01-late-no-send.sql"
 _O01_PIN = "e5d7be316b76075120108f52ecca426f19c1645f28a3b108d087a321c0a62164"
 _O01_INVALID = "AGENT_OUTCOME_INTEGRITY_CONFLICT"
 _O30_FILE = "staged-o30-no-send-audit-result.sql"
-_O30_PIN = "5f4a371f6282bcb17f7068ca1bf6a1fe3b04110513e7c38dbb3a7ddaf9c7f994"
+_O30_PIN = "6389aba7a7c8e67c561da94f8e2c1b4ffa4b1739e303dc38b03d428a8791d46b"
 _O30_ENTRY = "insert_staged_no_send_invocation_result_v1"
 _O30 = text(f"SELECT r.* FROM dayu_platform.{_O30_ENTRY}({writers._INVOCATION}) r")
+_O30_READ_ENTRY = "read_staged_no_send_invocation_result_v1"
+_O30_READ = text(f"SELECT r.* FROM dayu_platform.{_O30_READ_ENTRY}({writers._INVOCATION}) r")
+_O30_WRITE_CORE = text(f"""
+    SELECT r.* FROM dayu_platform._staged_no_send_invocation_result_v1({writers._INVOCATION},true) r
+""")
+_CANCEL_BINDING_FILE = "staged-o34-o25-no-send-cancellation.sql"
+_CANCEL_BINDING_PIN = "de43aa02c7ea314004d3cc42d8f29ea3f57f651ef013b8d161559ef234b81846"
+_CANCEL_BINDING_ENTRY = "stage_no_send_cancelled_assessment_v1"
+_CANCEL_BINDING = text(f"SELECT r.* FROM dayu_platform.{_CANCEL_BINDING_ENTRY}({writers._INVOCATION},:intent_bytes) r")
+_O29_FILE = "o29-eligible-treatment.sql"
+_O29_PIN = "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b"
+_EXPERIMENT_SCOPE = ("tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256")
+_CANCEL_EVIDENCE = text("""
+    SELECT to_jsonb(t) FROM dayu_platform.agent_assessment_execution_evidence t
+    WHERE (t.tenant_id,t.invocation_id,t.invocation_version,t.intent_sha256)
+        =(:tenant_id,:invocation_id,:invocation_version,:intent_sha256)
+""")
+_CANCEL_COUNTS = text("""
+    SELECT (SELECT count(*) FROM dayu_platform.agent_assessment_execution_evidence WHERE tenant_id=:tenant_id),
+           (SELECT count(*) FROM dayu_platform.unit_primary_treatment_bindings WHERE tenant_id=:tenant_id),
+           (SELECT count(*) FROM dayu_platform.agent_assessments WHERE tenant_id=:tenant_id)
+""")
 _Q01 = "agent_run_outcome_commits"
 _Q31 = "agent_research_invocation_results"
 _ZERO_USAGE_FIELDS = (
@@ -207,17 +233,168 @@ def _verify_audit_digests(audit: Row, keys: Row, close: Row, cost: Row) -> None:
     assert codec._domain_hash("DAYU_STAGED_Q31_NO_SEND_RESULT_V1", canonical_json_bytes(result)) == audit["result_sha256"]
 
 
-@pytest.mark.parametrize("audit_result", [False, True], ids=["native-o01", "native-o01-and-audit"])
+def _retained_intent(preimages: list[bytes], conn: Connection, row: Row) -> str:
+    """用 Q29 待写入行和已持久 Q12 构造合成调用意图，返回原摘要。"""
+    input_key = ("input_snapshot_id", "input_snapshot_version", "input_snapshot_sha256")
+    source = conn.execute(text("""
+        SELECT input_snapshot_id,input_snapshot_version,input_snapshot_sha256 FROM dayu_platform.quant_experiment_units
+        WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,unit_id,unit_version,unit_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,:unit_id,:unit_version,:unit_sha256)
+    """), row).mappings().one()
+    scope = {**row, **{key: source[key] for key in input_key}}
+    body: dict[str, JsonValue] = {"schema_version": 1}
+    for name in ("tenant_id", "job_run_id", "correlation_id", "reserved_host_run_id", "invocation_id",
+                 "invocation_version", "sink_key_sha256", "original_invocation_attempt_id"):
+        value = scope[name]
+        assert isinstance(value, (UUID, str, int))
+        field = "original_attempt_id" if name == "original_invocation_attempt_id" else name
+        body[field] = value.hex if isinstance(value, UUID) else value
+    for group, keys in (
+        ("experiment", _EXPERIMENT_SCOPE[1:]),
+        ("decision_batch", ("decision_batch_id", "decision_batch_version", "decision_batch_sha256")),
+        ("unit", ("unit_id", "unit_version", "unit_sha256", "candidate_id", "security_id")),
+        ("input_snapshot", input_key),
+        ("evidence_bundle", ("evidence_bundle_id", "evidence_bundle_version", "evidence_bundle_sha256")),
+        ("pricing_snapshot", ("pricing_snapshot_id", "pricing_snapshot_version", "pricing_snapshot_sha256")),
+        ("budget_account", ("budget_account_id", "budget_account_version", "period_start", "period_end",
+                            "currency", "budget_policy_sha256")),
+        ("reservation", ("reservation_id", "reservation_fingerprint")),
+    ):
+        fields: dict[str, JsonValue] = {}
+        for name in keys:
+            value = scope[name]
+            if isinstance(value, datetime):
+                fields[f"{name}_utc_us"] = (value - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+            else:
+                assert isinstance(value, (UUID, str, int))
+                fields[name] = value.hex if isinstance(value, UUID) else value
+        body[group] = fields
+    for field in ("execution_contract_sha256", "prompt_snapshot_sha256", "schema_snapshot_sha256",
+                  "toolset_sha256", "model_snapshot_sha256", "static_plan_sha256", "request_fingerprint"):
+        body[field] = sha256(f"synthetic no-send intent {field}".encode()).hexdigest()
+    body["intent_idempotency_fingerprint"] = codec._domain_hash(
+        "dayu.agent.intent-idempotency/v1", canonical_json_bytes(body),
+    )
+    wire = canonical_json_bytes(body)
+    typed = agent_jobs.parse_agent_invocation_intent_v1(wire)
+    assert agent_jobs.encode_agent_invocation_intent_v1(typed) == wire
+    preimages.append(wire)
+    return agent_jobs.hash_agent_invocation_intent_v1(typed)
+
+
+def _verify_cancelled_binding(
+    admin: Engine, app: Engine, system: Engine, keys: Row, audit: Row, monkeypatch: pytest.MonkeyPatch, intent: bytes,
+) -> None:
+    """验收 Q34/Q39 的事务回滚、确认丢失、精确前像和无 AS 形状。"""
+    params = {**keys, "intent_bytes": intent}
+    v6._assert_rejected(app, _CANCEL_BINDING, params, "42501",
+                        f"permission denied for function {_CANCEL_BINDING_ENTRY}")
+    v6._assert_rejected(system, _CANCEL_BINDING, {**params, "intent_bytes": intent + b" "},
+                        "23514", "STAGED_CANCELLED_ASSESSMENT_SOURCE_INVALID")
+    v6._assert_rejected(system, _CANCEL_BINDING, {**params, "tenant": uuid4()},
+                        "42501", "SETTLEMENT_SYSTEM_AUTHORIZATION_DENIED")
+    with system.connect() as writer:
+        with writer.begin() as txn:
+            v6._tenant(writer, params)
+            assert writer.execute(_CANCEL_BINDING, params).mappings().one()["assessment_present"] is False
+            with admin.begin() as independent:
+                assert independent.execute(_CANCEL_COUNTS, params).one() == (0, 0, 0)
+            txn.rollback()
+    with admin.begin() as independent:
+        assert independent.execute(_CANCEL_COUNTS, params).one() == (0, 0, 0)
+    binding = writers._commit_and_replay(system, _CANCEL_BINDING, params, monkeypatch)
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        reader.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+        assert reader.execute(_CANCEL_COUNTS, params).one() == (1, 1, 0)
+        q34 = reader.execute(_CANCEL_EVIDENCE, params).scalar_one()
+        q39 = reader.execute(text("""
+            SELECT to_jsonb(t) FROM dayu_platform.unit_primary_treatment_bindings t
+            WHERE (t.tenant_id,t.invocation_id,t.invocation_version,t.intent_sha256)
+                =(:tenant_id,:invocation_id,:invocation_version,:intent_sha256)
+        """), params).scalar_one()
+        arms = dict(reader.execute(text("""
+            SELECT arm_code,arm_id FROM dayu_platform.quant_experiment_arms
+            WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
+        """), params).tuples().all())
+    evidence = ("assessment_execution_evidence_id","evidence_version","evidence_sha256",
+                "evidence_state","consumption_disposition","failure_code")
+    assert all(str(binding[name]) == str(q34[name]) for name in evidence)
+    assert all(str(q34[name]) == str(audit[name]) for name in ("result_id", "result_version", "result_sha256"))
+    source_hashes: list[JsonValue] = []
+    for field in ("generic_envelope_sha256", "generic_result_document_sha256", "usage_observation_sha256"):
+        assert isinstance(digest := audit[field], str)
+        source_hashes.append(digest)
+    assert q34["evidence_sha256"] == sha256(canonical_json_bytes([
+        "DAYU_STAGED_Q34_NO_SEND_CANCELLED_V1", {name: value for name, value in q34.items() if name != "evidence_sha256"},
+        *source_hashes,
+    ])).hexdigest()
+    assert binding["binding_sha256"] == q39["binding_sha256"] == sha256(canonical_json_bytes([
+        "DAYU_STAGED_Q39_NO_SEND_CANCELLED_V1", {name: value for name, value in q39.items() if name != "binding_sha256"},
+    ])).hexdigest()
+    assert tuple(q34[name] for name in evidence[-3:]) == ("NO_USABLE_RESULT", "AUDIT_ONLY_CANCELLED", "CANCEL_REQUESTED")
+    assert isinstance(result_bytes := audit["result_bytes"], bytes)
+    contract = agent_jobs.parse_agent_invocation_intent_v1(intent)
+    body = loads(intent)
+    assert q34["execution_contract_sha256"] == contract.execution_contract_sha256
+    assert q34["raw_result_sha256"] == sha256(result_bytes).hexdigest()
+    assert q34["prompt_schema_sha256"] == sha256(canonical_json_bytes([
+        "DAYU_STAGED_Q34_PROMPT_SCHEMA_V1", contract.prompt_snapshot_sha256, contract.schema_snapshot_sha256,
+    ])).hexdigest()
+    assert q34["model_pricing_budget_sha256"] == sha256(canonical_json_bytes([
+        "DAYU_STAGED_Q34_MODEL_PRICING_BUDGET_V1", contract.model_snapshot_sha256,
+        body["pricing_snapshot"], body["budget_account"], body["reservation"],
+    ])).hexdigest()
+    assert (binding["a1_arm_id"],binding["a2_arm_id"]) == (arms["A1"],arms["A2"])
+    assert binding["assessment_present"] is False and all(binding[name] is None for name in (
+        "assessment_id", "assessment_version", "assessment_sha256", "assessment_state",
+    ))
+    assert binding["assessment_ref_sha256"] == codec._domain_hash("DAYU_STAGED_Q39_ASSESSMENT_REF_V1", b'"NO_AS"')
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, params)
+        reader.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
+        source = reader.execute(text("""
+            SELECT (s.binding).binding_id,(s.binding).binding_sha256,s.decision,s.source_at
+            FROM dayu_platform.quant_experiment_units u
+            CROSS JOIN LATERAL dayu_platform._read_staged_o29_assessment_v1(u,:a1_arm_id,:a2_arm_id) s
+            WHERE (u.tenant_id,u.unit_id,u.unit_version,u.unit_sha256)=(:tenant_id,:unit_id,:unit_version,:unit_sha256)
+        """), {**params, **binding}).one()
+        assert tuple(source) == (binding["binding_id"], binding["binding_sha256"], None, binding["created_at"])
+    for table in ("agent_assessment_execution_evidence", "unit_primary_treatment_bindings"):
+        v6._assert_rejected(app, text(f"DELETE FROM dayu_platform.{table}"), params, "42501",
+                            f"permission denied for table {table}")
+        v6._assert_rejected(admin, text(f"DELETE FROM dayu_platform.{table}"), params, "55000", "SHADOW_REQUEST_IMMUTABLE")
+
+
+@pytest.mark.parametrize(
+    "audit_result,cancel_binding",
+    [(False, False), (True, False), (True, True)],
+    ids=["native-o01", "native-o01-and-audit", "native-o01-and-cancel-binding"],
+)
 def test_late_no_send_only_accepts_exact_committed_close_after_cost_release(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, audit_result: bool,
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, audit_result: bool, cancel_binding: bool,
 ) -> None:
     """保留原 O01 写入与读回入口，只接纳精确的迟到无发送证据。"""
     admin, app = shadow_v6_candidate_pg
-    keys, _ = no_send._prepare(admin, app, o01_outcome=None)
+    intent_preimages: list[bytes] = []
+    keys, _ = no_send._prepare(
+        admin, app, o01_outcome=None, intent_digest=partial(_retained_intent, intent_preimages) if cancel_binding else None,
+    )
     with admin.begin() as conn:
         _install_late_outcome(conn)
         if audit_result:
             _install_audit_result(conn)
+        if cancel_binding:
+            v6._tenant(conn, keys)
+            _install_candidate(conn, _CANCEL_BINDING_FILE, _CANCEL_BINDING_PIN)
+            _install_candidate(conn, _O29_FILE, _O29_PIN)
+            experiment = {name: keys[name] for name in _EXPERIMENT_SCOPE}
+            for arm in ("A1", "A2"):
+                phase._insert(conn, phase._ARMS, {
+                    **phase._arm(experiment), "arm_code": arm, "cost_allocation_weight_ppm": 0,
+                })
     no_send._cancel_original_job(app, keys)
     with system_login.staged_system_engine(admin) as system:
         close = writers._call(system, no_send._O20, keys)
@@ -254,7 +431,19 @@ def test_late_no_send_only_accepts_exact_committed_close_after_cost_release(
         }
         if audit_result:
             v6._assert_rejected(app, _O30, keys, "42501", f"permission denied for function {_O30_ENTRY}")
+            v6._assert_rejected(app, _O30_READ, keys, "42501", f"permission denied for function {_O30_READ_ENTRY}")
+            v6._assert_rejected(system, _O30_WRITE_CORE, keys, "42501",
+                                "permission denied for function _staged_no_send_invocation_result_v1")
+            v6._assert_rejected(system, _O30_READ, keys, "23514", "STAGED_O30_NO_SEND_RESULT_NOT_COMMITTED")
+            assert no_send._snapshot_sources(admin, keys) == after
+            assert writers._snapshot(admin, keys) == costs
+            if cancel_binding:
+                [intent] = intent_preimages
+                v6._assert_rejected(system, _CANCEL_BINDING, {**keys, "intent_bytes": intent},
+                                    "23514", "STAGED_O30_NO_SEND_RESULT_NOT_COMMITTED")
             audit = writers._commit_and_replay(system, _O30, keys, monkeypatch)
+            system.dispose()
+            assert writers._call(system, _O30_READ, keys) == audit
             assert (audit["host_outcome"], audit["consumption_disposition"], audit["result_version"]) == (
                 "NO_SEND_PROVEN", "AUDIT_ONLY_CANCELLED", 1,
             )
@@ -274,6 +463,11 @@ def test_late_no_send_only_accepts_exact_committed_close_after_cost_release(
                 key: value for key, value in after.items() if key != _Q31
             }
             after = audited
+            assert writers._call(system, _O30_READ, keys) == audit
+            assert no_send._snapshot_sources(admin, keys) == after
+            if cancel_binding:
+                [intent] = intent_preimages
+                _verify_cancelled_binding(admin, app, system, keys, audit, monkeypatch, intent)
         assert writers._call(system, no_send._O20, keys) == close
         assert writers._call(system, no_send._COST, keys) == settled
         assert writers._snapshot(admin, keys) == costs and no_send._snapshot_sources(admin, keys) == after
