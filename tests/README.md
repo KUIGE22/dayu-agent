@@ -42,6 +42,7 @@
 - `tests/application/test_host_store_legacy_content.py` 用三条独立 SQLite 连接验证源、只读快照和实际备份的内容根，以固定向量校验二进制帧，并覆盖存储类、非规范 UTF-8、非有限 REAL 和中间目录的拒绝路径。
 - `tests/application/test_host_store_legacy_preflight.py` 通过原 writer 生成五表参考行，并用合成坏行覆盖时间、枚举、交付 JSON、恢复快照、租约、旧取消谱系和父链。拒绝前后核对源连接写入计数。
 - `tests/application/test_host_store_legacy_normalization.py` 覆盖补列前后内容证明、SQLite 在线备份独立读回、第二条 DDL 失败回滚和提交前子进程退出的读回。
+- `tests/application/test_host_store_legacy_normalization_receipt.py` 和 `tests/application/test_host_store_legacy_backup.py` 覆盖补列回执先于 SQLite 提交持久化、真实子进程退出后的精确读回、备份清单丢失时停止、A/B/C 快照一致、暂存清理和清单变更拒绝。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`
