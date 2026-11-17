@@ -193,7 +193,10 @@ def _table_content_root(
     primary_key: str,
     catalog_sha256: bytes,
     validate_row: _LegacyRowValidator | None,
+    *,
     omitted_columns: tuple[str, ...] = (),
+    physical_table: str | None = None,
+    source_columns: tuple[_Column, ...] | None = None,
 ) -> LegacyHostStoreTableRoot:
     """在同一 SQLite 快照中按主键顺序计算表内容摘要。
 
@@ -204,6 +207,8 @@ def _table_content_root(
         catalog_sha256: 已匹配的数据库逻辑目录 SHA-256。
         validate_row: 可选的同快照语义校验。
         omitted_columns: 仅补列前后证明允许略去已知的新列。
+        physical_table: 比较重建前像时的实际表名。
+        source_columns: 比较重建前像时按旧表顺序保留的列定义。
 
     Returns:
         按域和版本分隔的独立表内容摘要。
@@ -212,14 +217,9 @@ def _table_content_root(
         LegacyHostStoreContentError: 目录列、行数、存储类型或值不受支持。
         sqlite3.Error: 无法执行 SQLite 读操作。
     """
-    quoted_table = _quote(table)
-    columns = tuple(
-        _Column(name, declared_type.lower(), not not_null and not pk_order)
-        for _, name, declared_type, not_null, _, pk_order, _ in cursor.execute(
-            f"PRAGMA main.table_xinfo({quoted_table})"
-        )
-        if name not in omitted_columns
-    )
+    quoted_table = _quote(physical_table or table)
+    all_columns = source_columns if source_columns is not None else _table_columns(cursor, table)
+    columns = tuple(column for column in all_columns if column.name not in omitted_columns)
     if not columns or columns[0].name != primary_key:
         raise LegacyHostStoreContentError(table, None, primary_key, "PRIMARY_KEY")
     row_count, = cursor.execute(f"SELECT count(*) FROM main.{quoted_table}").fetchone()
@@ -249,6 +249,27 @@ def _table_content_root(
     if observed_count != row_count:
         raise LegacyHostStoreContentError(table, None, primary_key, "ROW_COUNT")
     return LegacyHostStoreTableRoot(table, row_count, root.digest())
+
+
+def _table_columns(cursor: sqlite3.Cursor, table: str) -> tuple[_Column, ...]:
+    """读取已验证 SQLite 目录中表的原始列顺序。
+
+    Args:
+        cursor: 当前快照的 SQLite 游标。
+        table: 已匹配的旧表名。
+
+    Returns:
+        目录中实际的列顺序和允许存储类。
+
+    Raises:
+        sqlite3.Error: 目录无法读回。
+    """
+    return tuple(
+        _Column(name, declared_type.lower(), not not_null and not pk_order)
+        for _, name, declared_type, not_null, _, pk_order, _ in cursor.execute(
+            f"PRAGMA main.table_xinfo({_quote(table)})"
+        )
+    )
 
 
 def read_legacy_host_store_content_roots(connection: sqlite3.Connection) -> LegacyHostStoreContentRoots:
@@ -337,7 +358,7 @@ def _snapshot_table_roots(
     return tuple(
         _table_content_root(
             cursor, table, primary_key, catalog_sha256, validate_row,
-            omitted_run_columns if table == "runs" else (),
+            omitted_columns=omitted_run_columns if table == "runs" else (),
         )
         for table, primary_key in _TABLES
     )

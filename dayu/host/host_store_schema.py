@@ -23,7 +23,7 @@ _STAGING_TRANSACTION_REQUIRED = "HOST_STORE_V3_STAGING_TRANSACTION_REQUIRED"
 
 # 来自 F0 设计 §6.4。前五张表使用重建后的名字。
 # escrow 的摘要对和恢复租约显式要求所有非空成员，避免 SQLite CHECK 接受 NULL。
-_HOST_STORE_V3_DDL = r"""
+_HOST_STORE_V3_LEGACY_TABLES_DDL = r"""
 CREATE TABLE "sessions" (
     session_id TEXT PRIMARY KEY CHECK (typeof(session_id)='text'),
     source TEXT NOT NULL CHECK (typeof(source)='text'),
@@ -178,6 +178,9 @@ CREATE TABLE "permits" (
     acquired_at TEXT NOT NULL CHECK (typeof(acquired_at)='text')
 );
 
+"""
+
+_HOST_STORE_V3_FINAL_DDL = r"""
 CREATE INDEX idx_runs_session ON runs(session_id);
 CREATE INDEX idx_runs_state ON runs(state);
 CREATE UNIQUE INDEX idx_runs_first_cancel_request
@@ -845,9 +848,28 @@ def initialize_host_store_v3_staging(connection: sqlite3.Connection) -> None:
     ):
         raise HostStoreSchemaError(_MIGRATION_CONFLICT)
 
+    _execute_schema_ddl(cursor, _HOST_STORE_V3_LEGACY_TABLES_DDL)
+    _execute_schema_ddl(cursor, _HOST_STORE_V3_FINAL_DDL)
+    _verify_host_store_v3_seed_integrity(connection)
+
+
+def _execute_schema_ddl(cursor: sqlite3.Cursor, ddl: str) -> None:
+    """逐条执行冻结 SQL，保留调用者事务。
+
+    Args:
+        cursor: 迁移所有者提供的游标。
+        ddl: 静态且完整的 SQL 语句块。
+
+    Returns:
+        无。
+
+    Raises:
+        HostStoreSchemaError: SQL 块以不完整的语句结束。
+        sqlite3.Error: 静态 SQL 执行失败。
+    """
     # 使用 execute 保留调用者事务，避免 executescript 的隐式提交。
     statement: list[str] = []
-    for line in _HOST_STORE_V3_DDL.splitlines(keepends=True):
+    for line in ddl.splitlines(keepends=True):
         statement.append(line)
         if line.rstrip().endswith(";") and sqlite3.complete_statement("".join(statement)):
             cursor.execute("".join(statement))
@@ -855,7 +877,22 @@ def initialize_host_store_v3_staging(connection: sqlite3.Connection) -> None:
     if "".join(statement).strip():
         raise HostStoreSchemaError(_MIGRATION_CONFLICT)
 
+
+def _verify_host_store_v3_seed_integrity(connection: sqlite3.Connection) -> None:
+    """核验新库种子、外键和 SQLite 物理完整性。
+
+    Args:
+        connection: 已包含 v3 结构的同一 SQLite 快照。
+
+    Returns:
+        无。
+
+    Raises:
+        HostStoreSchemaError: 种子、外键或完整性读回失败。
+        sqlite3.Error: SQLite 校验无法执行。
+    """
     verify_host_store_v3_seed(connection)
+    cursor = _tuple_cursor(connection)
     if (
         cursor.execute("PRAGMA main.foreign_key_check").fetchone() is not None
         or cursor.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]

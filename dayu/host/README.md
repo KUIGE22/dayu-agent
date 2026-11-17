@@ -50,6 +50,8 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 维护所有者可以通过 `prepare_legacy_run_cancel_normalization` 在 SQLite 提交前持久化补列回执。重新打开时，它根据当前目录验证原始前像能否重放，或直接核验已提交的补列库。`write_or_verify_legacy_host_store_backup` 在调用者持有的写事务内，经独立只读连接执行 SQLite 在线备份并核验备份，随后公布按字节哈希寻址的数据库和规范清单。缺少清单的已公布备份会停止迁移。
 
+`prepare_legacy_host_store_v3_upgrade` 在维护写事务内验证持久前像，复制五张替换表，核对原列目录、存储值和新列初始值后交换表。提交响应丢失时，`verify_legacy_host_store_v3_upgrade` 可在独立连接上核对新库种子、五表内容和原备份清单。
+
 ---
 
 ## 3. 公共入口与装配

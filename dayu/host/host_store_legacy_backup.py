@@ -19,6 +19,7 @@ from dayu.host.host_store_legacy_normalization import (
 )
 from dayu.host.host_store_legacy_normalization_receipt import (
     LegacyMigrationReceiptScope,
+    _decode_receipt,
     _legacy_database_path,
     _publish_exclusive_file,
     _read_receipt,
@@ -132,17 +133,17 @@ def _file_identity(path: Path) -> tuple[int, int]:
 
 
 def _read_backup(
-    path: Path, source: _LegacySnapshot, normalization: LegacyRunCancelNormalizationProof | None
-) -> tuple[tuple[int, int], str]:
+    path: Path, source: _LegacySnapshot | None, normalization: LegacyRunCancelNormalizationProof | None
+) -> tuple[_LegacySnapshot, tuple[int, int], str]:
     """重新打开 C，验证逻辑内容、完整性和物理摘要。
 
     Args:
         path: 待核对的已关闭备份路径。
-        source: 维护事务的逻辑快照。
+        source: 有旧源读回时使用其逻辑快照。提交恢复时从 C 取得。
         normalization: 适用时携带完整补列证明。
 
     Returns:
-        C 的文件身份和字节摘要。
+        C 的逻辑快照、文件身份和字节摘要。
 
     Raises:
         LegacyHostStoreBackupError: 快照或文件身份漂移。
@@ -152,19 +153,20 @@ def _read_backup(
     identity = _file_identity(path)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         conn.execute("BEGIN")
+        snapshot = _snapshot(conn, normalization)
         if (
-            _snapshot(conn, normalization) != source
+            (source is not None and snapshot != source)
             or conn.execute("PRAGMA main.foreign_key_check").fetchone() is not None
             or conn.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]
         ):
             raise LegacyHostStoreBackupError(_BACKUP_INVALID)
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
-        if (info.st_dev, info.st_ino) != identity or info.st_size != source.page_count * source.page_size:
+        if (info.st_dev, info.st_ino) != identity or info.st_size != snapshot.page_count * snapshot.page_size:
             raise LegacyHostStoreBackupError(_BACKUP_INVALID)
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         os.fsync(stream.fileno())
-    return identity, digest
+    return snapshot, identity, digest
 
 
 def _backup_progress(status: int, _remaining: int, _total: int) -> None:
@@ -226,7 +228,7 @@ def _copy_from_read_snapshot(
             with closing(sqlite3.connect(staging)) as backup:
                 reader.backup(backup, pages=128, progress=_backup_progress)
             reader.commit()
-        identity, digest = _read_backup(staging, source, normalization)
+        _, identity, digest = _read_backup(staging, source, normalization)
         if _file_identity(source_path) != source_identity or identity == source_identity:
             raise LegacyHostStoreBackupError(_BACKUP_INVALID)
     except BaseException:
@@ -317,19 +319,11 @@ def write_or_verify_legacy_host_store_backup(
             raise LegacyHostStoreBackupError(_BACKUP_INVALID)
         receipt_sha256 = hashlib.sha256(receipt).hexdigest()
     source = _snapshot(connection, normalization)
-    manifest = directory / _MANIFEST_NAME
-    existing = [path for path in directory.iterdir() if path.name.startswith(_BACKUP_PREFIX)]
-    manifest_exists = os.path.lexists(manifest)
-    if len(existing) > 1 or (manifest_exists and not existing):
-        raise LegacyHostStoreBackupError(_BACKUP_INVALID)
-    if existing and not manifest_exists:
-        raise LegacyHostStoreBackupError(_MISSING_MANIFEST)
-
-    if existing:
-        database = existing[0]
-        identity, digest = _read_backup(database, source, normalization)
-        if database.name != f"{_BACKUP_PREFIX}{digest}.sqlite" or identity == source_identity:
-            raise LegacyHostStoreBackupError(_BACKUP_INVALID)
+    manifest, existing = _find_preimage(directory)
+    if existing is not None:
+        database = existing
+        _, identity, digest = _read_backup(database, source, normalization)
+        _verify_backup_identity(database, digest, identity, source_identity)
     else:
         staging, identity, digest = _copy_from_read_snapshot(
             directory, source_path, source_identity, source, normalization,
@@ -338,16 +332,113 @@ def write_or_verify_legacy_host_store_backup(
         os.replace(staging, database)
         _sync_directory(directory)
     payload = _manifest_bytes(source, scope, source_identity, identity, digest, receipt_sha256)
-    if manifest_exists:
-        fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            if (
-                not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-                or stream.read(_MANIFEST_MAX_BYTES + 1) != payload
-            ):
-                raise LegacyHostStoreBackupError(_BACKUP_INVALID)
+    if existing is not None:
+        _verify_manifest(manifest, payload)
     else:
         _publish_exclusive_file(manifest, payload)
     # 也覆盖上次清单已公布、目录同步尚未确认便退出的重开路径。
     _sync_directory(directory)
     return LegacyHostStoreBackup(database, digest, manifest, hashlib.sha256(payload).hexdigest())
+
+
+def _find_preimage(directory: Path) -> tuple[Path, Path | None]:
+    """识别同一个迁移目录中唯一已公布的 C 和清单。
+
+    Args:
+        directory: 迁移所有者独占的证据目录。
+
+    Returns:
+        清单路径以及已经公布的 C 路径。
+
+    Raises:
+        LegacyHostStoreBackupError: 发现冲突或孤立的已公布文件。
+        OSError: 无法列出证据目录。
+    """
+    manifest = directory / _MANIFEST_NAME
+    existing = [path for path in directory.iterdir() if path.name.startswith(_BACKUP_PREFIX)]
+    manifest_exists = os.path.lexists(manifest)
+    if len(existing) > 1 or (manifest_exists and not existing):
+        raise LegacyHostStoreBackupError(_BACKUP_INVALID)
+    if existing and not manifest_exists:
+        raise LegacyHostStoreBackupError(_MISSING_MANIFEST)
+    return manifest, existing[0] if existing else None
+
+
+def _verify_manifest(manifest: Path, payload: bytes) -> None:
+    """按确切预期字节验证已公布的清单。
+
+    Args:
+        manifest: 已公布的规范清单路径。
+        payload: 从独立核对的 SQLite 和维护身份重建的字节。
+
+    Returns:
+        无。
+
+    Raises:
+        LegacyHostStoreBackupError: 清单类型或内容不一致。
+        OSError: 无法打开清单。
+    """
+    fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if (
+            not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+            or stream.read(_MANIFEST_MAX_BYTES + 1) != payload
+        ):
+            raise LegacyHostStoreBackupError(_BACKUP_INVALID)
+
+
+def _verify_backup_identity(
+    database: Path, digest: str, identity: tuple[int, int], source_identity: tuple[int, int]
+) -> None:
+    """核对实际摘要寻址和源与 C 的隔离身份。
+
+    Args:
+        database: 公布的 C 数据库。
+        digest: 对 C 读取的 SHA-256。
+        identity: C 文件身份。
+        source_identity: A 文件身份。
+
+    Returns:
+        无。
+
+    Raises:
+        LegacyHostStoreBackupError: 名称或文件身份与证据不符。
+    """
+    if database.name != f"{_BACKUP_PREFIX}{digest}.sqlite" or identity == source_identity:
+        raise LegacyHostStoreBackupError(_BACKUP_INVALID)
+
+
+def _load_verified_preimage(
+    connection: sqlite3.Connection, directory: Path, scope: LegacyMigrationReceiptScope
+) -> tuple[LegacyHostStoreBackup, _LegacySnapshot]:
+    """在旧源或已切换源上独立读回同一代 C 和备份清单。
+
+    Args:
+        connection: 已在维护范围内打开的源库连接。
+        directory: 同一个迁移的已公布证据目录。
+        scope: 绑定到此源的相同维护身份。
+
+    Returns:
+        备份和清单身份，以及从 C 重建的旧库逻辑快照。
+
+    Raises:
+        LegacyHostStoreBackupError: 缺少证据或文件和作用域不匹配。
+        LegacyNormalizationReceiptError: 补列证据无效。
+        sqlite3.Error: SQLite 独立读回失败。
+        OSError: 证据文件无法读取。
+    """
+    prefix = _receipt_prefix(connection, scope)
+    source_identity = _file_identity(_legacy_database_path(connection))
+    directory = directory.absolute()
+    manifest, database = _find_preimage(directory)
+    if database is None:
+        raise LegacyHostStoreBackupError(_MISSING_MANIFEST)
+    receipt = _read_receipt(directory / _RECEIPT_NAME)
+    normalization = _decode_receipt(receipt, prefix) if receipt is not None else None
+    receipt_sha256 = hashlib.sha256(receipt).hexdigest() if receipt is not None else None
+    source, identity, digest = _read_backup(database, None, normalization)
+    _verify_backup_identity(database, digest, identity, source_identity)
+    payload = _manifest_bytes(source, scope, source_identity, identity, digest, receipt_sha256)
+    _verify_manifest(manifest, payload)
+    _sync_directory(directory)
+    return LegacyHostStoreBackup(database, digest, manifest, hashlib.sha256(payload).hexdigest()), source
