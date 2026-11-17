@@ -5,16 +5,25 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import stat
 import struct
+import sys
+import threading
 import unicodedata
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, fields
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Protocol, final
+from types import TracebackType
+from typing import Literal, Protocol, TextIO, final
+
+from dayu.file_lock import acquire_text_file_lock, release_text_file_lock
+
+if os.name == "posix":
+    import fcntl
 
 _SCOPE_INVALID = "HOST_STORE_MAINTENANCE_SCOPE_INVALID"
 _MARKER_INVALID = "HOST_STORE_MAINTENANCE_MARKER_CANONICAL_INVALID"
@@ -479,6 +488,51 @@ def _resolve_scope_and_marker(
     Raises:
         HostStoreMaintenancePersistenceError: 路径、身份或标记无效。
     """
+    with _hold_maintenance_scope(db_path_text, filesystem_limits=filesystem_limits) as held:
+        with ExitStack() as marker_stack:
+            marker = _verify_marker_slot(marker_stack, held.parent_fd, held.scope)
+            held.revalidate()
+            return held.scope, marker
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldMaintenanceScope:
+    """保持路径从根到父目录及数据库叶的绑定。"""
+
+    scope: HostStoreMaintenanceScopeV1
+    parent_fd: int
+    parent_bindings: tuple[tuple[int, str, os.stat_result], ...]
+    leaf: os.stat_result | None
+    name_max: int
+    path_max: int
+
+    def revalidate(self) -> None:
+        """逐级核对仍打开的祖先目录和之前观察到的数据库。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 父目录或数据库身份漂移。
+        """
+        for ancestor_fd, component, entry in self.parent_bindings:
+            _revalidate_entry(ancestor_fd, component, entry, error="PARENT_IDENTITY_DRIFT")
+        _revalidate_entry(self.parent_fd, self.scope.leaf_name, self.leaf, error="LEAF_IDENTITY_DRIFT")
+
+
+@contextmanager
+def _hold_maintenance_scope(
+    db_path_text: str, *, filesystem_limits: HostStoreFilesystemLimitsV1
+) -> Iterator[_HeldMaintenanceScope]:
+    """打开并保持规范路径，从父 FD 执行后续标记操作。
+
+    Args:
+        db_path_text: 原始绝对路径。
+        filesystem_limits: POSIX 持有 FD 上的限额查询。
+
+    Yields:
+        生命周期内保持打开的路径范围。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 路径或文件身份不符。
+    """
     path_bytes = _path_bytes(db_path_text)
     uid, gid = os.geteuid(), os.getegid()
     if type(uid) is not int or type(gid) is not int or uid < 0 or gid < 0:
@@ -537,15 +591,12 @@ def _resolve_scope_and_marker(
             _open_exact(stack, parent_fd, leaf_name, leaf, flags=0, error="LEAF_IDENTITY_DRIFT")
 
         scope = _scope_from_stat(db_path_text, parent_stat, leaf, uid, gid)
-        if _query_limit(filesystem_limits, parent_fd, "PC_NAME_MAX") < _MARKER_NAME_BYTES:
+        marker_name_max = _query_limit(filesystem_limits, parent_fd, "PC_NAME_MAX")
+        if marker_name_max < _MARKER_NAME_BYTES:
             raise _scope_error("MARKER_BASENAME_COLLISION")
         if len(str(scope.marker_path).encode("utf-8")) + 1 > path_max:
             raise _scope_error("PATH_FULL_LENGTH_EXCEEDED")
-        marker = _verify_marker_slot(stack, parent_fd, scope)
-        for ancestor_fd, component, entry in parent_bindings:
-            _revalidate_entry(ancestor_fd, component, entry, error="PARENT_IDENTITY_DRIFT")
-        _revalidate_entry(parent_fd, leaf_name, leaf, error="LEAF_IDENTITY_DRIFT")
-        return scope, marker
+        yield _HeldMaintenanceScope(scope, parent_fd, tuple(parent_bindings), leaf, marker_name_max, path_max)
 
 
 def _canonical_host_json(values: Mapping[str, _MarkerValue | None]) -> bytes:
@@ -1429,3 +1480,999 @@ def require_host_store_connection_admission(
         if latest != marker:
             raise _readback_error("READBACK_MARKER_SCOPE_MISMATCH", scope.scope_sha256)
     return readback
+
+
+_UMASK_INVALID = "HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID"
+_LOCK_INVALID = "HOST_STORE_PUBLICATION_LOCK_INVALID"
+_INODE_INVALID = "HOST_STORE_PUBLICATION_INODE_BINDING_INVALID"
+_PUBLICATION_INVALID = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID"
+_PUBLICATION_CONFLICT = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT"
+_REMOVAL_INVALID = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID"
+_REMOVAL_CONFLICT = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT"
+_PRIVATE_FILE_MODE = 0o600
+_PUBLICATION_LOCK_SUFFIX = ".publication-lock-v1"
+_LOCK_OPEN_ATTEMPTS = 3
+_LOCK_NAME = "HostStore v3 maintenance publication"
+_PUBLISH_COMPONENT = ".publish-"
+_REMOVE_COMPONENT = ".remove-"
+_TEMP_SUFFIX = ".pending-v1"
+_INTENT_SUFFIX = ".intent-v1"
+_COMPLETION_SUFFIX = ".completion-v1"
+_FIXED_UMASK = 0o077
+# Linux 的 F_GETFL 会回显内核的 O_LARGEFILE，即使 Python 的 os 值在 64 位 ABI 为 0。
+_LINUX_KERNEL_LARGEFILE = {"aarch64": 0x20000, "arm64": 0x20000, "x86_64": 0x8000, "amd64": 0x8000}
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _HostStorePrivateCreationUmaskFactoryTokenV1:
+    """只在本模块产生的名义权限。"""
+
+
+_HOST_STORE_PRIVATE_CREATION_UMASK_FACTORY_TOKEN_V1 = _HostStorePrivateCreationUmaskFactoryTokenV1()
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStorePrivateCreationUmaskAuthorityV1:
+    """单进程一次性固定私有创建掩码的凭据。"""
+
+    publisher_pid: int
+    fixed_umask: Literal[63]
+    old_umask_audit: int
+    factory_only_module_token_identity: _HostStorePrivateCreationUmaskFactoryTokenV1
+
+    def __post_init__(self) -> None:
+        """拒绝通过私有工厂以外的构造来源。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 私有 token 不匹配。
+        """
+        token = self.factory_only_module_token_identity
+        if (
+            type(token) is not _HostStorePrivateCreationUmaskFactoryTokenV1
+            or token is not _HOST_STORE_PRIVATE_CREATION_UMASK_FACTORY_TOKEN_V1
+        ):
+            raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_CAPABILITY_REQUIRED")
+
+
+_HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1: HostStorePrivateCreationUmaskAuthorityV1 | None = None
+
+
+def establish_host_store_private_creation_umask_authority_v1() -> HostStorePrivateCreationUmaskAuthorityV1:
+    """在发布进程的单线程启动期一次性设置私有创建掩码。
+
+    Returns:
+        只在本进程有效的唯一发布凭据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 进程、线程、掩码或平台与契约不符。
+    """
+    global _HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1
+    if _HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1 is not None:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_ALREADY_ESTABLISHED")
+    active_threads = threading.active_count()
+    if sys.platform not in ("darwin", "linux") or type(active_threads) is not int or active_threads != 1:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_ESTABLISHMENT_LATE")
+    pid = os.getpid()
+    if type(pid) is not int or pid <= 0:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_PROCESS_IDENTITY_MISMATCH")
+    try:
+        previous = os.umask(_FIXED_UMASK)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_ESTABLISHMENT_FAILED") from None
+    if type(previous) is not int or not 0 <= previous <= 0o777:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_OLD_VALUE_INVALID")
+    authority = HostStorePrivateCreationUmaskAuthorityV1(
+        publisher_pid=pid, fixed_umask=63, old_umask_audit=previous,
+        factory_only_module_token_identity=_HOST_STORE_PRIVATE_CREATION_UMASK_FACTORY_TOKEN_V1,
+    )
+    _HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1 = authority
+    return authority
+
+
+def _require_private_creation(authority: HostStorePrivateCreationUmaskAuthorityV1) -> None:
+    """验证实际进程持有同一创建权限。
+
+    Args:
+        authority: 调用者提供的单进程凭据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 名义身份、进程或固定值不符。
+    """
+    if (
+        type(authority) is not HostStorePrivateCreationUmaskAuthorityV1
+        or authority is not _HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1
+        or authority.factory_only_module_token_identity is not _HOST_STORE_PRIVATE_CREATION_UMASK_FACTORY_TOKEN_V1
+    ):
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_CAPABILITY_REQUIRED")
+    if authority.publisher_pid != os.getpid():
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_PROCESS_IDENTITY_MISMATCH")
+    if authority.fixed_umask != _FIXED_UMASK:
+        raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_FIXED_VALUE_INVALID")
+
+
+def _file_is_private(info: os.stat_result, scope: HostStoreMaintenanceScopeV1, *, links: tuple[int, ...]) -> bool:
+    """比较当前文件是否为同一拥有者的指定链接数私有文件。
+
+    Args:
+        info: FD 或不跟随链接目录项的元数据。
+        scope: 当前工作区范围。
+        links: 状态允许的链接数。
+
+    Returns:
+        精确普通 0600 文件且拥有者与链接数匹配时为真。
+    """
+    return (
+        stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == _PRIVATE_FILE_MODE
+        and (info.st_uid, info.st_gid) == (scope.expected_uid, scope.expected_gid) and info.st_nlink in links
+    )
+
+
+def _check_open_capability(fd: int, *, lock: bool, writable: bool) -> None:
+    """按同一 FD 的实际状态校验读写能力和关闭执行继承标记。
+
+    Args:
+        fd: 同一个协议文件 FD。
+        lock: 是否为永久发布锁描述符。
+        writable: 该协议阶段是否要求读写。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 文件访问模式或继承标记不符。
+    """
+    try:
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        descriptor = fcntl.fcntl(fd, fcntl.F_GETFD)
+    except OSError:
+        code, detail = (_LOCK_INVALID, "TARGET_LOCK_CAPABILITY_INVALID") if lock else (
+            _PUBLICATION_INVALID, "PRIVATE_F_GETFL_FAILED"
+        )
+        raise HostStoreMaintenancePersistenceError(code, detail_code=detail) from None
+    detail = ""
+    permitted = os.O_ACCMODE
+    if sys.platform == "linux":
+        permitted |= os.O_NOFOLLOW | _LINUX_KERNEL_LARGEFILE.get(platform.machine(), 0)
+    if type(flags) is not int:
+        detail = "PRIVATE_F_GETFL_UNSUPPORTED"
+    elif flags & os.O_ACCMODE != (os.O_RDWR if writable else os.O_RDONLY):
+        detail = "PRIVATE_ACCESS_MODE_INVALID"
+    elif flags & ~permitted or type(descriptor) is not int or descriptor != fcntl.FD_CLOEXEC:
+        detail = "PRIVATE_STATUS_FLAGS_INVALID"
+    if detail:
+        if lock:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_CAPABILITY_INVALID")
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
+
+
+class _MaintenancePublicationLock:
+    """在同一个持有父目录上串行化标记及其伴随回执。"""
+
+    def __init__(self, held: _HeldMaintenanceScope) -> None:
+        """初始化永久锁的文件名和作用域。
+
+        Args:
+            held: 已经保持打开的目录和数据库身份。
+        """
+        self.held = held
+        self.name = held.scope.marker_basename + _PUBLICATION_LOCK_SUFFIX
+        self.fd = -1
+        self.stream: TextIO | None = None
+        self.locked = False
+
+    def __enter__(self) -> _MaintenancePublicationLock:
+        """打开、验证、同步并锁定同一个永久文件。
+
+        Returns:
+            已获取锁的同一对象。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 锁创建、绑定、同步或获取失败。
+        """
+        self.held.revalidate()
+        _validate_protocol_name(self.held, self.name)
+        for attempt in range(_LOCK_OPEN_ATTEMPTS):
+            try:
+                self.fd = os.open(
+                    self.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    _PRIVATE_FILE_MODE, dir_fd=self.held.parent_fd,
+                )
+                break
+            except FileNotFoundError:
+                if attempt + 1 == _LOCK_OPEN_ATTEMPTS:
+                    raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_OPEN_FAILED") from None
+                # APFS 并发首次 O_CREAT 可返回 ENOENT。未取得 FD，允许在同一父目录重试。
+                self.held.revalidate()
+            except OSError:
+                raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_OPEN_FAILED") from None
+        try:
+            _check_open_capability(self.fd, lock=True, writable=True)
+            self._check_binding("TARGET_LOCK_PATH_FD_IDENTITY_MISMATCH")
+            try:
+                os.fsync(self.fd)
+                os.fsync(self.held.parent_fd)
+            except OSError:
+                raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_FSYNC_FAILED") from None
+            try:
+                self.stream = os.fdopen(self.fd, "r+", encoding="ascii", newline="", closefd=False)
+                while True:
+                    try:
+                        acquire_text_file_lock(self.stream, blocking=True, lock_name=_LOCK_NAME)
+                        break
+                    except InterruptedError:
+                        continue
+                self.locked = True
+            except OSError:
+                raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_ACQUIRE_FAILED") from None
+            self.revalidate()
+            return self
+        except BaseException:
+            self._close()
+            raise
+
+    def _check_binding(self, detail: str) -> None:
+        """核对锁文件的 inode、权限和零字节大小。
+
+        Args:
+            detail: 路径身份错误时使用的固定详情。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 当前永久锁发生漂移。
+        """
+        try:
+            owner = os.fstat(self.fd)
+            path = _read_child(self.held.parent_fd, self.name)
+        except OSError:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code=detail) from None
+        if not _file_is_private(owner, self.held.scope, links=(1,)) or owner.st_size != 0:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_METADATA_INVALID")
+        if path is None or _stat_identity(owner) != _stat_identity(path) or path.st_size != 0:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code=detail)
+
+    def revalidate(self) -> None:
+        """在变更前确认仍持有同一锁及路径。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 锁生命周期或范围失效。
+        """
+        if not self.locked or self.stream is None or self.stream.fileno() != self.fd:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_LIFETIME_INVALID")
+        try:
+            self.held.revalidate()
+        except HostStoreMaintenancePersistenceError:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_LIFETIME_INVALID") from None
+        self._check_binding("TARGET_LOCK_LIFETIME_INVALID")
+
+    def _close(self) -> None:
+        """先显式解锁，再关闭流和 FD。
+
+        Raises:
+            HostStoreMaintenancePersistenceError: 底层释放或关闭失败。
+        """
+        try:
+            try:
+                if self.locked and self.stream is not None:
+                    release_text_file_lock(self.stream, lock_name=_LOCK_NAME)
+            finally:
+                try:
+                    if self.stream is not None:
+                        self.stream.close()
+                finally:
+                    os.close(self.fd)
+        except OSError:
+            raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code="TARGET_LOCK_RELEASE_FAILED") from None
+
+    def __exit__(
+        self, _type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None,
+    ) -> None:
+        """在任何结果返回前同步释放该永久锁。"""
+        self._close()
+
+
+def _validate_protocol_name(held: _HeldMaintenanceScope, name: str) -> None:
+    """拒绝超出已观察文件系统边界的协议叶名。
+
+    Args:
+        held: 当前维护目录及其真实限额。
+        name: 工厂派生的协议叶名。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 文件名或完整路径越界。
+    """
+    if len(name.encode("ascii")) > held.name_max:
+        raise _scope_error("PATH_COMPONENT_OVERLONG")
+    if len(os.fspath(held.scope.canonical_parent_path / name).encode("utf-8")) + 1 > held.path_max:
+        raise _scope_error("PATH_FULL_LENGTH_EXCEEDED")
+
+
+@dataclass(frozen=True, slots=True)
+class _ProtocolFile:
+    """已绑定协议叶名和同一个打开描述符。"""
+
+    name: str
+    fd: int
+    private: bool
+
+
+def _verify_protocol_binding(
+    lock: _MaintenancePublicationLock, file: _ProtocolFile, *, links: tuple[int, ...],
+) -> os.stat_result:
+    """验证同一个文件描述符仍对应精确路径和权限。
+
+    Args:
+        lock: 维护发布锁。
+        file: 当前已打开对象。
+        links: 当前协议状态允许的链接数。
+
+    Returns:
+        经验证的同一 FD 元数据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 路径或文件状态已漂移。
+    """
+    detail = "PRIVATE_PATH_FD_IDENTITY_MISMATCH" if file.private else "TARGET_PATH_FD_IDENTITY_MISMATCH"
+    try:
+        descriptor = os.fstat(file.fd)
+        path = _read_child(lock.held.parent_fd, file.name)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=detail) from None
+    if (
+        path is None or not _file_is_private(descriptor, lock.held.scope, links=links)
+        or _stat_identity(descriptor) != _stat_identity(path) or descriptor.st_size != path.st_size
+    ):
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=detail)
+    return descriptor
+
+
+def _open_protocol_file(
+    stack: ExitStack, lock: _MaintenancePublicationLock, name: str, *,
+    private: bool, create: bool = False,
+) -> _ProtocolFile | None:
+    """以当前状态要求的权限打开已有或新建协议文件。
+
+    Args:
+        stack: 保持文件打开到当前协议步骤完成。
+        lock: 此槽位发布持有的锁。
+        name: 安全且有界的文件名。
+        private: 真值表示需要可写 private FD。
+        create: 使用独占创建。
+
+    Returns:
+        已验证的描述符。未请求创建且文件缺席返回 None。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 文件打不开、能力或初始元数据不符。
+    """
+    _validate_protocol_name(lock.held, name)
+    detail = "PRIVATE_STATE_INVALID" if private else "TARGET_STATE_INVALID"
+    flags = os.O_RDWR if private else os.O_RDONLY
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    try:
+        before = _read_child(lock.held.parent_fd, name)
+        if before is None and not create:
+            return None
+        if before is not None and not _file_is_private(before, lock.held.scope, links=(1, 2)):
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
+        fd = os.open(
+            name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, _PRIVATE_FILE_MODE, dir_fd=lock.held.parent_fd,
+        )
+        stack.callback(os.close, fd)
+        _check_open_capability(fd, lock=False, writable=private)
+        descriptor = os.fstat(fd)
+        if not _file_is_private(descriptor, lock.held.scope, links=(1,) if create else (1, 2)):
+            raise HostStoreMaintenancePersistenceError(
+                _PUBLICATION_INVALID, detail_code="PRIVATE_INITIAL_MODE_INVALID" if create else detail,
+            )
+        if before is not None and _stat_identity(before) != _stat_identity(descriptor):
+            inode_detail = "PRIVATE_PATH_FD_IDENTITY_MISMATCH" if private else "TARGET_PATH_FD_IDENTITY_MISMATCH"
+            raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=inode_detail)
+        file = _ProtocolFile(name, fd, private)
+        _verify_protocol_binding(lock, file, links=(descriptor.st_nlink,))
+        return file
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail) from None
+
+
+def _pread_protocol_bytes(file: _ProtocolFile) -> bytes:
+    """从已经检查过能力的同一个 FD 读取至 EOF。
+
+    Args:
+        file: 已打开的协议文件。
+
+    Returns:
+        封闭上限内的完整字节。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 读失败或数据超出上限。
+    """
+    detail = "PRIVATE_STATE_INVALID" if file.private else "TARGET_STATE_INVALID"
+    try:
+        content = os.pread(file.fd, _MARKER_CONTENT_CAP + 1, 0)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail) from None
+    if len(content) > _MARKER_CONTENT_CAP:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code=detail)
+    return content
+
+
+def _unlink_bound_protocol_file(
+    lock: _MaintenancePublicationLock, file: _ProtocolFile, *, links: int, expected: bytes,
+) -> None:
+    """立即重新绑定同一 FD 和字节后，只解除指定目录项。
+
+    Args:
+        lock: 当前持有的发布锁。
+        file: 将要解除的精确协议文件。
+        links: 删除前应该观察的链接数。
+        expected: 此目录项的确切规范字节或已经核验的合法前缀。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 路径、内容或解除后读回不一致。
+    """
+    detail = "PRIVATE_PATH_FD_IDENTITY_MISMATCH" if file.private else "TARGET_PATH_FD_IDENTITY_MISMATCH"
+    lock.revalidate()
+    _verify_protocol_binding(lock, file, links=(links,))
+    if _pread_protocol_bytes(file) != expected:
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=detail)
+    try:
+        os.unlink(file.name, dir_fd=lock.held.parent_fd)
+        if os.fstat(file.fd).st_nlink != links - 1 or _read_child(lock.held.parent_fd, file.name) is not None:
+            raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=detail)
+        os.fsync(lock.held.parent_fd)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code=detail) from None
+
+
+def _prepare_private_bytes(
+    lock: _MaintenancePublicationLock, file: _ProtocolFile, expected: bytes, *, empty: bool,
+) -> None:
+    """在专属 FD 写入或重核验完整备份字节。
+
+    Args:
+        lock: 当前槽位发布锁。
+        file: 当前阶段的已验证可写 FD。
+        expected: 要完整公布的规范字节。
+        empty: 是否来自独占新建。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 写入、模式重申或持久核验失败。
+    """
+    try:
+        if empty:
+            pending = memoryview(expected)
+            while pending:
+                consumed = os.write(file.fd, pending)
+                if consumed <= 0:
+                    raise OSError("incomplete private write")
+                pending = pending[consumed:]
+        os.fchmod(file.fd, _PRIVATE_FILE_MODE)
+        _verify_protocol_binding(lock, file, links=(1,))
+        os.fsync(file.fd)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="PRIVATE_STATE_INVALID") from None
+    if _pread_protocol_bytes(file) != expected:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="PRIVATE_STATE_INVALID")
+
+
+def _publish_protocol_link(
+    lock: _MaintenancePublicationLock, file: _ProtocolFile, target: str, expected: bytes,
+) -> os.stat_result:
+    """使用同一父 FD 的 no-replace 链接公布 private 文件。
+
+    Args:
+        lock: 当前维护发布锁。
+        file: 已经同步的 private 文件。
+        target: 新公布的文件名。
+        expected: 全量规范字节。
+
+    Returns:
+        清理 private 名后同一 inode 的元数据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 预读回、链接或末态验证失败。
+    """
+    lock.revalidate()
+    _verify_protocol_binding(lock, file, links=(1,))
+    if _pread_protocol_bytes(file) != expected:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="PRIVATE_STATE_INVALID")
+    try:
+        parent = lock.held.parent_fd
+        os.link(file.name, target, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        os.fsync(parent)
+    except FileExistsError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_CONFLICT, detail_code="MARKER_BYTES_CONFLICT") from None
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID") from None
+    target_file = _ProtocolFile(target, file.fd, False)
+    _verify_protocol_binding(lock, target_file, links=(2,))
+    _unlink_bound_protocol_file(lock, file, links=2, expected=expected)
+    final = _verify_protocol_binding(lock, target_file, links=(1,))
+    if _pread_protocol_bytes(target_file) != expected:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID")
+    return final
+
+
+def _publish_create_once(
+    lock: _MaintenancePublicationLock, *, target: str, private: str, payload: bytes,
+    conflict_code: str, conflict_detail: str,
+) -> tuple[bool, os.stat_result]:
+    """恢复既有目标或在同一把锁内从有界 private 状态发布。
+
+    Args:
+        lock: 发布、移除与伴随回执共享的锁。
+        target: 发布对象的最终名。
+        private: 此内容唯一的暂存名。
+        payload: 要逐字节证明的内容。
+        conflict_code: 目标证据不同时的错误码。
+        conflict_detail: 目标证据不同时的详情。
+
+    Returns:
+        本次是否创建最终名及最终文件的已验证元数据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 声明状态不合法或存在冲突。
+    """
+    with ExitStack() as stack:
+        published = _open_protocol_file(stack, lock, target, private=False)
+        staging = _open_protocol_file(stack, lock, private, private=True)
+        if published is not None:
+            if _pread_protocol_bytes(published) != payload:
+                raise HostStoreMaintenancePersistenceError(conflict_code, detail_code=conflict_detail)
+            if staging is not None:
+                public_stat = _verify_protocol_binding(lock, published, links=(1, 2))
+                private_stat = _verify_protocol_binding(lock, staging, links=(1, 2))
+                if (public_stat.st_dev, public_stat.st_ino) != (private_stat.st_dev, private_stat.st_ino):
+                    raise HostStoreMaintenancePersistenceError(
+                        _PUBLICATION_INVALID, detail_code="TARGET_PRIVATE_DIFFERENT_INODE",
+                    )
+                _unlink_bound_protocol_file(lock, staging, links=2, expected=payload)
+            end = _verify_protocol_binding(lock, published, links=(1,))
+            os.fsync(lock.held.parent_fd)
+            return False, end
+        if staging is not None:
+            _verify_protocol_binding(lock, staging, links=(1,))
+            previous = _pread_protocol_bytes(staging)
+            if previous == payload:
+                _prepare_private_bytes(lock, staging, payload, empty=False)
+                return True, _publish_protocol_link(lock, staging, target, payload)
+            if not payload.startswith(previous):
+                raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="PRIVATE_PREFIX_RECOVERY_INVALID")
+            _unlink_bound_protocol_file(lock, staging, links=1, expected=previous)
+
+    with ExitStack() as stack:
+        new = _open_protocol_file(stack, lock, private, private=True, create=True)
+        assert new is not None
+        _prepare_private_bytes(lock, new, payload, empty=True)
+        return True, _publish_protocol_link(lock, new, target, payload)
+
+
+class HostStoreMaintenanceMarkerPublicationDispositionV1(StrEnum):
+    """发布后可由重新打开的读取方核验的结果。"""
+
+    PUBLISHED = "PUBLISHED"
+    EXACT_ALREADY_PUBLISHED = "EXACT_ALREADY_PUBLISHED"
+
+
+class HostStoreMaintenanceMarkerRemovalDispositionV1(StrEnum):
+    """移除和读取已完成移除的结果。"""
+
+    REMOVED = "REMOVED"
+    EXACT_ALREADY_REMOVED = "EXACT_ALREADY_REMOVED"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreMaintenanceMarkerReadbackV1:
+    """发布后最终标记的绑定和已核验元数据。"""
+
+    scope_sha256: str
+    marker_path: Path
+    marker_sha256: str
+    marker_size: int
+    marker_st_dev: int
+    marker_st_ino: int
+    marker_uid: int
+    marker_gid: int
+    marker_mode: Literal[384]
+    marker_nlink: Literal[1]
+    disposition: HostStoreMaintenanceMarkerPublicationDispositionV1
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreMaintenanceMarkerRemovalIntentV1:
+    """先于解除标记持久化的精确移除意图。"""
+
+    scope_sha256: str
+    expected_marker_sha256: str
+    intent_sha256: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreMaintenanceMarkerRemovalReadbackV1:
+    """同一标记移除完成后的固定记录。"""
+
+    scope_sha256: str
+    expected_marker_sha256: str
+    intent_sha256: str
+    disposition: HostStoreMaintenanceMarkerRemovalDispositionV1
+    completion_sha256: str
+
+
+def _removal_intent(scope_sha256: str, expected_marker_sha256: str) -> HostStoreMaintenanceMarkerRemovalIntentV1:
+    """构造固定范围与待移除标记的自排除哈希。
+
+    Args:
+        scope_sha256: 当前工作区槽位。
+        expected_marker_sha256: 调用者明确验证的标记身份。
+
+    Returns:
+        完整移除意图。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 输入哈希形状不合法。
+    """
+    if not (_is_sha256(scope_sha256) and _is_sha256(expected_marker_sha256)):
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_INVALID, detail_code="REMOVE_EXPECTED_MARKER_MISMATCH")
+    digest = hashlib.sha256(_canonical_host_json({
+        "scope_sha256": scope_sha256, "expected_marker_sha256": expected_marker_sha256,
+    })).hexdigest()
+    return HostStoreMaintenanceMarkerRemovalIntentV1(
+        scope_sha256=scope_sha256, expected_marker_sha256=expected_marker_sha256, intent_sha256=digest,
+    )
+
+
+def _removal_completion(
+    intent: HostStoreMaintenanceMarkerRemovalIntentV1,
+) -> HostStoreMaintenanceMarkerRemovalReadbackV1:
+    """构造与原始移除意图相绑定的持久完成记录。
+
+    Args:
+        intent: 原始已验证移除意图。
+
+    Returns:
+        业务摘要与重放处置无关的持久移除记录。
+    """
+    body = {
+        "scope_sha256": intent.scope_sha256, "expected_marker_sha256": intent.expected_marker_sha256,
+        "intent_sha256": intent.intent_sha256, "disposition": HostStoreMaintenanceMarkerRemovalDispositionV1.REMOVED,
+    }
+    return HostStoreMaintenanceMarkerRemovalReadbackV1(
+        scope_sha256=intent.scope_sha256, expected_marker_sha256=intent.expected_marker_sha256,
+        intent_sha256=intent.intent_sha256, disposition=HostStoreMaintenanceMarkerRemovalDispositionV1.REMOVED,
+        completion_sha256=hashlib.sha256(_canonical_host_json(body)).hexdigest(),
+    )
+
+
+def encode_host_store_maintenance_marker_removal_intent_v1(intent: HostStoreMaintenanceMarkerRemovalIntentV1) -> bytes:
+    """验证并编码规范移除意图。
+
+    Args:
+        intent: 要持久化的移除意图。
+
+    Returns:
+        严格规范字节。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 摘要或字段不一致。
+    """
+    if type(intent) is not HostStoreMaintenanceMarkerRemovalIntentV1 or intent != _removal_intent(
+        intent.scope_sha256, intent.expected_marker_sha256,
+    ):
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_INTENT_CONFLICT")
+    return _canonical_host_json({
+        "scope_sha256": intent.scope_sha256, "expected_marker_sha256": intent.expected_marker_sha256,
+        "intent_sha256": intent.intent_sha256,
+    })
+
+
+def decode_host_store_maintenance_marker_removal_intent_v1(payload: bytes) -> HostStoreMaintenanceMarkerRemovalIntentV1:
+    """解码移除意图并验证精确字节。
+
+    Args:
+        payload: 有界规范 JSON。
+
+    Returns:
+        完整移除意图。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 格式、字段或摘要不一致。
+    """
+    try:
+        if type(payload) is not bytes or len(payload) > _MARKER_CONTENT_CAP:
+            raise ValueError
+        values = json.loads(payload.decode("ascii"))
+        if not isinstance(values, dict):
+            raise ValueError
+        intent = _removal_intent(values["scope_sha256"], values["expected_marker_sha256"])
+        if encode_host_store_maintenance_marker_removal_intent_v1(intent) != payload:
+            raise ValueError
+        return intent
+    except (ValueError, KeyError, RecursionError, HostStoreMaintenancePersistenceError):
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_INTENT_CONFLICT") from None
+
+
+def encode_host_store_maintenance_marker_removal_readback_v1(
+    readback: HostStoreMaintenanceMarkerRemovalReadbackV1,
+) -> bytes:
+    """验证并编码移除完成回执。
+
+    Args:
+        readback: 已完成或已精确重读的移除回执。
+
+    Returns:
+        严格规范字节。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 移除意图、完成摘要或处置不符。
+    """
+    if type(readback) is not HostStoreMaintenanceMarkerRemovalReadbackV1:
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT")
+    intent = _removal_intent(readback.scope_sha256, readback.expected_marker_sha256)
+    if (
+        type(readback.disposition) is not HostStoreMaintenanceMarkerRemovalDispositionV1
+        or readback.intent_sha256 != intent.intent_sha256
+        or readback.completion_sha256 != _removal_completion(intent).completion_sha256
+    ):
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT")
+    return _canonical_host_json({
+        "scope_sha256": readback.scope_sha256, "expected_marker_sha256": readback.expected_marker_sha256,
+        "intent_sha256": readback.intent_sha256, "disposition": readback.disposition,
+        "completion_sha256": readback.completion_sha256,
+    })
+
+
+def decode_host_store_maintenance_marker_removal_readback_v1(
+    payload: bytes,
+) -> HostStoreMaintenanceMarkerRemovalReadbackV1:
+    """解析完成回执并要求与规范重编码相等。
+
+    Args:
+        payload: 有界规范 JSON。
+
+    Returns:
+        与固定意图和完成身份相绑定的回执。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 字节、处置或摘要不同。
+    """
+    try:
+        if type(payload) is not bytes or len(payload) > _MARKER_CONTENT_CAP:
+            raise ValueError
+        values = json.loads(payload.decode("ascii"))
+        if not isinstance(values, dict):
+            raise ValueError
+        readback = HostStoreMaintenanceMarkerRemovalReadbackV1(
+            scope_sha256=values["scope_sha256"], expected_marker_sha256=values["expected_marker_sha256"],
+            intent_sha256=values["intent_sha256"], completion_sha256=values["completion_sha256"],
+            disposition=HostStoreMaintenanceMarkerRemovalDispositionV1(values["disposition"]),
+        )
+        if encode_host_store_maintenance_marker_removal_readback_v1(readback) != payload:
+            raise ValueError
+        return readback
+    except (ValueError, KeyError, RecursionError, HostStoreMaintenancePersistenceError):
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT") from None
+
+
+def _removal_names(scope: HostStoreMaintenanceScopeV1, marker_sha256: str) -> tuple[str, str]:
+    """返回固定意图和完成回执的永久文件名。
+
+    Args:
+        scope: 当前维护槽位。
+        marker_sha256: 明确的标记摘要。
+
+    Returns:
+        永久意图名和完成名。
+    """
+    prefix = scope.marker_basename + _REMOVE_COMPONENT + marker_sha256
+    return prefix + _INTENT_SUFFIX, prefix + _COMPLETION_SUFFIX
+
+
+def _inspect_marker_protocol(
+    lock: _MaintenancePublicationLock, expected_marker_sha256: str, *, removing: bool,
+) -> None:
+    """阻止与已移除标记或未完成其他协议状态冲突的操作。
+
+    Args:
+        lock: 当前共享发布锁。
+        expected_marker_sha256: 本次操作绑定的标记身份。
+        removing: 当前操作是否为移除。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 存在额外暂存对象、未完成移除或旧代重发。
+    """
+    scope = lock.held.scope
+    publish_prefix = scope.marker_basename + _PUBLISH_COMPONENT
+    remove_prefix = scope.marker_basename + _REMOVE_COMPONENT
+    names = set(os.listdir(lock.held.parent_fd))
+    allowed_publish = publish_prefix + expected_marker_sha256 + _TEMP_SUFFIX
+    removals: set[str] = set()
+    for name in names:
+        if not name.startswith(scope.marker_basename) or name in (scope.marker_basename, lock.name):
+            continue
+        if name.startswith(publish_prefix):
+            if removing or name != allowed_publish:
+                raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="EXTRA_LINK_OR_PATH")
+            continue
+        if not name.startswith(remove_prefix):
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="EXTRA_LINK_OR_PATH")
+        match = re.fullmatch(r"([0-9a-f]{64})(?:\.intent-v1|\.completion-v1)(?:\.pending-v1)?", name[len(remove_prefix):])
+        if match is None:
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="EXTRA_LINK_OR_PATH")
+        removals.add(match.group(1))
+    for digest in sorted(removals):
+        if digest == expected_marker_sha256:
+            if removing:
+                continue
+            raise HostStoreMaintenancePersistenceError(_PUBLICATION_CONFLICT, detail_code="MARKER_BYTES_CONFLICT")
+        intent_name, complete_name = _removal_names(scope, digest)
+        if not {intent_name, complete_name} <= names or any(
+            name + _TEMP_SUFFIX in names for name in (intent_name, complete_name)
+        ):
+            raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_INTENT_CONFLICT")
+        intent = _removal_intent(scope.scope_sha256, digest)
+        with ExitStack() as evidence:
+            old_intent = _open_protocol_file(evidence, lock, intent_name, private=False)
+            old_completion = _open_protocol_file(evidence, lock, complete_name, private=False)
+            if old_intent is None or old_completion is None:
+                raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT")
+            _verify_protocol_binding(lock, old_intent, links=(1,))
+            _verify_protocol_binding(lock, old_completion, links=(1,))
+            if (
+                _pread_protocol_bytes(old_intent) != encode_host_store_maintenance_marker_removal_intent_v1(intent)
+                or _pread_protocol_bytes(old_completion) != encode_host_store_maintenance_marker_removal_readback_v1(
+                    _removal_completion(intent)
+                )
+            ):
+                raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT")
+
+
+def publish_host_store_maintenance_marker_v1(
+    *, scope: HostStoreMaintenanceScopeV1, marker: HostStoreMaintenanceMarkerV1,
+    private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1,
+) -> HostStoreMaintenanceMarkerReadbackV1:
+    """使用同槽位同目录永久锁，公开经持久化的维护标记。
+
+    Args:
+        scope: 先前观察到的规范维护范围。
+        marker: 要发布的规范活跃标记。
+        private_creation_umask_authority: 当前进程的明确私有创建权限。
+
+    Returns:
+        新发布或相同文件重读的精确证据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 文件身份、协议状态或持久发布失败。
+    """
+    _require_private_creation(private_creation_umask_authority)
+    if type(scope) is not HostStoreMaintenanceScopeV1:
+        raise _scope_error("PATH_TYPE_INVALID")
+    try:
+        payload = encode_host_store_maintenance_marker_v1(marker)
+    except ValueError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID") from None
+    if marker.scope_sha256 != scope.scope_sha256:
+        raise _scope_error("MARKER_BASENAME_COLLISION")
+    try:
+        with _hold_maintenance_scope(
+            os.fspath(scope.canonical_db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1,
+        ) as held:
+            if scope != held.scope:
+                raise _scope_error("LEAF_IDENTITY_DRIFT")
+            with _MaintenancePublicationLock(held) as lock:
+                _inspect_marker_protocol(lock, marker.marker_sha256, removing=False)
+                published, info = _publish_create_once(
+                    lock, target=scope.marker_basename,
+                    private=scope.marker_basename + _PUBLISH_COMPONENT + marker.marker_sha256 + _TEMP_SUFFIX,
+                    payload=payload, conflict_code=_PUBLICATION_CONFLICT, conflict_detail="MARKER_BYTES_CONFLICT",
+                )
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID") from None
+    disposition = (HostStoreMaintenanceMarkerPublicationDispositionV1.PUBLISHED if published
+                   else HostStoreMaintenanceMarkerPublicationDispositionV1.EXACT_ALREADY_PUBLISHED)
+    return HostStoreMaintenanceMarkerReadbackV1(
+        scope_sha256=scope.scope_sha256, marker_path=scope.marker_path, marker_sha256=marker.marker_sha256,
+        marker_size=info.st_size, marker_st_dev=info.st_dev, marker_st_ino=info.st_ino,
+        marker_uid=info.st_uid, marker_gid=info.st_gid, marker_mode=384, marker_nlink=1, disposition=disposition,
+    )
+
+
+def _remove_marker_under_lock(
+    lock: _MaintenancePublicationLock, intent: HostStoreMaintenanceMarkerRemovalIntentV1,
+) -> HostStoreMaintenanceMarkerRemovalReadbackV1:
+    """按意图、解除目录项和完成记录的顺序移除。
+
+    Args:
+        lock: 当前槽位的持有发布锁。
+        intent: 调用者明确的移除意图。
+
+    Returns:
+        可恢复的完成凭据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 标记、移除状态或持久验证失败。
+    """
+    scope = lock.held.scope
+    target = scope.marker_basename
+    intent_name, completion_name = _removal_names(scope, intent.expected_marker_sha256)
+    completion = _removal_completion(intent)
+    _inspect_marker_protocol(lock, intent.expected_marker_sha256, removing=True)
+    with ExitStack() as files:
+        current = _open_protocol_file(files, lock, target, private=False)
+        completion_present = _read_child(lock.held.parent_fd, completion_name) is not None
+        intent_present = _read_child(lock.held.parent_fd, intent_name) is not None
+        if current is None and not intent_present:
+            detail = "REMOVE_COMPLETION_CONFLICT" if completion_present else "REMOVE_ABSENT_WITHOUT_INTENT"
+            code = _REMOVAL_CONFLICT if completion_present else _REMOVAL_INVALID
+            raise HostStoreMaintenancePersistenceError(code, detail_code=detail)
+        current_payload = None
+        if current is not None:
+            _verify_protocol_binding(lock, current, links=(1,))
+            current_payload = _pread_protocol_bytes(current)
+            try:
+                observed = decode_host_store_maintenance_marker_v1(current_payload)
+            except ValueError:
+                raise HostStoreMaintenancePersistenceError(
+                    _REMOVAL_CONFLICT, detail_code="REMOVE_EXPECTED_MARKER_MISMATCH",
+                ) from None
+            if observed.scope_sha256 != scope.scope_sha256 or observed.marker_sha256 != intent.expected_marker_sha256:
+                raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_EXPECTED_MARKER_MISMATCH")
+            if completion_present or _read_child(lock.held.parent_fd, completion_name + _TEMP_SUFFIX) is not None:
+                raise HostStoreMaintenancePersistenceError(_REMOVAL_CONFLICT, detail_code="REMOVE_COMPLETION_CONFLICT")
+
+        _publish_create_once(
+            lock, target=intent_name, private=intent_name + _TEMP_SUFFIX,
+            payload=encode_host_store_maintenance_marker_removal_intent_v1(intent),
+            conflict_code=_REMOVAL_CONFLICT, conflict_detail="REMOVE_INTENT_CONFLICT",
+        )
+        if current is not None:
+            assert current_payload is not None
+            _unlink_bound_protocol_file(lock, current, links=1, expected=current_payload)
+    if _read_child(lock.held.parent_fd, target) is not None:
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code="TARGET_PATH_FD_IDENTITY_MISMATCH")
+
+    published, _ = _publish_create_once(
+        lock, target=completion_name, private=completion_name + _TEMP_SUFFIX,
+        payload=encode_host_store_maintenance_marker_removal_readback_v1(completion),
+        conflict_code=_REMOVAL_CONFLICT, conflict_detail="REMOVE_COMPLETION_CONFLICT",
+    )
+    if _read_child(lock.held.parent_fd, target) is not None:
+        raise HostStoreMaintenancePersistenceError(_INODE_INVALID, detail_code="TARGET_PATH_FD_IDENTITY_MISMATCH")
+    if published:
+        return completion
+    return HostStoreMaintenanceMarkerRemovalReadbackV1(
+        scope_sha256=completion.scope_sha256, expected_marker_sha256=completion.expected_marker_sha256,
+        intent_sha256=completion.intent_sha256, completion_sha256=completion.completion_sha256,
+        disposition=HostStoreMaintenanceMarkerRemovalDispositionV1.EXACT_ALREADY_REMOVED,
+    )
+
+
+def remove_host_store_maintenance_marker_v1(
+    *, scope: HostStoreMaintenanceScopeV1, expected_marker_sha256: str,
+    private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1,
+) -> HostStoreMaintenanceMarkerRemovalReadbackV1:
+    """持久化移除意图后释放精确标记，并公布可重读完成回执。
+
+    Args:
+        scope: 先前观察到的规范维护范围。
+        expected_marker_sha256: 要移除的精确标记摘要。
+        private_creation_umask_authority: 当前进程的私有创建权限。
+
+    Returns:
+        本次完成或已经精确完成的证据。
+
+    Raises:
+        HostStoreMaintenancePersistenceError: 范围、文件、预期摘要或协议状态不一致。
+    """
+    _require_private_creation(private_creation_umask_authority)
+    if type(scope) is not HostStoreMaintenanceScopeV1:
+        raise _scope_error("PATH_TYPE_INVALID")
+    intent = _removal_intent(scope.scope_sha256, expected_marker_sha256)
+    try:
+        with _hold_maintenance_scope(
+            os.fspath(scope.canonical_db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1,
+        ) as held:
+            if scope != held.scope:
+                raise _scope_error("LEAF_IDENTITY_DRIFT")
+            with _MaintenancePublicationLock(held) as lock:
+                return _remove_marker_under_lock(lock, intent)
+    except OSError:
+        raise HostStoreMaintenancePersistenceError(_REMOVAL_INVALID, detail_code="TARGET_STATE_INVALID") from None
