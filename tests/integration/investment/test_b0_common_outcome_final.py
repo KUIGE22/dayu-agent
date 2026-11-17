@@ -43,7 +43,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
-_PIN = "474c6c947a71536bc9d56084a3c776d16d28ad2f3c6d5172844216919945702c"
+_PIN = "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef"
 _UNIT_OUTCOME_SOURCE = _SQL.with_name("unit-outcome-missing.sql")
 _UNIT_OUTCOME_PIN = "210b1f45706d1265cf96f452fe428401bf17887736225b09204a788e3d04e02d"
 _UNIT_OUTCOME = text(f"""
@@ -55,7 +55,7 @@ _PAIR = text(f"SELECT p.* FROM dayu_platform.generate_pair_delta_v1({forward_own
 _LABEL_SOURCE = _SQL.with_name("assessment-correctness-label.sql")
 _LABEL_PIN = "aa96fd9a5b5d5bd05005b329a311e1f83b7a3ae1f1cd67f10a5270e5079d0cea"
 _COVERAGE_SOURCE = _SQL.with_name("common-outcome-coverage.sql")
-_COVERAGE_PIN = "864ff75f081330eb74c16f0f79649a3878519735fe0965a99b746b017d3f592f"
+_COVERAGE_PIN = "5a7d41cb71b7613e8b398701641af43e905185b6c7d36573fc43d951eed40924"
 _LABEL = text(f"SELECT l.* FROM dayu_platform.generate_assessment_correctness_label_v1({forward_owner._CALL_ARGS}) l")
 _CALIBRATION = text(f"SELECT m.* FROM dayu_platform.generate_assessment_calibration_v1({ingress._CUT_ARGS}) m")
 _LABEL_ACK = "synthetic O37 commit acknowledgement loss"

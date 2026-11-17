@@ -196,7 +196,9 @@ def test_original_q68_selects_precedence_from_native_promotion_witness(
         )
 
 
-def assert_same_cut_precedence(admin: Engine, app: Engine, scope: Row, published: Row) -> None:
+def assert_same_cut_precedence(
+    admin: Engine, app: Engine, scope: Row, published: Row, *, billing_sources: tuple[tuple[str, str], ...],
+) -> None:
     """把封存 Q68 的原生事实和已经落盘的 Q69 对齐。
 
     Args:
@@ -204,6 +206,7 @@ def assert_same_cut_precedence(admin: Engine, app: Engine, scope: Row, published
         app: 原应用角色引擎。
         scope: 已核实的 Q68 完整键和租户范围。
         published: 同一截点发布的 Q60。
+        billing_sources: 本用例按原 Q51/Q52 确定的计费依据和状态。
     Returns:
         无。
     Raises:
@@ -223,7 +226,7 @@ def assert_same_cut_precedence(admin: Engine, app: Engine, scope: Row, published
         assert row.witnesses["materialized_unit_count"] == 3
         assert row.witnesses["billing_limitation_mode"] == "REQUIRE_ACTUAL_ALWAYS"
         assert [(item["source_kind"], item["effective_basis"], item["billing_status"]) for item in row.witnesses["items"]] == [
-            ("BILLING_STATUS", "MAX", "UNAVAILABLE"), ("BILLING_STATUS", "MAX", "UNAVAILABLE"),
+            ("BILLING_STATUS", basis, status) for basis, status in billing_sources
         ]
         assert published["verdict"] == expected[-1][3] == "PAUSE_AND_INVESTIGATE"
         assert [

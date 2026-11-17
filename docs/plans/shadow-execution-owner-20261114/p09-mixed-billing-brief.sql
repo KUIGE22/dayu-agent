@@ -172,7 +172,14 @@ AS $body$
         },
         {
             "signature": "dayu_platform._verify_brief_terminal_observation_v1(dayu_platform.common_outcome_ledger_cuts,dayu_platform.unit_arm_checkpoint_observation_receipts)",
-            "sha256": "06b74a54345b8ac5ebcd39c185427552178652651a6e6571be79b9aedea40a20",
+            "sha256": "cc1a156a4b202b20ffd661afd86f61d8fd3c6c5aec68a8939dcaace7e6538105",
+            "security_definer": false,
+            "volatility": "s",
+            "utc": true
+        },
+        {
+            "signature": "dayu_platform._assert_mixed_cancelled_cut_checkpoint_v1(dayu_platform.common_outcome_ledger_cuts,dayu_platform.unit_arm_continuation_checkpoints)",
+            "sha256": "a6827d8bcb92d11b8a5c9429f04b7cd695746c94a78dcce6e6e7c645e90efc58",
             "security_definer": false,
             "volatility": "s",
             "utc": true

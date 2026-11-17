@@ -211,6 +211,11 @@ def _seed_budget_hold(conn: Connection, scope: Row) -> None:
           AND (state,row_version,open_hold_minor,terminal_charged_minor,applied_adjustment_minor,effective_committed_minor)
             =('ACTIVE',0,100,0,0,100)
     """), scope).rowcount == 1
+    _record_initial_hold(conn, scope)
+
+
+def _record_initial_hold(conn: Connection, scope: Row) -> None:
+    """为合成预约记录原 Q28 首份 HOLD。身份失配或已存在时抛异常。"""
     fingerprint = sha256(f"synthetic:hold:{scope['reservation_id']}".encode()).hexdigest()
     assert conn.execute(text("""
         INSERT INTO dayu_platform.model_budget_effects (

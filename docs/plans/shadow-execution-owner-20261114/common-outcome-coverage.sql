@@ -1,5 +1,55 @@
 -- Staged O39 coverage and abstention, dependent on the O33 source and result guards.
 -- Numeric members are derived once per exact eligible Q12 and immutable Q39 binding.
+-- Preserve the authenticated no-assessment binding for before-send cancellation.
+CREATE FUNCTION dayu_platform._outcome_cancelled_binding_v1(
+    p_binding dayu_platform.unit_primary_treatment_bindings,p_cut_at timestamptz
+) RETURNS boolean LANGUAGE plpgsql STABLE STRICT SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+BEGIN
+    IF (NOT p_binding.assessment_present AND p_binding.evidence_state='NO_USABLE_RESULT'
+        AND (p_binding.consumption_disposition,p_binding.failure_code)=('AUDIT_ONLY_CANCELLED','CANCEL_REQUESTED')
+        AND p_binding.assessment_ref_sha256=dayu_platform._outcome_cut_hash_v1(
+            'DAYU_STAGED_Q39_ASSESSMENT_REF_V1',to_jsonb('NO_AS'::text))
+        AND isfinite(p_binding.created_at) AND p_binding.created_at<=p_cut_at
+        AND p_binding.binding_id=dayu_platform._economic_uuid_v1_internal(
+            convert_to('DAYU_STAGED_Q39_NO_SEND_CANCELLED_ID_V1','UTF8')||decode('00','hex')
+            ||decode(p_binding.evidence_sha256,'hex'))
+        AND p_binding.binding_sha256=encode(sha256(dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+            'DAYU_STAGED_Q39_NO_SEND_CANCELLED_V1',to_jsonb(p_binding)-'binding_sha256'),1)),'hex')
+    ) IS NOT TRUE THEN
+        RETURN false;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1 FROM dayu_platform.agent_assessment_execution_evidence e
+        JOIN dayu_platform.agent_research_invocation_results r USING
+            (tenant_id,invocation_id,invocation_version,intent_sha256,result_id,result_version,result_sha256)
+        WHERE (e.tenant_id,e.experiment_id,e.experiment_version,e.experiment_config_sha256,
+               e.decision_batch_id,e.decision_batch_version,e.decision_batch_sha256,
+               e.unit_id,e.unit_version,e.unit_sha256,e.candidate_id,e.security_id,
+               e.evidence_bundle_id,e.evidence_bundle_version,e.evidence_bundle_sha256,
+               e.invocation_id,e.invocation_version,e.intent_sha256,e.assessment_execution_evidence_id,
+               e.evidence_version,e.evidence_sha256,e.evidence_state,e.consumption_disposition,e.failure_code)
+            = (p_binding.tenant_id,p_binding.experiment_id,p_binding.experiment_version,p_binding.experiment_config_sha256,
+               p_binding.decision_batch_id,p_binding.decision_batch_version,p_binding.decision_batch_sha256,
+               p_binding.unit_id,p_binding.unit_version,p_binding.unit_sha256,p_binding.candidate_id,p_binding.security_id,
+               p_binding.evidence_bundle_id,p_binding.evidence_bundle_version,p_binding.evidence_bundle_sha256,
+               p_binding.invocation_id,p_binding.invocation_version,p_binding.intent_sha256,p_binding.assessment_execution_evidence_id,
+               p_binding.evidence_version,p_binding.evidence_sha256,p_binding.evidence_state,
+               p_binding.consumption_disposition,p_binding.failure_code)
+          AND (r.host_outcome,r.consumption_disposition)=('NO_SEND_PROVEN','AUDIT_ONLY_CANCELLED')
+          AND e.created_at BETWEEN r.committed_at AND p_binding.created_at
+          AND e.evidence_sha256=encode(sha256(dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
+              'DAYU_STAGED_Q34_NO_SEND_CANCELLED_V1',to_jsonb(e)-'evidence_sha256',
+              r.generic_envelope_sha256,r.generic_result_document_sha256,r.usage_observation_sha256),1)),'hex')
+    );
+END;
+$body$;
+ALTER FUNCTION dayu_platform._outcome_cancelled_binding_v1(dayu_platform.unit_primary_treatment_bindings,timestamptz)
+    OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._outcome_cancelled_binding_v1(dayu_platform.unit_primary_treatment_bindings,timestamptz)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform._outcome_coverage_denominator_v1(p_common dayu_platform.common_outcome_snapshots)
 RETURNS TABLE(member_count bigint,validated_count bigint,abstained_count bigint,member_root character(64))
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
@@ -23,7 +73,7 @@ BEGIN
         ORDER BY u.decision_batch_id,u.decision_batch_version,u.unit_id,u.unit_version FOR SHARE OF u
     ),
     bindings AS MATERIALIZED (
-        SELECT b.*,u.eligibility_result
+        SELECT b AS binding,b.*,u.eligibility_result
         FROM dayu_platform.unit_primary_treatment_bindings b
         JOIN units u USING (
             tenant_id,experiment_id,experiment_version,experiment_config_sha256,
@@ -55,7 +105,8 @@ BEGIN
         EXISTS (
             SELECT 1 FROM bindings b
             WHERE b.eligibility_result IS DISTINCT FROM 'ELIGIBLE'
-                OR (NOT b.assessment_present AND b.assessment_ref_sha256 IS DISTINCT FROM no_assessment)
+                OR (NOT b.assessment_present AND b.assessment_ref_sha256 IS DISTINCT FROM no_assessment
+                    AND dayu_platform._outcome_cancelled_binding_v1(b.binding,p_common.cut_sealed_at) IS NOT TRUE)
                 OR (b.assessment_present AND (b.assessment_state IS DISTINCT FROM 'SEALED' OR NOT EXISTS (
                     SELECT 1 FROM assessments a
                     WHERE (a.tenant_id,a.assessment_id,a.assessment_version,a.assessment_sha256)

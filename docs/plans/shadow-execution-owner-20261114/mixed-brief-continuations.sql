@@ -78,7 +78,16 @@ BEGIN
         IF target=terminal THEN
             successor:=replace(successor,$before$    receipt_domain text;$before$,$after$    receipt_domain text;
     earlier_admission boolean;$after$);
-            successor:=replace(successor,$before$    SELECT e.* INTO STRICT effect FROM dayu_platform.execution_effect_bundles e$before$,$after$    -- 原 CAP Q76 可锚在完整 Q85 的较早 ADMISSION；其余路径仍核对同一个头。
+            successor:=replace(successor,$before$    SELECT e.* INTO STRICT effect FROM dayu_platform.execution_effect_bundles e$before$,$after$    IF cp.consumption_disposition='AUDIT_ONLY_CANCELLED' THEN
+        -- 取消 Q48 用同一截点的原 Q76；该槽没有经济效果，也没有 Q75 义务。
+        IF (expected_kind,cp.state,cp.row_version,cp.checkpoint_sha256)
+            IS DISTINCT FROM ('ADMISSION','NO_EFFECT_CLOSED',receipt.observed_row_version,receipt.observed_checkpoint_sha256) THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+        END IF;
+        PERFORM dayu_platform._assert_mixed_cancelled_cut_checkpoint_v1(cut,cp);
+        RETURN;
+    END IF;
+    -- 原 CAP Q76 可锚在完整 Q85 的较早 ADMISSION；其余路径仍核对同一个头。
     SELECT expected_kind='ADMISSION' AND EXISTS (
         SELECT 1 FROM dayu_platform.staged_unit_realized_metric_approvals_v1 a
         WHERE (a.tenant_id,a.experiment_id,a.experiment_version,a.experiment_config_sha256,
@@ -126,7 +135,7 @@ BEGIN
         END IF;
         definition:=pg_get_functiondef(target);
         IF encode(sha256(convert_to(successor,'UTF8')),'hex') IS DISTINCT FROM
-                (CASE WHEN target=terminal THEN '06b74a54345b8ac5ebcd39c185427552178652651a6e6571be79b9aedea40a20' ELSE '4e1e6ba56b50b2aea9e289d2809f0ea888569240272ffa5a7b3ccf04301f8b64' END)
+                (CASE WHEN target=terminal THEN 'cc1a156a4b202b20ffd661afd86f61d8fd3c6c5aec68a8939dcaace7e6538105' ELSE '4e1e6ba56b50b2aea9e289d2809f0ea888569240272ffa5a7b3ccf04301f8b64' END)
            OR length(definition)-length(replace(definition,predecessor.prosrc,''))<>length(predecessor.prosrc) THEN
             RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
         END IF;

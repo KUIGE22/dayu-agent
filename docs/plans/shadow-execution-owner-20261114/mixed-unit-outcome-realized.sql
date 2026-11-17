@@ -241,20 +241,25 @@ BEGIN
             successor:=replace(successor,$before$    observation_domain text;$before$,$after$    observation_domain text;
     mixed boolean;
     retained record;
-    fallback_marker text;$after$);
+    fallback_marker text;
+    cancelled boolean:=false;$after$);
             successor:=replace(successor,$before$    IF ROW(approval.policy_snapshot_id,approval.policy_snapshot_version,approval.policy_snapshot_sha256,approval.evaluation_policy_sha256)$before$,$after$    mixed:=approval.method_bytes IS NOT DISTINCT FROM dayu_platform._unit_mixed_metric_method_v1();
     IF ROW(approval.policy_snapshot_id,approval.policy_snapshot_version,approval.policy_snapshot_sha256,approval.evaluation_policy_sha256)$after$);
             successor:=replace(successor,$before$       OR approval.method_bytes IS DISTINCT FROM dayu_platform._unit_realized_metric_method_v1()$before$,$after$       OR (NOT mixed AND approval.method_bytes IS DISTINCT FROM dayu_platform._unit_realized_metric_method_v1())$after$);
             successor:=replace(successor,$before$    observation_domain:=CASE WHEN p_arm='Q0' THEN$before$,$after$    IF mixed THEN
         SELECT v.* INTO STRICT retained FROM dayu_platform._read_mixed_unit_terminal_v1(p_common,c,u) v;
         o:=retained.observation;
-        fallback_marker:=dayu_platform._mixed_closed_fallback_marker_v1(retained.checkpoint);
+        cancelled:=(o.observed_checkpoint_state,(retained.checkpoint).consumption_disposition)
+            =('NO_EFFECT_CLOSED','AUDIT_ONLY_CANCELLED');
+        IF NOT cancelled THEN
+            fallback_marker:=dayu_platform._mixed_closed_fallback_marker_v1(retained.checkpoint);
+        END IF;
     ELSE
     observation_domain:=CASE WHEN p_arm='Q0' THEN$after$);
             successor:=replace(successor,$before$            c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1));$before$,$after$            c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1));
     END IF;$after$);
             successor:=replace(successor,$before$            'algorithm_version',1,'itt_state',CASE WHEN p_arm='Q0' THEN 'ELIGIBLE_TRADE' ELSE 'ELIGIBLE_NO_TRADE' END,$before$,$after$            'algorithm_version',CASE WHEN mixed THEN 2 ELSE 1 END,
-            'itt_state',CASE WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
+            'itt_state',CASE WHEN cancelled THEN 'CANCELLED' WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
                 WHEN o.observed_checkpoint_state='SETTLED' THEN 'ELIGIBLE_TRADE' ELSE 'ELIGIBLE_NO_TRADE' END,$after$);
             successor:=replace(successor,$before$    IF p_arm='Q0' THEN
         SELECT m.* INTO STRICT mark$before$,$after$    IF o.observed_checkpoint_state='SETTLED' THEN
@@ -268,7 +273,11 @@ BEGIN
             FROM dayu_platform._unit_realized_buy_source_v1(c,o,policy,mark.price_minor,mark.mark_at) v;
         END IF;$after$);
             successor:=replace(successor,$before$    ELSE
-        SELECT b.* INTO STRICT binding$before$,$after$    ELSIF mixed THEN
+        SELECT b.* INTO STRICT binding$before$,$after$    ELSIF cancelled THEN
+        proof:=jsonb_build_array('NATIVE_CANCELLED_NO_EFFECT',(retained.checkpoint).proposal_line_sha256,
+                                 (retained.checkpoint).evidence_sha256,o.observed_checkpoint_sha256);
+        result.realized_metric_ppm:=0;
+    ELSIF mixed THEN
         proof:=jsonb_build_array('NATIVE_PEER_NO_EFFECT',o.observed_checkpoint_sha256);
         result.realized_metric_ppm:=0;
     ELSE
@@ -277,7 +286,7 @@ BEGIN
         proof:=jsonb_build_array('FALLBACK',fallback_marker,proof);
     END IF;
     result.input_manifest_sha256:=$after$);
-            IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'fb9b2498b8c8d624f28af960a65c8b8dcd8bbd100c62da05796827691e8896c1' THEN
+            IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'4776126e2207cd2c62aaa6e4b1a4bede5e2fa3452538c2dbdd8a4c386d5f5eed' THEN
                 RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
             END IF;
         END IF;

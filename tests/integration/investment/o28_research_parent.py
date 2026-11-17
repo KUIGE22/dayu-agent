@@ -152,7 +152,9 @@ def commit_generic_fixture(app: Engine, arc: Row, *, envelope: RunOutcomeEnvelop
     return row
 
 
-def _seed_pricing_budget(conn: Connection, tenant: SqlScalar, now: datetime, currency: str) -> Row:
+def _seed_pricing_budget(
+    conn: Connection, tenant: SqlScalar, now: datetime, currency: str, *, guarded_hold: bool,
+) -> Row:
     """参数为隔离连接、租户、数据库时钟及币种。写入归档的四组合成父行并返回 Q29 投影。"""
     account = uuid4()
     billing: Row = {
@@ -180,7 +182,7 @@ def _seed_pricing_budget(conn: Connection, tenant: SqlScalar, now: datetime, cur
          "config_source_sha256": _hash("pricing-config"), "state": "SEALED", "row_version": 1,
          "created_at": now, "sealed_at": now},
         {**billing, **budget, "currency_minor_exponent": 2, "limit_minor": 1_000_000, "terminal_charged_minor": 0,
-         "applied_adjustment_minor": 0, "effective_committed_minor": 100, "open_hold_minor": 100,
+         "applied_adjustment_minor": 0, "effective_committed_minor": 0 if guarded_hold else 100, "open_hold_minor": 100,
          "state": "ACTIVE", "freeze_reason": None, "row_version": 0, "created_at": now},
         {"tenant_id": tenant, **budget, **hold, "max_hold_minor": 100, "charged_minor": 0, "released_minor": 0,
          "state": "HOLD_COMMITTED", "row_version": 0, "created_at": now, "settled_at": None},
@@ -192,7 +194,8 @@ def _seed_pricing_budget(conn: Connection, tenant: SqlScalar, now: datetime, cur
 
 
 def seed_bound_research_invocation(
-    conn: Connection, unit: Row, arc: Row, *, intent_digest: Callable[[Connection, Row], str] | None = None,
+    conn: Connection, unit: Row, arc: Row, *,
+    intent_digest: Callable[[Connection, Row], str] | None = None, guarded_hold: bool = False,
 ) -> Row:
     """参数为真实 Q12/ARC 键。按归档形状持久化 BOUND Q29，数据库失败时传播异常。"""
     parent = dict(conn.execute(text(f"""
@@ -204,7 +207,7 @@ def seed_bound_research_invocation(
     now = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
     assert isinstance(now, datetime) and isinstance(currency, str)
     assert parent["tenant_id"] == arc["tenant_id"] and arc["send_authority_state"] == "UNISSUED"
-    budgets = _seed_pricing_budget(conn, parent["tenant_id"], now, currency)
+    budgets = _seed_pricing_budget(conn, parent["tenant_id"], now, currency, guarded_hold=guarded_hold)
     row: Row = {
         **parent, **budgets, "invocation_id": uuid4(), "invocation_version": 1, "intent_sha256": _hash("intent"),
         "role": "PRIMARY", "job_run_id": arc["job_run_id"], "correlation_id": arc["id"],

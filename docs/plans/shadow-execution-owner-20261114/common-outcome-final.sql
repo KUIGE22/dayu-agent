@@ -538,7 +538,7 @@ BEGIN
             END IF;
             rebuilt:=dayu_platform._unit_deadline_failure_expected_v1(s,member.unit_id,member.unit_version,member.unit_sha256);
             member_hash:=dayu_platform._unit_deadline_failure_hash_v1(member);
-        WHEN 'ELIGIBLE_TRADE','ELIGIBLE_NO_TRADE','FALLBACK' THEN
+        WHEN 'ELIGIBLE_TRADE','ELIGIBLE_NO_TRADE','FALLBACK','CANCELLED' THEN
             rebuilt:=dayu_platform._unit_realized_outcome_expected_v1(s,member.unit_id,member.unit_version,
                 member.unit_sha256,member.arm_code);
             member_hash:=dayu_platform._unit_realized_outcome_hash_v1(member);

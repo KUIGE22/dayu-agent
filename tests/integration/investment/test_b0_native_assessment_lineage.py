@@ -379,15 +379,16 @@ def seed_assessment_chain(
 
 def commit_fixture_assessment(
     engine: Engine, app: Engine, scope: Row, arms: Row, decision: AssessmentDecisionV1,
-    *, expected_market: tuple[str, str] | None = None,
+    *, expected_market: tuple[str, str] | None = None, guarded_hold: bool = False,
+    build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = _typed_outcome,
 ) -> tuple[Row, Row, Row, ParsedAgentAssessmentV1, bytes]:
     """对已有 Q12 执行合成 O01 持久化。返回绑定、结果、来源与解析证据，失配时抛异常。"""
     arc = enqueue_and_reserve(engine, app, scope)
     with engine.begin() as conn:
         context, _ = _read_assessment_context(conn, scope, expected_market)
-        invocation = seed_bound_research_invocation(conn, scope, arc)
+        invocation = seed_bound_research_invocation(conn, scope, arc, guarded_hold=guarded_hold)
     raw = _fixture_raw(context, decision)
-    envelope, usage_hash = _typed_outcome(arc, invocation, raw)
+    envelope, usage_hash = build_outcome(arc, invocation, raw)
     generic = commit_generic_fixture(app, arc, envelope=envelope)
     assert generic["host_outcome"] == "RESULT_COMMITTED" and generic["result_document_bytes"] == envelope.result_canonical_bytes
     with engine.begin() as conn:

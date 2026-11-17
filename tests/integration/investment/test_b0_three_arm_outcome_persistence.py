@@ -289,7 +289,10 @@ def _read_arm_cost(
     basis = status = None
     if rows:
         assert weight > 0 and expected > 0
-        (basis, status), = {(row.effective_cost_basis, row.billing_status) for row in rows}
+        basis_precedence = ("MAX", "ESTIMATE", "ACTUAL", "NO_SEND")
+        billing_precedence = ("CONFLICT", "UNAVAILABLE", "PENDING", "MATCHED")
+        basis = min((row.effective_cost_basis for row in rows), key=basis_precedence.index)
+        status = min((row.billing_status for row in rows), key=billing_precedence.index)
         state = "ARM_ALLOCATED"
     else:
         assert weight == 0 or expected == 0

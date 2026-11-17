@@ -27,7 +27,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/common-outcome-coverage.sql"
-_PIN = "864ff75f081330eb74c16f0f79649a3878519735fe0965a99b746b017d3f592f"
+_PIN = "5a7d41cb71b7613e8b398701641af43e905185b6c7d36573fc43d951eed40924"
 _SIGNATURE = "dayu_platform.generate_assessment_calibration_v1(uuid,uuid,bigint,character,uuid,bigint,character)"
 _GENERATE = text(f"""
     SELECT pg_catalog.to_jsonb(m)

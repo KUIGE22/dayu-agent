@@ -24,7 +24,7 @@ from tests.integration.investment.held_buy_veto_o42_fixture import _BRIEF, _EVEN
 from tests.integration.investment.o28_research_parent import Row
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/mixed-brief-continuations.sql"
-_PIN = "d0a9cff4dc3cb1352e8a501c034dcb69b674588fa5f045a21c89ce70f87d6612"
+_PIN = "8f49bf4f015519058ad5f74cf9a881d620659c70c909e659c7f06577ec61812b"
 _ACK = "synthetic mixed O42 COMMIT acknowledgement loss"
 _KNOWLEDGE_COUNTS = text("""
     SELECT count(*),count(*) FILTER (WHERE event_kind='SETTLED')
@@ -102,7 +102,9 @@ def _prepare_knowledge(admin: Engine, keys: Row, *, settled_arms: tuple[str, ...
     capacity.approve_p09_capacity_fixture(admin, keys, limits=(event_count + 1, event_count, terminal_count, 0))
 
 
-def _verify_sources(admin: Engine, sealed: Row, retained: Row, *, settled_count: int) -> tuple[str, ...]:
+def _verify_sources(
+    admin: Engine, sealed: Row, retained: Row, *, settled_count: int, cancelled_buy: bool,
+) -> tuple[str, ...]:
     """独立核对 Q72 原生人口和封存摘要，返回 Q68/Q72 的物理版本供重放比较。"""
     scopes = (
         "tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256", "outcome_snapshot_id",
@@ -127,9 +129,10 @@ def _verify_sources(admin: Engine, sealed: Row, retained: Row, *, settled_count:
         claims_at_cut = {tuple(row[key] for key in claim_keys) for row in conn.execute(claims._CLAIMS, retained).mappings()}
         assert {tuple(item[f"ac_{key}"] for key in claim_keys) for item in items
                 if item["source_kind"] == "ASSESSMENT_CLAIM"} == claims_at_cut
+        bill_count = 1 if cancelled_buy else 2
         assert Counter(row["source_kind"] for row in items) == Counter({
             "PORTFOLIO_OUTCOME": 3, "UNIT_OUTCOME": 9, "PAIR_COMPARISON": 9, "CALIBRATION": 16,
-            "COST_SET": 1, "POLICY_SNAPSHOT": 1, "ASSESSMENT_CLAIM": len(claims_at_cut), "BILLING_STATUS": 2,
+            "COST_SET": 1, "POLICY_SNAPSHOT": 1, "ASSESSMENT_CLAIM": len(claims_at_cut), "BILLING_STATUS": bill_count,
         })
         assert {(row["po_arm_id"], row["po_arm_code"], row["po_portfolio_id"], row["po_outcome_sha256"]) for row in items
                 if row["source_kind"] == "PORTFOLIO_OUTCOME"} == set(conn.execute(_PORTFOLIO_OUTCOMES, retained).tuples())
@@ -144,9 +147,10 @@ def _verify_sources(admin: Engine, sealed: Row, retained: Row, *, settled_count:
             conn.execute(_CALIBRATION, retained).scalars(),
         )
         bills = [dict(row) for row in conn.execute(_BILLING_SOURCES, retained).mappings()]
-        assert len(bills) == 2 and all(
+        billing_status, billing_source = ("PENDING", "PENDING_RECEIPT") if cancelled_buy else ("UNAVAILABLE", "NO_BILL_CAPABILITY")
+        assert len(bills) == bill_count and all(
             (bill["effective_cost_basis"], bill["billing_status"], bill["effective_charge_minor"],
-             bill["bill_match_generation"], bill["source_kind"]) == ("MAX", "UNAVAILABLE", 100, 1, "NO_BILL_CAPABILITY")
+             bill["bill_match_generation"], bill["source_kind"]) == ("MAX", billing_status, 100, 1, billing_source)
             for bill in bills
         )
         bill_keys = ("invocation_id", "cost_resolution_sha256", "match_sha256", "billing_status", "effective_cost_basis")
@@ -204,10 +208,11 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row, *, settled_coun
 
 
 def seal_mixed_brief_inputs(
-    admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch, *, a2_bought: bool,
+    admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch, *,
+    a2_bought: bool, cancelled_buy: bool = False,
 ) -> Row:
     """以原 SYSTEM O42 生成同批 Q68/Q72，验证真实提交确认丢失及精确重放。"""
-    settled_arms = ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
+    settled_arms = ("Q0",) if cancelled_buy else ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
     settled_count = len(settled_arms)
     _prepare_knowledge(admin, keys, settled_arms=settled_arms)
     v6._assert_rejected(app, p09._SEAL, keys, "42501", f"permission denied for function {p09._ENTRY}")
@@ -234,11 +239,11 @@ def seal_mixed_brief_inputs(
                     assert _observe_brief(admin, keys, writer_pid) == []
             writer.invalidate()
         assert written
-        physical = _verify_sources(admin, sealed, written, settled_count=settled_count)
+        physical = _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_buy=cancelled_buy)
         with rr.begin() as replay:
             v6._tenant(replay, keys)
             assert replay.connection.driver_connection is not backend
             assert dict(replay.execute(p09._SEAL, keys).mappings().one()) == written
-    assert _verify_sources(admin, sealed, written, settled_count=settled_count) == physical
+    assert _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_buy=cancelled_buy) == physical
     _verify_recovery(admin, app, written, settled_count=settled_count)
     return written
