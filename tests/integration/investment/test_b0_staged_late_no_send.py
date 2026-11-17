@@ -17,6 +17,7 @@ from dayu.investment.domain import agent_jobs
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_f0_outcome_owner as o01
+from tests.integration.investment import test_b0_model_cost_knowledge as knowledge
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
@@ -25,7 +26,10 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_billing_cost_writers as writers
 from tests.integration.investment import test_b0_staged_no_send_cost as no_send
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system_login
-from tests.integration.investment.o28_research_parent import Row, _outcome_parameters
+from tests.integration.investment.o08_native_buy_settlement_fixture import install_native_settlement_job_routines
+from tests.integration.investment.o28_research_parent import (
+    Row, _outcome_parameters, enqueue_and_reserve, seed_bound_research_invocation,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
@@ -280,6 +284,44 @@ def _retained_intent(preimages: list[bytes], conn: Connection, row: Row) -> str:
     assert agent_jobs.encode_agent_invocation_intent_v1(typed) == wire
     preimages.append(wire)
     return agent_jobs.hash_agent_invocation_intent_v1(typed)
+
+
+def stage_cancelled_primary_for_unit(
+    admin: Engine, app: Engine, system: Engine, unit: Row, monkeypatch: pytest.MonkeyPatch,
+) -> Row:
+    """用已物化 Q12 和原 Job 持久化无发送取消，返回原 Q39；任一父链失配时抛异常。"""
+    install_native_settlement_job_routines(admin)
+    with admin.begin() as installer:
+        no_send.install_research_owner_coinstall_fixture(installer)
+    arc = enqueue_and_reserve(admin, app, unit)
+    preimages: list[bytes] = []
+    with admin.begin() as conn:
+        v6._tenant(conn, unit)
+        invocation = seed_bound_research_invocation(conn, unit, arc, intent_digest=partial(_retained_intent, preimages))
+        writers._seed_budget_hold(conn, invocation)
+        billing.install_sent_cost_fixture(conn)
+        no_send.install_no_send_writers(conn)
+        _install_late_outcome(conn)
+        _install_audit_result(conn)
+        _install_candidate(conn, _CANCEL_BINDING_FILE, _CANCEL_BINDING_PIN)
+        tenant, experiment, version, config = (unit[name] for name in _EXPERIMENT_SCOPE)
+        assert isinstance(tenant, UUID) and isinstance(experiment, UUID)
+        assert isinstance(version, int) and isinstance(config, str)
+        knowledge._ensure(conn, (tenant, experiment, version, config))
+    keys = {**unit, **invocation, "tenant": tenant}
+    no_send._cancel_original_job(app, keys)
+    closed = writers._commit_and_replay(system, no_send._O20, keys, monkeypatch)
+    no_send._verify_close_event(closed, keys)
+    result = writers._commit_and_replay(system, no_send._COST, keys, monkeypatch)
+    assert (result["effective_cost_basis"], result["effective_charge_minor"]) == ("NO_SEND", 0)
+    assert isinstance(stamp := closed["occurred_at"], datetime)
+    envelope = _late_no_send_envelope(keys, stamp, contracts.NoSendReasonV1.CANCELLED_BEFORE_SEND)
+    persisted = writers._commit_and_replay(app, o01._COMMIT, _request(arc, envelope), monkeypatch)
+    audit = writers._commit_and_replay(system, _O30, keys, monkeypatch)
+    assert audit["generic_envelope_sha256"] == persisted["envelope_sha256"]
+    _verify_audit_digests(audit, keys, closed, result)
+    [intent] = preimages
+    return writers._commit_and_replay(system, _CANCEL_BINDING, {**keys, "intent_bytes": intent}, monkeypatch)
 
 
 def _verify_cancelled_binding(

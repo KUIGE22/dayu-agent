@@ -141,6 +141,16 @@ def _install_no_send_guards(conn: Connection) -> None:
     """, execution_options=archive._NO_PARAMETERS)
 
 
+def install_no_send_writers(conn: Connection) -> None:
+    """装入固定的 O20/O32 与预算、调用、关闭事件守卫；归档字节漂移时抛异常。"""
+    writers._install_original_budget_guards(conn)
+    _install_no_send_guards(conn)
+    writers._install_writers(conn)
+    for file, pin in ((_O20_FILE, _O20_PIN), (_NO_SEND_FILE, _NO_SEND_PIN)):
+        raw = codec._pinned(billing._CANDIDATE.with_name(file), pin)
+        conn.exec_driver_sql(raw.decode(), execution_options=archive._NO_PARAMETERS)
+
+
 def _prepare(
     admin: Engine, app: Engine, *, o01_outcome: Literal["NO_SEND_PROVEN", "RESULT_COMMITTED"] | None,
     intent_digest: Callable[[Connection, Row], str] | None = None,
@@ -178,12 +188,7 @@ def _prepare(
     keys = {**unit, **invocation, "tenant": tenant}
     with admin.begin() as conn:
         v6._tenant(conn, keys)
-        writers._install_original_budget_guards(conn)
-        _install_no_send_guards(conn)
-        writers._install_writers(conn)
-        for file, pin in ((_O20_FILE, _O20_PIN), (_NO_SEND_FILE, _NO_SEND_PIN)):
-            raw = codec._pinned(billing._CANDIDATE.with_name(file), pin)
-            conn.exec_driver_sql(raw.decode(), execution_options=archive._NO_PARAMETERS)
+        install_no_send_writers(conn)
         original = knowledge._ensure(conn, (tenant, experiment, version, config))
         before, _ = native_cost._persist_cut(conn, {
             **keys, native_cost._COMMIT[0]: 0, native_cost._COMMIT[1]: original.manifest_root_sha256,

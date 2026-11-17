@@ -144,6 +144,7 @@
   - `test_b0_staged_sell_admission_fill_t0_protected.py` 用原六参入口在同一事务执行 SELL 准入和 T0 成交，核对零费用和费用余款、原执行时限、整笔回滚、提交确认丢失和 Job 完成回执。
   - `test_g02_funding_approval_binds_exact_native_bytes_and_experiment` 用独立数据库登录对合成 G02 资金绑定实验、策略、完整来源身份、生产者凭据和原始字节。验证应用及跨租户拒绝、错误摘要、真实提交确认丢失后的新连接读回，以及同内容的另一工件拒绝。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-proposal]` 从合成 O01 弃权结果和原生 Q23 基线生成 A1/A2 的 `FALLBACK` 处理与提案行。核对基准目标数量、封存计数和独立 C0 摘要，并验证 O29 与 O26 实际提交响应丢失后的跨连接重放。
+  - `test_b0_o26_eligible_preproposal_sources.py[cancelled-buy-proposal]` 与 `[cancelled-sell-proposal]` 将同批原 Q31/Q34/Q39 无发送取消交给 O29、O26、O27。核对两臂 Q65/Q41 继续引用原取消证据并将目标保持在当前数量，包括取消原定减仓时保留的持仓。独立重算提案与风险摘要，验证真实提交确认丢失后的跨连接重放，检查 Q0 和同批未取消成员仍进入风险人口，并拒绝用 Q0 的合法风险身份拼接两臂取消行。该验证对比所有原账本、订单、预留和效果包的前后行。
   - `test_b0_o26_eligible_preproposal_sources.py[settled-buy]` 接续同一笔混合 Q0 BUY 的原 Q21。核对 Q77 确认、开盘前拒绝领取、原 O15 在 Q15 CAS 前写 O44 回执，以及实际结算提交确认丢失后恢复原 Job。终态由 Q21、Q74、Q78 和 T1_RELEASE 账本独立读回。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-buy]` 将合成弃权形成的 A1 `FALLBACK` 提案交给受保护的原 BUY 和 O15 入口。核对风险判定、原准入与成交账本、真实提交响应丢失后的执行和结算恢复，以及结算后 Q48 仍引用同一份 `ABSTAINED/USABLE` 证据。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-a2-buy]` 以同一合成弃权来源生成 A2 `FALLBACK`。用 A2 自己的提案、风险判定和 Q65 绑定执行原 BUY 与 O15，并验证实际提交响应丢失后能恢复账本、原 Job 与结算后检查点。

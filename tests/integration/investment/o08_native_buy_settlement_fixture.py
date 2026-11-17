@@ -62,11 +62,8 @@ def _routine(conn: Connection, signature: str) -> tuple[int, str, str]:
     return oid, metadata, digest
 
 
-def install_native_buy_settlement(admin: Engine, *, mixed_assessed_buy: bool = False) -> None:
-    """为已安装公开 BUY 与 O08 的管理引擎装入同库 O15 夹具。
-
-    mixed_assessed_buy 指明要覆盖实际保留评估证据的混合 A1/A2 BUY。无返回值，目录或原校验不符时抛异常。
-    """
+def install_native_settlement_job_routines(admin: Engine) -> None:
+    """在 O08 已装 SYSTEM 授权的隔离库保留原 O15 Job 入口，目录或授权漂移时抛异常。"""
     source = codec._pinned(confirmation._SOURCE, confirmation._SHA)
     assert source.count(_CONFIRMATION_START) == 1
     with admin.begin() as conn:
@@ -82,6 +79,14 @@ def install_native_buy_settlement(admin: Engine, *, mixed_assessed_buy: bool = F
         assert _routine(conn, _SYSTEM_AUTH) == before
     install_staged_o15_dispatch_fixture(admin)
     install_staged_o15_claim_fixture(admin)
+
+
+def install_native_buy_settlement(admin: Engine, *, mixed_assessed_buy: bool = False) -> None:
+    """为已安装公开 BUY 与 O08 的管理引擎装入同库 O15 夹具。
+
+    mixed_assessed_buy 指明要覆盖实际保留评估证据的混合 A1/A2 BUY。无返回值，目录或原校验不符时抛异常。
+    """
+    install_native_settlement_job_routines(admin)
     with admin.begin() as conn:
         conn.exec_driver_sql(f"""
             GRANT UPDATE (enqueue_state,continuation_job_run_id,job_request_receipt_id,job_request_receipt_version,
