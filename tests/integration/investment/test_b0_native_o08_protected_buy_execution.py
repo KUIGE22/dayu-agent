@@ -1,6 +1,7 @@
 """验证原生策略驱动的合成 BUY 经原保护入口进入 Q22 和独立账本。"""
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,6 +20,7 @@ from tests.integration.investment.o08_genesis8_coinstall import (
     install_genesis8_for_protected_buy,
 )
 from tests.integration.investment.o08_native_buy_execution_fixture import (
+    execute_native_buy_using_cli,
     execute_native_buy_with_o08_policy,
     prepare_native_buy_market,
 )
@@ -30,11 +32,17 @@ from tests.integration.investment.o08_native_buy_settlement_fixture import (
     _routine,
     install_native_buy_settlement,
     settle_native_policy_buy,
+    settle_native_policy_buys,
 )
 from tests.integration.investment.o08_policy_artifact_fixture import o02_intake_parameters, plan_o08_policy_artifacts
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
+)
+
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
 )
 
 pytestmark = pytest.mark.integration
@@ -122,19 +130,23 @@ def _commit_policy(
     return policy, plan.security_id, locator
 
 
+@pytest.mark.parametrize("execution_cli", (False, True), ids=("native-ack-recovery", "real-cli"))
 def test_original_combined_buy_and_t1_consume_native_o08_policy(
-    shadow_v6_candidate_pg: tuple[Engine, Engine],
-    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, execution_cli: bool,
 ) -> None:
-    """在独占合成库核对 O08–Q22 的真实关联和原 BUY 账本执行，失配时抛断言。"""
-    admin, app = shadow_v6_candidate_pg
+    """在独占合成库验证原 BUY、提交恢复或实际 CLI，以及 Q08 到结算的账本链。不一致时抛断言。"""
+    fixture = "installed_research_pg" if execution_cli else "shadow_v6_candidate_pg"
+    engines = request.getfixturevalue(fixture)
+    assert type(engines) is tuple and len(engines) == 2
+    admin, app = engines
+    assert isinstance(admin, Engine) and isinstance(app, Engine)
     tenant = uuid4()
     buy._install(admin)
     with admin.begin() as conn:
         assert conn.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
         protected = parents._protected_routines(conn)
         install_genesis8_for_protected_buy(conn)
-        o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
+        o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256, system_auth_installed=execution_cli)
         conn.execute(
             text("""
             INSERT INTO dayu_platform.organizations (id,slug,display_name,status)
@@ -142,7 +154,7 @@ def test_original_combined_buy_and_t1_consume_native_o08_policy(
         """),
             {"id": tenant, "slug": f"native-o08-buy-{tenant.hex}"},
         )
-    install_native_buy_settlement(admin)
+    install_native_buy_settlement(admin, job_routines_installed=execution_cli)
     with admin.connect() as clock:
         now = clock.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
         assert isinstance(now, datetime)
@@ -155,10 +167,18 @@ def test_original_combined_buy_and_t1_consume_native_o08_policy(
     market = prepare_native_buy_market(admin, policy)
     experiment, unit = attach_native_buy_policy_parents(admin, policy, security, market_quote=market.quote)
 
-    _, obligation = execute_native_buy_with_o08_policy(admin, app, policy, experiment, unit, market, monkeypatch)
+    if execution_cli:
+        obligation = execute_native_buy_using_cli(admin, app, policy, experiment, unit, market, monkeypatch, tmp_path / "execute")
+    else:
+        _, obligation = execute_native_buy_with_o08_policy(admin, app, policy, experiment, unit, market, monkeypatch)
     assert obligation["security_id"] == security
     assert (obligation["original_available_at"], obligation["deadline_at"]) == (due, due + _SETTLEMENT_WINDOW)
-    settled = settle_native_policy_buy(admin, app, obligation, monkeypatch)
+    if execution_cli:
+        (settled,) = settle_native_policy_buys(
+            admin, app, (obligation,), monkeypatch, settlement_cli_workspace=tmp_path / "settle",
+        )
+    else:
+        settled = settle_native_policy_buy(admin, app, obligation, monkeypatch)
     assert (settled.unit_id, settled.obligation_id, settled.quantity, settled.economic_ordinal) == (
         unit["unit_id"],
         obligation["obligation_id"],

@@ -250,7 +250,7 @@
   - `test_b0_staged_o08_policy_seal.py` 留存原生 Genesis8 的八份 Q02，独立审批合成聚合及直接父工件后由 SYSTEM 在原守卫下封存 Q09。覆盖权重根和证券错配、权限、旧快照重试、回滚，以及真实提交后丢失 ACK 的逐行恢复。聚合和直接父工件由合成夹具构造。
   - `test_b0_staged_o02_o08_publication.py` 由独立审核人审批六件合成工件的原始字节，在专用事务中经原 Q02 守卫逐件推进 `CREATED → VERIFIED → SEALED`。验证整组回滚、同键竞争、提交 ACK 丢失后的零写入重放，以及后续独立审批后由原 O08 封存同一批物理来源上的 Q09。
   - `test_b0_native_o08_buy_initial_parents.py` 在同一隔离 PG16.14 装入受保护 BUY 和 Genesis8 私有读取器。共装前签发的合成 BUY 经真实 Job Store 领取，原公开 ADMISSION 成功执行并重放。新 Q10 与 Q12 通过三个原物理外键绑定 O08 已封存的同一条 Q09。第二连接核对整行及物理版本，并验证错误策略身份、币种、组件费率和原普通来源路径的拒绝。
-  - `test_b0_native_o08_protected_buy_execution.py` 用新合成 USD Genesis8 注册、原生 O02/O08 和同一批准报价首次写入 Q03/Q04/Q10/Q12/Q22。原公开组合 BUY 与专用到期 O15 对同一 Q21 分别覆盖真实提交丢失 ACK、独立连接精确恢复和原账本读回。核对原公开部署摘要、Q09 整行和物理版本，以及 O44 在 Q15 CAS 前的顺序。
+  - `test_b0_native_o08_protected_buy_execution.py` 用新合成 USD Genesis8 注册、原生 O02/O08 和同一批准报价首次写入 Q03/Q04/Q10/Q12/Q22。原公开组合 BUY 与专用到期 O15 对同一 Q21 分别覆盖真实提交丢失 ACK、独立连接精确恢复和原账本读回。核对原公开部署摘要、Q09 整行和物理版本，以及 O44 在 Q15 CAS 前的顺序。 `real-cli` 用例从独立安装的空库运行真实 `shadow-execution`，核对单次领取、完成回执与 Q74、效果和流水引用，再由真实 `shadow-settlement` 自动入队、确认并结算同一 Q21。
   - `test_b0_native_o08_assessed_buy_veto.py` 在 Q12 首次写入前用原 Q07/Q08 守卫锁定草稿、写入精确合成资金工件成员并封存，验证封存后拒绝改写和追加。再将同一封存 Q09、实际组合 BUY 和到期 O15 结算接入三臂总体，核对 O43 实际费用、原 O33 共同评价、V4 简报及应用 ACK 恢复。评估和终态均沿实际 Q12 回读相同证据，另核对原 BUY 部署摘要和 Q07/Q08、Q09 的物理版本。
   - 同文件的 M1 用例在真实 `0008` 上安装冻结的 B0 父链和 BUY，再以原 Alembic 升级至 M1 `0018`。真实合成 V1 捕获经归档复验、S3 提交 ACK 恢复，成为同证券的 Q12 首次证据。评估从实际行重算 S1/S2，人工 ACK 后对照证据全行和物理版本。共装核对 B0 的四个 `ALWAYS` 守卫、原编解码器权限和 BUY 部署摘要。测试通过独立 M1 子进程使用冻结来源。该子进程脚本在 M1 项目环境中单独运行 Pyright。若当前虚拟环境缺少 M1 已声明依赖，可用 `DAYU_M1_TEST_DEPENDENCIES` 指向隔离依赖目录。
   - `test_b0_shadow_human_review_action.py` 以真实应用角色和合成 IAM 记录固定确认动作，绑定 Q68 全键。覆盖提交后确认丢失、独立读回、幂等冲突、直接写拒绝及锁等待期间撤权。用例覆盖应用主体认证。

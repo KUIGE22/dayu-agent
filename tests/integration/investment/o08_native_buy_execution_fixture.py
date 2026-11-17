@@ -5,14 +5,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from json import loads
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 
 from dayu.investment.domain.evidence import JsonValue
-from dayu.investment.domain.identifiers import Principal
+from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.jobs import AttemptReceiptOutcome, JobCompletion, parse_canonical_document
+from dayu.investment.storage._shadow_execution_issue import issue_shadow_execution_request
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import o08_native_buy_policy_parents as parents
@@ -27,10 +29,32 @@ from tests.integration.investment import test_b0_shadow_buy_claim_economic_input
 from tests.integration.investment import test_b0_shadow_fill_source_selection as sources
 from tests.integration.investment.o16_opening_map_fixture import OpeningLot, OpeningResourceIds, stage_typed_opening_map
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.shadow_execution_cli_fixture import run_shadow_execution_cli
 
 _PG_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 _MARKET_DOCUMENT = sources.market._market_document
 _ACK_LOSS = "synthetic O08-native BUY commit acknowledgement loss"
+
+_CLI_EFFECT_REFERENCES = text("""
+    SELECT e.effect_kind,e.economic_commit_ordinal,r.economic_operation_key_sha256,e.economic_manifest_root_sha256,
+           e.economic_commit_sha256,e.execution_effect_bundle_id::text AS effect_id,
+           e.effect_bundle_version AS effect_version,e.effect_bundle_sha256 AS effect_sha256
+    FROM dayu_platform.execution_effect_bundles e
+    JOIN dayu_platform.shadow_projection_receipts r USING (
+        tenant_id,portfolio_id,portfolio_version,economic_commit_ordinal,economic_manifest_root_sha256,economic_commit_sha256
+    )
+    WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version,e.unit_id)=(:tenant_id,:portfolio_id,:portfolio_version,:unit_id)
+      AND r.subject_kind='ECONOMIC_COMMIT'
+    ORDER BY e.economic_commit_ordinal
+""")
+_CLI_TRANSACTION_REFERENCES = text("""
+    SELECT economic_commit_ordinal,economic_transaction_ordinal,ledger_transaction_id::text AS ledger_transaction_id,
+           transaction_version,transaction_fingerprint
+    FROM dayu_platform.shadow_ledger_transactions
+    WHERE (tenant_id,portfolio_id,portfolio_version)=(:tenant_id,:portfolio_id,:portfolio_version)
+      AND economic_commit_ordinal BETWEEN 2 AND 3
+    ORDER BY economic_commit_ordinal,economic_transaction_ordinal
+""")
 
 
 @dataclass(frozen=True)
@@ -363,22 +387,12 @@ def execute_native_buy_with_o08_policy(
     """
     tenant = policy["tenant_id"]
     assert isinstance(tenant, UUID)
+    proposal, predecessor, deadline = _prepare_native_buy_execution(
+        admin, tenant, policy, experiment, unit, market, monkeypatch,
+        slot_sha256=slot_sha256, assessment_funding=assessment_funding,
+    )
     due = market.next_open_at
-    with admin.begin() as conn:
-        phase.snapshots._set_tenant(conn, tenant)
-        predecessor = parents._read_policy(conn, policy)
-        deadline_us = _settlement_deadline_us(policy)
-        deadline = due + timedelta(microseconds=deadline_us)
-        proposal = _seed_buy_parents(
-            conn, policy, experiment, unit, market,
-            slot_sha256=slot_sha256 if slot_sha256 is not None else phase._named_digest("o08-buy-slot"),
-            assessment_funding=assessment_funding,
-        )
-        settlement._seed_pending_job_definition(conn, tenant, UUID(int=1), due, deadline)
-        head, _ = settlement.seed_settlement_knowledge_genesis(conn, experiment)
-        settlement._insert(conn, "settlement_knowledge_heads", head)
     params, _ = sources.v6._seed_request(admin, retained_proposal=proposal)
-    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch)
     claim = sources._issue_and_claim(app, params)
     with admin.begin() as conn:
         sources.v6._tenant(conn, claim)
@@ -443,3 +457,76 @@ def execute_native_buy_with_o08_policy(
     assert receipt.outcome is AttemptReceiptOutcome.SUCCEEDED and receipt.result == completion.result
     assert receipt.attempt_id == lease.attempt_id and receipt.job_id == lease.job_id
     return claim, obligation
+
+
+
+def _prepare_native_buy_execution(
+    admin: Engine, tenant: UUID, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
+    monkeypatch: pytest.MonkeyPatch, *, slot_sha256: str | None = None, assessment_funding: Row | None = None,
+) -> tuple[Row, tuple[Row, int], datetime]:
+    """用原生 Q09、Q10 和 Q12 组装受保护 BUY。返回提案、原策略行和结算截止时间，安装或绑定失败时抛异常。"""
+    due = market.next_open_at
+    with admin.begin() as conn:
+        phase.snapshots._set_tenant(conn, tenant)
+        predecessor = parents._read_policy(conn, policy)
+        deadline_us = _settlement_deadline_us(policy)
+        deadline = due + timedelta(microseconds=deadline_us)
+        proposal = _seed_buy_parents(
+            conn, policy, experiment, unit, market,
+            slot_sha256=slot_sha256 if slot_sha256 is not None else phase._named_digest("o08-buy-slot"),
+            assessment_funding=assessment_funding,
+        )
+        settlement._seed_pending_job_definition(conn, tenant, UUID(int=1), due, deadline)
+        head, _ = settlement.seed_settlement_knowledge_genesis(conn, experiment)
+        settlement._insert(conn, "settlement_knowledge_heads", head)
+    _activate_buy_config(admin, tenant, market, deadline_us, monkeypatch)
+    return proposal, predecessor, deadline
+
+
+def execute_native_buy_using_cli(
+    admin: Engine, app: Engine, policy: Row, experiment: Row, unit: Row, market: NativeBuyMarket,
+    monkeypatch: pytest.MonkeyPatch, workspace: Path,
+) -> Row:
+    """签发原生 BUY，再由实际 CLI 领取和执行。返回该次提交的原 Q21，回执、原账本或策略漂移时抛断言。"""
+    tenant = policy["tenant_id"]
+    assert isinstance(tenant, UUID)
+    proposal, predecessor, deadline = _prepare_native_buy_execution(admin, tenant, policy, experiment, unit, market, monkeypatch)
+    params, _ = sources.v6._seed_request(admin, retained_proposal=proposal, enqueue_job=False)
+    request_id, proposal_id, version, digest, bearer = (
+        params["request"], params["proposal"], params["proposal_version"], params["proposal_sha"], params["bearer"],
+    )
+    assert isinstance(request_id, UUID) and isinstance(proposal_id, UUID)
+    assert isinstance(version, int) and isinstance(digest, str) and isinstance(bearer, bytes)
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-native-cli-issuance").to_scope()
+    issued = issue_shadow_execution_request(
+        PostgresJobStore(create_platform_session_factory(app), shadow_execution_only=True), scope,
+        request_id=request_id, proposal_id=proposal_id, proposal_version=version,
+        proposal_sha256=digest, raw_bearer=bearer,
+    )
+    assert not issued.replayed and issued.request_id == request_id
+    with admin.begin() as observer:
+        assert observer.execute(settlement_chain._OBLIGATION, params).one_or_none() is None
+    document = run_shadow_execution_cli(admin, app, issued, workspace)
+    result: JsonValue = loads(document.canonical_bytes)
+    assert isinstance(result, dict)
+    assert (result["tenant_id"], result["request_id"], result["job_run_id"], result["proposal_id"],
+            result["proposal_version"], result["proposal_sha256"]) == (
+        str(tenant), str(request_id), str(issued.job.job_id), str(proposal_id), version, digest,
+    )
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        sources.v6._tenant(observer, params)
+        obligation: Row = dict(observer.execute(settlement_chain._OBLIGATION, params).mappings().one())
+        assert (obligation["original_available_at"], obligation["deadline_at"]) == (market.next_open_at, deadline)
+        assert (obligation["enqueue_state"], obligation["economic_state"]) == ("PENDING", "PENDING_T1")
+        assert parents._read_policy(observer, policy) == predecessor
+        assert _read_source(observer, tenant, market.quote_source) == market.quote
+        effects = observer.execute(_CLI_EFFECT_REFERENCES, obligation).mappings().all()
+        transactions = observer.execute(_CLI_TRANSACTION_REFERENCES, obligation).mappings().all()
+    assert [(row["effect_kind"], row["economic_commit_ordinal"]) for row in effects] == [("ADMISSION", 2), ("FILL", 3)]
+    assert [(row["economic_commit_ordinal"], row["economic_transaction_ordinal"]) for row in transactions] == [
+        (2, 0), (3, 0), (3, 1), (3, 2),
+    ]
+    assert result["effects"] == [{key: row[key] for key in row if key != "effect_kind"} for row in effects]
+    assert result["transactions"] == [dict(row) for row in transactions]
+    return obligation
