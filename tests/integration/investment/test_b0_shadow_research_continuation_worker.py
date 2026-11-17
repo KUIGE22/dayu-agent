@@ -19,6 +19,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
+from dayu.contracts.agent_execution import SinkKeyInputV1, validate_run_outcome_sink_receipt_v1
 from dayu.host.process_intake import ProcessIntakeGate
 from dayu.host.worker import PlatformWorker
 from dayu.investment.config import PlatformQueueMode, PlatformQueueSettings
@@ -26,6 +27,7 @@ from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.jobs import (
     SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
     JobCancellationRequest,
+    JobCorrelationInvariantError,
     JobExecutionRequest,
     JobRepositoryFailureError,
 )
@@ -33,6 +35,7 @@ from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from dayu.investment.storage.postgres_research_assessments import PostgresResearchAssessments, ResearchAssessmentWriteError
 from dayu.services.job_service import JobExecutionRegistry, JobHandlerRegistry, JobService, JobServiceRuntimeAdapters
+from dayu.services.run_outcome_sink import AgentRunOutcomeSink
 from dayu.services.shadow_research_continuation import ShadowResearchContinuationHandler, ShadowResearchContinuationSource
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_o44_replay as archive
@@ -41,7 +44,9 @@ from tests.integration.investment.conftest import (
 )
 from tests.integration.investment import test_b0_staged_assessment_rejection as assessment
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
-from tests.integration.investment.o28_research_parent import Row, commit_generic_fixture, enqueue_and_reserve, seed_bound_research_invocation
+from tests.integration.investment.o28_research_parent import (
+    Row, enqueue_research_claim, reserve_research_claim, seed_bound_research_invocation,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import _assume_app_role
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_pg as shadow_v6_pg
 from utils import install_shadow_research_staging as staging
@@ -214,15 +219,22 @@ def test_research_worker_recovers_lost_o01_and_enqueue_acknowledgements(
     admin, app = shadow_v6_pg
     _, _, unit, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
     assessment._install_rejection_fixture(admin)
-    arc = enqueue_and_reserve(admin, app, unit)
+    scope, source_claim = enqueue_research_claim(admin, app, unit)
+    arc = reserve_research_claim(app, scope, source_claim)
     with admin.begin() as conn:
         invocation = seed_bound_research_invocation(conn, unit, arc)
     tenant, source = invocation["tenant_id"], invocation["job_run_id"]
     assert isinstance(tenant, UUID) and isinstance(source, UUID)
-    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-research-worker").to_scope()
     envelope, _ = research._typed_outcome(arc, invocation, b"{}")
+    identity = SinkKeyInputV1(1, tenant, source, envelope.correlation_id, envelope.reserved_host_run_id)
+    sink = AgentRunOutcomeSink(PostgresJobStore(create_platform_session_factory(app)), scope, source_claim.lease, identity)
+    assert asyncio.run(sink.readback(envelope.sink_key_sha256)) is None
+    with pytest.raises(ValueError, match="AGENT_OUTCOME_SINK_SCOPE_MISMATCH"):
+        asyncio.run(sink.readback("0" * 64))
     original_commit = app.dialect.do_commit
     lost_pids: list[int] = []
+    successful_pids: list[int] = []
+    discard_limit = 1
 
     def lose_committed_ack(connection: PoolProxiedConnection) -> None:
         """让 PostgreSQL 完成提交，然后关闭当前物理连接。"""
@@ -230,6 +242,9 @@ def test_research_worker_recovers_lost_o01_and_enqueue_acknowledgements(
         assert isinstance(driver, PsycopgConnection)
         pid = driver.info.backend_pid
         original_commit(connection)
+        if len(lost_pids) == discard_limit:
+            successful_pids.append(pid)
+            return
         driver.close()
         lost_pids.append(pid)
         raise OSError("synthetic continuation acknowledgement loss")
@@ -239,8 +254,20 @@ def test_research_worker_recovers_lost_o01_and_enqueue_acknowledgements(
         assert repository.pending_continuations(scope) == ()
         with monkeypatch.context() as patch:
             patch.setattr(app.dialect, "do_commit", lose_committed_ack)
-            with pytest.raises(OSError, match="synthetic continuation acknowledgement loss"):
-                commit_generic_fixture(app, arc, envelope=envelope)
+            received = asyncio.run(sink.commit(envelope))
+        assert len(lost_pids) == len(successful_pids) == 1 and lost_pids[0] != successful_pids[0]
+        with admin.begin() as observer:
+            raw, digest, commit_us = observer.execute(text("""
+                SELECT envelope_bytes,envelope_sha256,(extract(epoch FROM committed_at)*1000000)::bigint
+                FROM dayu_platform.agent_run_outcome_commits WHERE tenant_id=:tenant AND job_run_id=:job
+            """), {"tenant": tenant, "job": source}).one()
+        assert (raw, digest) == (envelope.canonical_envelope_bytes, envelope.envelope_sha256)
+        validate_run_outcome_sink_receipt_v1(received, envelope, expected_committed_at_utc_us=commit_us)
+        assert asyncio.run(sink.readback(envelope.sink_key_sha256)) == received
+        assert asyncio.run(sink.commit(envelope)) == received
+        alternate, _ = research._typed_outcome(arc, invocation, b'{"alternate":true}')
+        with pytest.raises(JobCorrelationInvariantError):
+            asyncio.run(sink.commit(alternate))
         app.dispose()
         source_request, = ShadowResearchContinuationSource(repository).pending_requests(scope)
         queued = text("""
@@ -253,6 +280,7 @@ def test_research_worker_recovers_lost_o01_and_enqueue_acknowledgements(
         with admin.begin() as reader:
             assert reader.execute(queued, params).one_or_none() is None
         service = _research_job_service(app, executor)
+        discard_limit = 2
         with monkeypatch.context() as patch:
             patch.setattr(app.dialect, "do_commit", lose_committed_ack)
             with pytest.raises(JobRepositoryFailureError):

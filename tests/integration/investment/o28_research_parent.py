@@ -10,8 +10,8 @@ from sqlalchemy import Connection, Engine, text
 
 from dayu.contracts.agent_execution import RunOutcomeEnvelopeV1
 from dayu.investment.domain.evidence import JsonValue
-from dayu.investment.domain.identifiers import Principal, TenantId
-from dayu.investment.domain.jobs import JobEnqueueRequest, JobHandlerDescriptor, build_canonical_document
+from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
+from dayu.investment.domain.jobs import JobClaim, JobEnqueueRequest, JobHandlerDescriptor, build_canonical_document
 from dayu.investment.storage import postgres_agent_outcomes
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
@@ -59,6 +59,14 @@ def enqueue_and_reserve(
     admin: Engine, app: Engine, unit: Row, *, run_name: str = "primary", deadline_after: timedelta = timedelta(minutes=5),
 ) -> Row:
     """参数为管理及应用引擎、Q12 键、合成运行名及截止间隔。真实入队、领取和保留 ARC，失配时抛异常。"""
+    scope, claim = enqueue_research_claim(admin, app, unit, run_name=run_name, deadline_after=deadline_after)
+    return reserve_research_claim(app, scope, claim)
+
+
+def enqueue_research_claim(
+    admin: Engine, app: Engine, unit: Row, *, run_name: str = "primary", deadline_after: timedelta = timedelta(minutes=5),
+) -> tuple[TenantScope, JobClaim]:
+    """输入隔离引擎及合成单元。返回应用范围与真实领取句柄，Job 失配时抛断言。"""
     tenant = unit["tenant_id"]
     assert isinstance(tenant, UUID)
     with admin.connect() as conn:
@@ -76,6 +84,12 @@ def enqueue_and_reserve(
     ))
     claim = store.claim(principal, "synthetic-primary-research")
     assert claim is not None and claim.job_id == receipt.job_id and claim.payload == payload
+    return principal, claim
+
+
+def reserve_research_claim(app: Engine, scope: TenantScope, claim: JobClaim) -> Row:
+    """由现有 B1 入口保留真实领取的 ARC。返回原生行，绑定失败时抛异常。"""
+    tenant = UUID(scope.tenant_id.value)
     params = {"tenant": tenant, "job": claim.job_id, "attempt": claim.attempt_id,
               "fence": claim.lease.fence, "token": sha256(claim.lease.raw_token.encode()).hexdigest()}
     with app.begin() as conn:
