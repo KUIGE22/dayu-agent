@@ -1,6 +1,7 @@
 """用原生 O39 和 O33 封存混合同批的校准和七个结果根。"""
 
 from functools import partial
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -53,10 +54,10 @@ def _confidence_metrics(
             aggregate["metric_value_ppm"]) == ("ALL", len(labels), weighted_error, weighted_error // len(labels))
 
 
-def _write_metrics(conn: Connection, keys: Row, *, labels: dict[str, tuple[int, bool]], fallback: bool) -> None:
+def _write_metrics(conn: Connection, keys: Row, *, labels: dict[str, tuple[int, bool]], fallback_side: Literal["BUY", "SELL"] | None) -> None:
     """从同截点用原 SYSTEM 入口持久化 Q59，并对照混合样本逐项算术。"""
     coverage = [dict(row) for row in conn.execute(final._CALIBRATION, keys).mappings()]
-    abstained = int(fallback)
+    abstained = int(fallback_side is not None)
     assert {row["metric_code"]: (row["denominator_count"], row["numerator_count"], row["metric_value_ppm"])
             for row in coverage} == {"COVERAGE_PPM": (2, 2 - abstained, 1_000_000 - abstained * 500_000),
                                       "ABSTENTION_PPM": (2, abstained, abstained * 500_000)}
@@ -64,9 +65,10 @@ def _write_metrics(conn: Connection, keys: Row, *, labels: dict[str, tuple[int, 
     empirical_rows = list(conn.execute(empirical._CALL, keys).scalars())
     assert {row["decision_bucket"]: (row["denominator_count"], row["numerator_count"], row["metric_value_ppm"])
             for row in empirical_rows} == {
-        "REJECT": (0, None, None) if fallback else (3, 0, 0),
-        "CAUTION": (3, 1, 333_333), "SUPPORT": (0, None, None),
-        "ABSTAIN": (3, 0, 0) if fallback else (0, None, None),
+        "REJECT": (0, None, None) if fallback_side == "SELL" else (3, 0, 0),
+        "CAUTION": (0, None, None) if fallback_side == "BUY" else (3, 1, 333_333),
+        "SUPPORT": (0, None, None),
+        "ABSTAIN": (3, 0, 0) if fallback_side else (0, None, None),
     }
     rejected = conn.execute(avoided._CALL, keys).scalar_one()
     assert rejected["algorithm_version"] == 2
@@ -74,7 +76,7 @@ def _write_metrics(conn: Connection, keys: Row, *, labels: dict[str, tuple[int, 
 
 
 def publish_mixed_outcome(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *, fallback: bool = False,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *, fallback_side: Literal["BUY", "SELL"] | None,
 ) -> Row:
     """仅由 SYSTEM 原入口发布同一 Q53。应用验证封存前后可见性并重算七根。"""
     with admin.begin() as conn:
@@ -89,16 +91,18 @@ def publish_mixed_outcome(
             decision, confidence_ppm, label = row["assessment_decision"], row["confidence_ppm"], row["label"]
             assert isinstance(decision, str) and isinstance(confidence_ppm, int)
             if decision == "ABSTAIN":
-                assert fallback and label == "NOT_APPLICABLE"
+                assert fallback_side is not None and label == "NOT_APPLICABLE"
                 continue
             assert label in ("CORRECT", "INCORRECT") and decision not in labels
             labels[decision] = (confidence_ppm, label == "CORRECT")
-        assert set(labels) == ({"CAUTION"} if fallback else {"CAUTION", "REJECT"})
+        assert set(labels) == {
+            decision for side, decision in (("BUY", "CAUTION"), ("SELL", "REJECT")) if side != fallback_side
+        }
     with app.begin() as conn:
         v6._tenant(conn, keys)
         views._assert_app_has_no_base_reads(conn)
         assert views._read_child_counts(conn, sealed_views=True) == (0,) * len(_COUNTS)
-    sealed = publish_held_buy_veto_outcome(admin, keys, monkeypatch, write_metrics=partial(_write_metrics, labels=labels, fallback=fallback))
+    sealed = publish_held_buy_veto_outcome(admin, keys, monkeypatch, write_metrics=partial(_write_metrics, labels=labels, fallback_side=fallback_side))
     with app.begin() as conn:
         v6._tenant(conn, {**keys, "tenant": uuid4()})
         assert views._read_child_counts(conn, sealed_views=True) == (0,) * len(_COUNTS)

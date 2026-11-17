@@ -89,20 +89,20 @@ def install_mixed_brief_inputs(conn: Connection) -> None:
     metrics.install_p09_brief_recovery_metrics_fixture(conn)
 
 
-def _prepare_knowledge(admin: Engine, keys: Row) -> None:
+def _prepare_knowledge(admin: Engine, keys: Row, *, settled_arms: tuple[str, ...]) -> None:
     """以原知识头和独立 P09 容量审批准备封存。"""
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         incident.seed_brief_incident_genesis_fixture(conn, keys)
         knowledge = list(conn.execute(_EVENT, keys).mappings())
-        assert {event["arm_code"] for event in knowledge} == {"Q0", "A1"}
-        assert len(knowledge) == 2 and all(event["authenticated"] is True for event in knowledge)
+        assert {event["arm_code"] for event in knowledge} == set(settled_arms)
+        assert len(knowledge) == len(settled_arms) and all(event["authenticated"] is True for event in knowledge)
         event_count, terminal_count = conn.execute(_KNOWLEDGE_COUNTS, keys).one()
-        assert (event_count, terminal_count) == (8, 2)
-    capacity.approve_p09_capacity_fixture(admin, keys, limits=(event_count + 1, event_count, 2, 0))
+        assert (event_count, terminal_count) == (4 * len(settled_arms), len(settled_arms))
+    capacity.approve_p09_capacity_fixture(admin, keys, limits=(event_count + 1, event_count, terminal_count, 0))
 
 
-def _verify_sources(admin: Engine, sealed: Row, retained: Row) -> tuple[str, ...]:
+def _verify_sources(admin: Engine, sealed: Row, retained: Row, *, settled_count: int) -> tuple[str, ...]:
     """独立核对 Q72 原生人口和封存摘要，返回 Q68/Q72 的物理版本供重放比较。"""
     scopes = (
         "tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256", "outcome_snapshot_id",
@@ -112,7 +112,7 @@ def _verify_sources(admin: Engine, sealed: Row, retained: Row) -> tuple[str, ...
     assert all(retained[field] == sealed[field] for field in scopes)
     assert (retained["state"], retained["row_version"], retained["brief_input_version"]) == ("SEALED", 1, 2)
     assert (retained["knowledge_commit_ordinal"], retained["open_continuation_item_count"],
-            retained["continuation_incident_item_count"], retained["safety_incident_item_count"]) == (8, 0, 0, 0)
+            retained["continuation_incident_item_count"], retained["safety_incident_item_count"]) == (4 * settled_count, 0, 0, 0)
     at, sealed_at = retained["settlement_observation_cutoff_at"], sealed["sealed_at"]
     assert isinstance(at, datetime) and isinstance(sealed_at, datetime) and at >= sealed_at
     with admin.begin() as conn:
@@ -159,7 +159,7 @@ def _verify_sources(admin: Engine, sealed: Row, retained: Row) -> tuple[str, ...
         return physical
 
 
-def _verify_recovery(admin: Engine, app: Engine, input_row: Row) -> None:
+def _verify_recovery(admin: Engine, app: Engine, input_row: Row, *, settled_count: int) -> None:
     """用原 P09 私有入口计算恢复指标，并独立从同截点 O15 事件验证。"""
     scope = {**input_row, "tenant": input_row["tenant_id"]}
     name = "_read_brief_p09_recovery_metrics_v1"
@@ -178,7 +178,7 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row) -> None:
     assert type(slo := limits["recovery_slo_us"]) is int
     assert isinstance(observed_at := input_row["settlement_observation_cutoff_at"], datetime)
     assert isinstance(members := payload["members"], list)
-    assert len(terminal) == len(members) == payload["complete_obligation_count"] == 2
+    assert len(terminal) == len(members) == payload["complete_obligation_count"] == settled_count
     member_events = set()
     successful = 0
     microsecond = timedelta(microseconds=1)
@@ -200,12 +200,16 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row) -> None:
         member_events.add(obligation)
     assert member_events == set(terminal)
     assert (result["expected_count"], result["matured_count"], result["successful_count"], result["success_rate_ppm"],
-            result["open_continuation_overdue"]) == (2, 2, successful, successful * 500_000, False)
+            result["open_continuation_overdue"]) == (settled_count, settled_count, successful, successful * 1_000_000 // settled_count, False)
 
 
-def seal_mixed_brief_inputs(admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch) -> Row:
+def seal_mixed_brief_inputs(
+    admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch, *, a2_bought: bool,
+) -> Row:
     """以原 SYSTEM O42 生成同批 Q68/Q72，验证真实提交确认丢失及精确重放。"""
-    _prepare_knowledge(admin, keys)
+    settled_arms = ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
+    settled_count = len(settled_arms)
+    _prepare_knowledge(admin, keys, settled_arms=settled_arms)
     v6._assert_rejected(app, p09._SEAL, keys, "42501", f"permission denied for function {p09._ENTRY}")
     written: Row = {}
     with system.staged_system_engine(admin) as executor:
@@ -230,11 +234,11 @@ def seal_mixed_brief_inputs(admin: Engine, app: Engine, keys: Row, sealed: Row, 
                     assert _observe_brief(admin, keys, writer_pid) == []
             writer.invalidate()
         assert written
-        physical = _verify_sources(admin, sealed, written)
+        physical = _verify_sources(admin, sealed, written, settled_count=settled_count)
         with rr.begin() as replay:
             v6._tenant(replay, keys)
             assert replay.connection.driver_connection is not backend
             assert dict(replay.execute(p09._SEAL, keys).mappings().one()) == written
-    assert _verify_sources(admin, sealed, written) == physical
-    _verify_recovery(admin, app, written)
+    assert _verify_sources(admin, sealed, written, settled_count=settled_count) == physical
+    _verify_recovery(admin, app, written, settled_count=settled_count)
     return written

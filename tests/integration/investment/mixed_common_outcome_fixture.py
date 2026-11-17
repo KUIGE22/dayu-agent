@@ -51,7 +51,6 @@ _INCEPTION_PIN = "c093dbd6c94e72836f747a62201dac5a5d22655ba46505c5983082e79de8f4
 _NO_EFFECT_CUT_SQL = _SQL.with_name("mixed-no-effect-cut.sql")
 _NO_EFFECT_CUT_PIN = "50f06335f24efb797b5a8660143b6c7cac5ae6350579211c757168f59a4b6328"
 _ARMS = ("Q0", "A1", "A2")
-_HEADS = (6, 6, 4)
 _SELL_PRICE = 137
 _BUY_PRICE = 200
 _BUY_CLOSE = 220
@@ -152,7 +151,7 @@ def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) ->
     approve_mixed_forward_sources(conn, keys, benchmark)
 
 
-def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row]) -> None:
+def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row], *, a2_bought: bool) -> None:
     """用同一 Q20、批准标记与 Q71 独立核算 Q54/Q55，任一臂不一致时抛异常。"""
     valued, outcomes = shared._read_valuations_and_outcomes(conn, keys)
     arm_rows: list[PortfolioMetricArmV1] = []
@@ -162,7 +161,7 @@ def _assert_mixed_metrics(conn: Connection, keys: Row, cuts: list[Row]) -> None:
         arm_rows.append(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)))
     arms = tuple(arm_rows)
     for arm, cut, valuation, outcome in zip(arms, cuts, valued, outcomes, strict=True):
-        bought = arm.arm_code in (ArmCode.Q0, ArmCode.A1)
+        bought = a2_bought or arm.arm_code in (ArmCode.Q0, ArmCode.A1)
         opening_market = 10*_SELL_PRICE + 5*_HELD_PRICE
         close_market = 5*_HELD_PRICE + (2*_BUY_CLOSE if bought else 0)
         close_cash = 1000 + 10*_SELL_PRICE - _FEES - (2*_BUY_PRICE if bought else 0)
@@ -279,7 +278,7 @@ def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: py
 
 
 def verify_mixed_common_outcome(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row, *, a2_bought: bool,
 ) -> tuple[Row, Row]:
     """提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回 Q53 键及预先批准的简报身份。"""
     population = {
@@ -327,7 +326,7 @@ def verify_mixed_common_outcome(
                     v6._tenant(writer, keys)
                     before.extend(shared._stage_rows(writer, keys))
                     xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text::bigint").scalar_one()
-                    assert tuple(cut["economic_commit_ordinal"] for cut in before) == _HEADS
+                    assert tuple(cut["economic_commit_ordinal"] for cut in before) == (6, 6, 6 if a2_bought else 4)
                     assert {cut["cut_transaction_snapshot_xid"] for cut in before} == {xid}
                     with admin.begin() as observer:
                         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -359,19 +358,22 @@ def verify_mixed_common_outcome(
         assert root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
             [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in before
         ]))
-        _assert_mixed_metrics(reader, keys, before)
+        _assert_mixed_metrics(reader, keys, before, a2_bought=a2_bought)
         terminal = [dict(row) for row in reader.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
         assert terminal == committed
         assert len(terminal) == 6 and len({row["observation_receipt_id"] for row in terminal}) == 6
         stage_root, count, checkpoint_ids = reader.execute(shared._STAGE_EVIDENCE, keys).one()
         assert (stage_root, count) == (root, 6)
         assert set(checkpoint_ids) == {row["checkpoint_id"] for row in terminal}
-        cap, = (row for row in terminal if row["observed_checkpoint_state"] == "NO_EFFECT_CLOSED")
-        assert cap["arm_code"] == "A2" and cap["observed_failure_code"] is None
-        _assert_cap_observation(reader, cap, before[2])
+        cap_observations = [row for row in terminal if row["observed_checkpoint_state"] == "NO_EFFECT_CLOSED"]
+        assert len(cap_observations) == (0 if a2_bought else 1)
+        if cap_observations:
+            [cap] = cap_observations
+            assert cap["arm_code"] == "A2" and cap["observed_failure_code"] is None
+            _assert_cap_observation(reader, cap, before[2])
         for receipt in terminal:
             assert receipt["created_at"] == receipt["observed_at"] == sealed_at
-            if receipt is cap:
+            if receipt in cap_observations:
                 continue
             source = reader.execute(shared._TERMINAL_SOURCE, receipt).mappings().one()
             assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]

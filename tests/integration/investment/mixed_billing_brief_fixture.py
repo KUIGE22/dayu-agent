@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from json import loads
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -118,7 +119,7 @@ def approve_mixed_billing_brief(admin: Engine, keys: Row, monkeypatch: pytest.Mo
 
 
 def publish_and_acknowledge_mixed_billing_brief(
-    admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch, *, fallback: bool = False,
+    admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch, *, fallback_side: Literal["BUY", "SELL"] | None,
 ) -> None:
     """验证 Q69/Q60 来源与原子发布，再经应用完成丢失确认后的持久重放。"""
     assert isinstance(tenant := brief_input["tenant_id"], UUID)
@@ -153,9 +154,9 @@ def publish_and_acknowledge_mixed_billing_brief(
     assert isinstance(outcomes := evidence["outcomes"], dict)
     assert isinstance(units := outcomes["unit_outcomes"], list)
     fallback_units = [row for row in units if isinstance(row, dict) and row["itt_state"] == "FALLBACK"]
-    fee_adjusted_return = -((207 * 1_000_000) // (10 * 137))
+    returns = {"BUY": (220 - 200) * 1_000_000 // 200, "SELL": -((207 * 1_000_000) // (10 * 137))}
     assert sorted((str(row["arm_code"]), str(row["realized_metric_ppm"])) for row in fallback_units) == (
-        [("A1", str(fee_adjusted_return)), ("A2", str(fee_adjusted_return))] if fallback else []
+        [(arm, str(returns[fallback_side])) for arm in ("A1", "A2")] if fallback_side else []
     )
     assert len(bills) == 2 and primary["retained_bill"] == bills[0]
     assert all(isinstance(bill, dict) and (bill["effective_basis"], bill["billing_status"]) == ("MAX", "UNAVAILABLE")

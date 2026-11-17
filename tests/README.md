@@ -155,6 +155,7 @@
   - `test_b0_o26_eligible_preproposal_sources.py[member-buy]` 用实际混合提案的 BUY 成员通过原应用角色签发并领取，再用原组合 BUY 配置调用公开入口。核对单行人口读取拒绝，及独立连接读回的原经济行、订单、检查点和结算义务仍与调用前相同。
   - `test_b0_o26_eligible_preproposal_sources.py[member-sell]` 使用同一混合提案的 SELL 成员、原 v6 领取、同一 G02 资金工件和开仓时钟。经原公开入口锁定组合、选中原开仓批次并进入 O28。在原资金来源授权守卫失败后，通过独立连接核对订单、预留、账本和检查点的整笔回滚。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-outcome]` 在原混合买卖链中保留 A1/A2 SELL 的弃权回退。验证 Q61 回退原因、Q56 的真实费后收益、Q58 精确配对与 O33 同截点的封存，并从 Q60 读回同一回退身份和费后收益。弃权在 Q57 为不适用，Q59 分别核对覆盖、弃权和实际收益统计。
+  - `test_b0_o26_eligible_preproposal_sources.py[fallback-buy-outcome]` 对同一合成批执行三臂 BUY 和 SELL。A1/A2 BUY 经原 O15 完成结算，并保留 Q61 的弃权回退原因。共同截点独立复核六份 Q76、Q56 中两条 100,000 ppm 的回退收益、三组同单位 BUY 的 Q58 及 Q59 弃权统计。Q68/Q72 核对三笔原义务的十二条知识事件，Q60 披露同一回退结果，并验证应用确认在实际提交响应丢失后可重放。
   - `test_b0_o26_eligible_preproposal_sources.py[fallback-sell]` 在 A1/A2 分别通过各自的封存弃权提案执行原 SELL。先回滚准入探针，核对数量与费用预留及原 LOT 前驱，再实际提交成交，验证正费用、原账本、原 Job 和提交响应丢失恢复。终态 Q48 保留各臂原有的 `ABSTAINED/USABLE` 证据。
   - `test_b0_o26_eligible_preproposal_sources.py[authorized-sell]` 共装新版混合 BUY 后使用原 SELL 配置，由独立审核角色批准同一合成资金，核对原三臂开仓计划，再用原公开入口完成混合 Q0 SELL 准入和 T0 成交。验证原生费用、过账、Q48、Q74 前驱，以及真实 COMMIT 确认丢失后由新连接重放并完成原 Job。应用角色直接改写 Q48 和 LOT 仍被拒绝。
   - `test_b0_staged_sell_admission_legacy_after_t0.py` 共装新旧 SELL 配置后，用原入口验证旧配置的准入回执、预留和重放字节。

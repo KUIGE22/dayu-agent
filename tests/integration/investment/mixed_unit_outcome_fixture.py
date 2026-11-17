@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -189,7 +190,7 @@ def _materialize_research(conn: Connection, keys: Row, units: list[Row]) -> list
 
 
 def _assert_research_sources(
-    conn: Connection, keys: Row, units: list[Row], expected: list[tuple[Row, Row]], *, fallback: bool,
+    conn: Connection, keys: Row, units: list[Row], expected: list[tuple[Row, Row]], *, fallback_side: Literal["BUY", "SELL"] | None,
 ) -> None:
     """独立比对两套原生结果和基准差，拒绝给缺报价单位产生标签。"""
     snapshots = {row["unit_id"]: dict(row) for row in conn.execute(_FORWARDS, keys).mappings()}
@@ -199,7 +200,7 @@ def _assert_research_sources(
     reference = {"BUY": ("CAUTION", "INCORRECT", 100_000, 50_000), "SELL": ("REJECT", "CORRECT", 0, -50_000)}
     for unit, (snapshot, label) in zip(units, expected, strict=True):
         assert snapshots[unit["unit_id"]] == snapshot and labels[unit["unit_id"]] == label
-        if fallback and unit["fill_side"] == "SELL":
+        if unit["fill_side"] == fallback_side:
             expected_label = ("ABSTAIN", "NOT_APPLICABLE", None, None, None)
         else:
             decision, correctness, security, excess = reference[str(unit["fill_side"])]
@@ -213,7 +214,7 @@ def _assert_research_sources(
 
 
 def verify_mixed_eligible_outcomes(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *, fallback: bool = False,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *, fallback_side: Literal["BUY", "SELL"] | None,
 ) -> None:
     """按原生成交逐臂验算指标，复核 Q76/Q56 双侧比较和真实提交确认丢失；失配时抛异常。"""
     with admin.begin() as conn:
@@ -261,14 +262,15 @@ def verify_mixed_eligible_outcomes(
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
         v6._tenant(conn, keys)
-        _assert_research_sources(conn, keys, units, research, fallback=fallback)
+        _assert_research_sources(conn, keys, units, research, fallback_side=fallback_side)
         outcomes = {(row["unit_id"], row["arm_code"]): row for row in conn.execute(_OUTCOMES, keys).scalars()}
         receipts = {(str(row["unit_id"]), row["arm_code"]): row for row in conn.execute(_RECEIPTS, keys).mappings()}
         expected = {(row["unit_id"], row["arm_code"]): row for row in original[0]}
         assert len(outcomes) == len(receipts) == len(expected) == 6
         assert outcomes == expected and outcomes.keys() == receipts.keys()
+        buy_return = (220 - 200) * 1_000_000 // 200
         values = {
-            "BUY": ((220 - 200) * 1_000_000 // 200, (220 - 200) * 1_000_000 // 200, 0),
+            "BUY": (buy_return, buy_return, buy_return if fallback_side == "BUY" else 0),
             "SELL": (-((207 * 1_000_000) // (10 * 137)),) * 3,
         }
         for unit in units:
@@ -277,9 +279,9 @@ def verify_mixed_eligible_outcomes(
             for arm, metric in zip(_ARMS, values[side], strict=True):
                 identity = (str(unit["unit_id"]), arm)
                 row, receipt = outcomes[identity], receipts[identity]
-                no_trade = side == "BUY" and arm == "A2"
+                no_trade = side == "BUY" and arm == "A2" and fallback_side != "BUY"
                 state = "ELIGIBLE_NO_TRADE" if no_trade else "ELIGIBLE_TRADE"
-                if fallback and side == "SELL" and arm != "Q0":
+                if side == fallback_side and arm != "Q0":
                     state = "FALLBACK"
                 assert (row["itt_state"], row["realized_metric_ppm"], row["algorithm_version"]) == (state, metric, 2)
                 assert (row["eligible_observed_checkpoint_state"], row["missing_reason"]) == (
