@@ -118,7 +118,7 @@ from dayu.services.schedule_service import (
     DURABLE_SCHEDULES_SERVICE_NAME,
     ScheduleService,
 )
-from dayu.services.shadow_research_continuation import ShadowResearchContinuationHandler
+from dayu.services.shadow_research_continuation import ShadowResearchContinuationHandler, ShadowResearchContinuationSource
 from dayu.services.source_sync_execution import (
     SourceSyncExecutionHandler,
     SourceSyncExecutionService,
@@ -665,6 +665,7 @@ def _build_production_services_provider(
     job_store = PostgresJobStore(
         session_factory=preparation.session_factory, research_continuation_only=research_system_engine is not None,
     )
+    research_repository = None if research_system_engine is None else PostgresResearchAssessments(research_system_engine)
     schedule_store = PostgresScheduleStore(preparation.session_factory)
     descriptor_registry = JobHandlerRegistry()
     execution_registry = JobExecutionRegistry(descriptor_registry)
@@ -676,6 +677,7 @@ def _build_production_services_provider(
         runtime_adapters=JobServiceRuntimeAdapters(
             host_run_canceller=host,
             wakeup_publisher=wakeup_publisher,
+            pending_job_source=None if research_repository is None else ShadowResearchContinuationSource(research_repository),
         ),
     )
     schedule_service = ScheduleService(
@@ -702,10 +704,10 @@ def _build_production_services_provider(
         tuple[JobHandlerDescriptor, JobExecutionHandlerProtocol],
         ...,
     ] = ((SOURCE_SYNC_JOB_DESCRIPTOR, source_handler),)
-    if research_system_engine is not None:
+    if research_repository is not None:
         EXPECTED_PRODUCTION_HANDLER_BATCH += ((
             SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
-            ShadowResearchContinuationHandler(PostgresResearchAssessments(research_system_engine)),
+            ShadowResearchContinuationHandler(research_repository),
         ),)
     for descriptor, handler in EXPECTED_PRODUCTION_HANDLER_BATCH:
         descriptor_registry.register_descriptor(descriptor)

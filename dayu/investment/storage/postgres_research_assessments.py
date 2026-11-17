@@ -1,6 +1,7 @@
 """从受保护的研究结果和证据快照调用原 AgentAssessmentV1 解析器。"""
 
 from dataclasses import dataclass
+from datetime import datetime
 from json import loads
 from re import fullmatch
 from uuid import UUID
@@ -25,7 +26,7 @@ from dayu.investment.domain.agent_assessment import (
 from dayu.investment.domain.identifiers import TenantScope
 from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobExecutionRequest, JobRepositoryFailureError, JsonValue
 from dayu.investment.storage.db import TENANT_CONTEXT_SETTING
-from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_int, _rv_obj, _rv_str, _rv_uuid, _validate_scope
+from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_dt, _rv_int, _rv_obj, _rv_str, _rv_uuid, _validate_scope
 
 _READ = text("""
     SELECT * FROM dayu_platform.read_staged_research_assessment_source_v1(
@@ -34,6 +35,10 @@ _READ = text("""
 _PROJECT_JOB_RESULT = text("""
     SELECT r.tenant_id,r.invocation_id,r.invocation_version,r.intent_sha256,r.result_id,r.result_version,r.result_sha256
     FROM dayu_platform.stage_committed_research_job_result_v1(:tenant,:job_id) r
+""")
+_PENDING_CONTINUATIONS = text("""
+    SELECT source_job_id,available_at,deadline_at
+    FROM dayu_platform.list_staged_research_continuations_v1(:tenant,:batch_size)
 """)
 _GUARD_CONTINUATION = text("""
     SELECT dayu_platform.assert_staged_research_continuation_v1(
@@ -57,6 +62,7 @@ _TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant
 _READ_INVALID = "RESEARCH_ASSESSMENT_SOURCE_INVALID"
 _WRITE_INVALID = "RESEARCH_ASSESSMENT_WRITE_INVALID"
 _MAX_VERSION = (1 << 63) - 1
+_CONTINUATION_BATCH_SIZE = 32
 
 
 class ResearchAssessmentReadError(RuntimeError):
@@ -65,6 +71,22 @@ class ResearchAssessmentReadError(RuntimeError):
 
 class ResearchAssessmentWriteError(RuntimeError):
     """评估写入或结果确认失败，只公开稳定诊断。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingResearchContinuation:
+    """可从原 O01 重建的续接请求来源。"""
+
+    source_job_id: UUID
+    available_at: datetime
+    deadline_at: datetime
+
+
+def _pending_continuation(row: _RowLike) -> PendingResearchContinuation:
+    """读取事务中的原始来源字段。类型失配时传播仓储错误。"""
+    return PendingResearchContinuation(
+        _rv_uuid(row, "source_job_id"), _rv_dt(row, "available_at"), _rv_dt(row, "deadline_at"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +235,18 @@ class PostgresResearchAssessments:
     def __init__(self, system_engine: Engine) -> None:
         """保存受限 SYSTEM 引擎。构造时不打开连接，暂无返回值。"""
         self._engine = system_engine
+
+    def pending_continuations(self, scope: TenantScope) -> tuple[PendingResearchContinuation, ...]:
+        """以受限只读事务发现尚未派发的原 O01。来源或读取失败时抛 ResearchAssessmentReadError。"""
+        tenant = UUID(_validate_scope(scope).value)
+        try:
+            with self._engine.begin() as conn:
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                conn.execute(_TENANT, {"tenant": str(tenant)})
+                result = conn.execute(_PENDING_CONTINUATIONS, {"tenant": tenant, "batch_size": _CONTINUATION_BATCH_SIZE})
+                return tuple(_pending_continuation(row) for row in result)
+        except (ValueError, KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
+            raise ResearchAssessmentReadError(_READ_INVALID) from None
 
     def read(self, scope: TenantScope, key: ResearchInvocationKey) -> ValidatedResearchResult:
         """从已验证的租户范围和调用键读取并解析真实父链。

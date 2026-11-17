@@ -10,14 +10,17 @@ from dayu.investment.domain.jobs import (
     CanonicalJobDocument,
     JobCancellationSignalProtocol,
     JobCompletion,
+    JobEnqueueRequest,
     JobExecutionRequest,
     JobFailure,
+    JobRepositoryFailureError,
     JsonValue,
     SafeJobErrorCode,
     build_canonical_document,
 )
 from dayu.investment.storage.postgres_research_assessments import (
     CommittedResearchAssessment,
+    PendingResearchContinuation,
     PostgresResearchAssessments,
     RejectedResearchBinding,
     ResearchAssessmentReadError,
@@ -35,6 +38,29 @@ def research_continuation_payload(source_job_id: UUID) -> CanonicalJobDocument:
         {"source_job_id": str(source_job_id)},
         schema_name=_DESCRIPTOR.payload_schema_name, schema_version=_DESCRIPTOR.payload_schema_version,
     )
+
+
+def _continuation_request(source: PendingResearchContinuation) -> JobEnqueueRequest:
+    """从持久时间和原 Job UUID 重建唯一入队请求。身份非法时抛 ValueError。"""
+    return JobEnqueueRequest(
+        _DESCRIPTOR, f"shadow-research-continuation:{source.source_job_id}",
+        research_continuation_payload(source.source_job_id), source.available_at, source.deadline_at,
+    )
+
+
+class ShadowResearchContinuationSource:
+    """从隔离 O01 来源生成有界 Job 派发批次。"""
+
+    def __init__(self, repository: PostgresResearchAssessments) -> None:
+        """保存受限仓储，构造过程无数据库调用。"""
+        self._repository = repository
+
+    def pending_requests(self, scope: TenantScope) -> tuple[JobEnqueueRequest, ...]:
+        """读取已提交且尚未排队的源 Job。来源错误收窄为 JobRepositoryFailureError。"""
+        try:
+            return tuple(_continuation_request(source) for source in self._repository.pending_continuations(scope))
+        except ResearchAssessmentReadError:
+            raise JobRepositoryFailureError() from None
 
 
 def _source_job(request: JobExecutionRequest) -> UUID:

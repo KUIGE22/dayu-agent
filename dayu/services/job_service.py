@@ -213,6 +213,14 @@ class JobWakeupPublisherProtocol(Protocol):
         ...
 
 
+class PendingJobSourceProtocol(Protocol):
+    """在领取前从持久来源重建幂等入队请求的窄端口。"""
+
+    def pending_requests(self, scope: TenantScope) -> tuple[JobEnqueueRequest, ...]:
+        """返回该租户的有界请求批。持久来源无法读取时抛仓储错误。"""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class JobServiceRuntimeAdapters:
     """持有 JobService 的可选外部运行时 adapter。
@@ -220,6 +228,7 @@ class JobServiceRuntimeAdapters:
     Args:
         host_run_canceller: 可空 Host 协作式取消入口。
         wakeup_publisher: 可空 PG commit 后 wakeup publisher。
+        pending_job_source: 可空的持久待派发来源。
 
     Returns:
         无。
@@ -230,6 +239,7 @@ class JobServiceRuntimeAdapters:
 
     host_run_canceller: HostRunCancellationProtocol | None = None
     wakeup_publisher: JobWakeupPublisherProtocol | None = None
+    pending_job_source: PendingJobSourceProtocol | None = None
 
 
 @runtime_checkable
@@ -649,6 +659,7 @@ class JobService(PlatformServiceProtocol):
         )
         self._host_run_canceller = adapters.host_run_canceller
         self._wakeup_publisher = adapters.wakeup_publisher
+        self._pending_job_source = adapters.pending_job_source
 
     @property
     def platform_service_name(self) -> str:
@@ -931,6 +942,9 @@ class JobService(PlatformServiceProtocol):
             ``JobClaim``；无可用 job 时返回 ``None``。
         """
 
+        if self._pending_job_source is not None:
+            for request in self._pending_job_source.pending_requests(scope):
+                self.enqueue(scope, request)
         return self._job_store.claim(scope, worker_id)
 
     def heartbeat(

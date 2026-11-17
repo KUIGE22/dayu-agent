@@ -159,6 +159,63 @@ REVOKE ALL ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid) TO dayu_platform_system_executor;
 
+-- 持久 O01 提供固定入队时间与原截止；扫描和执行共用同一父链。
+CREATE FUNCTION dayu_platform._staged_research_continuation_sources_v1(p_tenant uuid,p_source uuid)
+RETURNS TABLE(source_job_id uuid,available_at timestamptz,deadline_at timestamptz)
+LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+    SELECT j.id,o.committed_at,j.deadline_at
+    FROM dayu_platform.job_runs j
+    JOIN dayu_platform.agent_research_invocations i
+      ON (i.tenant_id,i.job_run_id,i.role)=(j.tenant_id,j.id,'PRIMARY')
+    JOIN dayu_platform.agent_run_outcome_commits o
+      ON (o.tenant_id,o.job_run_id,o.correlation_id,o.reserved_host_run_id,o.sink_key_sha256,
+          o.original_invocation_attempt_id,o.original_invocation_attempt_fence,o.original_invocation_attempt_token_sha256)
+       =(i.tenant_id,i.job_run_id,i.correlation_id,i.reserved_host_run_id,i.sink_key_sha256,
+         i.original_invocation_attempt_id,i.original_invocation_attempt_fence,i.original_invocation_attempt_token_sha256)
+    WHERE j.tenant_id=p_tenant AND (p_source IS NULL OR j.id=p_source)
+      AND j.state IN ('leased','succeeded') AND j.cancel_requested_at IS NULL
+      AND isfinite(j.deadline_at) AND isfinite(o.committed_at)
+      AND i.created_at<=o.committed_at AND o.committed_at<=statement_timestamp() AND statement_timestamp()<j.deadline_at
+      AND (o.host_outcome,o.result_schema_name,o.result_schema_version)=('RESULT_COMMITTED','dayu.agent.generic-result',1)
+      AND NOT EXISTS (SELECT 1 FROM dayu_platform.agent_research_invocations other
+          WHERE (other.tenant_id,other.job_run_id,other.role)=(i.tenant_id,i.job_run_id,'PRIMARY')
+            AND (other.invocation_id,other.invocation_version,other.intent_sha256)
+              IS DISTINCT FROM (i.invocation_id,i.invocation_version,i.intent_sha256))
+$body$;
+ALTER FUNCTION dayu_platform._staged_research_continuation_sources_v1(uuid,uuid) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._staged_research_continuation_sources_v1(uuid,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+CREATE FUNCTION dayu_platform.list_staged_research_continuations_v1(p_tenant uuid,p_limit integer)
+RETURNS TABLE(source_job_id uuid,available_at timestamptz,deadline_at timestamptz)
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+BEGIN
+    PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
+    IF (p_limit BETWEEN 1 AND 64 AND current_setting('session_replication_role')='origin') IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_RESEARCH_CONTINUATION_SCAN_INVALID';
+    END IF;
+    RETURN QUERY SELECT s.* FROM dayu_platform._staged_research_continuation_sources_v1(p_tenant,NULL) s
+    WHERE NOT EXISTS (
+        SELECT 1 FROM dayu_platform.job_runs q JOIN dayu_platform.job_definitions d
+          ON (d.tenant_id,d.id)=(q.tenant_id,q.definition_id)
+        WHERE (q.tenant_id,d.job_type,q.idempotency_key)
+            =(p_tenant,'investment.shadow.research.continue.v1','shadow-research-continuation:'||s.source_job_id::text)
+          AND (q.original_available_at,q.deadline_at,q.payload_bytes)
+            =(s.available_at,s.deadline_at,
+              dayu_platform.encode_pg_retained_json_value_v1(json_build_object('source_job_id',s.source_job_id),1))
+    )
+    ORDER BY s.available_at,s.source_job_id LIMIT p_limit;
+END;
+$body$;
+ALTER FUNCTION dayu_platform.list_staged_research_continuations_v1(uuid,integer) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform.list_staged_research_continuations_v1(uuid,integer)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+GRANT EXECUTE ON FUNCTION dayu_platform.list_staged_research_continuations_v1(uuid,integer) TO dayu_platform_system_executor;
+
 -- 同一写事务锁定续接 Job，校验实际领取及原生 payload 指向的待处理 Job。
 CREATE FUNCTION dayu_platform.assert_staged_research_continuation_v1(
     p_tenant uuid,p_job uuid,p_attempt uuid,p_attempt_number integer,p_source_job uuid
@@ -176,14 +233,19 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_RESEARCH_CONTINUATION_INVALID';
     END IF;
     SELECT j.definition_id,j.state,j.current_attempt_number,j.cancel_requested_at,
-           j.deadline_at,j.payload_bytes,j.payload_sha256
+           j.deadline_at,j.payload_bytes,j.payload_sha256,j.original_available_at,j.idempotency_key
     INTO STRICT job
     FROM dayu_platform.job_runs j WHERE (j.tenant_id,j.id)=(p_tenant,p_job) FOR SHARE NOWAIT;
     wanted:=dayu_platform.encode_pg_retained_json_value_v1(json_build_object('source_job_id',p_source_job),1);
     live_at:=clock_timestamp();
     IF (job.state='leased' AND job.cancel_requested_at IS NULL AND live_at<job.deadline_at
         AND job.current_attempt_number=p_attempt_number AND job.payload_bytes=wanted
-        AND job.payload_sha256::text=encode(sha256(wanted),'hex')) IS NOT TRUE
+        AND job.payload_sha256::text=encode(sha256(wanted),'hex')
+        AND job.idempotency_key='shadow-research-continuation:'||p_source_job::text
+        AND EXISTS (
+            SELECT 1 FROM dayu_platform._staged_research_continuation_sources_v1(p_tenant,p_source_job) s
+            WHERE (s.available_at,s.deadline_at)=(job.original_available_at,job.deadline_at)
+        )) IS NOT TRUE
        OR NOT EXISTS (
         SELECT 1 FROM dayu_platform.job_definitions d
         JOIN dayu_platform.job_attempts a ON a.tenant_id=d.tenant_id
@@ -208,4 +270,5 @@ REVOKE ALL ON FUNCTION dayu_platform.assert_staged_research_continuation_v1(uuid
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_platform.assert_staged_research_continuation_v1(uuid,uuid,uuid,integer,uuid)
 TO dayu_platform_system_executor;
-GRANT SELECT (definition_id,payload_bytes,payload_sha256) ON dayu_platform.job_runs TO dayu_platform_function_owner;
+GRANT SELECT (definition_id,payload_bytes,payload_sha256,original_available_at)
+ON dayu_platform.job_runs TO dayu_platform_function_owner;
