@@ -73,6 +73,7 @@ from tests.integration.investment import test_b0_staged_o02_o08_publication as o
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
+from tests.integration.investment.cancelled_checkpoint_fixture import verify_cancelled_checkpoints
 from tests.integration.investment.mixed_billing_brief_fixture import LEDGER_GATE, publish_and_acknowledge_mixed_billing_brief
 from tests.integration.investment.mixed_brief_inputs_fixture import seal_mixed_brief_inputs
 from tests.integration.investment.mixed_common_outcome_fixture import (
@@ -1592,10 +1593,10 @@ def _verify_mixed_o26_o27(
         assert _read_economic_rows(reader, tenant, _ECONOMIC) == econ
 
     if mode in ("risk", "cancelled-buy-proposal", "cancelled-sell-proposal"):
-        _verify_staged_o27_risk(
-            admin, app, monkeypatch, tenant, drafts, constructs,
-            cancelled_lines=tuple(lines[cancelled_ordinal] for lines in ranges[1:]) if cancelled_ordinal is not None else (),
-        )
+        cancelled_lines = tuple(lines[cancelled_ordinal] for lines in ranges[1:]) if cancelled_ordinal is not None else ()
+        _verify_staged_o27_risk(admin, app, monkeypatch, tenant, drafts, constructs, cancelled_lines=cancelled_lines)
+        if cancelled_lines:
+            verify_cancelled_checkpoints(admin, app, monkeypatch, tenant, cancelled_lines, _ECONOMIC)
     elif mode=="member-request":
         _verify_mixed_member_request(admin, app, monkeypatch, tenant, drafts[0])
     elif mode=="fallback-sell":
