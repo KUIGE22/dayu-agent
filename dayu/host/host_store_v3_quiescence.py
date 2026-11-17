@@ -14,16 +14,93 @@ import threading
 import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, Protocol, TextIO, final
+from typing import Literal, Protocol, TextIO, TypeVar, final
+
+from dayu.contracts.agent_canonical_json import (
+    CanonicalArray, CanonicalInteger, CanonicalRecord, CanonicalValue,
+    encode_canonical_json, parse_canonical_json, require_bounded_integer, require_record_keys,
+)
+from dayu.contracts.official_launcher_evidence import (
+    HostStoreQuiescenceCancellationV1, HostStoreQuiescenceMonotonicClockV1,
+    OfficialLauncherEvidenceError, OfficialLauncherEvidenceErrorCodeV1,
+    OfficialLauncherRegistrySnapshotProviderV1, OfficialLauncherRegistrySnapshotV1,
+    decode_official_launcher_registry_snapshot_v1, encode_official_launcher_registry_snapshot_v1,
+)
 
 from dayu.file_lock import acquire_text_file_lock, release_text_file_lock
 
 if os.name == "posix":
     import fcntl
+
+__all__ = (
+    'HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1',
+    'HostStoreConnectionAdmissionKindV1',
+    'HostStoreMaintenanceStateV1',
+    'HostStoreMaintenanceDatabaseStateV1',
+    'HostStoreMaintenanceMarkerPublicationDispositionV1',
+    'HostStoreMaintenanceMarkerRemovalDispositionV1',
+    'HostStorePrivateCreationUmaskAuthorityV1',
+    'HostStoreConnectionAdmissionRequestV1',
+    'HostStoreConnectionAdmissionReadbackV1',
+    'HostStoreTrustedInternalAdmissionReadbackV1',
+    'HostStoreTrustedInternalAdmissionVerifierV1',
+    'HostStoreTrustedAdmissionUtcClockV1',
+    'HostStoreFilesystemLimitsV1',
+    'HOST_STORE_FILESYSTEM_LIMITS_V1',
+    'HostStoreMaintenanceScopeV1',
+    'HostStoreMaintenanceMarkerV1',
+    'HostStoreMaintenanceMarkerReadbackV1',
+    'HostStoreMaintenanceMarkerRemovalIntentV1',
+    'HostStoreMaintenanceMarkerRemovalReadbackV1',
+    'HostStoreLegacyWriterQuiescenceRequestV1',
+    'HostStoreLegacyWriterQuiescenceBeginV1',
+    'HostStoreLegacyWriterQuiescenceSample1ContinuationV1',
+    'HostStoreLegacyWriterQuiescenceSample2ContinuationV1',
+    'HostStoreLegacyWriterQuiescenceV1',
+    'HostStoreConnectionAdmissionDenied',
+    'HostStoreMaintenancePersistenceError',
+    'HostStoreQuiescenceError',
+    'establish_host_store_private_creation_umask_authority_v1',
+    'build_host_store_official_legacy_admission_request_v1',
+    'build_host_store_trusted_internal_admission_request_v1',
+    'encode_host_store_connection_admission_request_v1',
+    'decode_host_store_connection_admission_request_v1',
+    'encode_host_store_connection_admission_readback_v1',
+    'decode_host_store_connection_admission_readback_v1',
+    'build_host_store_maintenance_marker_v1',
+    'encode_host_store_maintenance_marker_v1',
+    'decode_host_store_maintenance_marker_v1',
+    'encode_host_store_maintenance_marker_removal_intent_v1',
+    'decode_host_store_maintenance_marker_removal_intent_v1',
+    'encode_host_store_maintenance_marker_removal_readback_v1',
+    'decode_host_store_maintenance_marker_removal_readback_v1',
+    'publish_host_store_maintenance_marker_v1',
+    'remove_host_store_maintenance_marker_v1',
+    'build_host_store_legacy_writer_quiescence_request_v1',
+    'encode_host_store_legacy_writer_quiescence_request_v1',
+    'decode_host_store_legacy_writer_quiescence_request_v1',
+    'encode_host_store_legacy_writer_quiescence_begin_v1',
+    'decode_host_store_legacy_writer_quiescence_begin_v1',
+    'encode_host_store_legacy_writer_quiescence_sample1_continuation_v1',
+    'decode_host_store_legacy_writer_quiescence_sample1_continuation_v1',
+    'encode_host_store_legacy_writer_quiescence_sample2_continuation_v1',
+    'decode_host_store_legacy_writer_quiescence_sample2_continuation_v1',
+    'encode_host_store_legacy_writer_quiescence_v1',
+    'decode_host_store_legacy_writer_quiescence_v1',
+    'resolve_host_store_maintenance_scope',
+    'read_host_store_maintenance_marker',
+    'decide_host_store_connection_admission',
+    'require_host_store_connection_admission',
+    'begin_host_store_legacy_writer_quiescence_v1',
+    'capture_host_store_legacy_writer_quiescence_sample1_v1',
+    'resume_host_store_legacy_writer_quiescence_sample2_v1',
+    'finalize_host_store_legacy_writer_quiescence_v1',
+    'attest_host_store_legacy_writer_quiescence',
+)
 
 _SCOPE_INVALID = "HOST_STORE_MAINTENANCE_SCOPE_INVALID"
 _MARKER_INVALID = "HOST_STORE_MAINTENANCE_MARKER_CANONICAL_INVALID"
@@ -2488,3 +2565,1712 @@ def remove_host_store_maintenance_marker_v1(
                 return _remove_marker_under_lock(lock, intent)
     except OSError:
         raise HostStoreMaintenancePersistenceError(_REMOVAL_INVALID, detail_code="TARGET_STATE_INVALID") from None
+
+
+_Q_SAMPLE_INTERVAL_NS = 500_000_000
+_Q_TTL_MAX_NS = 300_000_000_000
+_Q_SAMPLE_MAX = 65535
+_Q_SAMPLE_DOMAIN = b"DAYU_HOST_STORE_QUIESCENCE_SAMPLE_ROOT_V1"
+_Q_CODEC_INVALID = "HOST_STORE_QUIESCENCE_CODEC_INVALID"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreLegacyWriterQuiescenceRequestV1:
+    """冻结的 双样本请求及完整启动器快照。"""
+
+    schema_name: Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1']
+    schema_version: Literal[1]
+    outer_attempt_id: bytes
+    os_family: Literal['MACOS', 'LINUX']
+    workspace_root: Path
+    workspace_identity_sha256: str
+    db_path: Path
+    database_identity_sha256: str
+    parent_path: Path
+    parent_identity_sha256: str
+    p0_accepted_implementation_sha256: str
+    f0_core_accepted_implementation_sha256: str
+    f0_deployment_accepted_implementation_sha256: str
+    f0_deployment_install_receipt_sha256: str
+    admission_block_epoch: int
+    official_launcher_registry: OfficialLauncherRegistrySnapshotV1
+    nonce: bytes
+    issued_at_utc_us: int
+    expires_at_utc_us: int
+    issued_monotonic_ns: int
+    expires_monotonic_ns: int
+    sample_interval_ns: Literal[500000000]
+    canonical_request_sha256: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreLegacyWriterQuiescenceBeginV1:
+    """冻结的 BEGIN 时钟代与既定等待目标。"""
+
+    schema_name: Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1']
+    schema_version: Literal[1]
+    canonical_request_sha256: str
+    admission_block_epoch: int
+    monotonic_epoch_identity_sha256: str
+    now0_monotonic_ns: int
+    wait_target_monotonic_ns: int
+    begin_sha256: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+    """冻结的 首样本完整可重开续接证据。"""
+
+    schema_name: Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1']
+    schema_version: Literal[1]
+    canonical_request_sha256: str
+    admission_block_epoch: int
+    monotonic_epoch_identity_sha256: str
+    begin_sha256: str
+    now0_monotonic_ns: int
+    wait_target_monotonic_ns: int
+    sample1_monotonic_ns: int
+    sample1_utc_us: int
+    official_launcher_registry: OfficialLauncherRegistrySnapshotV1
+    sample1_snapshot_file_sha256: str
+    sample1_row_count: int
+    sample1_root_sha256: str
+    sample1_writer_count: Literal[0]
+    continuation_sha256: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+    """冻结的 第二样本完整可重开续接证据。"""
+
+    schema_name: Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1']
+    schema_version: Literal[1]
+    canonical_request_sha256: str
+    admission_block_epoch: int
+    monotonic_epoch_identity_sha256: str
+    sample1_continuation_sha256: str
+    wait_target_monotonic_ns: int
+    wait_return_monotonic_ns: int
+    sample2_monotonic_ns: int
+    sample2_utc_us: int
+    official_launcher_registry: OfficialLauncherRegistrySnapshotV1
+    sample2_snapshot_file_sha256: str
+    sample2_row_count: int
+    sample2_root_sha256: str
+    sample2_writer_count: Literal[0]
+    continuation_sha256: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreLegacyWriterQuiescenceV1:
+    """冻结的 仅含规定根与计数的停写回执。"""
+
+    schema_name: Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1']
+    schema_version: Literal[1]
+    canonical_request_sha256: str
+    os_family: Literal['MACOS', 'LINUX']
+    official_launcher_registry_schema_name: Literal['OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1']
+    official_launcher_registry_schema_version: Literal[1]
+    official_launcher_discovery_source_sha256: str
+    official_launcher_count: int
+    official_launcher_root_sha256: str
+    sample1_utc_us: int
+    sample1_monotonic_ns: int
+    sample1_row_count: int
+    sample1_root_sha256: str
+    sample2_utc_us: int
+    sample2_monotonic_ns: int
+    sample2_row_count: int
+    sample2_root_sha256: str
+    admission_block_epoch: int
+    writer_count: Literal[0]
+    record_sha256: str
+
+
+_QuiescenceRecord = HostStoreLegacyWriterQuiescenceRequestV1 | HostStoreLegacyWriterQuiescenceBeginV1 | HostStoreLegacyWriterQuiescenceSample1ContinuationV1 | HostStoreLegacyWriterQuiescenceSample2ContinuationV1 | HostStoreLegacyWriterQuiescenceV1
+_QuiescenceRecordT = TypeVar("_QuiescenceRecordT", bound=_QuiescenceRecord)
+
+_QuiescenceErrorCode = Literal[
+    'HOST_STORE_QUIESCENCE_CANCELLED',
+    'HOST_STORE_QUIESCENCE_CANCELLATION_FAILED',
+    'HOST_STORE_QUIESCENCE_TIMEOUT',
+    'HOST_STORE_QUIESCENCE_CLOCK_INVALID',
+    'HOST_STORE_QUIESCENCE_CLOCK_FAILED',
+    'HOST_STORE_QUIESCENCE_MONOTONIC_EPOCH_INVALID',
+    'HOST_STORE_QUIESCENCE_CONTINUATION_INVALID',
+    'HOST_STORE_QUIESCENCE_WAIT_EARLY_RETURN',
+    'HOST_STORE_QUIESCENCE_WAIT_FAILED',
+    'HOST_STORE_OFFICIAL_LAUNCHER_PROVIDER_FAILED',
+    'HOST_STORE_OFFICIAL_LAUNCHER_SNAPSHOT_DRIFT',
+    'HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID',
+    'HOST_STORE_OFFICIAL_LAUNCHER_WRITER_PRESENT',
+]
+_QuiescenceErrorDetail = Literal[
+    'CANCEL_BEFORE_START',
+    'CANCEL_DURING_PROVIDER1',
+    'CANCEL_BEFORE_RESUME_WAIT',
+    'CANCEL_DURING_WAIT',
+    'CANCEL_DURING_PROVIDER2',
+    'CANCELLATION_EXCEPTION_BEFORE_START',
+    'CANCELLATION_EXCEPTION_POST_PROVIDER1',
+    'CANCELLATION_EXCEPTION_BEFORE_RESUME_WAIT',
+    'CANCELLATION_EXCEPTION_POST_WAIT',
+    'CANCELLATION_EXCEPTION_POST_PROVIDER2',
+    'DEADLINE_BEFORE_START',
+    'PROVIDER1_RETURN_AT_OR_AFTER_EXPIRY',
+    'RESUME_AT_OR_AFTER_EXPIRY',
+    'WAIT_RETURN_AT_OR_AFTER_EXPIRY',
+    'PROVIDER2_RETURN_AT_OR_AFTER_EXPIRY',
+    'CLOCK_NON_INTEGER_INITIAL',
+    'CLOCK_NON_INTEGER_POST_PROVIDER1',
+    'CLOCK_NON_INTEGER_RESUME',
+    'CLOCK_NON_INTEGER_POST_WAIT',
+    'CLOCK_NON_INTEGER_POST_PROVIDER2',
+    'CLOCK_NEGATIVE_INITIAL',
+    'CLOCK_ROLLBACK_POST_PROVIDER1',
+    'CLOCK_ROLLBACK_RESUME',
+    'CLOCK_ROLLBACK_POST_WAIT',
+    'CLOCK_ROLLBACK_POST_PROVIDER2',
+    'UTC_DERIVATION_NEGATIVE_SAMPLE1',
+    'UTC_DERIVATION_NEGATIVE_SAMPLE2',
+    'UTC_DERIVATION_OVERFLOW_SAMPLE1',
+    'UTC_DERIVATION_OVERFLOW_SAMPLE2',
+    'CLOCK_EXCEPTION_INITIAL',
+    'CLOCK_EXCEPTION_POST_PROVIDER1',
+    'CLOCK_EXCEPTION_RESUME',
+    'CLOCK_EXCEPTION_POST_WAIT',
+    'CLOCK_EXCEPTION_POST_PROVIDER2',
+    'MONOTONIC_EPOCH_IDENTITY_INVALID_INITIAL',
+    'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER1',
+    'MONOTONIC_EPOCH_IDENTITY_DRIFT_BEFORE_RESUME_WAIT',
+    'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_WAIT',
+    'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER2',
+    'BEGIN_REQUEST_MISMATCH',
+    'BEGIN_WAIT_TARGET_INVALID',
+    'SAMPLE1_REQUEST_MISMATCH',
+    'SAMPLE1_CONTINUATION_HASH_MISMATCH',
+    'SAMPLE2_REQUEST_MISMATCH',
+    'SAMPLE2_CONTINUATION_HASH_MISMATCH',
+    'WAIT_RETURNED_BEFORE_TARGET',
+    'WAIT_EXCEPTION',
+    'PROVIDER1_EXCEPTION',
+    'PROVIDER2_EXCEPTION',
+    'SNAPSHOT1_REQUEST_MISMATCH',
+    'SNAPSHOT2_REQUEST_MISMATCH',
+    'SNAPSHOT2_SAMPLE1_MISMATCH',
+    'SNAPSHOT_OBSERVATION_ROW_INVALID',
+    'SNAPSHOT_MEMBER_STATE_INVALID',
+    'SNAPSHOT_MEMBER_PROCESS_COUNT_MISMATCH',
+    'SNAPSHOT_MEMBER_PROCESS_ROOT_MISMATCH',
+    'SNAPSHOT_MEMBER_EVIDENCE_COUNT_MISMATCH',
+    'SNAPSHOT_MEMBER_EVIDENCE_ROOT_MISMATCH',
+    'SAMPLE_ROW_COUNT_MISMATCH',
+    'SAMPLE_ROOT_MISMATCH',
+    'WRITER_PRESENT_SAMPLE1',
+    'WRITER_PRESENT_SAMPLE2',
+]
+_Q_ERROR_PAIRS: dict[_QuiescenceErrorCode, frozenset[_QuiescenceErrorDetail]] = {
+    'HOST_STORE_QUIESCENCE_CANCELLED': frozenset(('CANCEL_BEFORE_START', 'CANCEL_DURING_PROVIDER1', 'CANCEL_BEFORE_RESUME_WAIT', 'CANCEL_DURING_WAIT', 'CANCEL_DURING_PROVIDER2',)),
+    'HOST_STORE_QUIESCENCE_CANCELLATION_FAILED': frozenset(('CANCELLATION_EXCEPTION_BEFORE_START', 'CANCELLATION_EXCEPTION_POST_PROVIDER1', 'CANCELLATION_EXCEPTION_BEFORE_RESUME_WAIT', 'CANCELLATION_EXCEPTION_POST_WAIT', 'CANCELLATION_EXCEPTION_POST_PROVIDER2',)),
+    'HOST_STORE_QUIESCENCE_TIMEOUT': frozenset(('DEADLINE_BEFORE_START', 'PROVIDER1_RETURN_AT_OR_AFTER_EXPIRY', 'RESUME_AT_OR_AFTER_EXPIRY', 'WAIT_RETURN_AT_OR_AFTER_EXPIRY', 'PROVIDER2_RETURN_AT_OR_AFTER_EXPIRY',)),
+    'HOST_STORE_QUIESCENCE_CLOCK_INVALID': frozenset(('CLOCK_NON_INTEGER_INITIAL', 'CLOCK_NON_INTEGER_POST_PROVIDER1', 'CLOCK_NON_INTEGER_RESUME', 'CLOCK_NON_INTEGER_POST_WAIT', 'CLOCK_NON_INTEGER_POST_PROVIDER2', 'CLOCK_NEGATIVE_INITIAL', 'CLOCK_ROLLBACK_POST_PROVIDER1', 'CLOCK_ROLLBACK_RESUME', 'CLOCK_ROLLBACK_POST_WAIT', 'CLOCK_ROLLBACK_POST_PROVIDER2', 'UTC_DERIVATION_NEGATIVE_SAMPLE1', 'UTC_DERIVATION_NEGATIVE_SAMPLE2', 'UTC_DERIVATION_OVERFLOW_SAMPLE1', 'UTC_DERIVATION_OVERFLOW_SAMPLE2',)),
+    'HOST_STORE_QUIESCENCE_CLOCK_FAILED': frozenset(('CLOCK_EXCEPTION_INITIAL', 'CLOCK_EXCEPTION_POST_PROVIDER1', 'CLOCK_EXCEPTION_RESUME', 'CLOCK_EXCEPTION_POST_WAIT', 'CLOCK_EXCEPTION_POST_PROVIDER2',)),
+    'HOST_STORE_QUIESCENCE_MONOTONIC_EPOCH_INVALID': frozenset(('MONOTONIC_EPOCH_IDENTITY_INVALID_INITIAL', 'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER1', 'MONOTONIC_EPOCH_IDENTITY_DRIFT_BEFORE_RESUME_WAIT', 'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_WAIT', 'MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER2',)),
+    'HOST_STORE_QUIESCENCE_CONTINUATION_INVALID': frozenset(('BEGIN_REQUEST_MISMATCH', 'BEGIN_WAIT_TARGET_INVALID', 'SAMPLE1_REQUEST_MISMATCH', 'SAMPLE1_CONTINUATION_HASH_MISMATCH', 'SAMPLE2_REQUEST_MISMATCH', 'SAMPLE2_CONTINUATION_HASH_MISMATCH',)),
+    'HOST_STORE_QUIESCENCE_WAIT_EARLY_RETURN': frozenset(('WAIT_RETURNED_BEFORE_TARGET',)),
+    'HOST_STORE_QUIESCENCE_WAIT_FAILED': frozenset(('WAIT_EXCEPTION',)),
+    'HOST_STORE_OFFICIAL_LAUNCHER_PROVIDER_FAILED': frozenset(('PROVIDER1_EXCEPTION', 'PROVIDER2_EXCEPTION',)),
+    'HOST_STORE_OFFICIAL_LAUNCHER_SNAPSHOT_DRIFT': frozenset(('SNAPSHOT1_REQUEST_MISMATCH', 'SNAPSHOT2_REQUEST_MISMATCH', 'SNAPSHOT2_SAMPLE1_MISMATCH',)),
+    'HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID': frozenset(('SNAPSHOT_OBSERVATION_ROW_INVALID', 'SNAPSHOT_MEMBER_STATE_INVALID', 'SNAPSHOT_MEMBER_PROCESS_COUNT_MISMATCH', 'SNAPSHOT_MEMBER_PROCESS_ROOT_MISMATCH', 'SNAPSHOT_MEMBER_EVIDENCE_COUNT_MISMATCH', 'SNAPSHOT_MEMBER_EVIDENCE_ROOT_MISMATCH', 'SAMPLE_ROW_COUNT_MISMATCH', 'SAMPLE_ROOT_MISMATCH',)),
+    'HOST_STORE_OFFICIAL_LAUNCHER_WRITER_PRESENT': frozenset(('WRITER_PRESENT_SAMPLE1', 'WRITER_PRESENT_SAMPLE2',)),
+}
+
+
+@final
+class HostStoreQuiescenceError(RuntimeError):
+    """双样本阶段的只读闭集错误及可定位观察索引。"""
+
+    def __init__(
+        self, code: _QuiescenceErrorCode, *, detail_code: _QuiescenceErrorDetail,
+        observation_index: int | None,
+    ) -> None:
+        """建立不携带原始异常或可变载荷的语义错误。
+
+        Args:
+            code: 冻结错误代码。
+            detail_code: 与代码配对的固定原因。
+            observation_index: 可定位单行时的零基索引，否则为 None。
+        Returns:
+            无。
+        Raises:
+            ValueError: 代码、原因或索引不符合冻结闭集。
+        """
+        typed_code: _QuiescenceErrorCode = code
+        typed_detail: _QuiescenceErrorDetail = detail_code
+        if type(code) is not str or type(detail_code) is not str or detail_code not in _Q_ERROR_PAIRS.get(code, ()):
+            raise ValueError(_Q_CODEC_INVALID)
+        if observation_index is not None and (type(observation_index) is not int or not 0 <= observation_index < _Q_SAMPLE_MAX):
+            raise ValueError(_Q_CODEC_INVALID)
+        super().__init__(f"{code} {detail_code}")
+        self._code: _QuiescenceErrorCode = typed_code
+        self._detail_code: _QuiescenceErrorDetail = typed_detail
+        self._observation_index = observation_index
+
+    @property
+    def code(self) -> _QuiescenceErrorCode:
+        """读取固定错误代码。
+
+        Args:
+            无。
+        Returns:
+            原代码。
+        Raises:
+            无。
+        """
+        return self._code
+
+    @property
+    def detail_code(self) -> _QuiescenceErrorDetail:
+        """读取与代码配对的固定原因。
+
+        Args:
+            无。
+        Returns:
+            原原因。
+        Raises:
+            无。
+        """
+        return self._detail_code
+
+    @property
+    def observation_index(self) -> int | None:
+        """读取可定位的排序观察索引。
+
+        Args:
+            无。
+        Returns:
+            零基索引或 None。
+        Raises:
+            无。
+        """
+        return self._observation_index
+
+
+def _q_error(
+    code: _QuiescenceErrorCode, detail: _QuiescenceErrorDetail, *, index: int | None = None,
+) -> HostStoreQuiescenceError:
+    """生成本模块拥有的闭集语义异常。
+
+    Args:
+        code: 固定代码。
+        detail: 固定原因。
+        index: 可定位观察的零基索引。
+    Returns:
+        只读异常。
+    Raises:
+        ValueError: 内部调用给出非合同配对。
+    """
+    return HostStoreQuiescenceError(code, detail_code=detail, observation_index=index)
+
+
+def _q_int(value: int, *, maximum: int = _INT64_MAX, minimum: int = 0) -> CanonicalInteger:
+    """将精确非布尔区间整数表示为规范词元。
+
+    Args:
+        value: 原始语义整数。
+        maximum: 包含的上界。
+        minimum: 包含的下界。
+    Returns:
+        规范整数词元。
+    Raises:
+        ValueError: 类型或边界不合法。
+    """
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(_Q_CODEC_INVALID)
+    return CanonicalInteger(str(value))
+
+
+def _q_hash(value: str) -> str:
+    """要求精确小写 ASCII SHA-256 字符串。
+
+    Args:
+        value: 原摘要。
+    Returns:
+        未改写的摘要。
+    Raises:
+        ValueError: 类型或语法不合法。
+    """
+    if type(value) is not str or _HEX64.fullmatch(value) is None:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_literal(value: str, expected: str) -> str:
+    """要求精确文本字面。
+
+    Args:
+        value: 原字段。
+        expected: 冻结字面。
+    Returns:
+        原字段。
+    Raises:
+        ValueError: 类型或内容不符。
+    """
+    if type(value) is not str or value != expected:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_os(value: str) -> Literal["MACOS", "LINUX"]:
+    """将精确 OS 字面收窄到冻结类型。
+
+    Args:
+        value: 原字段。
+    Returns:
+        MACOS 或 LINUX。
+    Raises:
+        ValueError: 非冻结 OS。
+    """
+    if type(value) is not str or value not in ("MACOS", "LINUX"):
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_hex_bytes(value: bytes, length: int) -> str:
+    """核对精确 bytes 长度并编码小写十六进制。
+
+    Args:
+        value: 二进制身份或 nonce。
+        length: 冻结长度。
+    Returns:
+        小写十六进制。
+    Raises:
+        ValueError: 类型或长度不符。
+    """
+    if type(value) is not bytes or len(value) != length:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value.hex()
+
+
+def _q_path_text(value: str) -> str:
+    """先核对原始绝对路径拼写，避免 Path 消除空组件或点组件。
+
+    Args:
+        value: 构造 Path 之前的路径原文。
+    Returns:
+        未改写的规范路径原文。
+    Raises:
+        ValueError: Unicode、绝对性或组件不合法。
+    """
+    if type(value) is not str or unicodedata.normalize("NFC", value) != value or not value.startswith("/"):
+        raise ValueError(_Q_CODEC_INVALID)
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError(_Q_CODEC_INVALID) from None
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError(_Q_CODEC_INVALID)
+    if value != "/" and any(part in ("", ".", "..") for part in value[1:].split("/")):
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_path(value: Path) -> str:
+    """核对 Path 参数可观察到的规范绝对文本。
+
+    Args:
+        value: typed 路径。
+    Returns:
+        原路径的规范文本。
+    Raises:
+        ValueError: 类型或路径不合法。
+    """
+    if not isinstance(value, Path):
+        raise ValueError(_Q_CODEC_INVALID)
+    return _q_path_text(str(value))
+
+
+def _q_record(entries: tuple[tuple[str, CanonicalValue], ...]) -> CanonicalRecord:
+    """对本 owner 的显式字段建立规范对象。
+
+    Args:
+        entries: 本地具名字段。
+    Returns:
+        UTF-8 排序的不可变对象。
+    Raises:
+        ValueError: 键或值节点不合法。
+    """
+    return CanonicalRecord(tuple(sorted(entries, key=lambda entry: entry[0].encode("utf-8"))))
+
+
+def _q_json(value: CanonicalRecord) -> bytes:
+    """按当前 AST 推导编码余量，不添加总载荷协议上限。
+
+    Args:
+        value: 需要规范编码的对象。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 节点本身非法。
+    """
+    pending: list[CanonicalValue] = [value]
+    size = 0
+    while pending:
+        node = pending.pop()
+        if node is None:
+            size += 4
+        elif type(node) is bool:
+            size += 5
+        elif type(node) is str:
+            size += 2 + 6 * len(node.encode("utf-8", errors="strict"))
+        elif type(node) is CanonicalInteger:
+            size += len(node.lexeme)
+        elif type(node) is CanonicalArray:
+            size += 2 + max(0, len(node.items) - 1)
+            pending.extend(node.items)
+        elif type(node) is CanonicalRecord:
+            size += 2 + max(0, len(node.entries) - 1) + len(node.entries)
+            for key, child in node.entries:
+                pending.extend((key, child))
+        else:
+            raise ValueError(_Q_CODEC_INVALID)
+    return encode_canonical_json(value, max_bytes=size)
+
+
+def _q_fields(value: CanonicalValue, keys: tuple[str, ...]) -> dict[str, CanonicalValue]:
+    """要求严格类型化对象的精确键集。
+
+    Args:
+        value: 解析对象。
+        keys: 冻结完整键集。
+    Returns:
+        完整类型化字段。
+    Raises:
+        ValueError: 类型或键集不合法。
+    """
+    return dict(require_record_keys(value, tuple(sorted(keys))).entries)
+
+
+def _q_string(value: CanonicalValue) -> str:
+    """要求精确文本节点。
+
+    Args:
+        value: 原节点。
+    Returns:
+        原文本。
+    Raises:
+        ValueError: 节点类型不合法。
+    """
+    if type(value) is not str:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_array(value: CanonicalValue) -> tuple[CanonicalValue, ...]:
+    """要求精确数组节点。
+
+    Args:
+        value: 原节点。
+    Returns:
+        原数组子项。
+    Raises:
+        ValueError: 节点类型不合法。
+    """
+    if type(value) is not CanonicalArray:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value.items
+
+
+def _q_snapshot_node(snapshot: OfficialLauncherRegistrySnapshotV1) -> CanonicalRecord:
+    """只通过中立公开 encoder 获得完整 snapshot 的规范 AST。
+
+    Args:
+        snapshot: 完整中立 snapshot。
+    Returns:
+        原规范 snapshot 的 AST。
+    Raises:
+        ValueError: 中立 snapshot 不合法。
+    """
+    try:
+        raw = encode_official_launcher_registry_snapshot_v1(snapshot)
+    except OfficialLauncherEvidenceError:
+        raise ValueError(_Q_CODEC_INVALID) from None
+    value = parse_canonical_json(raw, max_bytes=len(raw))
+    if type(value) is not CanonicalRecord:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def _q_inventory(snapshot: OfficialLauncherRegistrySnapshotV1) -> tuple[int, str, int, int | None]:
+    """从唯一中立 wire 的观察行计算 Host 自有完整 inventory 帧。
+
+    Args:
+        snapshot: 已由中立公开 API 表达的完整证据。
+    Returns:
+        行数、sample root、FD 数量和首个 FD 的排序索引。
+    Raises:
+        ValueError: 观察重复、总数超界或中立证据不合法。
+    """
+    snapshot_node = _q_snapshot_node(snapshot)
+    snapshot_fields = dict(snapshot_node.entries)
+    rows: list[tuple[bytes, bool]] = []
+    for member_node in _q_array(snapshot_fields["members"]):
+        if type(member_node) is not CanonicalRecord:
+            raise ValueError(_Q_CODEC_INVALID)
+        member_fields = dict(member_node.entries)
+        for row in _q_array(member_fields["observations"]):
+            if type(row) is not CanonicalRecord:
+                raise ValueError(_Q_CODEC_INVALID)
+            row_fields = dict(row.entries)
+            rows.append((_q_json(row), row_fields["kind"] == "HOST_STORE_FD"))
+    rows.sort(key=lambda entry: entry[0])
+    if len(rows) > _Q_SAMPLE_MAX or any(one[0] == two[0] for one, two in zip(rows, rows[1:])):
+        raise ValueError(_Q_CODEC_INVALID)
+    digest = hashlib.sha256(_Q_SAMPLE_DOMAIN + b"\0" + _U32BE.pack(len(rows)))
+    first_writer: int | None = None
+    writer_count = 0
+    for index, (raw, writer) in enumerate(rows):
+        digest.update(_U32BE.pack(len(raw)))
+        digest.update(raw)
+        if writer:
+            writer_count += 1
+            if first_writer is None:
+                first_writer = index
+    return len(rows), digest.hexdigest(), writer_count, first_writer
+
+
+def _q_decode_hex(value: CanonicalValue, length: int) -> bytes:
+    """解码精确长度的小写十六进制身份。
+
+    Args:
+        value: 原文本节点。
+        length: 原始 bytes 的固定长度。
+    Returns:
+        完整 bytes。
+    Raises:
+        ValueError: 字母表、大小写或长度不符。
+    """
+    text = _q_string(value)
+    if len(text) != length * 2 or any(char not in "0123456789abcdef" for char in text):
+        raise ValueError(_Q_CODEC_INVALID)
+    return bytes.fromhex(text)
+
+
+def _q_decode_snapshot(value: CanonicalValue) -> OfficialLauncherRegistrySnapshotV1:
+    """只通过中立公开 decoder 恢复完整 nested snapshot。
+
+    Args:
+        value: nested snapshot 的原 AST。
+    Returns:
+        完整中立 DTO。
+    Raises:
+        ValueError: 对象或中立证据非法。
+    """
+    if type(value) is not CanonicalRecord:
+        raise ValueError(_Q_CODEC_INVALID)
+    try:
+        return decode_official_launcher_registry_snapshot_v1(_q_json(value))
+    except OfficialLauncherEvidenceError:
+        raise ValueError(_Q_CODEC_INVALID) from None
+
+
+_Q_REQUEST_KEYS = ('admission_block_epoch', 'canonical_request_sha256', 'database_identity_sha256', 'db_path', 'expires_at_utc_us', 'expires_monotonic_ns', 'f0_core_accepted_implementation_sha256', 'f0_deployment_accepted_implementation_sha256', 'f0_deployment_install_receipt_sha256', 'issued_at_utc_us', 'issued_monotonic_ns', 'nonce', 'official_launcher_registry', 'os_family', 'outer_attempt_id', 'p0_accepted_implementation_sha256', 'parent_identity_sha256', 'parent_path', 'sample_interval_ns', 'schema_name', 'schema_version', 'workspace_identity_sha256', 'workspace_root')
+
+
+def _q_request_body(value: HostStoreLegacyWriterQuiescenceRequestV1) -> CanonicalRecord:
+    """验证 request 的完整语义并构造自排除摘要节点。
+
+    Args:
+        value: 对应完整 DTO。
+    Returns:
+        经验证的 body。
+    Raises:
+        ValueError: 类型、字段或本地关系不合法。
+    """
+    if type(value) is not HostStoreLegacyWriterQuiescenceRequestV1:
+        raise ValueError(_Q_CODEC_INVALID)
+    body = _q_record((
+        ('schema_name', _q_literal(value.schema_name, 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1')),
+        ('schema_version', _q_int(value.schema_version, minimum=1, maximum=1)),
+        ('outer_attempt_id', _q_hex_bytes(value.outer_attempt_id, 16)),
+        ('os_family', _q_os(value.os_family)),
+        ('workspace_root', _q_path(value.workspace_root)),
+        ('workspace_identity_sha256', _q_hash(value.workspace_identity_sha256)),
+        ('db_path', _q_path(value.db_path)),
+        ('database_identity_sha256', _q_hash(value.database_identity_sha256)),
+        ('parent_path', _q_path(value.parent_path)),
+        ('parent_identity_sha256', _q_hash(value.parent_identity_sha256)),
+        ('p0_accepted_implementation_sha256', _q_hash(value.p0_accepted_implementation_sha256)),
+        ('f0_core_accepted_implementation_sha256', _q_hash(value.f0_core_accepted_implementation_sha256)),
+        ('f0_deployment_accepted_implementation_sha256', _q_hash(value.f0_deployment_accepted_implementation_sha256)),
+        ('f0_deployment_install_receipt_sha256', _q_hash(value.f0_deployment_install_receipt_sha256)),
+        ('admission_block_epoch', _q_int(value.admission_block_epoch, maximum=_INT64_MAX)),
+        ('official_launcher_registry', _q_snapshot_node(value.official_launcher_registry)),
+        ('nonce', _q_hex_bytes(value.nonce, 32)),
+        ('issued_at_utc_us', _q_int(value.issued_at_utc_us, maximum=_INT64_MAX)),
+        ('expires_at_utc_us', _q_int(value.expires_at_utc_us, maximum=_INT64_MAX)),
+        ('issued_monotonic_ns', _q_int(value.issued_monotonic_ns, maximum=_INT64_MAX)),
+        ('expires_monotonic_ns', _q_int(value.expires_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample_interval_ns', _q_int(value.sample_interval_ns, minimum=500000000, maximum=500000000)),
+    ))
+    if (
+        value.os_family != value.official_launcher_registry.os_family
+        or not 1 <= value.expires_monotonic_ns - value.issued_monotonic_ns <= _Q_TTL_MAX_NS
+        or value.expires_at_utc_us <= value.issued_at_utc_us
+    ):
+        raise ValueError(_Q_CODEC_INVALID)
+    return body
+
+
+_Q_BEGIN_KEYS = ('admission_block_epoch', 'begin_sha256', 'canonical_request_sha256', 'monotonic_epoch_identity_sha256', 'now0_monotonic_ns', 'schema_name', 'schema_version', 'wait_target_monotonic_ns')
+
+
+def _q_begin_body(value: HostStoreLegacyWriterQuiescenceBeginV1) -> CanonicalRecord:
+    """验证 begin 的完整语义并构造自排除摘要节点。
+
+    Args:
+        value: 对应完整 DTO。
+    Returns:
+        经验证的 body。
+    Raises:
+        ValueError: 类型、字段或本地关系不合法。
+    """
+    if type(value) is not HostStoreLegacyWriterQuiescenceBeginV1:
+        raise ValueError(_Q_CODEC_INVALID)
+    body = _q_record((
+        ('schema_name', _q_literal(value.schema_name, 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1')),
+        ('schema_version', _q_int(value.schema_version, minimum=1, maximum=1)),
+        ('canonical_request_sha256', _q_hash(value.canonical_request_sha256)),
+        ('admission_block_epoch', _q_int(value.admission_block_epoch, maximum=_INT64_MAX)),
+        ('monotonic_epoch_identity_sha256', _q_hash(value.monotonic_epoch_identity_sha256)),
+        ('now0_monotonic_ns', _q_int(value.now0_monotonic_ns, maximum=_INT64_MAX)),
+        ('wait_target_monotonic_ns', _q_int(value.wait_target_monotonic_ns, maximum=_INT64_MAX)),
+    ))
+    if value.now0_monotonic_ns + _Q_SAMPLE_INTERVAL_NS != value.wait_target_monotonic_ns:
+        raise ValueError(_Q_CODEC_INVALID)
+    return body
+
+
+_Q_SAMPLE1_KEYS = ('admission_block_epoch', 'begin_sha256', 'canonical_request_sha256', 'continuation_sha256', 'monotonic_epoch_identity_sha256', 'now0_monotonic_ns', 'official_launcher_registry', 'sample1_monotonic_ns', 'sample1_root_sha256', 'sample1_row_count', 'sample1_snapshot_file_sha256', 'sample1_utc_us', 'sample1_writer_count', 'schema_name', 'schema_version', 'wait_target_monotonic_ns')
+
+
+def _q_sample1_body(value: HostStoreLegacyWriterQuiescenceSample1ContinuationV1) -> CanonicalRecord:
+    """验证 sample1 的完整语义并构造自排除摘要节点。
+
+    Args:
+        value: 对应完整 DTO。
+    Returns:
+        经验证的 body。
+    Raises:
+        ValueError: 类型、字段或本地关系不合法。
+    """
+    if type(value) is not HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+        raise ValueError(_Q_CODEC_INVALID)
+    body = _q_record((
+        ('schema_name', _q_literal(value.schema_name, 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1')),
+        ('schema_version', _q_int(value.schema_version, minimum=1, maximum=1)),
+        ('canonical_request_sha256', _q_hash(value.canonical_request_sha256)),
+        ('admission_block_epoch', _q_int(value.admission_block_epoch, maximum=_INT64_MAX)),
+        ('monotonic_epoch_identity_sha256', _q_hash(value.monotonic_epoch_identity_sha256)),
+        ('begin_sha256', _q_hash(value.begin_sha256)),
+        ('now0_monotonic_ns', _q_int(value.now0_monotonic_ns, maximum=_INT64_MAX)),
+        ('wait_target_monotonic_ns', _q_int(value.wait_target_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample1_monotonic_ns', _q_int(value.sample1_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample1_utc_us', _q_int(value.sample1_utc_us, maximum=_INT64_MAX)),
+        ('official_launcher_registry', _q_snapshot_node(value.official_launcher_registry)),
+        ('sample1_snapshot_file_sha256', _q_hash(value.sample1_snapshot_file_sha256)),
+        ('sample1_row_count', _q_int(value.sample1_row_count, maximum=_Q_SAMPLE_MAX)),
+        ('sample1_root_sha256', _q_hash(value.sample1_root_sha256)),
+        ('sample1_writer_count', _q_int(value.sample1_writer_count, minimum=0, maximum=0)),
+    ))
+    begin = HostStoreLegacyWriterQuiescenceBeginV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1", schema_version=1,
+        canonical_request_sha256=value.canonical_request_sha256, admission_block_epoch=value.admission_block_epoch,
+        monotonic_epoch_identity_sha256=value.monotonic_epoch_identity_sha256, now0_monotonic_ns=value.now0_monotonic_ns,
+        wait_target_monotonic_ns=value.wait_target_monotonic_ns, begin_sha256=value.begin_sha256,
+    )
+    _q_validate(begin)
+    if value.sample1_monotonic_ns < value.now0_monotonic_ns:
+        raise ValueError(_Q_CODEC_INVALID)
+    _q_validate_sample_inventory(
+        value.official_launcher_registry, value.sample1_snapshot_file_sha256,
+        value.sample1_row_count, value.sample1_root_sha256,
+    )
+    return body
+
+
+_Q_SAMPLE2_KEYS = ('admission_block_epoch', 'canonical_request_sha256', 'continuation_sha256', 'monotonic_epoch_identity_sha256', 'official_launcher_registry', 'sample1_continuation_sha256', 'sample2_monotonic_ns', 'sample2_root_sha256', 'sample2_row_count', 'sample2_snapshot_file_sha256', 'sample2_utc_us', 'sample2_writer_count', 'schema_name', 'schema_version', 'wait_return_monotonic_ns', 'wait_target_monotonic_ns')
+
+
+def _q_sample2_body(value: HostStoreLegacyWriterQuiescenceSample2ContinuationV1) -> CanonicalRecord:
+    """验证 sample2 的完整语义并构造自排除摘要节点。
+
+    Args:
+        value: 对应完整 DTO。
+    Returns:
+        经验证的 body。
+    Raises:
+        ValueError: 类型、字段或本地关系不合法。
+    """
+    if type(value) is not HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+        raise ValueError(_Q_CODEC_INVALID)
+    body = _q_record((
+        ('schema_name', _q_literal(value.schema_name, 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1')),
+        ('schema_version', _q_int(value.schema_version, minimum=1, maximum=1)),
+        ('canonical_request_sha256', _q_hash(value.canonical_request_sha256)),
+        ('admission_block_epoch', _q_int(value.admission_block_epoch, maximum=_INT64_MAX)),
+        ('monotonic_epoch_identity_sha256', _q_hash(value.monotonic_epoch_identity_sha256)),
+        ('sample1_continuation_sha256', _q_hash(value.sample1_continuation_sha256)),
+        ('wait_target_monotonic_ns', _q_int(value.wait_target_monotonic_ns, maximum=_INT64_MAX)),
+        ('wait_return_monotonic_ns', _q_int(value.wait_return_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample2_monotonic_ns', _q_int(value.sample2_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample2_utc_us', _q_int(value.sample2_utc_us, maximum=_INT64_MAX)),
+        ('official_launcher_registry', _q_snapshot_node(value.official_launcher_registry)),
+        ('sample2_snapshot_file_sha256', _q_hash(value.sample2_snapshot_file_sha256)),
+        ('sample2_row_count', _q_int(value.sample2_row_count, maximum=_Q_SAMPLE_MAX)),
+        ('sample2_root_sha256', _q_hash(value.sample2_root_sha256)),
+        ('sample2_writer_count', _q_int(value.sample2_writer_count, minimum=0, maximum=0)),
+    ))
+    if value.wait_return_monotonic_ns < value.wait_target_monotonic_ns or value.sample2_monotonic_ns < value.wait_return_monotonic_ns:
+        raise ValueError(_Q_CODEC_INVALID)
+    _q_validate_sample_inventory(
+        value.official_launcher_registry, value.sample2_snapshot_file_sha256,
+        value.sample2_row_count, value.sample2_root_sha256,
+    )
+    return body
+
+
+_Q_READBACK_KEYS = ('admission_block_epoch', 'canonical_request_sha256', 'official_launcher_count', 'official_launcher_discovery_source_sha256', 'official_launcher_registry_schema_name', 'official_launcher_registry_schema_version', 'official_launcher_root_sha256', 'os_family', 'record_sha256', 'sample1_monotonic_ns', 'sample1_root_sha256', 'sample1_row_count', 'sample1_utc_us', 'sample2_monotonic_ns', 'sample2_root_sha256', 'sample2_row_count', 'sample2_utc_us', 'schema_name', 'schema_version', 'writer_count')
+
+
+def _q_readback_body(value: HostStoreLegacyWriterQuiescenceV1) -> CanonicalRecord:
+    """验证 readback 的完整语义并构造自排除摘要节点。
+
+    Args:
+        value: 对应完整 DTO。
+    Returns:
+        经验证的 body。
+    Raises:
+        ValueError: 类型、字段或本地关系不合法。
+    """
+    if type(value) is not HostStoreLegacyWriterQuiescenceV1:
+        raise ValueError(_Q_CODEC_INVALID)
+    body = _q_record((
+        ('schema_name', _q_literal(value.schema_name, 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1')),
+        ('schema_version', _q_int(value.schema_version, minimum=1, maximum=1)),
+        ('canonical_request_sha256', _q_hash(value.canonical_request_sha256)),
+        ('os_family', _q_os(value.os_family)),
+        ('official_launcher_registry_schema_name', _q_literal(value.official_launcher_registry_schema_name, 'OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1')),
+        ('official_launcher_registry_schema_version', _q_int(value.official_launcher_registry_schema_version, minimum=1, maximum=1)),
+        ('official_launcher_discovery_source_sha256', _q_hash(value.official_launcher_discovery_source_sha256)),
+        ('official_launcher_count', _q_int(value.official_launcher_count, maximum=4096)),
+        ('official_launcher_root_sha256', _q_hash(value.official_launcher_root_sha256)),
+        ('sample1_utc_us', _q_int(value.sample1_utc_us, maximum=_INT64_MAX)),
+        ('sample1_monotonic_ns', _q_int(value.sample1_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample1_row_count', _q_int(value.sample1_row_count, maximum=_Q_SAMPLE_MAX)),
+        ('sample1_root_sha256', _q_hash(value.sample1_root_sha256)),
+        ('sample2_utc_us', _q_int(value.sample2_utc_us, maximum=_INT64_MAX)),
+        ('sample2_monotonic_ns', _q_int(value.sample2_monotonic_ns, maximum=_INT64_MAX)),
+        ('sample2_row_count', _q_int(value.sample2_row_count, maximum=_Q_SAMPLE_MAX)),
+        ('sample2_root_sha256', _q_hash(value.sample2_root_sha256)),
+        ('admission_block_epoch', _q_int(value.admission_block_epoch, maximum=_INT64_MAX)),
+        ('writer_count', _q_int(value.writer_count, minimum=0, maximum=0)),
+    ))
+    if (
+        value.sample2_monotonic_ns < value.sample1_monotonic_ns or value.sample2_utc_us < value.sample1_utc_us
+        or value.sample1_row_count != value.sample2_row_count or value.sample1_root_sha256 != value.sample2_root_sha256
+    ):
+        raise ValueError(_Q_CODEC_INVALID)
+    return body
+
+
+def _q_validate_sample_inventory(snapshot: OfficialLauncherRegistrySnapshotV1, file_hash: str, count: int, root: str) -> None:
+    """核对 continuation 携带的完整 snapshot、文件摘要与零 writer inventory。
+
+    Args:
+        snapshot: 完整中立证据。
+        file_hash: snapshot 文件摘要。
+        count: Host sample 行数。
+        root: Host sample 内容根。
+    Returns:
+        无。
+    Raises:
+        ValueError: 派生字段不符或存在 writer。
+    """
+    raw = _q_json(_q_snapshot_node(snapshot))
+    actual_count, actual_root, writers, _ = _q_inventory(snapshot)
+    if hashlib.sha256(raw).hexdigest() != file_hash or count != actual_count or root != actual_root or writers:
+        raise ValueError(_Q_CODEC_INVALID)
+
+
+def _q_body(value: _QuiescenceRecord) -> CanonicalRecord:
+    """选择确切 DTO 的唯一本地语义投影。
+
+    Args:
+        value: 五种冻结 DTO 之一。
+    Returns:
+        自排除 body。
+    Raises:
+        ValueError: 非冻结类型或语义不合法。
+    """
+    if type(value) is HostStoreLegacyWriterQuiescenceRequestV1:
+        return _q_request_body(value)
+    if type(value) is HostStoreLegacyWriterQuiescenceBeginV1:
+        return _q_begin_body(value)
+    if type(value) is HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+        return _q_sample1_body(value)
+    if type(value) is HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+        return _q_sample2_body(value)
+    if type(value) is HostStoreLegacyWriterQuiescenceV1:
+        return _q_readback_body(value)
+    raise ValueError(_Q_CODEC_INVALID)
+
+
+def _q_self_hash(value: _QuiescenceRecord) -> tuple[str, str]:
+    """读取确切 DTO 的自排除摘要字段名及值。
+
+    Args:
+        value: 冻结 DTO。
+    Returns:
+        摘要字段名和原值。
+    Raises:
+        ValueError: 非冻结类型。
+    """
+    if type(value) is HostStoreLegacyWriterQuiescenceRequestV1:
+        return 'canonical_request_sha256', _q_hash(value.canonical_request_sha256)
+    if type(value) is HostStoreLegacyWriterQuiescenceBeginV1:
+        return 'begin_sha256', _q_hash(value.begin_sha256)
+    if type(value) is HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+        return 'continuation_sha256', _q_hash(value.continuation_sha256)
+    if type(value) is HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+        return 'continuation_sha256', _q_hash(value.continuation_sha256)
+    if type(value) is HostStoreLegacyWriterQuiescenceV1:
+        return 'record_sha256', _q_hash(value.record_sha256)
+    raise ValueError(_Q_CODEC_INVALID)
+
+
+def _q_validate(value: _QuiescenceRecord) -> CanonicalRecord:
+    """复核本地语义与自排除摘要。
+
+    Args:
+        value: 完整 DTO。
+    Returns:
+        已验证 body。
+    Raises:
+        ValueError: 本地语义或摘要不一致。
+    """
+    body = _q_body(value)
+    _, digest = _q_self_hash(value)
+    if hashlib.sha256(_q_json(body)).hexdigest() != digest:
+        raise ValueError(_Q_CODEC_INVALID)
+    return body
+
+
+def _q_finish(value: _QuiescenceRecordT) -> _QuiescenceRecordT:
+    """由本 owner 的语义构造步骤最后计算摘要并重新校验。
+
+    Args:
+        value: 本地明确字段构造的暂存 DTO，摘要尚未计算。
+    Returns:
+        完整已核验的同类型 DTO。
+    Raises:
+        ValueError: 本地字段或语义不合法。
+    """
+    body = _q_body(value)
+    name, _ = _q_self_hash(value)
+    completed = replace(value, **{name: hashlib.sha256(_q_json(body)).hexdigest()})
+    _q_validate(completed)
+    return completed
+
+
+def _q_encode(value: _QuiescenceRecord) -> bytes:
+    """完整重验后编码唯一规范字节。
+
+    Args:
+        value: 原完整 DTO。
+    Returns:
+        规范 UTF-8。
+    Raises:
+        ValueError: DTO 不合法。
+    """
+    body = _q_validate(value)
+    name, digest = _q_self_hash(value)
+    return _q_json(_q_record((*body.entries, (name, digest))))
+
+
+def _q_parse(payload: bytes, keys: tuple[str, ...]) -> dict[str, CanonicalValue]:
+    """严格读取原始字节和精确键集。
+
+    Args:
+        payload: 完整原始 bytes。
+        keys: 固定完整键集。
+    Returns:
+        原字段节点。
+    Raises:
+        ValueError: 编码、语法或键集不合法。
+    """
+    if type(payload) is not bytes:
+        raise ValueError(_Q_CODEC_INVALID)
+    return _q_fields(parse_canonical_json(payload, max_bytes=max(1, len(payload))), keys)
+
+
+def encode_host_store_legacy_writer_quiescence_request_v1(request: HostStoreLegacyWriterQuiescenceRequestV1) -> bytes:
+    """编码完整 request 证据。
+
+    Args:
+        request: 原 DTO。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 本地语义或摘要不合法。
+    """
+    return _q_encode(request)
+
+
+def decode_host_store_legacy_writer_quiescence_request_v1(payload: bytes) -> HostStoreLegacyWriterQuiescenceRequestV1:
+    """从完整原字节恢复 request 并独立重算摘要。
+
+    Args:
+        payload: 原始规范字节。
+    Returns:
+        通过本地完整验证的 DTO。
+    Raises:
+        ValueError: 类型、编码、语义或摘要不合法。
+    """
+    values = _q_parse(payload, _Q_REQUEST_KEYS)
+    require_bounded_integer(values['sample_interval_ns'], minimum=500000000, maximum=500000000)
+    _q_literal(_q_string(values['schema_name']), 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1')
+    require_bounded_integer(values['schema_version'], minimum=1, maximum=1)
+    value = HostStoreLegacyWriterQuiescenceRequestV1(
+        schema_name='HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1',
+        schema_version=1,
+        outer_attempt_id=_q_decode_hex(values['outer_attempt_id'], 16),
+        os_family=_q_os(_q_string(values['os_family'])),
+        workspace_root=Path(_q_path_text(_q_string(values['workspace_root']))),
+        workspace_identity_sha256=_q_hash(_q_string(values['workspace_identity_sha256'])),
+        db_path=Path(_q_path_text(_q_string(values['db_path']))),
+        database_identity_sha256=_q_hash(_q_string(values['database_identity_sha256'])),
+        parent_path=Path(_q_path_text(_q_string(values['parent_path']))),
+        parent_identity_sha256=_q_hash(_q_string(values['parent_identity_sha256'])),
+        p0_accepted_implementation_sha256=_q_hash(_q_string(values['p0_accepted_implementation_sha256'])),
+        f0_core_accepted_implementation_sha256=_q_hash(_q_string(values['f0_core_accepted_implementation_sha256'])),
+        f0_deployment_accepted_implementation_sha256=_q_hash(_q_string(values['f0_deployment_accepted_implementation_sha256'])),
+        f0_deployment_install_receipt_sha256=_q_hash(_q_string(values['f0_deployment_install_receipt_sha256'])),
+        admission_block_epoch=require_bounded_integer(values['admission_block_epoch'], minimum=0, maximum=_INT64_MAX),
+        official_launcher_registry=_q_decode_snapshot(values['official_launcher_registry']),
+        nonce=_q_decode_hex(values['nonce'], 32),
+        issued_at_utc_us=require_bounded_integer(values['issued_at_utc_us'], minimum=0, maximum=_INT64_MAX),
+        expires_at_utc_us=require_bounded_integer(values['expires_at_utc_us'], minimum=0, maximum=_INT64_MAX),
+        issued_monotonic_ns=require_bounded_integer(values['issued_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        expires_monotonic_ns=require_bounded_integer(values['expires_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample_interval_ns=500000000,
+        canonical_request_sha256=_q_hash(_q_string(values['canonical_request_sha256'])),
+    )
+    if _q_encode(value) != payload:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def encode_host_store_legacy_writer_quiescence_begin_v1(begin: HostStoreLegacyWriterQuiescenceBeginV1) -> bytes:
+    """编码完整 begin 证据。
+
+    Args:
+        begin: 原 DTO。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 本地语义或摘要不合法。
+    """
+    return _q_encode(begin)
+
+
+def decode_host_store_legacy_writer_quiescence_begin_v1(payload: bytes) -> HostStoreLegacyWriterQuiescenceBeginV1:
+    """从完整原字节恢复 begin 并独立重算摘要。
+
+    Args:
+        payload: 原始规范字节。
+    Returns:
+        通过本地完整验证的 DTO。
+    Raises:
+        ValueError: 类型、编码、语义或摘要不合法。
+    """
+    values = _q_parse(payload, _Q_BEGIN_KEYS)
+    _q_literal(_q_string(values['schema_name']), 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1')
+    require_bounded_integer(values['schema_version'], minimum=1, maximum=1)
+    value = HostStoreLegacyWriterQuiescenceBeginV1(
+        schema_name='HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1',
+        schema_version=1,
+        canonical_request_sha256=_q_hash(_q_string(values['canonical_request_sha256'])),
+        admission_block_epoch=require_bounded_integer(values['admission_block_epoch'], minimum=0, maximum=_INT64_MAX),
+        monotonic_epoch_identity_sha256=_q_hash(_q_string(values['monotonic_epoch_identity_sha256'])),
+        now0_monotonic_ns=require_bounded_integer(values['now0_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        wait_target_monotonic_ns=require_bounded_integer(values['wait_target_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        begin_sha256=_q_hash(_q_string(values['begin_sha256'])),
+    )
+    if _q_encode(value) != payload:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def encode_host_store_legacy_writer_quiescence_sample1_continuation_v1(continuation: HostStoreLegacyWriterQuiescenceSample1ContinuationV1) -> bytes:
+    """编码完整 sample1 证据。
+
+    Args:
+        continuation: 原 DTO。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 本地语义或摘要不合法。
+    """
+    return _q_encode(continuation)
+
+
+def decode_host_store_legacy_writer_quiescence_sample1_continuation_v1(payload: bytes) -> HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+    """从完整原字节恢复 sample1 并独立重算摘要。
+
+    Args:
+        payload: 原始规范字节。
+    Returns:
+        通过本地完整验证的 DTO。
+    Raises:
+        ValueError: 类型、编码、语义或摘要不合法。
+    """
+    values = _q_parse(payload, _Q_SAMPLE1_KEYS)
+    require_bounded_integer(values['sample1_writer_count'], minimum=0, maximum=0)
+    _q_literal(_q_string(values['schema_name']), 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1')
+    require_bounded_integer(values['schema_version'], minimum=1, maximum=1)
+    value = HostStoreLegacyWriterQuiescenceSample1ContinuationV1(
+        schema_name='HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1',
+        schema_version=1,
+        canonical_request_sha256=_q_hash(_q_string(values['canonical_request_sha256'])),
+        admission_block_epoch=require_bounded_integer(values['admission_block_epoch'], minimum=0, maximum=_INT64_MAX),
+        monotonic_epoch_identity_sha256=_q_hash(_q_string(values['monotonic_epoch_identity_sha256'])),
+        begin_sha256=_q_hash(_q_string(values['begin_sha256'])),
+        now0_monotonic_ns=require_bounded_integer(values['now0_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        wait_target_monotonic_ns=require_bounded_integer(values['wait_target_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample1_monotonic_ns=require_bounded_integer(values['sample1_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample1_utc_us=require_bounded_integer(values['sample1_utc_us'], minimum=0, maximum=_INT64_MAX),
+        official_launcher_registry=_q_decode_snapshot(values['official_launcher_registry']),
+        sample1_snapshot_file_sha256=_q_hash(_q_string(values['sample1_snapshot_file_sha256'])),
+        sample1_row_count=require_bounded_integer(values['sample1_row_count'], minimum=0, maximum=_Q_SAMPLE_MAX),
+        sample1_root_sha256=_q_hash(_q_string(values['sample1_root_sha256'])),
+        sample1_writer_count=0,
+        continuation_sha256=_q_hash(_q_string(values['continuation_sha256'])),
+    )
+    if _q_encode(value) != payload:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def encode_host_store_legacy_writer_quiescence_sample2_continuation_v1(continuation: HostStoreLegacyWriterQuiescenceSample2ContinuationV1) -> bytes:
+    """编码完整 sample2 证据。
+
+    Args:
+        continuation: 原 DTO。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 本地语义或摘要不合法。
+    """
+    return _q_encode(continuation)
+
+
+def decode_host_store_legacy_writer_quiescence_sample2_continuation_v1(payload: bytes) -> HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+    """从完整原字节恢复 sample2 并独立重算摘要。
+
+    Args:
+        payload: 原始规范字节。
+    Returns:
+        通过本地完整验证的 DTO。
+    Raises:
+        ValueError: 类型、编码、语义或摘要不合法。
+    """
+    values = _q_parse(payload, _Q_SAMPLE2_KEYS)
+    require_bounded_integer(values['sample2_writer_count'], minimum=0, maximum=0)
+    _q_literal(_q_string(values['schema_name']), 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1')
+    require_bounded_integer(values['schema_version'], minimum=1, maximum=1)
+    value = HostStoreLegacyWriterQuiescenceSample2ContinuationV1(
+        schema_name='HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1',
+        schema_version=1,
+        canonical_request_sha256=_q_hash(_q_string(values['canonical_request_sha256'])),
+        admission_block_epoch=require_bounded_integer(values['admission_block_epoch'], minimum=0, maximum=_INT64_MAX),
+        monotonic_epoch_identity_sha256=_q_hash(_q_string(values['monotonic_epoch_identity_sha256'])),
+        sample1_continuation_sha256=_q_hash(_q_string(values['sample1_continuation_sha256'])),
+        wait_target_monotonic_ns=require_bounded_integer(values['wait_target_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        wait_return_monotonic_ns=require_bounded_integer(values['wait_return_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample2_monotonic_ns=require_bounded_integer(values['sample2_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample2_utc_us=require_bounded_integer(values['sample2_utc_us'], minimum=0, maximum=_INT64_MAX),
+        official_launcher_registry=_q_decode_snapshot(values['official_launcher_registry']),
+        sample2_snapshot_file_sha256=_q_hash(_q_string(values['sample2_snapshot_file_sha256'])),
+        sample2_row_count=require_bounded_integer(values['sample2_row_count'], minimum=0, maximum=_Q_SAMPLE_MAX),
+        sample2_root_sha256=_q_hash(_q_string(values['sample2_root_sha256'])),
+        sample2_writer_count=0,
+        continuation_sha256=_q_hash(_q_string(values['continuation_sha256'])),
+    )
+    if _q_encode(value) != payload:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def encode_host_store_legacy_writer_quiescence_v1(readback: HostStoreLegacyWriterQuiescenceV1) -> bytes:
+    """编码完整 readback 证据。
+
+    Args:
+        readback: 原 DTO。
+    Returns:
+        唯一规范字节。
+    Raises:
+        ValueError: 本地语义或摘要不合法。
+    """
+    return _q_encode(readback)
+
+
+def decode_host_store_legacy_writer_quiescence_v1(payload: bytes) -> HostStoreLegacyWriterQuiescenceV1:
+    """从完整原字节恢复 readback 并独立重算摘要。
+
+    Args:
+        payload: 原始规范字节。
+    Returns:
+        通过本地完整验证的 DTO。
+    Raises:
+        ValueError: 类型、编码、语义或摘要不合法。
+    """
+    values = _q_parse(payload, _Q_READBACK_KEYS)
+    require_bounded_integer(values['writer_count'], minimum=0, maximum=0)
+    _q_literal(_q_string(values['schema_name']), 'HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1')
+    require_bounded_integer(values['schema_version'], minimum=1, maximum=1)
+    _q_literal(_q_string(values['official_launcher_registry_schema_name']), 'OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1')
+    require_bounded_integer(values['official_launcher_registry_schema_version'], minimum=1, maximum=1)
+    value = HostStoreLegacyWriterQuiescenceV1(
+        schema_name='HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1',
+        schema_version=1,
+        canonical_request_sha256=_q_hash(_q_string(values['canonical_request_sha256'])),
+        os_family=_q_os(_q_string(values['os_family'])),
+        official_launcher_registry_schema_name='OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1',
+        official_launcher_registry_schema_version=1,
+        official_launcher_discovery_source_sha256=_q_hash(_q_string(values['official_launcher_discovery_source_sha256'])),
+        official_launcher_count=require_bounded_integer(values['official_launcher_count'], minimum=0, maximum=4096),
+        official_launcher_root_sha256=_q_hash(_q_string(values['official_launcher_root_sha256'])),
+        sample1_utc_us=require_bounded_integer(values['sample1_utc_us'], minimum=0, maximum=_INT64_MAX),
+        sample1_monotonic_ns=require_bounded_integer(values['sample1_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample1_row_count=require_bounded_integer(values['sample1_row_count'], minimum=0, maximum=_Q_SAMPLE_MAX),
+        sample1_root_sha256=_q_hash(_q_string(values['sample1_root_sha256'])),
+        sample2_utc_us=require_bounded_integer(values['sample2_utc_us'], minimum=0, maximum=_INT64_MAX),
+        sample2_monotonic_ns=require_bounded_integer(values['sample2_monotonic_ns'], minimum=0, maximum=_INT64_MAX),
+        sample2_row_count=require_bounded_integer(values['sample2_row_count'], minimum=0, maximum=_Q_SAMPLE_MAX),
+        sample2_root_sha256=_q_hash(_q_string(values['sample2_root_sha256'])),
+        admission_block_epoch=require_bounded_integer(values['admission_block_epoch'], minimum=0, maximum=_INT64_MAX),
+        writer_count=0,
+        record_sha256=_q_hash(_q_string(values['record_sha256'])),
+    )
+    if _q_encode(value) != payload:
+        raise ValueError(_Q_CODEC_INVALID)
+    return value
+
+
+def build_host_store_legacy_writer_quiescence_request_v1(
+    *, os_family: Literal["MACOS", "LINUX"], workspace_root: Path, workspace_identity_sha256: str,
+    db_path: Path, database_identity_sha256: str, parent_path: Path, parent_identity_sha256: str,
+    p0_accepted_implementation_sha256: str, f0_core_accepted_implementation_sha256: str,
+    f0_deployment_accepted_implementation_sha256: str, f0_deployment_install_receipt_sha256: str,
+    outer_attempt_id: bytes, admission_block_epoch: int, official_launcher_registry: OfficialLauncherRegistrySnapshotV1,
+    nonce: bytes, issued_at_utc_us: int, expires_at_utc_us: int, issued_monotonic_ns: int, expires_monotonic_ns: int,
+) -> HostStoreLegacyWriterQuiescenceRequestV1:
+    """从显式语义输入构造唯一双样本请求并最后计算摘要。
+
+    Args:
+        os_family: 冻结操作系统字面。
+        workspace_root: 合成或已绑定工作区的绝对路径。
+        workspace_identity_sha256: 工作区身份摘要。
+        db_path: HostStore 绝对路径。
+        database_identity_sha256: 数据库身份摘要。
+        parent_path: 父目录绝对路径。
+        parent_identity_sha256: 父目录身份摘要。
+        p0_accepted_implementation_sha256: P0 实现身份。
+        f0_core_accepted_implementation_sha256: F0 core 实现身份。
+        f0_deployment_accepted_implementation_sha256: deployment 实现身份。
+        f0_deployment_install_receipt_sha256: 安装回执身份。
+        outer_attempt_id: 唯一外层 attempt bytes16。
+        admission_block_epoch: 当前准入屏障代。
+        official_launcher_registry: 完整中立启动器快照。
+        nonce: 精确 bytes32 的请求熵。
+        issued_at_utc_us: 签发 UTC 微秒。
+        expires_at_utc_us: UTC 有效期上界。
+        issued_monotonic_ns: 签发单调纳秒。
+        expires_monotonic_ns: 单调期限上界。
+    Returns:
+        通过完整校验并含自排除摘要的请求。
+    Raises:
+        ValueError: 类型、路径、时间、快照或身份不合法。
+    """
+    return _q_finish(HostStoreLegacyWriterQuiescenceRequestV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1", schema_version=1,
+        outer_attempt_id=outer_attempt_id, os_family=os_family, workspace_root=workspace_root,
+        workspace_identity_sha256=workspace_identity_sha256, db_path=db_path,
+        database_identity_sha256=database_identity_sha256, parent_path=parent_path,
+        parent_identity_sha256=parent_identity_sha256, p0_accepted_implementation_sha256=p0_accepted_implementation_sha256,
+        f0_core_accepted_implementation_sha256=f0_core_accepted_implementation_sha256,
+        f0_deployment_accepted_implementation_sha256=f0_deployment_accepted_implementation_sha256,
+        f0_deployment_install_receipt_sha256=f0_deployment_install_receipt_sha256,
+        admission_block_epoch=admission_block_epoch, official_launcher_registry=official_launcher_registry,
+        nonce=nonce, issued_at_utc_us=issued_at_utc_us, expires_at_utc_us=expires_at_utc_us,
+        issued_monotonic_ns=issued_monotonic_ns, expires_monotonic_ns=expires_monotonic_ns,
+        sample_interval_ns=500000000, canonical_request_sha256="0" * 64,
+    ))
+
+
+_QCheckpointPhase = Literal["INITIAL", "POST_PROVIDER1", "RESUME", "POST_WAIT", "POST_PROVIDER2"]
+_QCheckpointDetails = tuple[
+    _QuiescenceErrorDetail, _QuiescenceErrorDetail, _QuiescenceErrorDetail,
+    _QuiescenceErrorDetail, _QuiescenceErrorDetail, _QuiescenceErrorDetail, _QuiescenceErrorDetail,
+]
+_Q_CHECK_DETAILS: dict[_QCheckpointPhase, _QCheckpointDetails] = {
+    "INITIAL": (
+        "CANCEL_BEFORE_START", "CANCELLATION_EXCEPTION_BEFORE_START", "MONOTONIC_EPOCH_IDENTITY_INVALID_INITIAL",
+        "CLOCK_EXCEPTION_INITIAL", "CLOCK_NON_INTEGER_INITIAL", "CLOCK_NEGATIVE_INITIAL", "DEADLINE_BEFORE_START",
+    ),
+    "POST_PROVIDER1": (
+        "CANCEL_DURING_PROVIDER1", "CANCELLATION_EXCEPTION_POST_PROVIDER1", "MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER1",
+        "CLOCK_EXCEPTION_POST_PROVIDER1", "CLOCK_NON_INTEGER_POST_PROVIDER1", "CLOCK_ROLLBACK_POST_PROVIDER1",
+        "PROVIDER1_RETURN_AT_OR_AFTER_EXPIRY",
+    ),
+    "RESUME": (
+        "CANCEL_BEFORE_RESUME_WAIT", "CANCELLATION_EXCEPTION_BEFORE_RESUME_WAIT", "MONOTONIC_EPOCH_IDENTITY_DRIFT_BEFORE_RESUME_WAIT",
+        "CLOCK_EXCEPTION_RESUME", "CLOCK_NON_INTEGER_RESUME", "CLOCK_ROLLBACK_RESUME", "RESUME_AT_OR_AFTER_EXPIRY",
+    ),
+    "POST_WAIT": (
+        "CANCEL_DURING_WAIT", "CANCELLATION_EXCEPTION_POST_WAIT", "MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_WAIT",
+        "CLOCK_EXCEPTION_POST_WAIT", "CLOCK_NON_INTEGER_POST_WAIT", "CLOCK_ROLLBACK_POST_WAIT", "WAIT_RETURN_AT_OR_AFTER_EXPIRY",
+    ),
+    "POST_PROVIDER2": (
+        "CANCEL_DURING_PROVIDER2", "CANCELLATION_EXCEPTION_POST_PROVIDER2", "MONOTONIC_EPOCH_IDENTITY_DRIFT_POST_PROVIDER2",
+        "CLOCK_EXCEPTION_POST_PROVIDER2", "CLOCK_NON_INTEGER_POST_PROVIDER2", "CLOCK_ROLLBACK_POST_PROVIDER2",
+        "PROVIDER2_RETURN_AT_OR_AFTER_EXPIRY",
+    ),
+}
+
+
+def _q_checkpoint(
+    *, phase: _QCheckpointPhase, clock: HostStoreQuiescenceMonotonicClockV1,
+    cancellation: HostStoreQuiescenceCancellationV1, expected_epoch: str | None, minimum: int, expires: int,
+) -> tuple[str, int]:
+    """唯一执行 cancel→epoch→fresh clock 的闭集短路顺序。
+
+    Args:
+        phase: 五个冻结检查点之一。
+        clock: 显式单调时钟。
+        cancellation: 同一显式取消令牌。
+        expected_epoch: BEGIN 时的时钟代，初始检查时为 None。
+        minimum: 当前时间必须达到的前驱下界。
+        expires: 不包含的到期时间。
+    Returns:
+        已验证时钟代与本次唯一 fresh clock。
+    Raises:
+        HostStoreQuiescenceError: 当前最高优先级检查失败。
+    """
+    cancel, cancellation_exception, epoch_failure, clock_exception, clock_type, clock_rollback, deadline = _Q_CHECK_DETAILS[phase]
+    try:
+        if cancellation.raise_if_cancelled() is not None:
+            raise RuntimeError("取消协议返回类型无效")
+    except OfficialLauncherEvidenceError as error:
+        if error.code is OfficialLauncherEvidenceErrorCodeV1.CANCELLED:
+            raise _q_error("HOST_STORE_QUIESCENCE_CANCELLED", cancel) from None
+        raise _q_error("HOST_STORE_QUIESCENCE_CANCELLATION_FAILED", cancellation_exception) from None
+    except Exception:
+        raise _q_error("HOST_STORE_QUIESCENCE_CANCELLATION_FAILED", cancellation_exception) from None
+    try:
+        epoch = clock.monotonic_epoch_identity_sha256()
+    except Exception:
+        raise _q_error("HOST_STORE_QUIESCENCE_MONOTONIC_EPOCH_INVALID", epoch_failure) from None
+    if type(epoch) is not str or _HEX64.fullmatch(epoch) is None or expected_epoch is not None and epoch != expected_epoch:
+        raise _q_error("HOST_STORE_QUIESCENCE_MONOTONIC_EPOCH_INVALID", epoch_failure)
+    try:
+        now = clock.now_monotonic_ns()
+    except Exception:
+        raise _q_error("HOST_STORE_QUIESCENCE_CLOCK_FAILED", clock_exception) from None
+    if type(now) is not int:
+        raise _q_error("HOST_STORE_QUIESCENCE_CLOCK_INVALID", clock_type)
+    if now < 0 or now < minimum:
+        raise _q_error("HOST_STORE_QUIESCENCE_CLOCK_INVALID", clock_rollback)
+    if now >= expires:
+        raise _q_error("HOST_STORE_QUIESCENCE_TIMEOUT", deadline)
+    return epoch, now
+
+
+def _q_begin_context(request: HostStoreLegacyWriterQuiescenceRequestV1, begin: HostStoreLegacyWriterQuiescenceBeginV1) -> None:
+    """在调用外部边界前验证完整 BEGIN 与当前请求关系。
+
+    Args:
+        request: 已验证请求。
+        begin: 原完整 BEGIN。
+    Returns:
+        无。
+    Raises:
+        HostStoreQuiescenceError: 请求绑定、hash 或目标关系不符。
+    """
+    if (
+        type(begin) is not HostStoreLegacyWriterQuiescenceBeginV1
+        or begin.canonical_request_sha256 != request.canonical_request_sha256
+        or type(begin.admission_block_epoch) is not int or begin.admission_block_epoch != request.admission_block_epoch
+    ):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "BEGIN_REQUEST_MISMATCH")
+    if (
+        type(begin.now0_monotonic_ns) is not int or type(begin.wait_target_monotonic_ns) is not int
+        or not request.issued_monotonic_ns <= begin.now0_monotonic_ns < request.expires_monotonic_ns
+        or begin.wait_target_monotonic_ns != begin.now0_monotonic_ns + _Q_SAMPLE_INTERVAL_NS
+        or not begin.wait_target_monotonic_ns <= _INT64_MAX or begin.wait_target_monotonic_ns >= request.expires_monotonic_ns
+    ):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "BEGIN_WAIT_TARGET_INVALID")
+    try:
+        _q_validate(begin)
+    except ValueError:
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "BEGIN_REQUEST_MISMATCH") from None
+
+
+def _q_utc(request: HostStoreLegacyWriterQuiescenceRequestV1, now: int, *, ordinal: Literal[1, 2]) -> int:
+    """以 request-relative 整数差推导 UTC，不读取环境时钟。
+
+    Args:
+        request: 已验证请求。
+        now: 对应样本的单调纳秒。
+        ordinal: 样本序号。
+    Returns:
+        精确整数 UTC 微秒。
+    Raises:
+        HostStoreQuiescenceError: 相对偏移为负或 UTC 溢出。
+    """
+    delta = now - request.issued_monotonic_ns
+    if delta < 0:
+        detail: _QuiescenceErrorDetail = "UTC_DERIVATION_NEGATIVE_SAMPLE1" if ordinal == 1 else "UTC_DERIVATION_NEGATIVE_SAMPLE2"
+        raise _q_error("HOST_STORE_QUIESCENCE_CLOCK_INVALID", detail)
+    utc = request.issued_at_utc_us + delta // 1000
+    if utc > _INT64_MAX:
+        overflow: _QuiescenceErrorDetail = "UTC_DERIVATION_OVERFLOW_SAMPLE1" if ordinal == 1 else "UTC_DERIVATION_OVERFLOW_SAMPLE2"
+        raise _q_error("HOST_STORE_QUIESCENCE_CLOCK_INVALID", overflow)
+    return utc
+
+
+def _q_observed_snapshot(
+    candidate: OfficialLauncherRegistrySnapshotV1 | None, expected: OfficialLauncherRegistrySnapshotV1, *, ordinal: Literal[1, 2],
+) -> tuple[bytes, int, str]:
+    """先核唯一中立证据及完整字节相等，再核 Host inventory 和 writer。
+
+    Args:
+        candidate: provider 返回的完整候选。
+        expected: 请求绑定的完整 snapshot。
+        ordinal: 当前样本序号。
+    Returns:
+        snapshot 文件字节、完整行数和内容根。
+    Raises:
+        HostStoreQuiescenceError: 证据非法、漂移或存在 writer。
+    """
+    if candidate is None:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID", "SNAPSHOT_OBSERVATION_ROW_INVALID")
+    try:
+        raw = encode_official_launcher_registry_snapshot_v1(candidate)
+    except OfficialLauncherEvidenceError:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID", "SNAPSHOT_OBSERVATION_ROW_INVALID") from None
+    if raw != encode_official_launcher_registry_snapshot_v1(expected):
+        detail: _QuiescenceErrorDetail = "SNAPSHOT1_REQUEST_MISMATCH" if ordinal == 1 else "SNAPSHOT2_REQUEST_MISMATCH"
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_SNAPSHOT_DRIFT", detail)
+    try:
+        count, root, writers, index = _q_inventory(candidate)
+    except ValueError:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID", "SNAPSHOT_OBSERVATION_ROW_INVALID") from None
+    if writers:
+        writer_detail: _QuiescenceErrorDetail = "WRITER_PRESENT_SAMPLE1" if ordinal == 1 else "WRITER_PRESENT_SAMPLE2"
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_WRITER_PRESENT", writer_detail, index=index)
+    return raw, count, root
+
+
+def _q_sample1_context(
+    request: HostStoreLegacyWriterQuiescenceRequestV1, sample: HostStoreLegacyWriterQuiescenceSample1ContinuationV1,
+) -> None:
+    """独立重新验证已携首样本的完整续接上下文。
+
+    Args:
+        request: 已验证请求。
+        sample: 首样本完整续接记录。
+    Returns:
+        无。
+    Raises:
+        HostStoreQuiescenceError: 请求、hash、时间或 snapshot 上下文不符。
+    """
+    if (
+        type(sample) is not HostStoreLegacyWriterQuiescenceSample1ContinuationV1
+        or sample.canonical_request_sha256 != request.canonical_request_sha256
+        or type(sample.admission_block_epoch) is not int or sample.admission_block_epoch != request.admission_block_epoch
+    ):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE1_REQUEST_MISMATCH")
+    try:
+        _q_validate(sample)
+        _q_begin_context(request, HostStoreLegacyWriterQuiescenceBeginV1(
+            schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1", schema_version=1,
+            canonical_request_sha256=sample.canonical_request_sha256, admission_block_epoch=sample.admission_block_epoch,
+            monotonic_epoch_identity_sha256=sample.monotonic_epoch_identity_sha256, now0_monotonic_ns=sample.now0_monotonic_ns,
+            wait_target_monotonic_ns=sample.wait_target_monotonic_ns, begin_sha256=sample.begin_sha256,
+        ))
+    except (ValueError, HostStoreQuiescenceError):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE1_CONTINUATION_HASH_MISMATCH") from None
+    if sample.sample1_monotonic_ns >= request.expires_monotonic_ns:
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE1_CONTINUATION_HASH_MISMATCH")
+    _q_observed_snapshot(sample.official_launcher_registry, request.official_launcher_registry, ordinal=1)
+    if sample.sample1_utc_us != _q_utc(request, sample.sample1_monotonic_ns, ordinal=1):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE1_CONTINUATION_HASH_MISMATCH")
+
+
+def _q_sample2_context(
+    request: HostStoreLegacyWriterQuiescenceRequestV1, sample1: HostStoreLegacyWriterQuiescenceSample1ContinuationV1,
+    sample2: HostStoreLegacyWriterQuiescenceSample2ContinuationV1,
+) -> None:
+    """重新验证第二样本与请求、首样本和既定等待目标的关系。
+
+    Args:
+        request: 已验证请求。
+        sample1: 已验证首样本。
+        sample2: 原第二样本。
+    Returns:
+        无。
+    Raises:
+        HostStoreQuiescenceError: 请求、hash chain、snapshot 或时间关系不符。
+    """
+    if (
+        type(sample2) is not HostStoreLegacyWriterQuiescenceSample2ContinuationV1
+        or sample2.canonical_request_sha256 != request.canonical_request_sha256
+        or type(sample2.admission_block_epoch) is not int or sample2.admission_block_epoch != request.admission_block_epoch
+    ):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE2_REQUEST_MISMATCH")
+    try:
+        _q_validate(sample2)
+    except ValueError:
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE2_CONTINUATION_HASH_MISMATCH") from None
+    if (
+        sample2.sample1_continuation_sha256 != sample1.continuation_sha256
+        or sample2.monotonic_epoch_identity_sha256 != sample1.monotonic_epoch_identity_sha256
+        or sample2.wait_target_monotonic_ns != sample1.wait_target_monotonic_ns
+        or sample2.wait_return_monotonic_ns < sample1.sample1_monotonic_ns
+        or sample2.sample2_monotonic_ns >= request.expires_monotonic_ns
+    ):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE2_CONTINUATION_HASH_MISMATCH")
+    _q_observed_snapshot(sample2.official_launcher_registry, request.official_launcher_registry, ordinal=2)
+    if (
+        encode_official_launcher_registry_snapshot_v1(sample2.official_launcher_registry)
+        != encode_official_launcher_registry_snapshot_v1(sample1.official_launcher_registry)
+    ):
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_SNAPSHOT_DRIFT", "SNAPSHOT2_SAMPLE1_MISMATCH")
+    if sample2.sample2_utc_us != _q_utc(request, sample2.sample2_monotonic_ns, ordinal=2):
+        raise _q_error("HOST_STORE_QUIESCENCE_CONTINUATION_INVALID", "SAMPLE2_CONTINUATION_HASH_MISMATCH")
+
+
+def begin_host_store_legacy_writer_quiescence_v1(
+    *, request: HostStoreLegacyWriterQuiescenceRequestV1, monotonic_clock: HostStoreQuiescenceMonotonicClockV1,
+    cancellation: HostStoreQuiescenceCancellationV1,
+) -> HostStoreLegacyWriterQuiescenceBeginV1:
+    """先校验请求再执行首个检查点并冻结等待目标。
+
+    Args:
+        request: 完整请求。
+        monotonic_clock: 显式单调时钟。
+        cancellation: 显式取消令牌。
+    Returns:
+        含精确时钟代和等待目标的 BEGIN。
+    Raises:
+        ValueError: 请求 codec 不合法。
+        HostStoreQuiescenceError: 取消、时钟代、时间或目标检查失败。
+    """
+    _q_validate(request)
+    epoch, now = _q_checkpoint(
+        phase="INITIAL", clock=monotonic_clock, cancellation=cancellation, expected_epoch=None,
+        minimum=request.issued_monotonic_ns, expires=request.expires_monotonic_ns,
+    )
+    target = now + _Q_SAMPLE_INTERVAL_NS
+    if target > _INT64_MAX or target >= request.expires_monotonic_ns:
+        raise _q_error("HOST_STORE_QUIESCENCE_TIMEOUT", "DEADLINE_BEFORE_START")
+    return _q_finish(HostStoreLegacyWriterQuiescenceBeginV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1", schema_version=1,
+        canonical_request_sha256=request.canonical_request_sha256, admission_block_epoch=request.admission_block_epoch,
+        monotonic_epoch_identity_sha256=epoch, now0_monotonic_ns=now, wait_target_monotonic_ns=target,
+        begin_sha256="0" * 64,
+    ))
+
+
+def capture_host_store_legacy_writer_quiescence_sample1_v1(
+    *, request: HostStoreLegacyWriterQuiescenceRequestV1, begin: HostStoreLegacyWriterQuiescenceBeginV1,
+    registry_provider: OfficialLauncherRegistrySnapshotProviderV1, monotonic_clock: HostStoreQuiescenceMonotonicClockV1,
+    cancellation: HostStoreQuiescenceCancellationV1,
+) -> HostStoreLegacyWriterQuiescenceSample1ContinuationV1:
+    """恰一次采首样本，并在 provider 返回后按固定优先级检查。
+
+    Args:
+        request: 完整请求。
+        begin: 已冻结 BEGIN。
+        registry_provider: 显式中立证据 provider。
+        monotonic_clock: 与 BEGIN 同代的时钟。
+        cancellation: 同一取消令牌。
+    Returns:
+        可编码后交持久所有者保管的完整首样本。
+    Raises:
+        ValueError: 请求 codec 不合法。
+        HostStoreQuiescenceError: 续接、外部检查或证据失败。
+    """
+    _q_validate(request)
+    _q_begin_context(request, begin)
+    candidate: OfficialLauncherRegistrySnapshotV1 | None = None
+    pending_exception = False
+    try:
+        candidate = registry_provider.build_snapshot_v1(
+            deadline_monotonic_ns=request.expires_monotonic_ns, cancellation=cancellation,
+        )
+    except Exception:
+        pending_exception = True
+    epoch, now = _q_checkpoint(
+        phase="POST_PROVIDER1", clock=monotonic_clock, cancellation=cancellation,
+        expected_epoch=begin.monotonic_epoch_identity_sha256, minimum=begin.now0_monotonic_ns,
+        expires=request.expires_monotonic_ns,
+    )
+    if pending_exception:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_PROVIDER_FAILED", "PROVIDER1_EXCEPTION")
+    raw, count, root = _q_observed_snapshot(candidate, request.official_launcher_registry, ordinal=1)
+    if candidate is None:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID", "SNAPSHOT_OBSERVATION_ROW_INVALID")
+    utc = _q_utc(request, now, ordinal=1)
+    return _q_finish(HostStoreLegacyWriterQuiescenceSample1ContinuationV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1", schema_version=1,
+        canonical_request_sha256=request.canonical_request_sha256, admission_block_epoch=request.admission_block_epoch,
+        monotonic_epoch_identity_sha256=epoch, begin_sha256=begin.begin_sha256,
+        now0_monotonic_ns=begin.now0_monotonic_ns, wait_target_monotonic_ns=begin.wait_target_monotonic_ns,
+        sample1_monotonic_ns=now, sample1_utc_us=utc, official_launcher_registry=candidate,
+        sample1_snapshot_file_sha256=hashlib.sha256(raw).hexdigest(), sample1_row_count=count,
+        sample1_root_sha256=root, sample1_writer_count=0, continuation_sha256="0" * 64,
+    ))
+
+
+def resume_host_store_legacy_writer_quiescence_sample2_v1(
+    *, request: HostStoreLegacyWriterQuiescenceRequestV1, sample1: HostStoreLegacyWriterQuiescenceSample1ContinuationV1,
+    registry_provider: OfficialLauncherRegistrySnapshotProviderV1, monotonic_clock: HostStoreQuiescenceMonotonicClockV1,
+    cancellation: HostStoreQuiescenceCancellationV1,
+) -> HostStoreLegacyWriterQuiescenceSample2ContinuationV1:
+    """从完整首样本重开，等待既存目标后恰一次采第二样本。
+
+    Args:
+        request: 原完整请求。
+        sample1: 原完整首样本。
+        registry_provider: 当前显式 provider。
+        monotonic_clock: 同代单调时钟。
+        cancellation: 同一取消令牌。
+    Returns:
+        可持久保管的完整第二样本。
+    Raises:
+        ValueError: 请求 codec 不合法。
+        HostStoreQuiescenceError: 续接、等待、外部检查或证据失败。
+    """
+    _q_validate(request)
+    _q_sample1_context(request, sample1)
+    epoch, resume_now = _q_checkpoint(
+        phase="RESUME", clock=monotonic_clock, cancellation=cancellation,
+        expected_epoch=sample1.monotonic_epoch_identity_sha256, minimum=sample1.sample1_monotonic_ns,
+        expires=request.expires_monotonic_ns,
+    )
+    pending_wait_exception = False
+    try:
+        monotonic_clock.wait_until_monotonic_ns(target_monotonic_ns=sample1.wait_target_monotonic_ns, cancellation=cancellation)
+    except Exception:
+        pending_wait_exception = True
+    epoch, wait_return = _q_checkpoint(
+        phase="POST_WAIT", clock=monotonic_clock, cancellation=cancellation, expected_epoch=epoch,
+        minimum=resume_now, expires=request.expires_monotonic_ns,
+    )
+    if pending_wait_exception:
+        raise _q_error("HOST_STORE_QUIESCENCE_WAIT_FAILED", "WAIT_EXCEPTION")
+    if wait_return < sample1.wait_target_monotonic_ns:
+        raise _q_error("HOST_STORE_QUIESCENCE_WAIT_EARLY_RETURN", "WAIT_RETURNED_BEFORE_TARGET")
+    candidate: OfficialLauncherRegistrySnapshotV1 | None = None
+    pending_provider_exception = False
+    try:
+        candidate = registry_provider.build_snapshot_v1(
+            deadline_monotonic_ns=request.expires_monotonic_ns, cancellation=cancellation,
+        )
+    except Exception:
+        pending_provider_exception = True
+    epoch, now = _q_checkpoint(
+        phase="POST_PROVIDER2", clock=monotonic_clock, cancellation=cancellation, expected_epoch=epoch,
+        minimum=wait_return, expires=request.expires_monotonic_ns,
+    )
+    if pending_provider_exception:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_PROVIDER_FAILED", "PROVIDER2_EXCEPTION")
+    raw, count, root = _q_observed_snapshot(candidate, request.official_launcher_registry, ordinal=2)
+    if candidate is None:
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID", "SNAPSHOT_OBSERVATION_ROW_INVALID")
+    if raw != encode_official_launcher_registry_snapshot_v1(sample1.official_launcher_registry):
+        raise _q_error("HOST_STORE_OFFICIAL_LAUNCHER_SNAPSHOT_DRIFT", "SNAPSHOT2_SAMPLE1_MISMATCH")
+    utc = _q_utc(request, now, ordinal=2)
+    return _q_finish(HostStoreLegacyWriterQuiescenceSample2ContinuationV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1", schema_version=1,
+        canonical_request_sha256=request.canonical_request_sha256, admission_block_epoch=request.admission_block_epoch,
+        monotonic_epoch_identity_sha256=epoch, sample1_continuation_sha256=sample1.continuation_sha256,
+        wait_target_monotonic_ns=sample1.wait_target_monotonic_ns, wait_return_monotonic_ns=wait_return,
+        sample2_monotonic_ns=now, sample2_utc_us=utc, official_launcher_registry=candidate,
+        sample2_snapshot_file_sha256=hashlib.sha256(raw).hexdigest(), sample2_row_count=count,
+        sample2_root_sha256=root, sample2_writer_count=0, continuation_sha256="0" * 64,
+    ))
+
+
+def finalize_host_store_legacy_writer_quiescence_v1(
+    *, request: HostStoreLegacyWriterQuiescenceRequestV1, sample1: HostStoreLegacyWriterQuiescenceSample1ContinuationV1,
+    sample2: HostStoreLegacyWriterQuiescenceSample2ContinuationV1,
+) -> HostStoreLegacyWriterQuiescenceV1:
+    """不调用外部边界，独立验证完整双样本链后构造 roots-only 回执。
+
+    Args:
+        request: 原完整请求。
+        sample1: 原完整首样本。
+        sample2: 原完整第二样本。
+    Returns:
+        最后计算 record hash 的冻结回执。
+    Raises:
+        ValueError: 请求 codec 不合法。
+        HostStoreQuiescenceError: 任一续接或跨对象关系失败。
+    """
+    _q_validate(request)
+    _q_sample1_context(request, sample1)
+    _q_sample2_context(request, sample1, sample2)
+    snapshot = request.official_launcher_registry
+    return _q_finish(HostStoreLegacyWriterQuiescenceV1(
+        schema_name="HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1", schema_version=1,
+        canonical_request_sha256=request.canonical_request_sha256, os_family=request.os_family,
+        official_launcher_registry_schema_name="OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1",
+        official_launcher_registry_schema_version=1, official_launcher_discovery_source_sha256=snapshot.discovery_source_root_sha256,
+        official_launcher_count=snapshot.member_count, official_launcher_root_sha256=snapshot.member_root_sha256,
+        sample1_utc_us=sample1.sample1_utc_us, sample1_monotonic_ns=sample1.sample1_monotonic_ns,
+        sample1_row_count=sample1.sample1_row_count, sample1_root_sha256=sample1.sample1_root_sha256,
+        sample2_utc_us=sample2.sample2_utc_us, sample2_monotonic_ns=sample2.sample2_monotonic_ns,
+        sample2_row_count=sample2.sample2_row_count, sample2_root_sha256=sample2.sample2_root_sha256,
+        admission_block_epoch=request.admission_block_epoch, writer_count=0, record_sha256="0" * 64,
+    ))
+
+
+def attest_host_store_legacy_writer_quiescence(
+    *, request: HostStoreLegacyWriterQuiescenceRequestV1, registry_provider: OfficialLauncherRegistrySnapshotProviderV1,
+    monotonic_clock: HostStoreQuiescenceMonotonicClockV1, cancellation: HostStoreQuiescenceCancellationV1,
+) -> HostStoreLegacyWriterQuiescenceV1:
+    """仅顺序组合本 owner 的四个公开步骤。
+
+    Args:
+        request: 完整原请求。
+        registry_provider: 显式中立 provider。
+        monotonic_clock: 显式同代时钟。
+        cancellation: 显式同一取消令牌。
+    Returns:
+        完整校验的双样本回执。
+    Raises:
+        ValueError: 请求 codec 不合法。
+        HostStoreQuiescenceError: 对应公开步骤的固定失败。
+    """
+    begin = begin_host_store_legacy_writer_quiescence_v1(request=request, monotonic_clock=monotonic_clock, cancellation=cancellation)
+    sample1 = capture_host_store_legacy_writer_quiescence_sample1_v1(
+        request=request, begin=begin, registry_provider=registry_provider, monotonic_clock=monotonic_clock, cancellation=cancellation,
+    )
+    sample2 = resume_host_store_legacy_writer_quiescence_sample2_v1(
+        request=request, sample1=sample1, registry_provider=registry_provider, monotonic_clock=monotonic_clock, cancellation=cancellation,
+    )
+    return finalize_host_store_legacy_writer_quiescence_v1(request=request, sample1=sample1, sample2=sample2)

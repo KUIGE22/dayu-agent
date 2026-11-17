@@ -60,6 +60,10 @@ POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_conne
 
 同槽位的维护标记发布和移除使用同一把永久发布锁。发布进程先取得当前进程的私有创建权限，核对同目录暂存文件后再以硬链接公布。协议读取在同一描述符上核对完整大小、EOF 和前后元数据，短读或 EOF 缺失时保留原文件并拒绝。移除前先持久化精确意图，解除标记后持久化完成回执。同一标记代的后续发布会被拒绝。
 
+`attest_host_store_legacy_writer_quiescence` 按 BEGIN、首样本、续接第二样本、最终核验四个公开步骤组合。调用者显式提供中立启动器快照 provider、单调时钟及取消令牌。成功路径包含五次取消、时钟代和 fresh clock 检查，两次 provider 调用，以及一次指向 BEGIN 既定目标的等待。provider 和等待返回后先检查取消、时钟代、时间及 deadline，再处理外部错误和完整 snapshot 的字节关系。
+
+首样本及第二样本 continuation 带完整 snapshot、文件摘要、请求与前驱指针以及 Host inventory 根。持久所有者可以编码保存首样本，重开后只调用 `resume_host_store_legacy_writer_quiescence_sample2_v1`，第二样本保存后只调用纯 `finalize_host_store_legacy_writer_quiescence_v1`。公开步骤验证这些关系并返回完整证据，持久保存与现场进程观察由调用者所有者负责。最终回执保留规定的 roots、counts、时钟和请求绑定字段。
+
 ---
 
 ## 3. 公共入口与装配
