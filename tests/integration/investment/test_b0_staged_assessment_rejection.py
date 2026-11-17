@@ -22,6 +22,12 @@ from dayu.investment.domain.identifiers import Principal, TenantId
 from dayu.investment.domain.jobs import JobCancellationRequest
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from dayu.investment.storage.postgres_research_assessments import (
+    PostgresResearchAssessments,
+    ResearchAssessmentReadError,
+    ResearchInvocationKey,
+    ValidatedResearchResult,
+)
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
@@ -47,6 +53,8 @@ _REJECTION_SQL = Path(__file__).resolve().parents[3] / (
 _REJECTION_PIN = "35760addb7c1dcdd0845c972ba9d4c13eca6e0938217d6e089d511765773728b"
 _COMMITTED_RESULT_SQL = _REJECTION_SQL.with_name("staged-o30-committed-research-result.sql")
 _COMMITTED_RESULT_PIN = "75c849f9adb3dbf5c073353e927cd66ba7bafd199c960828bce3fc8432770337"
+_ASSESSMENT_SOURCE_SQL = _REJECTION_SQL.with_name("staged-o34-assessment-source.sql")
+_ASSESSMENT_SOURCE_PIN = "bd35df6636ee864b52c3864dd2c8716cddde2e86ca9aaee34439582322054fd7"
 _COMMITTED_RESULT = text("""
     SELECT r.* FROM dayu_platform.stage_committed_research_result_v1(
         :tenant_id,:invocation_id,:invocation_version,:intent_sha256) r
@@ -66,6 +74,17 @@ def install_assessment_rejection(conn: Connection) -> None:
     conn.exec_driver_sql(_pinned(_COMMITTED_RESULT_SQL, _COMMITTED_RESULT_PIN).decode(),
                          execution_options=archive._NO_PARAMETERS)
     conn.exec_driver_sql(_pinned(_REJECTION_SQL, _REJECTION_PIN).decode(), execution_options=archive._NO_PARAMETERS)
+    conn.exec_driver_sql(_pinned(_ASSESSMENT_SOURCE_SQL, _ASSESSMENT_SOURCE_PIN).decode(),
+                         execution_options=archive._NO_PARAMETERS)
+
+
+def read_assessment(executor: Engine, keys: Row, *, tenant: UUID | None = None) -> ValidatedResearchResult:
+    """用受限运行仓储读取绑定身份的评估。测试键类型错误或父链失配时抛异常。"""
+    tenant_id = keys["tenant_id"] if tenant is None else tenant
+    invocation, version, digest = keys["invocation_id"], keys["invocation_version"], keys["intent_sha256"]
+    assert isinstance(tenant_id, UUID) and isinstance(invocation, UUID) and isinstance(version, int) and isinstance(digest, str)
+    principal = Principal(tenant_id=TenantId(str(tenant_id)), user_id="synthetic-primary-research").to_scope()
+    return PostgresResearchAssessments(executor).read(principal, ResearchInvocationKey(invocation, version, digest))
 
 
 def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayload) -> bytes:
@@ -113,6 +132,8 @@ def commit_rejection_test_payload(
     envelope, usage = build_outcome(arc, invocation, raw)
     keys = {**invocation, "tenant": scope["tenant_id"]}
     v6._assert_rejected(executor, _COMMITTED_RESULT, keys, "23514", _RESULT_INVALID)
+    with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
+        read_assessment(executor, keys)
     outcome = commit_generic_fixture(app, arc, envelope=envelope)
     v6._assert_rejected(app, _COMMITTED_RESULT, keys, "42501",
                         "permission denied for function stage_committed_research_result_v1")
@@ -167,13 +188,24 @@ def test_staged_assessment_rejection_reads_exact_committed_payload(
             admin, app, executor, scope, payload_case=payload_case, monkeypatch=monkeypatch,
         )
         v6._assert_rejected(app, _REJECTION, keys, "42501", "permission denied for function stage_assessment_rejection_v1")
+        retained = read_assessment(executor, keys)
+        assert retained.tenant_id == keys["tenant_id"] and retained.invocation.invocation_id == keys["invocation_id"]
+        assert (retained.result_id, retained.result_version, retained.result_sha256) == tuple(result[name] for name in research._RESULT)
+        assert retained.raw_result_sha256 == sha256(raw).hexdigest()
+        with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
+            read_assessment(app, keys)
+        with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
+            read_assessment(executor, keys, tenant=uuid4())
+        with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
+            read_assessment(executor, {**keys, "intent_sha256": "0"*64})
         if rejection_code is None:
             decision = AssessmentDecisionV1.SUPPORT if payload_case == "valid-assessment" else AssessmentDecisionV1.ABSTAIN
-            assert parse_agent_assessment_v1(raw, context).assessment.decision is decision
+            expected = parse_agent_assessment_v1(raw, context)
+            assert expected.assessment.decision is decision and retained.assessment == expected
         else:
             with pytest.raises(AssessmentParseError) as rejected:
                 parse_agent_assessment_v1(raw, context)
-            assert rejected.value.code is rejection_code
+            assert retained.assessment is rejected.value.code is rejection_code
         if payload_case not in ("empty", "citation-digest"):
             v6._assert_rejected(executor, _REJECTION, keys, "23514", _REJECTION_INVALID)
             with admin.begin() as reader:

@@ -22,7 +22,7 @@ from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.investment.domain import treatment_reducer
 from dayu.investment.domain.agent_assessment import (
-    AssessmentDecisionV1, AssessmentParseError, AssessmentRejectionCode, parse_agent_assessment_v1,
+    AssessmentDecisionV1, AssessmentRejectionCode,
 )
 from dayu.investment.domain.baseline_programme import (
     BaselineProgrammeResult,
@@ -3178,18 +3178,17 @@ def _verify_o29_on_published_o16(
             )
             if rejected_payload is not None:
                 assert decision is None
-                keys, _, raw, context = rejected_assessment.commit_rejection_test_payload(
+                keys, _, _, _ = rejected_assessment.commit_rejection_test_payload(
                     admin, app, executor, unit, payload_case=rejected_payload, expected_market=expected_market,
                     monkeypatch=monkeypatch,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
-                with pytest.raises(AssessmentParseError) as rejected:
-                    parse_agent_assessment_v1(raw, context)
+                retained = rejected_assessment.read_assessment(executor, keys)
                 expected_rejection = (
                     AssessmentRejectionCode.CITATION_INVALID if rejected_payload == "citation-digest"
                     else AssessmentRejectionCode.SCHEMA_INVALID
                 )
-                assert rejected.value.code is expected_rejection
+                assert retained.assessment is expected_rejection and retained.result_sha256 == keys["result_sha256"]
                 binding = cost_writers._commit_and_replay(executor, rejected_assessment._REJECTION, keys, monkeypatch)
             else:
                 assert decision is not None

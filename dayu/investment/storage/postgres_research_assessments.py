@@ -1,0 +1,150 @@
+"""从受保护的研究结果和证据快照调用原 AgentAssessmentV1 解析器。"""
+
+from dataclasses import dataclass
+from json import loads
+from re import fullmatch
+from uuid import UUID
+
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from dayu.contracts.agent_execution import (
+    HostInvocationOutcomeV1,
+    ResultEvidenceV1,
+    parse_outcome_document_body_v1,
+    parse_run_outcome_envelope_v1,
+)
+from dayu.investment.domain.agent_assessment import (
+    AssessmentExpectedContext,
+    AssessmentParseError,
+    AssessmentRejectionCode,
+    ExpectedBundleItemV1,
+    ParsedAgentAssessmentV1,
+    parse_agent_assessment_v1,
+)
+from dayu.investment.domain.identifiers import TenantScope
+from dayu.investment.domain.jobs import JobRepositoryFailureError, JsonValue
+from dayu.investment.storage.db import TENANT_CONTEXT_SETTING
+from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_int, _rv_str, _rv_uuid, _validate_scope
+
+_READ = text("""
+    SELECT * FROM dayu_platform.read_staged_research_assessment_source_v1(
+        :tenant,:invocation_id,:invocation_version,:intent_sha256)
+""")
+_TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant,true)")
+_READ_INVALID = "RESEARCH_ASSESSMENT_SOURCE_INVALID"
+_MAX_VERSION = (1 << 63) - 1
+
+
+class ResearchAssessmentReadError(RuntimeError):
+    """可信父链无法读取或验证，只公开稳定诊断。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchInvocationKey:
+    """受信租户内的研究调用完整身份。"""
+
+    invocation_id: UUID
+    invocation_version: int
+    intent_sha256: str
+
+    def __post_init__(self) -> None:
+        """校验定位键。字段类型、上限或摘要不合法时抛 ValueError。"""
+        if (
+            type(self.invocation_id) is not UUID or self.invocation_id.int == 0
+            or type(self.invocation_version) is not int or not 1 <= self.invocation_version <= _MAX_VERSION
+            or type(self.intent_sha256) is not str or fullmatch(r"[0-9a-f]{64}", self.intent_sha256) is None
+        ):
+            raise ValueError("RESEARCH_INVOCATION_KEY_INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedResearchResult:
+    """绑定原 Q31、载荷摘要以及原解析器的接受值或固定拒绝码。"""
+
+    tenant_id: UUID
+    invocation: ResearchInvocationKey
+    result_id: UUID
+    result_version: int
+    result_sha256: str
+    raw_result_sha256: str
+    assessment: ParsedAgentAssessmentV1 | AssessmentRejectionCode
+
+
+def _expected_context(row: _RowLike) -> AssessmentExpectedContext:
+    """从封存查询行还原完整 Q07/Q08 上下文。数量、序号、身份或类型失配时抛异常。"""
+    members: JsonValue = loads(_rv_str(row, "bundle_items_json"))
+    if not isinstance(members, list) or len(members) != _rv_int(row, "expected_item_count"):
+        raise ResearchAssessmentReadError(_READ_INVALID)
+    items: list[ExpectedBundleItemV1] = []
+    for entry in members:
+        if not isinstance(entry, list) or len(entry) != 4:
+            raise ResearchAssessmentReadError(_READ_INVALID)
+        ordinal, artifact, version, digest = entry
+        if type(ordinal) is not int or type(version) is not int or not isinstance(artifact, str) or not isinstance(digest, str):
+            raise ResearchAssessmentReadError(_READ_INVALID)
+        artifact_id = UUID(artifact)
+        if str(artifact_id) != artifact:
+            raise ResearchAssessmentReadError(_READ_INVALID)
+        items.append(ExpectedBundleItemV1(ordinal, artifact_id, version, digest))
+    return AssessmentExpectedContext(
+        _rv_uuid(row, "experiment_id"), _rv_uuid(row, "unit_id"), _rv_uuid(row, "candidate_id"),
+        str(_rv_uuid(row, "security_id")), _rv_uuid(row, "evidence_bundle_id"),
+        _rv_int(row, "evidence_bundle_version"), _rv_str(row, "evidence_bundle_sha256"),
+        _rv_str(row, "horizon_id"), tuple(items),
+    )
+
+
+def _validate_source(row: _RowLike, tenant: UUID, key: ResearchInvocationKey) -> ValidatedResearchResult:
+    """绑定原 C1 信封、实际结果和证据项。返回解析结果，可信父链错误时抛异常。"""
+    envelope = parse_run_outcome_envelope_v1(_rv_bytes(row, "envelope_bytes"))
+    document = _rv_bytes(row, "result_bytes")
+    if (
+        envelope.tenant_id != tenant
+        or envelope.host_invocation_outcome is not HostInvocationOutcomeV1.RESULT_COMMITTED
+        or envelope.result_canonical_bytes != document
+        or envelope.envelope_sha256 != _rv_str(row, "envelope_sha256")
+    ):
+        raise ResearchAssessmentReadError(_READ_INVALID)
+    body = parse_outcome_document_body_v1(document)
+    if not isinstance(body.evidence, ResultEvidenceV1):
+        raise ResearchAssessmentReadError(_READ_INVALID)
+    payload = body.evidence.payload
+    if (payload.schema_name, payload.schema_version) != ("AgentAssessmentV1", 1):
+        raise ResearchAssessmentReadError(_READ_INVALID)
+    result_id, version, digest = _rv_uuid(row, "result_id"), _rv_int(row, "result_version"), _rv_str(row, "result_sha256")
+    if result_id.int == 0 or version < 1 or fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ResearchAssessmentReadError(_READ_INVALID)
+    context = _expected_context(row)
+    assessment: ParsedAgentAssessmentV1 | AssessmentRejectionCode
+    try:
+        assessment = parse_agent_assessment_v1(payload.canonical_bytes, context)
+    except AssessmentParseError as rejected:
+        assessment = rejected.code
+    return ValidatedResearchResult(tenant, key, result_id, version, digest, payload.sha256, assessment)
+
+
+class PostgresResearchAssessments:
+    """以隔离 SYSTEM 连接读取已提交研究结果，并运行原评估解析器。"""
+
+    def __init__(self, system_engine: Engine) -> None:
+        """保存受限 SYSTEM 引擎。构造时不打开连接，暂无返回值。"""
+        self._engine = system_engine
+
+    def read(self, scope: TenantScope, key: ResearchInvocationKey) -> ValidatedResearchResult:
+        """从已验证的租户范围和调用键读取并解析真实父链。
+
+        返回已绑定的解析结果。找不到持久父链或无法验证时抛 ResearchAssessmentReadError。
+        """
+        tenant = UUID(_validate_scope(scope).value)
+        try:
+            with self._engine.begin() as conn:
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                conn.execute(_TENANT, {"tenant": str(tenant)})
+                row: _RowLike = conn.execute(_READ, {
+                    "tenant": tenant, "invocation_id": key.invocation_id,
+                    "invocation_version": key.invocation_version, "intent_sha256": key.intent_sha256,
+                }).one()
+            return _validate_source(row, tenant, key)
+        except (ValueError, KeyError, SQLAlchemyError, JobRepositoryFailureError):
+            raise ResearchAssessmentReadError(_READ_INVALID) from None
