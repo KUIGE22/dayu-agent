@@ -1,11 +1,12 @@
 """以原 JobService 和 PlatformWorker 验证合成研究续接。"""
 
 import asyncio
+from collections.abc import Iterator
 from json import loads
 from os import defpath, environ
 from pathlib import Path
 from signal import SIGTERM
-from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
+from subprocess import DEVNULL, STDOUT, CompletedProcess, Popen, TimeoutExpired, run
 from sys import executable
 from time import monotonic, sleep
 from typing import Literal
@@ -13,8 +14,9 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg import Connection as PsycopgConnection
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.host.process_intake import ProcessIntakeGate
@@ -33,10 +35,16 @@ from dayu.investment.storage.postgres_research_assessments import PostgresResear
 from dayu.services.job_service import JobExecutionRegistry, JobHandlerRegistry, JobService, JobServiceRuntimeAdapters
 from dayu.services.shadow_research_continuation import ShadowResearchContinuationHandler, ShadowResearchContinuationSource
 from tests.integration.investment import test_b0_native_assessment_lineage as research
+from tests.integration.investment import test_b0_o44_replay as archive
+from tests.integration.investment.conftest import (
+    PlatformCluster, _cleanup_cluster, _create_database, _drop_database, _start_cluster, create_temporary_login,
+)
 from tests.integration.investment import test_b0_staged_assessment_rejection as assessment
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.o28_research_parent import Row, commit_generic_fixture, enqueue_and_reserve, seed_bound_research_invocation
+from tests.integration.investment.test_b0_shadow_execution_v6_boundary import _assume_app_role
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_pg as shadow_v6_pg
+from utils import install_shadow_research_staging as staging
 
 pytestmark = pytest.mark.integration
 
@@ -320,14 +328,124 @@ def run_research_cli_continuation_job(admin: Engine, app: Engine, executor: Engi
     return result
 
 
+@pytest.fixture
+def empty_research_pg() -> Iterator[tuple[PlatformCluster, Engine, str]]:
+    """新建单库 PostgreSQL 容器。产出集群、管理引擎和库名，资源错误时抛异常。"""
+    cluster = _start_cluster()
+    try:
+        database = f"dayu_shadow_research_{cluster.suffix}".replace("-", "")
+        _create_database(cluster.bootstrap_dsn, database)
+        admin = create_engine(cluster.dsn_for_database(database, "postgres"), hide_parameters=True)
+        try:
+            yield cluster, admin, database
+        finally:
+            admin.dispose()
+    finally:
+        _cleanup_cluster(cluster.container_name, cluster.network_name, cluster.owner_label)
+
+
+def _archive_root() -> Path:
+    """返回集成测试共同的固定归档父目录。无须预读环境凭据。"""
+    if configured := environ.get(archive._ARCHIVE_ROOT_ENV):
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[4]
+
+
+def _run_installer(admin: Engine, database: str, archive_root: Path) -> CompletedProcess[str]:
+    """通过显式空库与归档路径运行安装命令。返回子进程状态，超时时抛异常。"""
+    return run(
+        [executable, "-m", "utils.install_shadow_research_staging",
+         "--database", database, "--archive-root", str(archive_root)],
+        stdin=DEVNULL, capture_output=True, text=True, timeout=60,
+        env={"PATH": environ.get("PATH", defpath), "PYTHONDONTWRITEBYTECODE": "1",
+             "DAYU_SHADOW_RESEARCH_INSTALL_DSN": admin.url.render_as_string(hide_password=False)},
+    )
+
+
+@pytest.fixture
+def installed_research_pg(empty_research_pg: tuple[PlatformCluster, Engine, str]) -> Iterator[tuple[Engine, Engine]]:
+    """以公开安装命令取得空库基线和受限应用连接。安装或重入状态失配时抛断言。"""
+    cluster, admin, database = empty_research_pg
+    archive_root = _archive_root()
+    installed = _run_installer(admin, database, archive_root)
+    assert installed.returncode == 0, installed.stderr
+    assert installed.stdout == (
+        "SHADOW_RESEARCH_STAGING_INSTALLED cbbbf0b3087e725671c27ab0bcc7e15226335dd5892e7ff38e13c0af7e839063\n"
+    )
+    repeated = _run_installer(admin, database, archive_root)
+    assert repeated.returncode == 2 and repeated.stdout == ""
+    assert repeated.stderr == "目标必须是独占 PostgreSQL 16.14 的空库并使用管理登录\n"
+    login = create_temporary_login(cluster, database, member_of="")
+    with admin.begin() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM dayu_platform.job_runs").scalar_one() == 0
+        conn.exec_driver_sql(f'ALTER ROLE "{login.role}" NOINHERIT')
+        conn.exec_driver_sql(f'GRANT dayu_platform_app TO "{login.role}" WITH INHERIT FALSE, SET TRUE, ADMIN FALSE')
+    app = create_engine(login.dsn, hide_parameters=True)
+    event.listen(app, "begin", _assume_app_role)
+    try:
+        yield admin, app
+    finally:
+        app.dispose()
+
+
+def _fail_after_install(conn: Connection) -> None:
+    """先验证目录和权限已建立，再触发 SQL 失败。预期抛数据库异常。"""
+    assert conn.exec_driver_sql(
+        "SELECT to_regprocedure('dayu_platform.list_staged_research_continuations_v1(uuid,integer)') IS NOT NULL"
+    ).scalar_one() is True
+    conn.exec_driver_sql("SELECT 1/0")
+
+
+def test_research_install_rejects_bad_source_and_rolls_back_late_failure(
+    empty_research_pg: tuple[PlatformCluster, Engine, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """从同一空库验证错库、摘要拒绝和真实后置错误回滚。遗留 schema 或角色时抛断言。"""
+    cluster, admin, database = empty_research_pg
+    archive_root = _archive_root()
+    wrong_database = _run_installer(admin, "different_shadow_database", archive_root)
+    assert wrong_database.returncode == 2 and wrong_database.stdout == ""
+    assert wrong_database.stderr == "显式目标与专用安装 DSN 不一致\n"
+
+    unrelated_db = "unrelated_shadow_database"
+    _create_database(cluster.bootstrap_dsn, unrelated_db)
+    try:
+        shared_cluster = _run_installer(admin, database, archive_root)
+        assert shared_cluster.returncode == 2 and shared_cluster.stdout == ""
+        assert shared_cluster.stderr == "目标必须是独占 PostgreSQL 16.14 的空库并使用管理登录\n"
+    finally:
+        _drop_database(cluster.bootstrap_dsn, unrelated_db)
+
+    archive_copy = tmp_path / archive._BOOTSTRAP
+    archive_copy.parent.mkdir()
+    archive_copy.write_text("SELECT 1;\n")
+    changed = _run_installer(admin, database, tmp_path)
+    assert changed.returncode == 2 and changed.stdout == ""
+    assert changed.stderr == "SQL 摘要失配 bootstrap.sql\n"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "_verify_protected_routines", _fail_after_install)
+        with pytest.raises(DBAPIError, match="division by zero"):
+            staging.install_shadow_research_staging(admin, database, archive_root)
+    admin.dispose()
+    with admin.connect() as observer:
+        assert observer.exec_driver_sql(
+            "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname LIKE 'dayu%%'"
+        ).scalar_one() == 0
+        assert observer.exec_driver_sql(
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname LIKE 'dayu_platform_%%'"
+        ).scalar_one() == 0
+    retry = _run_installer(admin, database, archive_root)
+    assert retry.returncode == 0, retry.stderr
+
+
 @pytest.mark.parametrize("payload_case", ["valid-assessment", "citation-digest"])
 def test_cli_shadow_research_worker_starts_on_fresh_isolated_database(
-    shadow_v6_pg: tuple[Engine, Engine], tmp_path: Path, payload_case: Literal["valid-assessment", "citation-digest"],
+    installed_research_pg: tuple[Engine, Engine], tmp_path: Path,
+    payload_case: Literal["valid-assessment", "citation-digest"],
 ) -> None:
-    """由空隔离库上的候选和真实 CLI 运行续接。启动、收据或关闭失配时抛断言。"""
-    admin, app = shadow_v6_pg
-    _, _, unit, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
-    assessment._install_rejection_fixture(admin)
+    """由空隔离库上的独立安装入口和真实 CLI 运行续接。启动、收据或关闭失配时抛断言。"""
+    admin, app = installed_research_pg
+    _, _, unit, _, _ = research._seed_installed_assessment_parents(admin, open_portfolio=None)
     with system.staged_system_engine(admin) as executor:
         keys, _, _, _, _ = assessment.commit_research_source(admin, app, executor, unit, payload_case=payload_case)
         tenant, source = keys["tenant_id"], keys["job_run_id"]
@@ -338,12 +456,11 @@ def test_cli_shadow_research_worker_starts_on_fresh_isolated_database(
 
 
 def test_cli_shadow_research_worker_refuses_wrong_database_and_role(
-    shadow_v6_pg: tuple[Engine, Engine], tmp_path: Path,
+    installed_research_pg: tuple[Engine, Engine], tmp_path: Path,
 ) -> None:
     """对不同数据库名和普通应用登录验证启动拒绝。状态或安全诊断失配时抛断言。"""
-    admin, app = shadow_v6_pg
-    _, _, unit, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
-    assessment._install_rejection_fixture(admin)
+    admin, app = installed_research_pg
+    _, _, unit, _, _ = research._seed_installed_assessment_parents(admin, open_portfolio=None)
     tenant = unit["tenant_id"]
     assert isinstance(tenant, UUID)
     with system.staged_system_engine(admin) as executor:

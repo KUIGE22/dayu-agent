@@ -356,6 +356,13 @@ def _seed_assessment_parents(
     """从隔离引擎种下组合、单元和已封存证据，并返回两臂及策略父键。失配时传播数据库异常。"""
     with engine.begin() as conn:
         install_fixture_research_routines(conn)
+    return _seed_installed_assessment_parents(engine, open_portfolio=open_portfolio)
+
+
+def _seed_installed_assessment_parents(
+    engine: Engine, *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None,
+) -> tuple[Row, Row, Row, Row, Row]:
+    """在已安装研究例程的隔离引擎写入合成父键。安装形状或数据失配时传播数据库异常。"""
     portfolio, opening = genesis._parents_and_genesis(engine)
     arms: Row = {}
     with engine.begin() as conn:

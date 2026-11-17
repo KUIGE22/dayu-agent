@@ -268,7 +268,7 @@
   - 同一用例组覆盖四种合法评估结论。受限写入重验解析重放摘要、引用及证据覆盖，从原父链派生并原子封存 Q34/Q37/Q38/Q39/Q63/Q64。独立连接核对所有引用、风险项、论点、回滚和实际提交确认丢失后的重放。缺少风险引用的评估无法凭正确摘要通过写入。
   - 原 Job 的结果续接从 Job 身份定位唯一 PRIMARY，依次调用原生 Q31、评估解析和受保护的 Q39 写入。用例分别在 Q31 和 Q39 实际提交后丢失确认并重跑同一入口。原 Job 在 Q31 与 Q39 之间取消时，保留已提交的 Q31，且不新增任一分支的评估证据与绑定。
   - `test_b0_shadow_research_continuation_worker.py` 通过原 JobService 和 PlatformWorker 从持久 O01 自动发现、入队并完成隔离研究续接，独立复核两类评估的终态回执。模拟 O01 和续接入队实际提交后均丢失确认，重启读回来源，并复用唯一的 Job ID 和原入队时间。用原生领取核对错误来源和续接取消，对已持久化 Q31 保留读回，阻止后续 Q39。启动测试覆盖显式注入 SYSTEM 引擎时的 integration 注册。
-  - 同一测试文件从空 PostgreSQL 安装冻结候选，再启动真实 `platform worker --queue shadow-research` 子进程。验证两种终态、SIGTERM 退出，以及数据库目标不一致或应用登录冒作 SYSTEM 时的启动拒绝。
+  - 同一测试文件在空 PostgreSQL 容器运行 `python -m utils.install_shadow_research_staging`，再启动真实 `platform worker --queue shadow-research` 子进程。验证两种终态、SIGTERM 退出，以及数据库目标不一致或应用登录冒作 SYSTEM 时的启动拒绝。安装测试覆盖错库、共享实例拒绝、SQL 摘要失配、重复安装拒绝，以及末段 SQL 失败后从独立连接确认 schema 和角色均已回滚，再复用同一个空库安装。
   - `test_b0_native_treatment_lineage.py` 从留存 CAUTION、三臂基线和 Q09 调用原分配及处理算法。独立事务复算 Q65 摘要，按已提交的 A2 CAP 组装并复核 C0 提案和风险父键。Q65/Q40/Q41/Q42 由合成夹具写入，原生外键拒绝错接处理摘要。
     留存 A2 提案通过原 v6 请求入口签发、重放和领取。执行入口在 producer 缺失时拒绝，经济表快照一致。另一个合成 ADMISSION 事务按该裁决调用原 O44 和私有 O14，验证 40 个最小货币单位的现金预留、平衡分录、重放及应用角色直调拒绝。
     A2 的合成成交沿同一裁决写入数量 2、单价 20。原 O14 写入两笔新成交事务和六条分录，其中 T1_CREATE 父行由夹具按原摘要预置。原 O15 写入 T1_RELEASE 并推进经济头，独立重放返回同一结果。

@@ -364,11 +364,36 @@ dayu-cli platform scheduler \
 在已安装 v6 影子执行数据库入口的隔离环境，使用 `platform worker --queue shadow-execution --tenant-id <租户 UUID>`
 启动专用 Worker。省略 `--queue` 时领取普通作业。
 
-在已安装 O30/O34 研究续接例程的隔离数据库中，设置 `DAYU_PLATFORM_ENABLED=1` 和
-`DAYU_PLATFORM_PROFILE=integration`。将应用登录 DSN 放在 `DAYU_PLATFORM_POSTGRES_DSN`，
-将受限 SYSTEM 登录 DSN 放在 `DAYU_SHADOW_RESEARCH_SYSTEM_DSN`。两条 DSN 使用同一 PostgreSQL 主机、端口和数据库名。
-运行 `dayu-cli platform worker --queue shadow-research --tenant-id <租户 UUID>`，
-由专用 Worker 从已提交的 O01 自动发现并处理研究续接。
+#### 从空库运行隔离研究续接
+
+在专用于合成数据的 PostgreSQL 16.14 实例中创建一个空数据库。从仓库根目录运行以下命令，
+将该库专用管理登录的 `postgresql+psycopg` DSN 通过环境提供给安装进程。
+`--archive-root` 指向历史 P1、C9 和 v6 固定 SQL 的共同父目录。仓库需含原 F0 ACL 提交
+`f8e93c30ad8716e1ac281d76a3e7086b0f814558`。安装器会核对原 SQL 的 SHA-256，
+在同一事务内安装原生依赖和 O30/O34 研究入口，并在提交后输出有序 SQL 的 SHA-256。
+
+```bash
+export DAYU_SHADOW_RESEARCH_INSTALL_DSN='<空库专用管理 DSN>'
+python -m utils.install_shadow_research_staging \
+  --database dayu_shadow_research --archive-root /path/to/archive-root
+unset DAYU_SHADOW_RESEARCH_INSTALL_DSN
+```
+
+为应用与 SYSTEM 各建一个独立的受限 PostgreSQL 登录。应用登录设为 `NOINHERIT`，取得
+`dayu_platform_app` 成员资格时使用 `WITH INHERIT FALSE, SET TRUE, ADMIN FALSE`。SYSTEM 登录继承
+`dayu_platform_system_executor`，使用 `WITH INHERIT TRUE, SET FALSE, ADMIN FALSE`。两条 DSN
+使用同一 PostgreSQL 主机、端口和数据库名。使用已在隔离库准备好的合成租户启动 Worker，
+由 Worker 从已提交的 O01 自动发现并处理研究续接。
+
+```bash
+export DAYU_PLATFORM_ENABLED=1
+export DAYU_PLATFORM_PROFILE=integration
+export DAYU_PLATFORM_POSTGRES_DSN='<应用登录 DSN>'
+export DAYU_SHADOW_RESEARCH_SYSTEM_DSN='<受限 SYSTEM 登录 DSN>'
+dayu-cli platform worker --queue shadow-research --tenant-id "$SHADOW_TENANT_ID"
+```
+
+#### Production 进程
 
 production 模式需在进程启动前设置：
 
