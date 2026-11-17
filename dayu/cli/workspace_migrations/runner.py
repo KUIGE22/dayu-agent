@@ -33,6 +33,7 @@ from dayu.cli.workspace_migrations.run_json_write_chapter_lane import (
 from dayu.cli.workspace_migrations.run_json_market_download_lanes import (
     migrate_run_json_add_market_download_lanes,
 )
+from dayu.host.host_store import check_legacy_host_store_path
 from dayu.workspace_paths import build_host_store_default_path
 
 
@@ -47,10 +48,14 @@ def apply_all_workspace_migrations(*, base_dir: Path, config_dir: Path) -> None:
         无。
 
     Raises:
+        LegacyHostStoreAdmissionError: 已切换或未知版本的 HostStore 拒绝旧迁移。
         OSError: 文件 I/O 失败时由迁移函数原样抛出。
         sqlite3.Error: SQLite 操作失败时由迁移函数原样抛出。
         json.JSONDecodeError: JSON 解析失败时由迁移函数原样抛出。
     """
+
+    host_db_path = build_host_store_default_path(base_dir)
+    check_legacy_host_store_path(host_db_path)
 
     # Fins 只在实际 init 调度时加载，避免 CLI cold import 提前加载仓储。
     from dayu.cli.workspace_migrations.fins_native_file_history import migrate_fins_native_file_history
@@ -65,7 +70,6 @@ def apply_all_workspace_migrations(*, base_dir: Path, config_dir: Path) -> None:
     if migrate_run_json_add_market_download_lanes(config_dir):
         print("✓ 工作区迁移: run.json 已补齐 host_config.lane.cn_download=1 / hk_download=1")
 
-    host_db_path = build_host_store_default_path(base_dir)
     rewritten = migrate_host_store_rename_concurrency_lane(host_db_path)
     if rewritten > 0:
         print(

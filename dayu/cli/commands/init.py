@@ -23,6 +23,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 from dayu.cli.workspace_migrations import apply_all_workspace_migrations
+from dayu.host.host_store import check_legacy_host_store_path, LegacyHostStoreAdmissionError
 from dayu.investment.domain.workspace_import import WorkspaceImportError
 from dayu.investment.storage.db import DEFAULT_ORGANIZATION_ID
 from dayu.startup.config_file_resolver import resolve_package_assets_path, resolve_package_config_path
@@ -33,7 +34,7 @@ from dayu.contracts.env_keys import (
     SERPER_API_KEY_ENV,
     TAVILY_API_KEY_ENV,
 )
-from dayu.workspace_paths import build_dayu_root_path
+from dayu.workspace_paths import build_dayu_root_path, build_host_store_default_path
 
 MODULE = "CLI.INIT"
 
@@ -1920,6 +1921,11 @@ def run_init_command(args: Namespace) -> int:
         print("   同一 workspace 已有另一个 dayu-cli init 进程在运行，请等待其完成后重试。")
         return 1
     try:
+        try:
+            check_legacy_host_store_path(build_host_store_default_path(base_dir))
+        except LegacyHostStoreAdmissionError as exc:
+            print(f"\n❌ {exc}")
+            return 1
         if reset:
             # 普通 init 不加载 Fins/storage 的现有传递初始化链。
             from dayu.cli.fins_state_reset import FinsStateResetError

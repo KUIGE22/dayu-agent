@@ -4,12 +4,45 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from dayu.cli.workspace_migrations import apply_all_workspace_migrations
+from dayu.host.host_store import LegacyHostStoreAdmissionError
+from dayu.host.host_store_schema import initialize_host_store_v3_staging
 from dayu.workspace_paths import build_host_store_default_path
+
+
+@pytest.mark.unit
+def test_runner_rejects_v3_before_changing_config_or_database(tmp_path: Path) -> None:
+    """已有 v3 时，旧批量迁移守门发生在其他工作区写入前。
+
+    Args:
+        tmp_path: 合成工作区目录。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 旧迁移碰到了配置或 v3 数据库。
+    """
+    config = tmp_path / "config"
+    config.mkdir()
+    path = config / "run.json"
+    path.write_text('{"host_config":{"lane":{}}}', encoding="utf-8")
+    db_path = build_host_store_default_path(tmp_path)
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        initialize_host_store_v3_staging(conn)
+        conn.commit()
+    original = (path.read_bytes(), db_path.read_bytes())
+    with pytest.raises(LegacyHostStoreAdmissionError, match="HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID"):
+        apply_all_workspace_migrations(base_dir=tmp_path, config_dir=config)
+    assert (path.read_bytes(), db_path.read_bytes()) == original
 
 
 @pytest.mark.unit

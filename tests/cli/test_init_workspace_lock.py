@@ -16,15 +16,19 @@ workspace 上并发改动 SQLite 与 ``run.json`` 时互相踩踏。
 
 from __future__ import annotations
 
+import sqlite3
 from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from dayu.cli.commands import init as init_module
+from dayu.host.host_store_schema import initialize_host_store_v3_staging
 from dayu.state_dir_lock import StateDirSingleInstanceLock
 from dayu.fins.storage.workspace_migration_fence import acquire_workspace_exclusive_fence
+from dayu.workspace_paths import build_host_store_default_path
 
 
 @pytest.fixture()
@@ -53,6 +57,41 @@ def _build_reset_args(workspace_root: Path) -> Namespace:
     """构造 ``dayu-cli init --reset`` 的 Namespace。"""
 
     return Namespace(base=str(workspace_root), overwrite=False, reset=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reset", (False, True))
+def test_legacy_init_stops_at_v3_before_copy_or_reset(
+    workspace_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reset: bool
+) -> None:
+    """标准旧 init 和确认后的 reset 都保留实际 v3 文件。
+
+    Args:
+        workspace_root: 合成工作区。
+        monkeypatch: 注入 reset 确认，不改真实 init 写入。
+        capsys: 捕获退出诊断。
+        reset: 是否通过原 reset 入口。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 旧 init 碰到了已切换库。
+    """
+    path = build_host_store_default_path(workspace_root)
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        initialize_host_store_v3_staging(conn)
+        conn.commit()
+    before = path.read_bytes()
+    monkeypatch.setattr(init_module, "_confirm_workspace_reset", lambda _workspace: True)
+    args = _build_reset_args(workspace_root) if reset else _build_args(workspace_root)
+    assert init_module.run_init_command(args) == 1
+    assert "HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID" in capsys.readouterr().out
+    assert path.read_bytes() == before
+    assert not (workspace_root / "config").exists()
 
 
 @pytest.mark.unit

@@ -44,6 +44,7 @@
 - `tests/application/test_host_store_legacy_normalization.py` 覆盖补列前后内容证明、SQLite 在线备份独立读回、第二条 DDL 失败回滚和提交前子进程退出的读回。
 - `tests/application/test_host_store_legacy_normalization_receipt.py` 和 `tests/application/test_host_store_legacy_backup.py` 覆盖补列回执先于 SQLite 提交持久化、真实子进程退出后的精确读回、备份清单丢失时停止、A/B/C 快照一致、暂存清理和清单变更拒绝。
 - `tests/application/test_host_store_legacy_rebuild.py` 用同库新建目录核对两种旧库升级，验证首次换表前拒绝复制漂移、交换后故障回滚，以及子进程在实际 SQLite 提交前后退出时的独立读回。
+- `tests/application/test_host_store_v3_legacy_admission.py` 用真实 SQLite 验证旧入口拒绝 v3、拒绝仍持有的旧写句柄，并读取尚未 checkpoint 的 WAL 版本。共享启动和工作区 init 的入口测试核对拒绝发生在旧 Host 构造、恢复或配置改写前。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`

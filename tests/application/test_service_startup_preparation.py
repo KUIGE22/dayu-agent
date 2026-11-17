@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import ast
+import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +43,8 @@ from dayu.fins.storage._fs_repository_factory import (
 )
 from dayu.fins.storage.s3_file_store import S3FileStore
 from dayu.host import Host
+from dayu.host.host_store import HostStore, LegacyHostStoreAdmissionError
+from dayu.host.host_store_schema import initialize_host_store_v3_staging
 from dayu.host.protocols import HostAdminOperationsProtocol
 from dayu.host.worker import (
     RedisWakeupRead,
@@ -1679,6 +1683,43 @@ def test_prepare_host_runtime_dependencies_runs_unified_startup_recovery(
     assert prepared.host is fake_host
     assert prepared.fins_runtime is fake_fins_runtime
     assert sentinels.recovery_calls == [(fake_host, "Shared Host runtime", "APP.TEST")]
+
+
+@pytest.mark.unit
+def test_prepare_host_runtime_refuses_v3_before_host_construction_and_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """共享启动进入真实 SQLite 守门后，在 Host 构造和恢复前拒绝 v3。
+
+    Args:
+        monkeypatch: 启动测试打桩器。
+        tmp_path: 合成工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: v3 入口抵达旧 Host 装配或写入。
+    """
+    initialize = HostStore.initialize_schema
+    *_, sentinels = _patch_host_runtime_dependencies(
+        monkeypatch,
+        tmp_path,
+        platform_settings=PlatformSettings(enabled=False, profile=PlatformDeploymentProfile.DEVELOPMENT),
+    )
+    monkeypatch.setattr(HostStore, "initialize_schema", initialize)
+    path = tmp_path / "host.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        initialize_host_store_v3_staging(db)
+        db.commit()
+    original = path.read_bytes()
+    with pytest.raises(LegacyHostStoreAdmissionError, match="HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID"):
+        _call_prepare_host_runtime(tmp_path)
+    assert sentinels.host_construct_calls == []
+    assert sentinels.recovery_calls == []
+    assert path.read_bytes() == original
 
 
 @pytest.mark.unit

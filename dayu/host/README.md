@@ -52,6 +52,8 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 `prepare_legacy_host_store_v3_upgrade` 在维护写事务内验证持久前像，复制五张替换表，核对原列目录、存储值和新列初始值后交换表。提交响应丢失时，`verify_legacy_host_store_v3_upgrade` 可在独立连接上核对新库种子、五表内容和原备份清单。
 
+旧 HostStore 在配置 SQLite 写连接前只读查询版本，复用句柄和取得写锁后再次核对。v3 文件要求对应的运行时所有者，旧 Host 装配会在构造仓储和执行启动恢复前拒绝。未知非零版本要求显式迁移。
+
 ---
 
 ## 3. 公共入口与装配
