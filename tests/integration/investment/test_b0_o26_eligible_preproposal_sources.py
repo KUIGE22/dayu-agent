@@ -3179,7 +3179,8 @@ def _verify_o29_on_published_o16(
             if rejected_payload is not None:
                 assert decision is None
                 keys, _, raw, context = rejected_assessment.commit_rejection_test_payload(
-                    admin, app, unit, payload_case=rejected_payload, expected_market=expected_market,
+                    admin, app, executor, unit, payload_case=rejected_payload, expected_market=expected_market,
+                    monkeypatch=monkeypatch,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
                 with pytest.raises(AssessmentParseError) as rejected:

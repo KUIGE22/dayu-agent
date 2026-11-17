@@ -55,8 +55,10 @@ def install_fixture_research_routines(conn: Connection) -> None:
         conn.exec_driver_sql(sql, execution_options=archive._NO_PARAMETERS)
 
 
-def enqueue_and_reserve(admin: Engine, app: Engine, unit: Row, *, run_name: str = "primary") -> Row:
-    """参数为管理及应用引擎、Q12 键及合成运行名。真实入队、领取和保留 ARC，失配时抛异常。"""
+def enqueue_and_reserve(
+    admin: Engine, app: Engine, unit: Row, *, run_name: str = "primary", deadline_after: timedelta = timedelta(minutes=5),
+) -> Row:
+    """参数为管理及应用引擎、Q12 键、合成运行名及截止间隔。真实入队、领取和保留 ARC，失配时抛异常。"""
     tenant = unit["tenant_id"]
     assert isinstance(tenant, UUID)
     with admin.connect() as conn:
@@ -70,7 +72,7 @@ def enqueue_and_reserve(admin: Engine, app: Engine, unit: Row, *, run_name: str 
     store = PostgresJobStore(create_platform_session_factory(app))
     receipt = store.enqueue(principal, JobEnqueueRequest(
         _DESCRIPTOR, f"research-primary:{unit['unit_id']}:{run_name}", payload,
-        now - timedelta(seconds=1), now + timedelta(minutes=5),
+        now - timedelta(seconds=1), now + deadline_after,
     ))
     claim = store.claim(principal, "synthetic-primary-research")
     assert claim is not None and claim.job_id == receipt.job_id and claim.payload == payload
