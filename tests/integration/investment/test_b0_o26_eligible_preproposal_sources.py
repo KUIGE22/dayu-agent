@@ -8,7 +8,7 @@ from decimal import Decimal
 from hashlib import sha1, sha256
 from json import dumps, loads
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -1107,7 +1107,10 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     independent_install = mode == "citation-rejected-buy-outcome"
     baseline = "installed_research_pg" if independent_install else "shadow_v6_candidate_pg"
-    admin, app = cast(tuple[Engine, Engine], request.getfixturevalue(baseline))
+    engines = request.getfixturevalue(baseline)
+    assert type(engines) is tuple and len(engines) == 2
+    admin, app = engines
+    assert isinstance(admin, Engine) and isinstance(app, Engine)
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
     if mode == "citation-rejected-buy-outcome":
         rejected_payload = "citation-digest"

@@ -98,6 +98,7 @@ from dayu.investment.storage.postgres_schedules import PostgresScheduleStore
 from dayu.investment.storage.postgres_sources import PostgresSourceSyncRepository
 from dayu.investment.storage.postgres_workspace_import import PostgresWorkspaceImportRepository
 from dayu.services._shadow_execution_worker import ShadowExecutionWorkerGateway
+from dayu.services._shadow_settlement_worker import ShadowSettlementWorkerGateway
 from dayu.services.concurrency_lanes import SERVICE_DEFAULT_LANE_CONFIG
 from dayu.services.conversation_policy_reader import ConversationPolicyReader
 from dayu.services.fins_download_lane_gate import GovernorCnDownloadPdfGate
@@ -351,6 +352,7 @@ class PreparedHostRuntimeDependencies:
         schedule_service: auto-provider 直接装配的 concrete
             ``ScheduleService``；与 ``job_service`` 同为空或同为非空。
         shadow_execution_gateway: 显式选择影子执行队列时装配的专用网关。
+        shadow_settlement_gateway: 显式选择隔离影子结算队列时装配的专用网关。
         _queue_admission: 本次启动唯一 queue admission owner。
         _owned_platform_lifecycle: 成功态 auto-created provider 的
             atexit 协调器（private wrapper）；``close()`` 委托它协调
@@ -371,6 +373,7 @@ class PreparedHostRuntimeDependencies:
     job_service: JobService | None = None
     schedule_service: ScheduleService | None = None
     shadow_execution_gateway: ShadowExecutionWorkerGateway | None = field(default=None, kw_only=True)
+    shadow_settlement_gateway: ShadowSettlementWorkerGateway | None = field(default=None, kw_only=True)
     _queue_admission: _PreparedQueueAdmission = field(
         default_factory=_not_required_queue_admission,
         repr=False,
@@ -548,6 +551,30 @@ def _prepare_cli_research_system_engine(settings: PlatformSettings) -> Engine:
         if engine is not None:
             engine.dispose()
         raise PlatformCompositionError("隔离研究 SYSTEM 数据库准入失败") from None
+
+
+def _probe_shadow_settlement_engine(engine: Engine) -> None:
+    """参数为隔离应用引擎。只读校验原领取授权及 O15 入口。准入失败时抛脱敏异常。"""
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
+            tenant = uuid4()
+            conn.execute(text("SELECT pg_catalog.set_config('app.tenant_id',:tenant,true)"), {"tenant": str(tenant)})
+            admission = conn.execute(text("""
+                SELECT dayu_platform.is_settlement_claim_confirmed_v1(:tenant,NULL,NULL),
+                       pg_catalog.has_function_privilege(
+                           current_user,
+                           pg_catalog.to_regprocedure(
+                               'dayu_platform.commit_settlement_continuation_v1(uuid,uuid,uuid,bigint,text,uuid,character)'
+                           ),
+                           'EXECUTE'
+                       )
+            """), {"tenant": tenant}).one()
+            if admission != (False, True):
+                raise ValueError("影子结算入口或权限不符")
+    except Exception:
+        raise PlatformCompositionError("隔离影子结算数据库准入失败") from None
 
 
 def _probe_production_engine(engine: Engine) -> None:
@@ -1025,6 +1052,7 @@ class _HostRuntimePreparationRequest:
         log_module: recovery 日志模块名。
         platform_provider: 可选平台组合提供者。
         shadow_execution_worker: 是否装配专用影子执行网关。
+        shadow_settlement_worker: 是否装配隔离影子结算网关。
         research_system_engine: 可选的隔离研究续接 SYSTEM 引擎。
     """
 
@@ -1035,6 +1063,7 @@ class _HostRuntimePreparationRequest:
     log_module: str
     platform_provider: PlatformCompositionProviderProtocol | None
     shadow_execution_worker: bool = False
+    shadow_settlement_worker: bool = False
     research_system_engine: Engine | None = None
 
 
@@ -1373,6 +1402,7 @@ def prepare_platform_queue_runtime_dependencies(
     log_module: str,
     shadow_execution_worker: bool = False,
     shadow_research_worker: bool = False,
+    shadow_settlement_worker: bool = False,
     research_system_engine: Engine | None = None,
 ) -> PreparedPlatformQueueRuntime:
     """准备 Worker/Scheduler 共用的 durable platform queue runtime。
@@ -1389,6 +1419,7 @@ def prepare_platform_queue_runtime_dependencies(
         log_module: recovery 日志模块名。
         shadow_execution_worker: 是否为显式选择的专用 Worker 装配网关。
         shadow_research_worker: 是否从 CLI 配置创建并持有隔离 SYSTEM 引擎。
+        shadow_settlement_worker: 是否为隔离 Worker 装配原 O15 结算网关。
         research_system_engine: 只接受 integration profile 的显式、调用方持有的 SYSTEM 引擎。
 
     Returns:
@@ -1410,6 +1441,11 @@ def prepare_platform_queue_runtime_dependencies(
         PlatformDeploymentProfile.INTEGRATION,
     ):
         raise PlatformSettingsError("platform queue runtime 只接受 production / integration profile")
+    if shadow_settlement_worker and (
+        platform_settings.profile is not PlatformDeploymentProfile.INTEGRATION
+        or shadow_execution_worker or shadow_research_worker or research_system_engine is not None
+    ):
+        raise PlatformSettingsError("影子结算要求独立的 integration Worker")
     if shadow_research_worker and research_system_engine is not None:
         raise PlatformSettingsError("研究续接只能使用一个 SYSTEM 引擎来源")
     if (shadow_research_worker or research_system_engine is not None) and (
@@ -1438,6 +1474,7 @@ def prepare_platform_queue_runtime_dependencies(
                 log_module=log_module,
                 platform_provider=None,
                 shadow_execution_worker=shadow_execution_worker,
+                shadow_settlement_worker=shadow_settlement_worker,
                 research_system_engine=owned_research_engine if owned_research_engine is not None else research_system_engine,
             ),
         )
@@ -1530,6 +1567,12 @@ def _prepare_host_runtime_after_queue_admission(
             with platform_preparation.engine.begin() as conn:
                 conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
             shadow_gateway = ShadowExecutionWorkerGateway(platform_preparation.session_factory)
+        settlement_gateway = None
+        if request.shadow_settlement_worker:
+            if platform_preparation is None:
+                raise PlatformCompositionError("影子结算队列缺少 PostgreSQL 装配")
+            _probe_shadow_settlement_engine(platform_preparation.engine)
+            settlement_gateway = ShadowSettlementWorkerGateway(platform_preparation.session_factory)
         platform_composition: PlatformComposition[PlatformServiceProtocol]
         if resolved_provider is not None:
             # 显式注入 / 平台禁用路径：composition 可在任何 Host 副作用前构建。
@@ -1637,6 +1680,7 @@ def _prepare_host_runtime_after_queue_admission(
             job_service=job_service,
             schedule_service=schedule_service,
             shadow_execution_gateway=shadow_gateway,
+            shadow_settlement_gateway=settlement_gateway,
             _queue_admission=queue_admission,
             _owned_platform_lifecycle=lifecycle_registration,
             _owned_s3_store=s3_store,

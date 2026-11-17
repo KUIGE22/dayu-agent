@@ -9,12 +9,6 @@ from uuid import UUID
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from dayu.contracts.agent_execution import (
-    HostInvocationOutcomeV1,
-    ResultEvidenceV1,
-    parse_outcome_document_body_v1,
-    parse_run_outcome_envelope_v1,
-)
 from dayu.investment.domain.agent_assessment import (
     AssessmentExpectedContext,
     AssessmentParseError,
@@ -23,6 +17,7 @@ from dayu.investment.domain.agent_assessment import (
     ParsedAgentAssessmentV1,
     parse_agent_assessment_v1,
 )
+from dayu.investment.domain.agent_jobs import read_committed_assessment_payload_v1
 from dayu.investment.domain.identifiers import TenantScope
 from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobExecutionRequest, JobRepositoryFailureError, JsonValue
 from dayu.investment.storage.db import TENANT_CONTEXT_SETTING
@@ -202,31 +197,19 @@ def _expected_context(row: _RowLike) -> AssessmentExpectedContext:
 
 def _validate_source(row: _RowLike, tenant: UUID, key: ResearchInvocationKey) -> ValidatedResearchResult:
     """绑定原 C1 信封、实际结果和证据项。返回解析结果，可信父链错误时抛异常。"""
-    envelope = parse_run_outcome_envelope_v1(_rv_bytes(row, "envelope_bytes"))
-    document = _rv_bytes(row, "result_bytes")
-    if (
-        envelope.tenant_id != tenant
-        or envelope.host_invocation_outcome is not HostInvocationOutcomeV1.RESULT_COMMITTED
-        or envelope.result_canonical_bytes != document
-        or envelope.envelope_sha256 != _rv_str(row, "envelope_sha256")
-    ):
-        raise ResearchAssessmentReadError(_READ_INVALID)
-    body = parse_outcome_document_body_v1(document)
-    if not isinstance(body.evidence, ResultEvidenceV1):
-        raise ResearchAssessmentReadError(_READ_INVALID)
-    payload = body.evidence.payload
-    if (payload.schema_name, payload.schema_version) != ("AgentAssessmentV1", 1):
-        raise ResearchAssessmentReadError(_READ_INVALID)
+    payload_bytes, payload_sha256 = read_committed_assessment_payload_v1(
+        tenant, _rv_bytes(row, "envelope_bytes"), _rv_str(row, "envelope_sha256"), _rv_bytes(row, "result_bytes"),
+    )
     result_id, version, digest = _rv_uuid(row, "result_id"), _rv_int(row, "result_version"), _rv_str(row, "result_sha256")
     if result_id.int == 0 or version < 1 or fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise ResearchAssessmentReadError(_READ_INVALID)
     context = _expected_context(row)
     assessment: ParsedAgentAssessmentV1 | AssessmentRejectionCode
     try:
-        assessment = parse_agent_assessment_v1(payload.canonical_bytes, context)
+        assessment = parse_agent_assessment_v1(payload_bytes, context)
     except AssessmentParseError as rejected:
         assessment = rejected.code
-    return ValidatedResearchResult(tenant, key, result_id, version, digest, payload.sha256, assessment)
+    return ValidatedResearchResult(tenant, key, result_id, version, digest, payload_sha256, assessment)
 
 
 class PostgresResearchAssessments:

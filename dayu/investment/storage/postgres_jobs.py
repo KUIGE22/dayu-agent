@@ -731,7 +731,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 driver = session.connection().connection.driver_connection
                 if not isinstance(driver, PsycopgConnection) or driver.autocommit:
                     raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
-            if self._shadow_execution_only or self._research_continuation_only or require_owned_transaction:
+            if (self._settlement_only or self._shadow_execution_only or self._research_continuation_only
+                    or require_owned_transaction):
                 session.connection().exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
             _set_tenant_local(session, tenant_id)
             root_result: Result[tuple[str]] = session.execute(

@@ -459,6 +459,11 @@ def _build_process(
             if shadow_gateway is None:
                 raise ValueError("影子执行队列缺少专用网关")
             gateway = shadow_gateway
+        elif invocation.worker_queue is PlatformWorkerQueue.SHADOW_SETTLEMENT:
+            settlement_gateway = prepared.existing_runtime.shadow_settlement_gateway
+            if settlement_gateway is None:
+                raise ValueError("影子结算队列缺少专用网关")
+            gateway = settlement_gateway
         return PlatformWorker(
             gateway=gateway,
             scope=invocation.scope,
@@ -591,6 +596,7 @@ def run_platform_command(args: DayuCliArguments) -> int:
             log_module=_MODULE,
             shadow_execution_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_EXECUTION,
             shadow_research_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_RESEARCH,
+            shadow_settlement_worker=invocation.worker_queue is PlatformWorkerQueue.SHADOW_SETTLEMENT,
         )
     except Exception:
         print("platform 配置或启动准入失败", file=sys.stderr)

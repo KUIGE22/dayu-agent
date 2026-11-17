@@ -32,6 +32,7 @@ class PlatformWorkerQueue(StrEnum):
     ORDINARY = "ordinary"
     SHADOW_EXECUTION = "shadow-execution"
     SHADOW_RESEARCH = "shadow-research"
+    SHADOW_SETTLEMENT = "shadow-settlement"
 
 
 class WriteDispatchArguments(Protocol):

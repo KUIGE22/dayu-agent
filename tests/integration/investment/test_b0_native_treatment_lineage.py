@@ -550,12 +550,14 @@ def _assert_retained_ledger(admin: Engine, app: Engine, history: admission.Admis
 def seed_retained_a2_fill(
     admin: Engine, app: Engine, *,
     stage_t1_parent: Callable[[Connection, Row, Row, tuple[Row, ...]], None] | None = None,
-    pending_owner: o15.PendingT1OwnerFixture | None = None,
+    pending_owner: o15.PendingT1OwnerFixture | None = None, research_installed: bool = False,
 ) -> RetainedA2Fill:
     """运行留存 A2 研究、提案与原 FILL 账本，返回已提交的原生键。"""
     with admin.begin() as conn:
         _install_execution_fixtures(conn)
-    chain = research.seed_assessment_chain(admin, app, AssessmentDecisionV1.CAUTION, open_portfolio=_open_with_o44)
+    chain = research.seed_assessment_chain(
+        admin, app, AssessmentDecisionV1.CAUTION, open_portfolio=_open_with_o44, research_installed=research_installed,
+    )
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, chain.scope["tenant_id"])
         portfolios = tuple(_seed_portfolio(conn, chain, arm) for arm in ("Q0", "A1", "A2"))

@@ -385,10 +385,11 @@ def _seed_installed_assessment_parents(
 
 def seed_assessment_chain(
     engine: Engine, app: Engine, decision: AssessmentDecisionV1,
-    *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None,
+    *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None, research_installed: bool = False,
 ) -> AssessmentChain:
     """在隔离引擎中提交指定评估并持久化其父键，失配时传播异常。"""
-    portfolio, opening, scope, policy, arms = _seed_assessment_parents(engine, open_portfolio=open_portfolio)
+    seed_parents = _seed_installed_assessment_parents if research_installed else _seed_assessment_parents
+    portfolio, opening, scope, policy, arms = seed_parents(engine, open_portfolio=open_portfolio)
     binding, result, item, parsed, raw = commit_fixture_assessment(engine, app, scope, arms, decision)
     return AssessmentChain(portfolio, opening, scope, policy, binding, result, item, parsed, raw)
 

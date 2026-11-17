@@ -28,11 +28,13 @@ from dayu.contracts.agent_execution import (
     HostInvocationOutcomeV1,
     ProviderLifecycleStateV1,
     ProviderSendAuthorityV1,
+    ResultEvidenceV1,
     SinkKeyInputV1,
     UsageKindV1,
     encode_provider_send_authority_v1,
     encode_run_provider_receipt_v1,
     hash_sink_key_input_v1,
+    parse_outcome_document_body_v1,
     parse_provider_send_authority_v1,
     parse_receipt_set_v1,
     parse_run_outcome_envelope_v1,
@@ -2490,6 +2492,31 @@ def _classify_provider_receipt_usage(state: ProviderLifecycleStateV1, usage: Usa
     return "NO_USAGE_YET"
 
 
+def read_committed_assessment_payload_v1(
+    tenant_id: UUID, envelope_bytes: bytes, envelope_sha256: str, result_bytes: bytes,
+) -> tuple[bytes, str]:
+    """验证留存的 C1 评估信封。
+
+    参数为租户、原信封字节及摘要和原结果字节。返回 AgentAssessmentV1 载荷字节与摘要。
+    身份、信封、文档或载荷规格不匹配时抛 ValueError。
+    """
+    envelope = parse_run_outcome_envelope_v1(envelope_bytes)
+    if (
+        envelope.tenant_id != tenant_id
+        or envelope.host_invocation_outcome is not HostInvocationOutcomeV1.RESULT_COMMITTED
+        or envelope.result_canonical_bytes != result_bytes
+        or envelope.envelope_sha256 != envelope_sha256
+    ):
+        raise ValueError("C1 评估信封与持久结果不匹配")
+    body = parse_outcome_document_body_v1(result_bytes)
+    if not isinstance(body.evidence, ResultEvidenceV1):
+        raise ValueError("C1 已提交评估缺少结果证据")
+    payload = body.evidence.payload
+    if (payload.schema_name, payload.schema_version) != ("AgentAssessmentV1", 1):
+        raise ValueError("C1 已提交评估载荷规格不匹配")
+    return payload.canonical_bytes, payload.sha256
+
+
 def project_success_provider_lifecycle_v1(original: AgentRunOutcomeCommitRecordV1) -> SuccessfulProviderLifecycleV1:
     """从已经校验的原 O01 记录提取完整成功生命周期。"""
     envelope = parse_run_outcome_envelope_v1(original.envelope_bytes)
@@ -2520,6 +2547,7 @@ __all__ = [
     "SuccessfulProviderLifecycleEntryV1",
     "SuccessfulProviderLifecycleV1",
     "project_success_provider_lifecycle_v1",
+    "read_committed_assessment_payload_v1",
     "validate_agent_run_outcome_wire_v1",
     "ExperimentKeyV1",
     "encode_experiment_key_v1",

@@ -33,10 +33,17 @@ def pending_settlement_job(
 ) -> Iterator[tuple[Engine, Engine, RetainedA2Fill, PostgresJobStore, TenantScope]]:
     """实际 staged O14/O15 写入 PENDING，留下未入队的真实义务。"""
     admin, app = shadow_v6_candidate_pg
+    yield stage_pending_settlement_job(admin, app)
+
+
+def stage_pending_settlement_job(
+    admin: Engine, app: Engine, *, research_installed: bool = False,
+) -> tuple[Engine, Engine, RetainedA2Fill, PostgresJobStore, TenantScope]:
+    """为指定隔离库建立待确认义务。输入为隔离引擎及研究例程状态，写入失败时传播异常。"""
     o14.install_staged_o14_fixture(admin)
     pending._install(admin)
     staged = seed_retained_a2_fill(
-        admin, app, stage_t1_parent=o14.stage_t1_parent_with_mutation_checks,
+        admin, app, stage_t1_parent=o14.stage_t1_parent_with_mutation_checks, research_installed=research_installed,
         pending_owner=o15.PendingT1OwnerFixture(
             pending._prepare,
             _create_with_owner,
@@ -45,7 +52,7 @@ def pending_settlement_job(
     tenant = staged.obligation["tenant_id"]
     assert isinstance(tenant, UUID)
     scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-settlement-application").to_scope()
-    yield admin, app, staged, PostgresJobStore(create_platform_session_factory(app)), scope
+    return admin, app, staged, PostgresJobStore(create_platform_session_factory(app)), scope
 
 
 def _create_with_owner(

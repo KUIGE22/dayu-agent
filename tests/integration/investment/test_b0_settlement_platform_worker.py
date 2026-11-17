@@ -1,9 +1,15 @@
 """运行实际 PlatformWorker 核对合成结算与两笔独立提交。"""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
+from os import defpath, environ
+from pathlib import Path
+from signal import SIGTERM
+from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
+from sys import executable
 from threading import Event
-from uuid import UUID
+from time import monotonic, sleep
+from uuid import UUID, uuid4
 
 import pytest
 from psycopg.errors import LockNotAvailable
@@ -19,10 +25,11 @@ from dayu.investment.domain.jobs import (
     JobCancellationSignalProtocol,
     JobClaim,
     JobCompletion,
+    JobEnqueueRequest,
     JobStateConflictError,
     build_canonical_document,
 )
-from dayu.investment.storage._settlement_job_enqueue import enqueue_settlement_job
+from dayu.investment.storage._settlement_job_enqueue import SHADOW_SETTLEMENT_JOB_DESCRIPTOR, enqueue_settlement_job
 from dayu.investment.storage._shadow_settlement_readback import read_shadow_settlement
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
@@ -36,9 +43,13 @@ from tests.integration.investment.test_b0_settlement_job_claim_admission import 
     _enqueue_control,
     install_staged_o15_claim_fixture,
 )
-from tests.integration.investment.test_b0_settlement_job_enqueue import _keys
+from tests.integration.investment.test_b0_settlement_job_enqueue import _keys, stage_pending_settlement_job
 from tests.integration.investment.test_b0_settlement_job_enqueue import pending_settlement_job as pending_settlement_job
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
+)
 from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_staged_o15_dispatch_fixture
 
 pytestmark = pytest.mark.integration
@@ -258,30 +269,130 @@ def test_platform_worker_dispatches_real_settlement_and_preserves_ordinary_job(
         assert conn.execute(_JOB_STATE, {"tenant": tenant, "job": ordinary}).one() == (
             "ready", 0, ["job_created"], 0, 0, 0,
         )
-        assert conn.execute(_JOB_STATE, {"tenant": tenant, "job": job.job_id}).one() == (
-            "succeeded", 1, ["job_created", "job_claimed", "job_completed"], 1, 1, 1,
+        _assert_completed_settlement_job(conn, tenant, job.job_id, obligation)
+
+
+def _assert_completed_settlement_job(conn: Connection, tenant: UUID, job_id: UUID, obligation: UUID) -> None:
+    """用独立连接比较结算 Job 终态与原账本回执。参数为实际租户、Job 和义务键，失配时抛断言。"""
+    assert conn.execute(_JOB_STATE, {"tenant": tenant, "job": job_id}).one() == (
+        "succeeded", 1, ["job_created", "job_claimed", "job_completed"], 1, 1, 1,
+    )
+    retained = read_shadow_settlement(conn, tenant, obligation)
+    expected = build_canonical_document({
+        "obligation_id": str(obligation),
+        "economic_commit_ordinal": retained.economic_ordinal,
+        "economic_manifest_root_sha256": retained.economic_manifest_sha256,
+        "economic_commit_sha256": retained.economic_commit_sha256,
+        "ledger_transaction_id": str(retained.ledger_transaction_id),
+        "transaction_fingerprint": retained.ledger_transaction_sha256,
+        "event_ordinal": retained.settlement_event_ordinal,
+        "event_sha256": retained.settlement_event_sha256,
+        "knowledge_commit_ordinal": retained.knowledge_ordinal,
+        "knowledge_commit_sha256": retained.knowledge_commit_sha256,
+    }, schema_name="investment.shadow-settlement-result", schema_version=1)
+    assert conn.execute(text("""
+        SELECT a.worker_id,a.fence,l.release_reason,r.outcome,r.result_bytes,r.result_sha256
+        FROM dayu_platform.job_attempts a
+        JOIN dayu_platform.job_leases l
+          ON (l.tenant_id,l.job_run_id,l.attempt_id,l.fence)=(a.tenant_id,a.job_run_id,a.id,a.fence)
+        JOIN dayu_platform.job_attempt_receipts r
+          ON (r.tenant_id,r.job_run_id,r.attempt_id)=(a.tenant_id,a.job_run_id,a.id)
+        WHERE (a.tenant_id,a.job_run_id)=(:tenant,:job)
+    """), {"tenant": tenant, "job": job_id}).one() == (
+        _WORKER_ID, 1, "completion", "succeeded", expected.canonical_bytes, expected.sha256,
+    )
+
+
+def _settlement_cli_args(workspace: Path, tenant: UUID) -> list[str]:
+    """返回专用 CLI 参数。参数为工作区及租户 UUID，无外部 I/O。"""
+    return [executable, "-m", "dayu", "platform", "worker", "--tenant-id", str(tenant),
+            "--queue", "shadow-settlement", "--worker-id", _WORKER_ID, "--base", str(workspace)]
+
+
+def _settlement_cli_env(app: Engine) -> dict[str, str]:
+    """从应用引擎生成隔离启动环境。连接地址只在子进程环境传递。"""
+    return {
+        "PATH": environ.get("PATH", defpath), "PYTHONDONTWRITEBYTECODE": "1",
+        "DAYU_PLATFORM_ENABLED": "1", "DAYU_PLATFORM_PROFILE": "integration",
+        "DAYU_PLATFORM_POSTGRES_DSN": app.url.render_as_string(hide_password=False),
+    }
+
+
+def test_cli_shadow_settlement_consumes_only_confirmed_jobs(
+    installed_research_pg: tuple[Engine, Engine], tmp_path: Path,
+) -> None:
+    """用独立安装和真实 CLI 核对确认、结算、终态及普通与未确认 Job 隔离。失配时抛断言。"""
+    admin, app, staged, generic, scope = stage_pending_settlement_job(*installed_research_pg, research_installed=True)
+    obligation, identity = _keys(staged)
+    tenant = staged.obligation["tenant_id"]
+    assert isinstance(tenant, UUID)
+    job = enqueue_settlement_job(generic, scope, obligation, identity)
+    with confirmation.staged_system_engine(admin) as system, system.begin() as conn:
+        phase.snapshots._set_tenant(conn, tenant)
+        assert conn.execute(confirmation._CONFIRM, staged.obligation).mappings().one()["job_run_id"] == job.job_id
+    with admin.begin() as conn:
+        now = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
+        assert isinstance(now, datetime)
+        o15._assert_order_at_cas(conn)
+    ordinary = _enqueue_control(generic, scope, now, "synthetic-settlement-cli-ordinary")
+    descriptor = SHADOW_SETTLEMENT_JOB_DESCRIPTOR
+    unconfirmed = generic.enqueue(scope, JobEnqueueRequest(
+        descriptor, "synthetic-settlement-cli-unconfirmed",
+        build_canonical_document(
+            {"obligation_id": str(uuid4())}, schema_name=descriptor.payload_schema_name,
+            schema_version=descriptor.payload_schema_version,
+        ),
+        now - timedelta(seconds=1), now + timedelta(minutes=5),
+    )).job_id
+    output = tmp_path / "settlement-worker.log"
+    with output.open("w", encoding="utf-8") as log:
+        process = Popen(
+            _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, stdout=log, stderr=STDOUT,
+            env=_settlement_cli_env(app), text=True,
         )
-        retained = read_shadow_settlement(conn, tenant, obligation)
-        expected = build_canonical_document({
-            "obligation_id": str(obligation),
-            "economic_commit_ordinal": retained.economic_ordinal,
-            "economic_manifest_root_sha256": retained.economic_manifest_sha256,
-            "economic_commit_sha256": retained.economic_commit_sha256,
-            "ledger_transaction_id": str(retained.ledger_transaction_id),
-            "transaction_fingerprint": retained.ledger_transaction_sha256,
-            "event_ordinal": retained.settlement_event_ordinal,
-            "event_sha256": retained.settlement_event_sha256,
-            "knowledge_commit_ordinal": retained.knowledge_ordinal,
-            "knowledge_commit_sha256": retained.knowledge_commit_sha256,
-        }, schema_name="investment.shadow-settlement-result", schema_version=1)
-        assert conn.execute(text("""
-            SELECT a.worker_id,a.fence,l.release_reason,r.outcome,r.result_bytes,r.result_sha256
-            FROM dayu_platform.job_attempts a
-            JOIN dayu_platform.job_leases l
-              ON (l.tenant_id,l.job_run_id,l.attempt_id,l.fence)=(a.tenant_id,a.job_run_id,a.id,a.fence)
-            JOIN dayu_platform.job_attempt_receipts r
-              ON (r.tenant_id,r.job_run_id,r.attempt_id)=(a.tenant_id,a.job_run_id,a.id)
-            WHERE (a.tenant_id,a.job_run_id)=(:tenant,:job)
-        """), {"tenant": tenant, "job": job.job_id}).one() == (
-            _WORKER_ID, 1, "completion", "succeeded", expected.canonical_bytes, expected.sha256,
+        try:
+            until = monotonic() + 45
+            while process.poll() is None and monotonic() < until:
+                if _committed_states(admin, tenant, job.job_id, obligation) == ("succeeded", "SETTLED"):
+                    break
+                sleep(0.05)
+        finally:
+            if process.poll() is None:
+                process.send_signal(SIGTERM)
+            try:
+                exit_code = process.wait(timeout=20)
+            except TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+    assert exit_code == 0, output.read_text()
+    assert _committed_states(admin, tenant, job.job_id, obligation) == ("succeeded", "SETTLED")
+    with admin.begin() as conn:
+        o15._assert_committed_settlement(conn, staged.obligation)
+        for job_id in (ordinary, unconfirmed):
+            assert conn.execute(_JOB_STATE, {"tenant": tenant, "job": job_id}).one() == (
+                "ready", 0, ["job_created"], 0, 0, 0,
+            )
+        _assert_completed_settlement_job(conn, tenant, job.job_id, obligation)
+
+
+def test_cli_shadow_settlement_rejects_missing_candidates_and_system_login(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], tmp_path: Path,
+) -> None:
+    """真实 CLI 拒绝缺 O15 入口的应用登录及无应用角色的 SYSTEM 登录，证据失配时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    tenant = uuid4()
+    absent = run(
+        _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+        text=True, env=_settlement_cli_env(app), timeout=15,
+    )
+    assert absent.returncode == 2 and absent.stderr == "platform 配置或启动准入失败\n"
+    confirmation.install_staged_o15_confirmation_fixture(admin)
+    install_staged_o15_dispatch_fixture(admin)
+    install_staged_o15_claim_fixture(admin)
+    with confirmation.staged_system_engine(admin) as system:
+        wrong_login = run(
+            _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+            text=True, env=_settlement_cli_env(system), timeout=15,
         )
+    assert wrong_login.returncode == 2 and wrong_login.stderr == "platform 配置或启动准入失败\n"
