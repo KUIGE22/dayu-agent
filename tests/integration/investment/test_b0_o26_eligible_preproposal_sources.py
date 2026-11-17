@@ -1328,6 +1328,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                         if protected_mode else None
                     ),
                     sibling_sell_market=first_market if mode in ("costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch") else None,
+                    settlement_cli_workspace=tmp_path / "settlement" if independent_install else None,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1533,6 +1534,7 @@ def _verify_mixed_o26_o27(
     baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
     execution_config: tuple[NativeBuyMarket, int] | None,
     sibling_sell_market: NativeBuyMarket | None = None,
+    settlement_cli_workspace: Path | None = None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     cancelled_ordinal = None
@@ -1713,6 +1715,7 @@ def _verify_mixed_o26_o27(
             peer_proposals=drafts[1:] if mode in ("costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch") else None,
             buy_all_peers=mode in ("fallback-buy-outcome", "rejected-buy-outcome"), cancelled_lines=cancelled_lines,
             cancelled_side=cancelled_side, job_routines_installed=rejected_buy or bool(cancelled_lines),
+            settlement_cli_workspace=settlement_cli_workspace,
             sell_treatment=("FALLBACK", "ABSTAINED") if mode == "fallback-outcome" else ("RISK_REDUCING", "VALIDATED"),
             assessed_treatment=("FALLBACK", "OUTPUT_REJECTED") if rejected_buy else ("FALLBACK", "ABSTAINED") if mode in ("fallback-buy", "fallback-a2-buy", "fallback-buy-outcome", "rejected-buy-outcome") else ("BASELINE", "VALIDATED"),
         )
@@ -2179,6 +2182,7 @@ def _verify_mixed_buy(
     job_routines_installed: bool = False,
     assessed_treatment: tuple[str, str] = ("BASELINE", "VALIDATED"),
     sell_treatment: tuple[str, str] = ("RISK_REDUCING", "VALIDATED"),
+    settlement_cli_workspace: Path | None = None,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -2272,6 +2276,7 @@ def _verify_mixed_buy(
                 admin, app, monkeypatch, buy_requests, sibling_sell=sibling_sell_market is not None,
                 assessed_treatment=assessed_treatment, job_routines_installed=job_routines_installed,
                 peer_sell_cancelled=cancelled_side == "SELL",
+                settlement_cli_workspace=settlement_cli_workspace,
             )
         return
     with admin.begin() as reader:
@@ -2326,6 +2331,7 @@ def _settle_mixed_buys(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, requests: tuple[Row, ...], *,
     sibling_sell: bool, assessed_treatment: tuple[str, str], job_routines_installed: bool = False,
     peer_sell_cancelled: bool = False,
+    settlement_cli_workspace: Path | None = None,
 ) -> None:
     """从已提交混合 BUY 的原 Q21 接续 O15，校验确认、到期领取与提交确认恢复。
 
@@ -2344,6 +2350,7 @@ def _settle_mixed_buys(
             p09_terminal.install_terminal_clock_fixture(conn)
     settled = settle_native_policy_buys(
         admin, app, pendings, monkeypatch, p09_terminal_clock=sibling_sell,
+        settlement_cli_workspace=settlement_cli_workspace,
         sold_arms=frozenset(("Q0",)) if peer_sell_cancelled else frozenset(("Q0", "A1", "A2")) if sibling_sell else frozenset(),
     )
     for pending, retained in zip(pendings, settled, strict=True):

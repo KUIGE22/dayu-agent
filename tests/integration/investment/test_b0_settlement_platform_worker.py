@@ -2,13 +2,9 @@
 
 import asyncio
 from datetime import datetime, timedelta
-from os import defpath, environ
 from pathlib import Path
-from signal import SIGTERM
-from subprocess import DEVNULL, STDOUT, Popen, TimeoutExpired, run
-from sys import executable
+from subprocess import DEVNULL, run
 from threading import Event
-from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -37,6 +33,13 @@ from dayu.services._shadow_settlement_worker import ShadowSettlementWorkerGatewa
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o15_replay_runtime as o15
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
+from tests.integration.investment.o15_worker_cli_fixture import (
+    SETTLEMENT_CLI_WORKER,
+    assert_worker_settlement_receipt,
+    run_settlement_cli_jobs,
+    settlement_cli_args,
+    settlement_cli_env,
+)
 from tests.integration.investment.test_b0_native_treatment_lineage import RetainedA2Fill
 from tests.integration.investment.test_b0_settlement_job_claim_admission import (
     _JOB_STATE,
@@ -54,7 +57,6 @@ from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_
 
 pytestmark = pytest.mark.integration
 
-_WORKER_ID = "synthetic-platform-settlement"
 _POLL_TIMEOUT_SECONDS = 10.0
 _JOB_AND_ECONOMY = text("""
     SELECT j.state,o.economic_state
@@ -191,7 +193,7 @@ def test_platform_worker_dispatches_real_settlement_and_preserves_ordinary_job(
     gateway_class = ShadowSettlementWorkerGateway if lose_acks else _CompletionGuardGateway
     gateway = gateway_class(create_platform_session_factory(app))
     worker = PlatformWorker(
-        gateway=gateway, scope=scope, worker_id=_WORKER_ID, intake_gate=ProcessIntakeGate(),
+        gateway=gateway, scope=scope, worker_id=SETTLEMENT_CLI_WORKER, intake_gate=ProcessIntakeGate(),
         settings=PlatformQueueSettings(mode=PlatformQueueMode.POSTGRES_POLLING),
     )
 
@@ -278,44 +280,7 @@ def _assert_completed_settlement_job(conn: Connection, tenant: UUID, job_id: UUI
         "succeeded", 1, ["job_created", "job_claimed", "job_completed"], 1, 1, 1,
     )
     retained = read_shadow_settlement(conn, tenant, obligation)
-    expected = build_canonical_document({
-        "obligation_id": str(obligation),
-        "economic_commit_ordinal": retained.economic_ordinal,
-        "economic_manifest_root_sha256": retained.economic_manifest_sha256,
-        "economic_commit_sha256": retained.economic_commit_sha256,
-        "ledger_transaction_id": str(retained.ledger_transaction_id),
-        "transaction_fingerprint": retained.ledger_transaction_sha256,
-        "event_ordinal": retained.settlement_event_ordinal,
-        "event_sha256": retained.settlement_event_sha256,
-        "knowledge_commit_ordinal": retained.knowledge_ordinal,
-        "knowledge_commit_sha256": retained.knowledge_commit_sha256,
-    }, schema_name="investment.shadow-settlement-result", schema_version=1)
-    assert conn.execute(text("""
-        SELECT a.worker_id,a.fence,l.release_reason,r.outcome,r.result_bytes,r.result_sha256
-        FROM dayu_platform.job_attempts a
-        JOIN dayu_platform.job_leases l
-          ON (l.tenant_id,l.job_run_id,l.attempt_id,l.fence)=(a.tenant_id,a.job_run_id,a.id,a.fence)
-        JOIN dayu_platform.job_attempt_receipts r
-          ON (r.tenant_id,r.job_run_id,r.attempt_id)=(a.tenant_id,a.job_run_id,a.id)
-        WHERE (a.tenant_id,a.job_run_id)=(:tenant,:job)
-    """), {"tenant": tenant, "job": job_id}).one() == (
-        _WORKER_ID, 1, "completion", "succeeded", expected.canonical_bytes, expected.sha256,
-    )
-
-
-def _settlement_cli_args(workspace: Path, tenant: UUID) -> list[str]:
-    """返回专用 CLI 参数。参数为工作区及租户 UUID，无外部 I/O。"""
-    return [executable, "-m", "dayu", "platform", "worker", "--tenant-id", str(tenant),
-            "--queue", "shadow-settlement", "--worker-id", _WORKER_ID, "--base", str(workspace)]
-
-
-def _settlement_cli_env(app: Engine) -> dict[str, str]:
-    """从应用引擎生成隔离启动环境。连接地址只在子进程环境传递。"""
-    return {
-        "PATH": environ.get("PATH", defpath), "PYTHONDONTWRITEBYTECODE": "1",
-        "DAYU_PLATFORM_ENABLED": "1", "DAYU_PLATFORM_PROFILE": "integration",
-        "DAYU_PLATFORM_POSTGRES_DSN": app.url.render_as_string(hide_password=False),
-    }
+    assert_worker_settlement_receipt(conn, tenant, job_id, retained)
 
 
 def test_cli_shadow_settlement_consumes_only_confirmed_jobs(
@@ -344,28 +309,7 @@ def test_cli_shadow_settlement_consumes_only_confirmed_jobs(
         ),
         now - timedelta(seconds=1), now + timedelta(minutes=5),
     )).job_id
-    output = tmp_path / "settlement-worker.log"
-    with output.open("w", encoding="utf-8") as log:
-        process = Popen(
-            _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, stdout=log, stderr=STDOUT,
-            env=_settlement_cli_env(app), text=True,
-        )
-        try:
-            until = monotonic() + 45
-            while process.poll() is None and monotonic() < until:
-                if _committed_states(admin, tenant, job.job_id, obligation) == ("succeeded", "SETTLED"):
-                    break
-                sleep(0.05)
-        finally:
-            if process.poll() is None:
-                process.send_signal(SIGTERM)
-            try:
-                exit_code = process.wait(timeout=20)
-            except TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-                raise
-    assert exit_code == 0, output.read_text()
+    run_settlement_cli_jobs(admin, app, tenant, (job.job_id,), tmp_path)
     assert _committed_states(admin, tenant, job.job_id, obligation) == ("succeeded", "SETTLED")
     with admin.begin() as conn:
         o15._assert_committed_settlement(conn, staged.obligation)
@@ -383,8 +327,8 @@ def test_cli_shadow_settlement_rejects_missing_candidates_and_system_login(
     admin, app = shadow_v6_candidate_pg
     tenant = uuid4()
     absent = run(
-        _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
-        text=True, env=_settlement_cli_env(app), timeout=15,
+        settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+        text=True, env=settlement_cli_env(app), timeout=15,
     )
     assert absent.returncode == 2 and absent.stderr == "platform 配置或启动准入失败\n"
     confirmation.install_staged_o15_confirmation_fixture(admin)
@@ -392,7 +336,7 @@ def test_cli_shadow_settlement_rejects_missing_candidates_and_system_login(
     install_staged_o15_claim_fixture(admin)
     with confirmation.staged_system_engine(admin) as system:
         wrong_login = run(
-            _settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
-            text=True, env=_settlement_cli_env(system), timeout=15,
+            settlement_cli_args(tmp_path, tenant), stdin=DEVNULL, capture_output=True,
+            text=True, env=settlement_cli_env(system), timeout=15,
         )
     assert wrong_login.returncode == 2 and wrong_login.stderr == "platform 配置或启动准入失败\n"
