@@ -1,5 +1,63 @@
--- 应用载荷为空对象时，按原评估模式固定拒绝结果，只生成 Q34 与无评估的共享 Q39。
-CREATE FUNCTION dayu_platform.stage_empty_assessment_rejection_v1(
+-- 从封存 Q07/Q08 核对引用摘要。精确字节比对同时固定解析器在引用校验之前所检查的结构和回显身份。
+CREATE FUNCTION dayu_platform._verify_assessment_citation_digest_rejection_v1(
+    p_unit dayu_platform.quant_experiment_units,p_raw bytea
+) RETURNS boolean
+LANGUAGE plpgsql STABLE STRICT SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+DECLARE
+    assessment json;
+    citation json;
+    source_item dayu_platform.quant_evidence_bundle_items;
+    cited_sha text;
+    display_text text;
+    nil_uuid constant uuid:='00000000-0000-0000-0000-000000000000';
+BEGIN
+    IF octet_length(p_raw)>65536
+       OR nil_uuid IN (p_unit.experiment_id,p_unit.unit_id,p_unit.candidate_id,p_unit.evidence_bundle_id)
+       OR p_unit.horizon_id COLLATE "C" !~ '^[A-Za-z0-9_.:-]+$' THEN
+        RETURN false;
+    END IF;
+    assessment:=dayu_platform.parse_pg_retained_canonical_document_v1(p_raw);
+    citation:=assessment->'citations'->0;
+    cited_sha:=citation->>'evidence_sha256';
+    display_text:=assessment->'claims'->0->>'display_text';
+    IF (cited_sha COLLATE "C" ~ '^[0-9a-f]{64}$' AND octet_length(display_text) BETWEEN 1 AND 800) IS NOT TRUE THEN
+        RETURN false;
+    END IF;
+    SELECT i.* INTO source_item FROM dayu_platform.quant_evidence_bundles b
+    JOIN dayu_platform.quant_evidence_bundle_items i
+      USING (tenant_id,evidence_bundle_id,evidence_bundle_version,evidence_bundle_sha256)
+    WHERE (b.tenant_id,b.evidence_bundle_id,b.evidence_bundle_version,b.evidence_bundle_sha256)
+        =(p_unit.tenant_id,p_unit.evidence_bundle_id,p_unit.evidence_bundle_version,p_unit.evidence_bundle_sha256)
+      AND b.state='SEALED' AND i.item_ordinal<b.expected_item_count
+      AND i.item_ordinal::text=citation->>'bundle_item_ordinal';
+    IF NOT FOUND OR source_item.artifact_id=nil_uuid OR source_item.artifact_content_sha256::text=cited_sha THEN
+        RETURN false;
+    END IF;
+    RETURN p_raw=dayu_platform.encode_pg_retained_json_value_v1(json_build_object(
+        'schema_name','AgentAssessmentV1','schema_version',1,
+        'experiment_id',p_unit.experiment_id,'unit_id',p_unit.unit_id,
+        'candidate_id',p_unit.candidate_id,'security_id',p_unit.security_id,
+        'evidence_bundle_id',p_unit.evidence_bundle_id,'evidence_bundle_version',p_unit.evidence_bundle_version,
+        'evidence_bundle_sha256',p_unit.evidence_bundle_sha256,'horizon_id',p_unit.horizon_id,
+        'decision','ABSTAIN','confidence_ppm',0,'risk_flags',json_build_array(),
+        'claims',json_build_array(json_build_object(
+            'claim_ordinal',0,'claim_id','C0000','kind','UNCERTAINTY',
+            'display_text',display_text,'citation_ordinals',json_build_array(0))),
+        'citations',json_build_array(json_build_object(
+            'citation_ordinal',0,'bundle_item_ordinal',source_item.item_ordinal,
+            'evidence_id',source_item.artifact_id,'evidence_version',source_item.artifact_version,
+            'evidence_sha256',cited_sha,'claim_target','CLAIM:C0000'))),1);
+END;
+$body$;
+ALTER FUNCTION dayu_platform._verify_assessment_citation_digest_rejection_v1(dayu_platform.quant_experiment_units,bytea)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._verify_assessment_citation_digest_rejection_v1(dayu_platform.quant_experiment_units,bytea)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+-- 从原 C1 推导拒绝原因，生成 Q34 与无评估的共享 Q39。
+CREATE FUNCTION dayu_platform.stage_assessment_rejection_v1(
     p_tenant uuid,p_invocation uuid,p_invocation_version bigint,p_intent_sha character,
     p_result uuid,p_result_version bigint,p_result_sha character
 ) RETURNS dayu_platform.unit_primary_treatment_bindings
@@ -13,11 +71,14 @@ DECLARE
     source dayu_platform.agent_run_outcome_commits;
     document json;
     payload json;
+    raw bytea;
+    failure_code text;
+    execution_contract text;
     evidence dayu_platform.agent_assessment_execution_evidence;
     retained_evidence dayu_platform.agent_assessment_execution_evidence;
     binding dayu_platform.unit_primary_treatment_bindings;
     retained_binding dayu_platform.unit_primary_treatment_bindings;
-    invalid constant text:='STAGED_EMPTY_ASSESSMENT_SOURCE_INVALID';
+    invalid constant text:='STAGED_ASSESSMENT_SOURCE_INVALID';
 BEGIN
     PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
     IF current_setting('session_replication_role') IS DISTINCT FROM 'origin' OR pg_my_temp_schema()<>0 THEN
@@ -52,13 +113,22 @@ BEGIN
         AND invocation.created_at<=source.committed_at) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    -- 外层由原 O01 校验并持久化，内层必须为精确空对象，不能传入调用方指定的拒绝码。
+    -- 外层由原 O01 校验并持久化，拒绝码必须从已提交的内层字节推导。
     document:=dayu_platform.parse_pg_retained_canonical_document_v1(source.result_document_bytes);
     payload:=document->'evidence'->'payload';
+    raw:=dayu_platform.decode_pg_retained_canonical_base64_v1(payload->>'canonical_bytes');
     IF (document->>'host_invocation_outcome'='RESULT_COMMITTED'
         AND payload->>'schema_name'='AgentAssessmentV1' AND payload->>'schema_version'='1'
-        AND payload->>'canonical_bytes'=encode(convert_to('{}','UTF8'),'base64')
-        AND payload->>'sha256'=encode(sha256(convert_to('{}','UTF8')),'hex')) IS NOT TRUE THEN
+        AND payload->>'sha256'=encode(sha256(raw),'hex')) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF raw=convert_to('{}','UTF8') THEN
+        failure_code:='assessment_schema_invalid';
+        execution_contract:='AgentAssessmentV1:empty-object-schema-rejection';
+    ELSIF dayu_platform._verify_assessment_citation_digest_rejection_v1(unit_row,raw) THEN
+        failure_code:='assessment_citation_invalid';
+        execution_contract:='AgentAssessmentV1:citation-digest-rejection';
+    ELSE
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
@@ -78,13 +148,13 @@ BEGIN
                 convert_to('DAYU_STAGED_ASSESSMENT_REJECTION_ID_V1','UTF8')||decode('00','hex')||decode(p_result_sha,'hex')),
             'evidence_version',1,'result_id',p_result,'result_version',p_result_version,'result_sha256',p_result_sha,
             'validator_version',1,
-            'execution_contract_sha256',encode(sha256(convert_to('AgentAssessmentV1:empty-object-schema-rejection','UTF8')),'hex'),
+            'execution_contract_sha256',encode(sha256(convert_to(execution_contract,'UTF8')),'hex'),
             'prompt_schema_sha256',encode(sha256(dayu_platform.encode_pg_retained_json_value_v1(
                 json_build_array('AgentAssessmentV1',1,unit_row.evidence_bundle_sha256),1)),'hex'),
             'model_pricing_budget_sha256',encode(sha256(dayu_platform.encode_pg_retained_json_value_v1(
                 json_build_array(invocation.pricing_snapshot_sha256,invocation.budget_policy_sha256,invocation.reservation_fingerprint),1)),'hex'),
             'raw_result_sha256',payload->>'sha256','evidence_state','OUTPUT_REJECTED','consumption_disposition','USABLE',
-            'failure_code','assessment_schema_invalid','created_at',coalesce(retained_evidence.created_at,clock_timestamp())));
+            'failure_code',failure_code,'created_at',coalesce(retained_evidence.created_at,clock_timestamp())));
     evidence.evidence_sha256:=encode(sha256(dayu_platform.encode_pg_retained_json_value_v1(json_build_array(
         'DAYU_STAGED_ASSESSMENT_OUTPUT_REJECTION_V1',to_jsonb(evidence)-'evidence_sha256',
         source.envelope_sha256,source.result_document_sha256,result_row.usage_observation_sha256),1)),'hex');
@@ -126,18 +196,19 @@ BEGIN
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception THEN
     RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
 WHEN lock_not_available THEN
-    RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='STAGED_EMPTY_ASSESSMENT_SOURCE_RETRY';
+    RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='STAGED_ASSESSMENT_SOURCE_RETRY';
 END;
 $body$;
 
-ALTER FUNCTION dayu_platform.stage_empty_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+ALTER FUNCTION dayu_platform.stage_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
 OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_platform.stage_empty_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+REVOKE ALL ON FUNCTION dayu_platform.stage_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
-GRANT EXECUTE ON FUNCTION dayu_platform.stage_empty_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
+GRANT EXECUTE ON FUNCTION dayu_platform.stage_assessment_rejection_v1(uuid,uuid,bigint,character,uuid,bigint,character)
 TO dayu_platform_system_executor;
 GRANT SELECT ON dayu_platform.agent_research_invocations,dayu_platform.agent_research_invocation_results,
-    dayu_platform.agent_run_outcome_commits,dayu_platform.quant_experiment_units,dayu_platform.quant_experiment_arms
+    dayu_platform.agent_run_outcome_commits,dayu_platform.quant_experiment_units,dayu_platform.quant_experiment_arms,
+    dayu_platform.quant_evidence_bundles,dayu_platform.quant_evidence_bundle_items
 TO dayu_platform_function_owner;
 -- PostgreSQL 要求持有 UPDATE 列权限才可锁行。原样锁定单元，主键更新由触发器拒绝。
 GRANT UPDATE (unit_id) ON dayu_platform.quant_experiment_units TO dayu_platform_function_owner;

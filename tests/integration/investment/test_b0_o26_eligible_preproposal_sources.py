@@ -1093,13 +1093,17 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
+    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
     admin, app = shadow_v6_candidate_pg
+    rejected_payload: rejected_assessment.RejectedPayload = "empty"
+    if mode == "citation-rejected-buy-outcome":
+        rejected_payload = "citation-digest"
+        mode = "rejected-buy-outcome"
     all_portfolios = mode != "plan"
     protected_mode = mode in ("member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell")
     securities = UUID(int=1), UUID(int=2), UUID(int=3)
@@ -1279,7 +1283,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                     research.install_fixture_research_routines(installer)
                 if mode == "rejected-buy-outcome":
                     cost_cuts.late.no_send.install_research_owner_coinstall_fixture(installer)
-                    rejected_assessment.install_empty_assessment_rejection(installer)
+                    rejected_assessment.install_assessment_rejection(installer)
             first_decision: AssessmentDecisionV1 | None = (
                 AssessmentDecisionV1.ABSTAIN if mode in ("fallback-proposal", "fallback-buy", "fallback-a2-buy", "fallback-buy-outcome", "rejected-buy-outcome")
                 else AssessmentDecisionV1.CAUTION
@@ -1298,7 +1302,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
                     native_billing=mode == "rejected-buy-outcome" or (
                         mode in ("cancelled-buy-batch", "cancelled-sell-batch") and decision is not None
                     ),
-                    rejected_output=mode == "rejected-buy-outcome" and decision is None,
+                    rejected_payload=rejected_payload if mode == "rejected-buy-outcome" and decision is None else None,
                 )
                 for security, decision in zip(semantic_order[:2], (first_decision, second_decision),
                                               strict=True)
@@ -3147,7 +3151,7 @@ def test_staged_o29_projection_matches_original_reducer(shadow_v6_candidate_pg: 
 def _verify_o29_on_published_o16(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, unit: Row, reference: R21ReferenceFixture,
     decision: AssessmentDecisionV1 | None, *, shared_opening: bool = False, cancelled_binding: Row | None = None,
-    native_billing: bool = False, rejected_output: bool = False,
+    native_billing: bool = False, rejected_payload: rejected_assessment.RejectedPayload | None = None,
 ) -> tuple[Row, list[Row]]:
     """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
     with admin.begin() as reader:
@@ -3162,7 +3166,7 @@ def _verify_o29_on_published_o16(
     with system.staged_system_engine(admin) as executor:
         rr = executor.execution_options(isolation_level="REPEATABLE READ")
         if cancelled_binding is not None:
-            assert decision is None and not rejected_output
+            assert decision is None and rejected_payload is None
             binding = cancelled_binding
         else:
             v6._assert_rejected(rr, _MATERIALIZE_O29, unit, "23514", "O29_TREATMENT_ASSESSMENT_INVALID")
@@ -3172,15 +3176,19 @@ def _verify_o29_on_published_o16(
                 partial(cost_writers._provider_outcome, usage_kind=cost_writers.UsageKindV1.UNAVAILABLE)
                 if native_billing else research._typed_outcome
             )
-            if rejected_output:
+            if rejected_payload is not None:
                 assert decision is None
                 keys, _, raw, context = rejected_assessment.commit_rejection_test_payload(
-                    admin, app, unit, empty_payload=True, expected_market=expected_market,
+                    admin, app, unit, payload_case=rejected_payload, expected_market=expected_market,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
                 with pytest.raises(AssessmentParseError) as rejected:
                     parse_agent_assessment_v1(raw, context)
-                assert rejected.value.code is AssessmentRejectionCode.SCHEMA_INVALID
+                expected_rejection = (
+                    AssessmentRejectionCode.CITATION_INVALID if rejected_payload == "citation-digest"
+                    else AssessmentRejectionCode.SCHEMA_INVALID
+                )
+                assert rejected.value.code is expected_rejection
                 binding = cost_writers._commit_and_replay(executor, rejected_assessment._REJECTION, keys, monkeypatch)
             else:
                 assert decision is not None
@@ -3260,12 +3268,12 @@ def _verify_o29_on_published_o16(
                     "NO_USABLE_RESULT", "AUDIT_ONLY_CANCELLED", False,
                 )
                 assert row["evidence_sha256"] == binding["evidence_sha256"]
-        elif rejected_output or decision is AssessmentDecisionV1.ABSTAIN:
+        elif rejected_payload is not None or decision is AssessmentDecisionV1.ABSTAIN:
             expected_target = source["baseline_target_quantity"]
             expected_reason = "BASELINE" if arm == "Q0" else "FALLBACK"
-            expected_marker = "OUTPUT_REJECTED" if rejected_output else "ABSTAINED"
+            expected_marker = "OUTPUT_REJECTED" if rejected_payload is not None else "ABSTAINED"
             assert row["fallback_marker"] == (None if arm == "Q0" else expected_marker)
-            if rejected_output and arm != "Q0":
+            if rejected_payload is not None and arm != "Q0":
                 assert (row["evidence_state"], row["consumption_disposition"], row["assessment_present"]) == (
                     "OUTPUT_REJECTED", "USABLE", False,
                 )
