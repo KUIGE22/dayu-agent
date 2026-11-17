@@ -44,6 +44,8 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 `host_store_legacy_content.py` 在调用者持有的同一 SQLite 快照内读取旧库内容证明。五张表各自按二进制主键顺序编码，帧保留 UTF-8 原始字节、精确存储类型和 NULL 标记。发生内容表示错误时，诊断绑定表、列和可用的主键摘要。
 
+`preflight_legacy_host_store` 在计算同一快照的五表内容根时，逐行检查旧 Host 的枚举、时间、交付 JSON、恢复快照、租约和父链。活动 run 携带的旧取消请求单独拒绝。精确旧库预检只读，调用者持有维护事务。
+
 ---
 
 ## 3. 公共入口与装配

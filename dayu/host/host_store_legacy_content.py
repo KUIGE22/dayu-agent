@@ -6,6 +6,7 @@ import hashlib
 import math
 import sqlite3
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from dayu.host.host_store_schema import LegacyHostStoreCatalog, _identify_legacy_catalog, _tuple_cursor
@@ -27,6 +28,8 @@ _STORAGE_TAG = {"null": b"\x00", "integer": b"\x01", "real": b"\x02", "text": b"
 _LEGACY_CONTENT_UNREPRESENTABLE = "HOST_STORE_LEGACY_CONTENT_UNREPRESENTABLE"
 _SQLITE_UTF8 = ("UTF-8",)
 _Scalar = int | float | bytes | None
+LegacyRowValue = str | int | float | None
+_LegacyRowValidator = Callable[[str, dict[str, LegacyRowValue]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +146,7 @@ def _row_parts(
     table: str,
     columns: tuple[_Column, ...],
     row: tuple[str | _Scalar, ...],
+    validate_row: _LegacyRowValidator | None,
 ) -> list[bytes]:
     """编码一行的各帧，并保留 SQLite 存储类与 NULL 的区别。
 
@@ -150,6 +154,7 @@ def _row_parts(
         table: 已匹配的旧库表。
         columns: 冻结顺序的列信息，主键位于第一列。
         row: typeof 和值交错的 SQL 投影。
+        validate_row: 可选的同快照语义校验。
 
     Returns:
         组成行帧的字节块，分开保存避免重新复制大字段。
@@ -158,6 +163,7 @@ def _row_parts(
         LegacyHostStoreContentError: 一列的存储类或实际值不能表示。
     """
     parts = [_U32.pack(len(columns))]
+    decoded: dict[str, LegacyRowValue] = {}
     raw_key = row[1]
     key_digest = hashlib.sha256(raw_key).hexdigest() if isinstance(raw_key, bytes) else None
     for index, column in enumerate(columns):
@@ -174,6 +180,10 @@ def _row_parts(
             raise LegacyHostStoreContentError(table, key_digest, column.name, "VALUE_ENCODING") from None
         parts.extend((_length_prefixed(column.name.encode("utf-8")), _STORAGE_TAG[storage],
                       _U64.pack(len(payload)), payload))
+        if validate_row is not None:
+            decoded[column.name] = value.decode("utf-8") if isinstance(value, bytes) else value
+    if validate_row is not None:
+        validate_row(table, decoded)
     return parts
 
 
@@ -182,6 +192,7 @@ def _table_content_root(
     table: str,
     primary_key: str,
     catalog_sha256: bytes,
+    validate_row: _LegacyRowValidator | None,
 ) -> LegacyHostStoreTableRoot:
     """在同一 SQLite 快照中按主键顺序计算表内容摘要。
 
@@ -190,6 +201,7 @@ def _table_content_root(
         table: 已匹配的旧库表名。
         primary_key: 完整的单列主键。
         catalog_sha256: 已匹配的数据库逻辑目录 SHA-256。
+        validate_row: 可选的同快照语义校验。
 
     Returns:
         按域和版本分隔的独立表内容摘要。
@@ -226,7 +238,7 @@ def _table_content_root(
     sql = f"SELECT {', '.join(projection)} FROM main.{quoted_table} ORDER BY {_quote(primary_key)} COLLATE BINARY"
     observed_count = 0
     for row in cursor.execute(sql):
-        parts = _row_parts(table, columns, row)
+        parts = _row_parts(table, columns, row, validate_row)
         root.update(_U64.pack(sum(map(len, parts))))
         for part in parts:
             root.update(part)
@@ -250,6 +262,26 @@ def read_legacy_host_store_content_roots(connection: sqlite3.Connection) -> Lega
         HostStoreSchemaError: 旧库版本或目录不受支持。
         sqlite3.Error: SQLite 读操作失败。
     """
+    return _scan_legacy_host_store(connection, None)
+
+
+def _scan_legacy_host_store(
+    connection: sqlite3.Connection, validate_row: _LegacyRowValidator | None
+) -> LegacyHostStoreContentRoots:
+    """在一个事务中扫描实际存储类型，并可先校验每行的语义。
+
+    Args:
+        connection: 迁移所有者持有的 SQLite 事务连接。
+        validate_row: 可选校验。每行的 UTF-8 和存储类型已通过检查。
+
+    Returns:
+        五张表的独立摘要。
+
+    Raises:
+        LegacyHostStoreContentError: 源快照或数据表示不受支持。
+        HostStoreSchemaError: 旧库版本或目录不受支持。
+        sqlite3.Error: SQLite 读操作失败。
+    """
     if not connection.in_transaction:
         raise LegacyHostStoreContentError("main", None, "transaction", "SNAPSHOT_REQUIRED")
     cursor = _tuple_cursor(connection)
@@ -257,6 +289,7 @@ def read_legacy_host_store_content_roots(connection: sqlite3.Connection) -> Lega
         raise LegacyHostStoreContentError("main", None, "encoding", "UTF8_REQUIRED")
     catalog, catalog_sha256 = _identify_legacy_catalog(cursor)
     tables = tuple(
-        _table_content_root(cursor, table, primary_key, catalog_sha256) for table, primary_key in _TABLES
+        _table_content_root(cursor, table, primary_key, catalog_sha256, validate_row)
+        for table, primary_key in _TABLES
     )
     return LegacyHostStoreContentRoots(catalog, catalog_sha256, tables)
