@@ -55,6 +55,27 @@ _ROUTINE = text("""
 """)
 _ECONOMIC_TABLES = tuple(f"dayu_platform.{table}" for table in o15._SNAPSHOT_TABLES)
 _JOB_STATE = text("SELECT state FROM dayu_platform.job_runs WHERE (tenant_id,id)=(:tenant_id,:job_id)")
+_INTAKE_ABSENCE = text("""
+    SELECT NOT EXISTS (
+        SELECT FROM dayu_platform.job_runs j
+        WHERE (j.tenant_id,j.definition_id,j.idempotency_key)=
+              (:tenant_id,:continuation_job_definition_id,:continuation_job_idempotency_key)
+    ), NOT EXISTS (
+        SELECT FROM dayu_platform.settlement_job_request_receipts r
+        WHERE (r.tenant_id,r.request_identity_sha256)=(:tenant_id,:continuation_request_identity_sha256)
+    )
+""")
+_INTAKE_RECEIPT = text("""
+    SELECT r.request_identity_sha256, r.original_available_at, r.deadline_at,
+           j.created_at <= r.created_at AND r.created_at < r.original_available_at
+               AND r.original_available_at <= a.claimed_at AND a.claimed_at < r.deadline_at,
+           r.request_fingerprint = j.request_fingerprint
+    FROM dayu_platform.settlement_job_request_receipts r
+    JOIN dayu_platform.job_runs j ON (j.tenant_id,j.id)=(r.tenant_id,r.job_run_id)
+    JOIN dayu_platform.job_attempts a ON (a.tenant_id,a.job_run_id)=(j.tenant_id,j.id)
+    WHERE (r.tenant_id,r.job_run_id)=(:tenant_id,:job_id)
+""")
+
 
 
 def _routine(conn: Connection, signature: str) -> tuple[int, str, str]:
@@ -150,8 +171,8 @@ def settle_native_policy_buys(
 
     admin 和 app 分别用于隔离观察与原应用角色。pendings 为不同组合的初代义务，
     monkeypatch 用于逐笔模拟丢弃提交确认。p09_terminal_clock 控制读回角色，
-    sold_arms 为同一窗口已卖出另一证券的组合。提供 settlement_cli_workspace 时从常规 CLI
-    领取和完成，再独立核对进程产生的终态回执。
+    sold_arms 为同一窗口已卖出另一证券的组合。提供 settlement_cli_workspace 时由常规 CLI
+    自动发现、入队、确认、领取和完成，再独立核对进程产生的终态回执。
     返回按传入义务顺序核查的原生结算结果，范围、时钟、原生回执或重放不符时抛异常。
     """
     assert pendings
@@ -162,67 +183,19 @@ def settle_native_policy_buys(
                   "original_available_at", "deadline_at"):
         assert all(pending[field] == first[field] for pending in pendings)
     assert len({pending["portfolio_id"] for pending in pendings}) == len(pendings)
-    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
-    sessions = create_platform_session_factory(app)
-    generic = PostgresJobStore(sessions)
-    dedicated = PostgresJobStore(sessions, settlement_only=True)
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
-
-    queued_by_job: dict[UUID, tuple[Row, JobIdempotencyRecord, list[str]]] = {}
-    for pending in pendings:
-        prior_effects = ["ADMISSION", "FILL"] * (2 if pending["arm_code"] in sold_arms else 1)
-        queued = _confirm_native_policy_buy(admin, generic, scope, pending, prior_effects)
-        assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
-        assert queued.job_id not in queued_by_job
-        queued_by_job[queued.job_id] = (pending, queued, prior_effects)
-
-    remaining = (due - chain._clock(admin)).total_seconds()
-    assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
-    stop = monotonic() + remaining + 5
-    while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
-        assert monotonic() < stop
-        sleep(min(remaining, 1))
-    assert chain._clock(admin) < deadline
-    assert generic.claim(scope, _WORKER) is None
-
-    if settlement_cli_workspace is not None:
-        obligations: list[UUID] = []
-        for pending in pendings:
-            obligation = pending["obligation_id"]
-            assert isinstance(obligation, UUID)
-            obligations.append(obligation)
-        assert run_settlement_cli_for_obligations(
-            admin, app, tenant, tuple(obligations), settlement_cli_workspace,
-        ) == tuple(queued_by_job)
-        with admin.begin() as observer:
-            observer.exec_driver_sql("SET TRANSACTION READ ONLY")
-            cli_results: list[ShadowSettlementReadback] = []
-            for job_id, (pending, _, prior_effects) in queued_by_job.items():
-                result = _read_native_policy_buy(
-                    observer, pending, job_id, prior_effects,
-                    settlement_ordinal=len(prior_effects) + 2, p09_terminal_clock=p09_terminal_clock,
-                )
-                assert_worker_settlement_receipt(observer, tenant, job_id, result)
-                cli_results.append(result)
-        count = len(queued_by_job)
-        assert sorted(r.knowledge_ordinal for r in cli_results) == list(range(2 * (count + 1), 4 * count + 1, 2))
-        retained = tuple(cli_results)
+    prior_effects = tuple(["ADMISSION", "FILL"] * (2 if pending["arm_code"] in sold_arms else 1) for pending in pendings)
+    if settlement_cli_workspace is None:
+        retained = _settle_with_ack_loss(
+            admin, app, tenant, pendings, prior_effects, monkeypatch, due=due, deadline=deadline,
+            p09_terminal_clock=p09_terminal_clock,
+        )
     else:
-        # 每条义务预先写 CREATED 和 ENQUEUE_CONFIRMED，随后每个领取追加 DUE 和 SETTLED。
-        results: dict[UUID, ShadowSettlementReadback] = {}
-        for index in range(len(queued_by_job)):
-            claim = dedicated.claim(scope, _WORKER)
-            assert claim is not None
-            pending, queued, prior_effects = queued_by_job[claim.job_id]
-            assert queued.payload == claim.payload and queued.job_id not in results
-            results[queued.job_id] = _complete_native_policy_buy(
-                admin, app, dedicated, scope, claim, pending, monkeypatch, prior_effects,
-                settlement_ordinal=len(prior_effects) + 2, knowledge_ordinal=2*(len(queued_by_job)+index+1),
-                p09_terminal_clock=p09_terminal_clock,
-            )
-        assert dedicated.claim(scope, _WORKER) is None
-        retained = tuple(results[job_id] for job_id in queued_by_job)
+        retained = _settle_using_cli(
+            admin, app, tenant, pendings, prior_effects, settlement_cli_workspace, due=due,
+            p09_terminal_clock=p09_terminal_clock,
+        )
     # 在知识头推进后，用独立连接再次核对原结算祖先。
     if len(retained) > 1:
         with admin.begin() as observer:
@@ -235,6 +208,94 @@ def settle_native_policy_buys(
     return retained
 
 
+def _settle_with_ack_loss(
+    admin: Engine, app: Engine, tenant: UUID, pendings: tuple[Row, ...], prior_effects: tuple[list[str], ...],
+    monkeypatch: pytest.MonkeyPatch, *, due: datetime, deadline: datetime, p09_terminal_clock: bool,
+) -> tuple[ShadowSettlementReadback, ...]:
+    """为指定窗口逐笔确认、到期领取并注入经济 ACK 丢失。返回原结算结果，谱系时点失配时抛异常。"""
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id=_WORKER).to_scope()
+    sessions = create_platform_session_factory(app)
+    generic = PostgresJobStore(sessions)
+    dedicated = PostgresJobStore(sessions, settlement_only=True)
+    queued_by_job: dict[UUID, tuple[Row, JobIdempotencyRecord, list[str]]] = {}
+    for pending, effects in zip(pendings, prior_effects, strict=True):
+        queued = _confirm_native_policy_buy(admin, generic, scope, pending, effects)
+        assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
+        assert queued.job_id not in queued_by_job
+        queued_by_job[queued.job_id] = (pending, queued, effects)
+
+    remaining = (due - chain._clock(admin)).total_seconds()
+    assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
+    stop = monotonic() + remaining + 5
+    while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
+        assert monotonic() < stop
+        sleep(min(remaining, 1))
+    assert chain._clock(admin) < deadline
+    assert generic.claim(scope, _WORKER) is None
+
+    results: dict[UUID, ShadowSettlementReadback] = {}
+    for index in range(len(queued_by_job)):
+        claim = dedicated.claim(scope, _WORKER)
+        assert claim is not None
+        pending, queued, effects = queued_by_job[claim.job_id]
+        assert queued.payload == claim.payload and queued.job_id not in results
+        results[queued.job_id] = _complete_native_policy_buy(
+            admin, app, dedicated, scope, claim, pending, monkeypatch, effects,
+            settlement_ordinal=len(effects) + 2, knowledge_ordinal=2 * (len(queued_by_job) + index + 1),
+            p09_terminal_clock=p09_terminal_clock,
+        )
+    assert dedicated.claim(scope, _WORKER) is None
+    return tuple(results[job_id] for job_id in queued_by_job)
+
+
+def _settle_using_cli(
+    admin: Engine, app: Engine, tenant: UUID, pendings: tuple[Row, ...], prior_effects: tuple[list[str], ...],
+    workspace: Path, *, due: datetime, p09_terminal_clock: bool,
+) -> tuple[ShadowSettlementReadback, ...]:
+    """从未入队义务启动实际 Worker。返回逐笔核对的原结算结果，确认、领取或回执失配时抛异常。"""
+    obligations: list[UUID] = []
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        for pending, effects in zip(pendings, prior_effects, strict=True):
+            obligation = pending["obligation_id"]
+            assert isinstance(obligation, UUID)
+            obligations.append(obligation)
+            _assert_created_obligation(observer, pending, effects)
+            assert observer.execute(_INTAKE_ABSENCE, pending).one() == (True, True)
+    remaining = (due - chain._clock(admin)).total_seconds()
+    assert remaining > 0
+    with confirmation.staged_system_engine(admin) as system:
+        jobs = run_settlement_cli_for_obligations(
+            admin, app, tenant, tuple(obligations), workspace,
+            system_url=system.url, timeout_seconds=remaining + 90,
+        )
+    results: list[ShadowSettlementReadback] = []
+    with admin.begin() as observer:
+        observer.exec_driver_sql("SET TRANSACTION READ ONLY")
+        for job_id, pending, effects in zip(jobs, pendings, prior_effects, strict=True):
+            result = _read_native_policy_buy(
+                observer, pending, job_id, effects, settlement_ordinal=len(effects) + 2,
+                p09_terminal_clock=p09_terminal_clock,
+            )
+            assert observer.execute(_INTAKE_RECEIPT, {**pending, "job_id": job_id}).one() == (
+                pending["continuation_request_identity_sha256"], pending["original_available_at"], pending["deadline_at"],
+                True, True,
+            )
+            assert_worker_settlement_receipt(observer, tenant, job_id, result)
+            results.append(result)
+    count = len(jobs)
+    assert sorted(r.knowledge_ordinal for r in results) == list(range(2 * (count + 1), 4 * count + 1, 2))
+    return tuple(results)
+
+
+def _assert_created_obligation(conn: Connection, pending: Row, prior_effects: list[str]) -> None:
+    """核对隔离观察连接读到的初代义务与前史。状态、事件或 Q48 不符时抛断言。"""
+    assert conn.execute(chain._CHAIN, pending).one() == (
+        "PENDING", "PENDING_T1", None, ["CREATED"], prior_effects, 0,
+    )
+    assert conn.execute(chain._CHECKPOINT, pending).one() == ("FILLED_SETTLEMENT_PENDING", None, None, None, None, None)
+
+
 def _confirm_native_policy_buy(
     admin: Engine, generic: PostgresJobStore, scope: TenantScope, pending: Row, prior_effects: list[str],
 ) -> JobIdempotencyRecord:
@@ -245,10 +306,7 @@ def _confirm_native_policy_buy(
     assert isinstance(tenant, UUID) and isinstance(obligation, UUID) and isinstance(identity, str)
     keys: Row = {"tenant_id": tenant, "tenant": tenant, "obligation_id": obligation}
     with admin.begin() as conn:
-        assert conn.execute(chain._CHAIN, keys).one() == (
-            "PENDING", "PENDING_T1", None, ["CREATED"], prior_effects, 0,
-        )
-        assert conn.execute(chain._CHECKPOINT, pending).one() == ("FILLED_SETTLEMENT_PENDING", None, None, None, None, None)
+        _assert_created_obligation(conn, pending, prior_effects)
 
     queued = enqueue_settlement_job(generic, scope, obligation, identity)
     keys["job_id"] = queued.job_id

@@ -44,11 +44,11 @@ def settlement_cli_env(app: Engine, *, system_url: URL | None = None) -> dict[st
 
 def run_settlement_cli_for_obligations(
     admin: Engine, app: Engine, tenant: UUID, obligations: tuple[UUID, ...], workspace: Path,
-    *, system_url: URL | None = None,
+    *, system_url: URL | None = None, timeout_seconds: float = 90,
 ) -> tuple[UUID, ...]:
     """运行一个真实 CLI Worker，直到独立连接读回指定任务的成功状态。
 
-    参数为隔离管理与应用引擎、合成租户、原义务、进程工作区及可选 SYSTEM 目标。
+    参数为隔离引擎、合成租户、原义务、工作区、可选 SYSTEM 目标与最长等待时间。
     按义务顺序返回已完成的实际 Job ID。义务缺失、超时、失败或停机异常时抛异常。
     """
     assert obligations and len(set(obligations)) == len(obligations)
@@ -61,7 +61,7 @@ def run_settlement_cli_for_obligations(
             env=settlement_cli_env(app, system_url=system_url), text=True,
         )
         try:
-            until = monotonic() + 90
+            until = monotonic() + timeout_seconds
             while process.poll() is None and monotonic() < until:
                 with admin.connect() as observer:
                     states = observer.execute(_JOB_STATES, {
@@ -73,7 +73,7 @@ def run_settlement_cli_for_obligations(
                         assert isinstance(obligation, UUID) and isinstance(job, UUID)
                         completed[obligation] = job
                     break
-                sleep(0.05)
+                sleep(0.2)
         finally:
             if process.poll() is None:
                 process.send_signal(SIGTERM)
