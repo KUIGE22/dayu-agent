@@ -40,6 +40,8 @@ Host 对外承担九项稳定能力：
 - **稳定契约**：能力语义、状态机、事件类型、错误分类（如 `SessionClosedError`、`PendingTurnResumeConflictError`）、配置键名。下游代码只应依赖这一层。
 - **当前默认实现**：SQLite 持久化、内存事件总线、in-process 并发治理、threading 执行器。随版本演进可替换。
 
+HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite 主库对象的完整定义和版本，识别两种旧库目录，并核验未激活的 v3 种子。暂存初始化需要调用者持有空白库写事务并启用外键。当前 Host 启动仍使用现有存储入口，v3 暂存初始化由隔离测试调用。
+
 ---
 
 ## 3. 公共入口与装配

@@ -38,6 +38,7 @@
   - 其中 `tests/fins/test_tool_snapshot_export.py` 负责守住 legacy snapshot 导出入口与当前窄仓储契约的一致性，尤其是快照导出完成后必须能同步回写 processed manifest，避免“文件已落盘但文档不可发现”的测试漂移
 - `tests/integration/`
   - 端到端集成测试
+- `tests/application/test_host_store_v3_schema.py` 使用合成 SQLite 文件核对两种旧库目录、非零空文件头拒绝、v3 事务回滚和独立只读连接读回，并实写验证 escrow 摘要与恢复租约的成组约束。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`
