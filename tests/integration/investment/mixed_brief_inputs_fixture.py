@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from json import loads
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
@@ -103,7 +104,7 @@ def _prepare_knowledge(admin: Engine, keys: Row, *, settled_arms: tuple[str, ...
 
 
 def _verify_sources(
-    admin: Engine, sealed: Row, retained: Row, *, settled_count: int, cancelled_buy: bool,
+    admin: Engine, sealed: Row, retained: Row, *, settled_count: int, cancelled_side: Literal["BUY", "SELL"] | None,
 ) -> tuple[str, ...]:
     """独立核对 Q72 原生人口和封存摘要，返回 Q68/Q72 的物理版本供重放比较。"""
     scopes = (
@@ -129,7 +130,7 @@ def _verify_sources(
         claims_at_cut = {tuple(row[key] for key in claim_keys) for row in conn.execute(claims._CLAIMS, retained).mappings()}
         assert {tuple(item[f"ac_{key}"] for key in claim_keys) for item in items
                 if item["source_kind"] == "ASSESSMENT_CLAIM"} == claims_at_cut
-        bill_count = 1 if cancelled_buy else 2
+        bill_count = 1 if cancelled_side is not None else 2
         assert Counter(row["source_kind"] for row in items) == Counter({
             "PORTFOLIO_OUTCOME": 3, "UNIT_OUTCOME": 9, "PAIR_COMPARISON": 9, "CALIBRATION": 16,
             "COST_SET": 1, "POLICY_SNAPSHOT": 1, "ASSESSMENT_CLAIM": len(claims_at_cut), "BILLING_STATUS": bill_count,
@@ -147,7 +148,7 @@ def _verify_sources(
             conn.execute(_CALIBRATION, retained).scalars(),
         )
         bills = [dict(row) for row in conn.execute(_BILLING_SOURCES, retained).mappings()]
-        billing_status, billing_source = ("PENDING", "PENDING_RECEIPT") if cancelled_buy else ("UNAVAILABLE", "NO_BILL_CAPABILITY")
+        billing_status, billing_source = ("PENDING", "PENDING_RECEIPT") if cancelled_side is not None else ("UNAVAILABLE", "NO_BILL_CAPABILITY")
         assert len(bills) == bill_count and all(
             (bill["effective_cost_basis"], bill["billing_status"], bill["effective_charge_minor"],
              bill["bill_match_generation"], bill["source_kind"]) == ("MAX", billing_status, 100, 1, billing_source)
@@ -209,10 +210,10 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row, *, settled_coun
 
 def seal_mixed_brief_inputs(
     admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch, *,
-    a2_bought: bool, cancelled_buy: bool = False,
+    a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None,
 ) -> Row:
     """以原 SYSTEM O42 生成同批 Q68/Q72，验证真实提交确认丢失及精确重放。"""
-    settled_arms = ("Q0",) if cancelled_buy else ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
+    settled_arms = ("Q0",) if cancelled_side == "BUY" else ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
     settled_count = len(settled_arms)
     _prepare_knowledge(admin, keys, settled_arms=settled_arms)
     v6._assert_rejected(app, p09._SEAL, keys, "42501", f"permission denied for function {p09._ENTRY}")
@@ -239,11 +240,11 @@ def seal_mixed_brief_inputs(
                     assert _observe_brief(admin, keys, writer_pid) == []
             writer.invalidate()
         assert written
-        physical = _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_buy=cancelled_buy)
+        physical = _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side)
         with rr.begin() as replay:
             v6._tenant(replay, keys)
             assert replay.connection.driver_connection is not backend
             assert dict(replay.execute(p09._SEAL, keys).mappings().one()) == written
-    assert _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_buy=cancelled_buy) == physical
+    assert _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side) == physical
     _verify_recovery(admin, app, written, settled_count=settled_count)
     return written

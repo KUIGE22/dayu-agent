@@ -120,7 +120,7 @@ def approve_mixed_billing_brief(admin: Engine, keys: Row, monkeypatch: pytest.Mo
 
 def publish_and_acknowledge_mixed_billing_brief(
     admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch, *,
-    fallback_side: Literal["BUY", "SELL"] | None, cancelled_buy: bool = False,
+    fallback_side: Literal["BUY", "SELL"] | None, cancelled_side: Literal["BUY", "SELL"] | None = None,
 ) -> None:
     """验证 Q69/Q60 来源与原子发布，再经应用完成丢失确认后的持久重放。"""
     assert isinstance(tenant := brief_input["tenant_id"], UUID)
@@ -160,14 +160,14 @@ def publish_and_acknowledge_mixed_billing_brief(
         [(arm, str(returns[fallback_side])) for arm in ("A1", "A2")] if fallback_side else []
     )
     cancellations = [row for row in units if isinstance(row, dict) and row["itt_state"] == "CANCELLED"]
-    assert len(cancellations) == (2 if cancelled_buy else 0)
+    assert len(cancellations) == (2 if cancelled_side is not None else 0)
     assert {(row["arm_code"], row["realized_metric_ppm"]) for row in cancellations} == (
-        {("A1", 0), ("A2", 0)} if cancelled_buy else set()
+        {("A1", 0), ("A2", 0)} if cancelled_side is not None else set()
     )
     assert isinstance(cost := evidence["cost_set"], dict)
-    assert (cost["entry_count"], cost["total_effective_minor"]) == (2, 100 if cancelled_buy else 200)
-    assert len(bills) == (1 if cancelled_buy else 2) and primary["retained_bill"] == bills[0]
-    billing_status = "PENDING" if cancelled_buy else "UNAVAILABLE"
+    assert (cost["entry_count"], cost["total_effective_minor"]) == (2, 100 if cancelled_side is not None else 200)
+    assert len(bills) == (1 if cancelled_side is not None else 2) and primary["retained_bill"] == bills[0]
+    billing_status = "PENDING" if cancelled_side is not None else "UNAVAILABLE"
     assert all(isinstance(bill, dict) and (bill["effective_basis"], bill["billing_status"]) == ("MAX", billing_status)
                for bill in bills)
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
@@ -192,6 +192,6 @@ def publish_and_acknowledge_mixed_billing_brief(
         actor, _ = human._review_actor(conn, tenant)
     threshold._verify_application_adapter(admin, app, written, actor, monkeypatch)
     assert_same_cut_precedence(
-        admin, app, scope, written, billing_sources=(("MAX", billing_status),) * (1 if cancelled_buy else 2),
+        admin, app, scope, written, billing_sources=(("MAX", billing_status),) * (1 if cancelled_side is not None else 2),
     )
     verify_synthetic_session_ack(admin, app, written, actor, monkeypatch)

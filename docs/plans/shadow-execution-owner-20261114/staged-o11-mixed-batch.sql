@@ -241,11 +241,11 @@ BEGIN
             IS DISTINCT FROM ('A2','CAP',0::numeric) THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
-        -- 锁定后继经济头。CAP 原写入路径只接受开仓头 1，此处仅可读回同一旧操作。
+        -- 锁定当前或后继经济头。CAP 首写只接受开仓头 1，已到序号 2 时仍须重验原回执。
         PERFORM 1 FROM dayu_platform.shadow_portfolios p
         WHERE (p.tenant_id,p.portfolio_id,p.portfolio_version,p.portfolio_sha256)
              =(checkpoint.tenant_id,checkpoint.portfolio_id,checkpoint.portfolio_version,checkpoint.portfolio_sha256)
-          AND p.head_economic_commit_ordinal>2 FOR UPDATE NOWAIT;
+          AND p.head_economic_commit_ordinal>=2 FOR UPDATE NOWAIT;
         IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
         SELECT * INTO STRICT proven FROM dayu_shadow_execution._commit_peer_no_effect_v1(
             risk.tenant_id,risk.proposal_id,risk.proposal_version,risk.proposal_sha256,risk.proposal_line_ordinal,

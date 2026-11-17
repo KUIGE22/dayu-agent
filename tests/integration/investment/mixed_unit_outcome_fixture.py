@@ -180,7 +180,7 @@ def _materialize(conn: Connection, keys: Row, units: list[Row]) -> tuple[list[di
 
 
 def _materialize_research(
-    conn: Connection, keys: Row, units: list[Row], *, cancelled_buy: bool,
+    conn: Connection, keys: Row, units: list[Row], *, cancelled_side: Literal["BUY", "SELL"] | None,
 ) -> list[tuple[Row, Row | None]]:
     """为合格市场生成前瞻收益，为有评估的单元生成标签。原入口拒绝无 AS 的取消单元。"""
     v6._tenant(conn, keys)
@@ -188,7 +188,7 @@ def _materialize_research(
     for unit in units:
         scope = {**keys, **unit}
         snapshot = dict(conn.execute(forward._CALL, scope).mappings().one())
-        if cancelled_buy and unit["fill_side"] == "BUY":
+        if unit["fill_side"] == cancelled_side:
             with pytest.raises(DBAPIError) as refused, conn.begin_nested():
                 conn.execute(final._LABEL, scope).mappings().one()
             assert isinstance(reason := refused.value.orig, CheckViolation)
@@ -201,20 +201,20 @@ def _materialize_research(
 
 def _assert_research_sources(
     conn: Connection, keys: Row, units: list[Row], expected: list[tuple[Row, Row | None]], *,
-    fallback_side: Literal["BUY", "SELL"] | None, cancelled_buy: bool,
+    fallback_side: Literal["BUY", "SELL"] | None, cancelled_side: Literal["BUY", "SELL"] | None,
 ) -> None:
     """独立比对两套原生结果和基准差，拒绝给缺报价单位产生标签。"""
     snapshots = {row["unit_id"]: dict(row) for row in conn.execute(_FORWARDS, keys).mappings()}
     labels = {row["unit_id"]: dict(row) for row in conn.execute(_LABELS, keys).mappings()}
     assert len(snapshots) == len(expected) == 2
     assert snapshots.keys() == {unit["unit_id"] for unit in units}
-    assert labels.keys() == {unit["unit_id"] for unit in units if not cancelled_buy or unit["fill_side"] != "BUY"}
+    assert labels.keys() == {unit["unit_id"] for unit in units if unit["fill_side"] != cancelled_side}
     reference = {"BUY": ("CAUTION", "INCORRECT", 100_000, 50_000), "SELL": ("REJECT", "CORRECT", 0, -50_000)}
     for unit, (snapshot, label) in zip(units, expected, strict=True):
         assert snapshots[unit["unit_id"]] == snapshot
         assert (snapshot["state"], snapshot["missing_reason"]) == ("SEALED", None)
         if label is None:
-            assert cancelled_buy and unit["fill_side"] == "BUY"
+            assert unit["fill_side"] == cancelled_side
             continue
         assert labels[unit["unit_id"]] == label
         if unit["fill_side"] == fallback_side:
@@ -232,7 +232,7 @@ def _assert_research_sources(
 
 def verify_mixed_eligible_outcomes(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *,
-    fallback_side: Literal["BUY", "SELL"] | None, cancelled_buy: bool = False,
+    fallback_side: Literal["BUY", "SELL"] | None, cancelled_side: Literal["BUY", "SELL"] | None = None,
 ) -> None:
     """按原生成交逐臂验算指标，复核 Q76/Q56 双侧比较和真实提交确认丢失；失配时抛异常。"""
     with admin.begin() as conn:
@@ -261,7 +261,7 @@ def verify_mixed_eligible_outcomes(
                 patch.setattr(rr.dialect, "do_commit", lose_ack)
                 with pytest.raises(OSError, match=_ACK), writer.begin():
                     original = _materialize(writer, keys, units)
-                    research = _materialize_research(writer, keys, units, cancelled_buy=cancelled_buy)
+                    research = _materialize_research(writer, keys, units, cancelled_side=cancelled_side)
                     with admin.begin() as independent:
                         independent.exec_driver_sql("SET TRANSACTION READ ONLY")
                         v6._tenant(independent, keys)
@@ -274,22 +274,23 @@ def verify_mixed_eligible_outcomes(
         with rr.begin() as replay:
             assert replay.connection.driver_connection is not backend
             assert _materialize(replay, keys, units) == original
-            assert _materialize_research(replay, keys, units, cancelled_buy=cancelled_buy) == research
+            assert _materialize_research(replay, keys, units, cancelled_side=cancelled_side) == research
 
     with admin.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
         v6._tenant(conn, keys)
-        _assert_research_sources(conn, keys, units, research, fallback_side=fallback_side, cancelled_buy=cancelled_buy)
+        _assert_research_sources(conn, keys, units, research, fallback_side=fallback_side, cancelled_side=cancelled_side)
         outcomes = {(row["unit_id"], row["arm_code"]): row for row in conn.execute(_OUTCOMES, keys).scalars()}
         receipts = {(str(row["unit_id"]), row["arm_code"]): row for row in conn.execute(_RECEIPTS, keys).mappings()}
         expected = {(row["unit_id"], row["arm_code"]): row for row in original[0]}
         assert len(outcomes) == len(receipts) == len(expected) == 6
         assert outcomes == expected and outcomes.keys() == receipts.keys()
         buy_return = (220 - 200) * 1_000_000 // 200
+        sell_return = -((207 * 1_000_000) // (10 * 137))
         values = {
-            "BUY": (buy_return, 0 if cancelled_buy else buy_return, buy_return if fallback_side == "BUY" else 0),
-            "SELL": (-((207 * 1_000_000) // (10 * 137)),) * 3,
+            "BUY": (buy_return, 0 if cancelled_side == "BUY" else buy_return, buy_return if fallback_side == "BUY" else 0),
+            "SELL": (sell_return, 0, 0) if cancelled_side == "SELL" else (sell_return,) * 3,
         }
         for unit in units:
             side = unit["fill_side"]
@@ -297,7 +298,7 @@ def verify_mixed_eligible_outcomes(
             for arm, metric in zip(_ARMS, values[side], strict=True):
                 identity = (str(unit["unit_id"]), arm)
                 row, receipt = outcomes[identity], receipts[identity]
-                cancelled = cancelled_buy and side == "BUY" and arm in ("A1", "A2")
+                cancelled = side == cancelled_side and arm in ("A1", "A2")
                 no_trade = cancelled or (side == "BUY" and arm == "A2" and fallback_side != "BUY")
                 state = "ELIGIBLE_NO_TRADE" if no_trade else "ELIGIBLE_TRADE"
                 if cancelled:

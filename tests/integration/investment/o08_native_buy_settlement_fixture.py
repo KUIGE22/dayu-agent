@@ -133,20 +133,21 @@ def settle_native_policy_buy(
         SQLAlchemyError: 原生入口拒绝调用或隔离数据库操作失败。
     """
     settled = settle_native_policy_buys(
-        admin, app, (pending,), monkeypatch, p09_terminal_clock=p09_terminal_clock, sibling_sell=sibling_sell,
+        admin, app, (pending,), monkeypatch, p09_terminal_clock=p09_terminal_clock,
+        sold_arms=frozenset(("Q0", "A1", "A2")) if sibling_sell else frozenset(),
     )
     return settled[0]
 
 
 def settle_native_policy_buys(
     admin: Engine, app: Engine, pendings: tuple[Row, ...], monkeypatch: pytest.MonkeyPatch,
-    *, p09_terminal_clock: bool = False, sibling_sell: bool = False,
+    *, p09_terminal_clock: bool = False, sold_arms: frozenset[str] = frozenset(),
 ) -> tuple[ShadowSettlementReadback, ...]:
     """确认同实验同开盘窗口的原生义务，然后独立恢复每笔 O15 提交。
 
     admin 和 app 分别用于隔离观察与原应用角色。pendings 为不同组合的初代义务，
     monkeypatch 用于逐笔模拟丢弃提交确认。p09_terminal_clock 控制读回角色，
-    sibling_sell 表示各义务组合在该窗口都完成另一证券的卖出。
+    sold_arms 为同一窗口已卖出另一证券的组合。
     返回按传入义务顺序核查的原生结算结果，范围、时钟、原生回执或重放不符时抛异常。
     """
     assert pendings
@@ -161,17 +162,16 @@ def settle_native_policy_buys(
     sessions = create_platform_session_factory(app)
     generic = PostgresJobStore(sessions)
     dedicated = PostgresJobStore(sessions, settlement_only=True)
-    prior_effects = ["ADMISSION", "FILL"] * (2 if sibling_sell else 1)
-    settlement_ordinal = 6 if sibling_sell else 4
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
 
-    queued_by_job: dict[UUID, tuple[Row, JobIdempotencyRecord]] = {}
+    queued_by_job: dict[UUID, tuple[Row, JobIdempotencyRecord, list[str]]] = {}
     for pending in pendings:
+        prior_effects = ["ADMISSION", "FILL"] * (2 if pending["arm_code"] in sold_arms else 1)
         queued = _confirm_native_policy_buy(admin, generic, scope, pending, prior_effects)
         assert (queued.original_available_at, queued.deadline_at) == (due, deadline)
         assert queued.job_id not in queued_by_job
-        queued_by_job[queued.job_id] = (pending, queued)
+        queued_by_job[queued.job_id] = (pending, queued, prior_effects)
 
     remaining = (due - chain._clock(admin)).total_seconds()
     assert remaining > 0 and dedicated.claim(scope, _WORKER) is None
@@ -187,11 +187,11 @@ def settle_native_policy_buys(
     for index in range(len(queued_by_job)):
         claim = dedicated.claim(scope, _WORKER)
         assert claim is not None
-        pending, queued = queued_by_job[claim.job_id]
+        pending, queued, prior_effects = queued_by_job[claim.job_id]
         assert queued.payload == claim.payload and queued.job_id not in results
         results[queued.job_id] = _complete_native_policy_buy(
             admin, app, dedicated, scope, claim, pending, monkeypatch, prior_effects,
-            settlement_ordinal=settlement_ordinal, knowledge_ordinal=2*(len(queued_by_job)+index+1),
+            settlement_ordinal=len(prior_effects) + 2, knowledge_ordinal=2*(len(queued_by_job)+index+1),
             p09_terminal_clock=p09_terminal_clock,
         )
     assert dedicated.claim(scope, _WORKER) is None

@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from json import loads
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 import pytest
@@ -81,13 +82,13 @@ _CAP_SOURCE = text("""
 _CANCELLED_SOURCE = text("""
     SELECT cp.checkpoint_sha256,cp.created_at,cp.closed_at,
            l.line_disposition,l.closed_reason,l.current_quantity,l.proposed_target_quantity,
-           t.consumption_disposition,t.assessment_present,
+           cp.consumption_disposition,t.consumption_disposition AS treatment_disposition,t.assessment_present,
            dayu_platform._staged_cancelled_effect_absent_v1(l,cp.execution_window_id) AS effects_absent
     FROM dayu_platform.unit_arm_continuation_checkpoints cp
-    JOIN dayu_platform.trade_proposal_lines l
+    LEFT JOIN dayu_platform.trade_proposal_lines l
       ON (l.tenant_id,l.proposal_id,l.proposal_version,l.line_ordinal,l.line_sha256)
        = (cp.tenant_id,cp.proposal_id,cp.proposal_version,cp.proposal_line_ordinal,cp.proposal_line_sha256)
-    JOIN dayu_platform.treatment_lines t
+    LEFT JOIN dayu_platform.treatment_lines t
       ON (t.tenant_id,t.treatment_line_id,t.treatment_line_version,t.treatment_line_sha256)
        = (l.tenant_id,l.treatment_line_id,l.treatment_line_version,l.treatment_line_sha256)
     WHERE (cp.tenant_id,cp.checkpoint_id,cp.checkpoint_version)=(:tenant_id,:checkpoint_id,:checkpoint_version)
@@ -166,7 +167,7 @@ def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def _assert_mixed_metrics(
-    conn: Connection, keys: Row, cuts: list[Row], *, a2_bought: bool, cancelled_buy: bool,
+    conn: Connection, keys: Row, cuts: list[Row], *, a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None,
 ) -> None:
     """用同一 Q20、批准标记与 Q71 独立核算 Q54/Q55，任一臂不一致时抛异常。"""
     valued, outcomes = shared._read_valuations_and_outcomes(conn, keys)
@@ -177,14 +178,15 @@ def _assert_mixed_metrics(
         arm_rows.append(PortfolioMetricArmV1(arm_id, ArmCode(arm_code)))
     arms = tuple(arm_rows)
     for arm, cut, valuation, outcome in zip(arms, cuts, valued, outcomes, strict=True):
-        bought = arm.arm_code is ArmCode.Q0 or a2_bought or (arm.arm_code is ArmCode.A1 and not cancelled_buy)
+        bought = arm.arm_code is ArmCode.Q0 or a2_bought or (arm.arm_code is ArmCode.A1 and cancelled_side != "BUY")
+        sold = arm.arm_code is ArmCode.Q0 or cancelled_side != "SELL"
         opening_market = 10*_SELL_PRICE + 5*_HELD_PRICE
-        close_market = 5*_HELD_PRICE + (2*_BUY_CLOSE if bought else 0)
-        close_cash = 1000 + 10*_SELL_PRICE - _FEES - (2*_BUY_PRICE if bought else 0)
+        close_market = 5*_HELD_PRICE + (2*_BUY_CLOSE if bought else 0) + (0 if sold else 10*_SELL_PRICE)
+        close_cash = 1000 + (10*_SELL_PRICE - _FEES if sold else 0) - (2*_BUY_PRICE if bought else 0)
         accounts = [(kind, amounts) for kind, _, amounts, _ in conn.execute(shared._ACCOUNTING, cut)]
         assert [amounts for kind, amounts in accounts if kind == "CASH"] == [[close_cash, 0]]
         assert [amounts for kind, amounts in accounts if kind == "OBLIGATION"] == [[0]]
-        assert sum(amounts[0] for kind, amounts in accounts if kind == "LOT") == (7 if bought else 5)
+        assert sum(amounts[0] for kind, amounts in accounts if kind == "LOT") == 5 + (2 if bought else 0) + (0 if sold else 10)
         assert all(amounts[-1] == 0 for kind, amounts in accounts if kind == "RESERVATION")
         held_value._assert_values(valuation, cut, close_cash, close_market)
         assert outcome["portfolio_snapshot_sha256"] == valuation["portfolio_snapshot_sha256"]
@@ -194,9 +196,9 @@ def _assert_mixed_metrics(
             assert outcome[field] == cost_summary[field]
         points = (PortfolioMetricValuedPointV1(0, 1000, opening_market, 0, 0),
                   PortfolioMetricValuedPointV1(1, close_cash, close_market, 0, 0))
-        notionals = (2*_BUY_PRICE, 10*_SELL_PRICE) if bought else (10*_SELL_PRICE,)
+        notionals = ((2*_BUY_PRICE,) if bought else ()) + ((10*_SELL_PRICE,) if sold else ())
         fills = tuple(PortfolioMetricFillContributionV1(i, value) for i, value in enumerate(notionals))
-        fees = (PortfolioMetricFeeExpenseContributionV1(0, FeeDirection.DEBIT, _FEES),)
+        fees = (PortfolioMetricFeeExpenseContributionV1(0, FeeDirection.DEBIT, _FEES),) if sold else ()
         expected = compute_portfolio_metrics_v1(
             PortfolioMetricInputsV1(arm, arms, points, fills, fees, costs), limits=shared._METRIC_LIMITS,
         )
@@ -205,36 +207,45 @@ def _assert_mixed_metrics(
             expected.return_ppm, expected.drawdown_ppm, expected.turnover_ppm, expected.exposure_ppm,
             expected.fee_minor, expected.model_cost_minor,
         )
-        model_cost = 100 if cancelled_buy else 200
+        model_cost = 100 if cancelled_side is not None else 200
         assert expected.model_cost_minor == (model_cost if arm.arm_code is ArmCode.Q0 else 0)
 
 
-def _assert_cap_observation(conn: Connection, receipt: Row, cut: Row) -> None:
+def _assert_cap_observation(conn: Connection, receipt: Row, cut: Row, *, expected_head: int) -> None:
     """独立核对 CAP 的原 ADMISSION 与 Q85 内历史序号，并重算原 Q76 身份和摘要。"""
     source = conn.execute(_CAP_SOURCE, receipt).mappings().one()
     assert (source["treatment_reason"], source["effect_kind"], source["economic_commit_ordinal"]) == (
         "CAP", "ADMISSION", 2,
     )
     assert tuple(source[key] for key in shared._ECONOMIC) == ledger._tail(conn, cut, 2)[:3]
-    assert cut["economic_commit_ordinal"] == 4
+    assert cut["economic_commit_ordinal"] == expected_head
     assert (source["accepted_delta_quantity"], source["ordered_quantity"],
             source["expected_ledger_transaction_count"], source["expected_ledger_posting_count"]) == (0, 0, 0, 0)
     assert source["created_at"] == source["closed_at"] <= receipt["observed_at"]
     assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
 
 
-def _assert_cancelled_observation(conn: Connection, receipt: Row, cut: Row) -> None:
+def _assert_cancelled_observation(
+    conn: Connection, receipt: Row, cut: Row, *, cancelled_side: Literal["BUY", "SELL"] | None,
+) -> bool:
     """按原 Q48→Q41/Q65 重验已取消槽及同臂 Q85。来源或经济效果缺失形状不符时抛异常。"""
     source = conn.execute(_CANCELLED_SOURCE, receipt).mappings().one()
-    assert (source["line_disposition"], source["closed_reason"], source["consumption_disposition"],
+    if source["consumption_disposition"] != "AUDIT_ONLY_CANCELLED":
+        return False
+    assert (source["line_disposition"], source["closed_reason"], source["treatment_disposition"],
             source["assessment_present"], source["effects_absent"]) == (
         "CANCELLED", "CANCEL_REQUESTED", "AUDIT_ONLY_CANCELLED", False, True,
     )
-    assert source["proposed_target_quantity"] == source["current_quantity"]
+    assert cancelled_side is not None
+    expected_quantity = 10 if cancelled_side == "SELL" else 0
+    assert source["proposed_target_quantity"] == source["current_quantity"] == expected_quantity
     assert source["created_at"] == source["closed_at"] <= receipt["observed_at"]
     assert source["checkpoint_sha256"] == receipt["observed_checkpoint_sha256"]
     assert receipt["observed_failure_code"] is None
-    assert tuple(cut[key] for key in shared._ECONOMIC) == ledger._tail(conn, cut, 3)[:3]
+    ordinal = cut["economic_commit_ordinal"]
+    assert isinstance(ordinal, int)
+    assert tuple(cut[key] for key in shared._ECONOMIC) == ledger._tail(conn, cut, ordinal)[:3]
+    return True
 
 
 def _assert_no_effect_receipt(receipt: Row, cut: Row) -> None:
@@ -316,7 +327,7 @@ def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: py
 
 def verify_mixed_common_outcome(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row, *,
-    a2_bought: bool, cancelled_buy: bool = False,
+    a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None,
 ) -> tuple[Row, Row]:
     """提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回 Q53 键及预先批准的简报身份。"""
     population = {
@@ -341,7 +352,7 @@ def verify_mixed_common_outcome(
     with admin.begin() as conn:
         approve_mixed_research_policy(conn, {**experiment, "tenant": experiment["tenant_id"]})
         keys = shared._make_draft(
-            conn, experiment, population, cost, forward_count=2, label_count=1 if cancelled_buy else 2, calibration_count=16,
+            conn, experiment, population, cost, forward_count=2, label_count=1 if cancelled_side is not None else 2, calibration_count=16,
         )
         _bind_marks(conn, keys, monkeypatch)
         approve_mixed_unit_metric(conn, keys)
@@ -366,8 +377,9 @@ def verify_mixed_common_outcome(
                     v6._tenant(writer, keys)
                     before.extend(shared._stage_rows(writer, keys))
                     xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text::bigint").scalar_one()
-                    expected_heads = (6, 3, 3) if cancelled_buy else (6, 6, 6 if a2_bought else 4)
-                    assert tuple(cut["economic_commit_ordinal"] for cut in before) == expected_heads
+                    expected_heads = {"BUY": (6, 3, 3), "SELL": (6, 4, 2)}
+                    expected_ordinals = expected_heads[cancelled_side] if cancelled_side is not None else (6, 6, 6 if a2_bought else 4)
+                    assert tuple(cut["economic_commit_ordinal"] for cut in before) == expected_ordinals
                     assert {cut["cut_transaction_snapshot_xid"] for cut in before} == {xid}
                     with admin.begin() as observer:
                         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -399,7 +411,7 @@ def verify_mixed_common_outcome(
         assert root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
             [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in before
         ]))
-        _assert_mixed_metrics(reader, keys, before, a2_bought=a2_bought, cancelled_buy=cancelled_buy)
+        _assert_mixed_metrics(reader, keys, before, a2_bought=a2_bought, cancelled_side=cancelled_side)
         terminal = [dict(row) for row in reader.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
         assert terminal == committed
         assert len(terminal) == 6 and len({row["observation_receipt_id"] for row in terminal}) == 6
@@ -407,17 +419,18 @@ def verify_mixed_common_outcome(
         assert (stage_root, count) == (root, 6)
         assert set(checkpoint_ids) == {row["checkpoint_id"] for row in terminal}
         no_effect_observations = [row for row in terminal if row["observed_checkpoint_state"] == "NO_EFFECT_CLOSED"]
-        expected_no_effect = {"A1", "A2"} if cancelled_buy else set() if a2_bought else {"A2"}
-        assert len(no_effect_observations) == len(expected_no_effect)
-        assert {row["arm_code"] for row in no_effect_observations} == expected_no_effect
+        expected_arms = (["A1", "A2"] if cancelled_side is not None else []) + ([] if a2_bought or cancelled_side == "BUY" else ["A2"])
+        assert sorted(row["arm_code"] for row in no_effect_observations) == sorted(expected_arms)
         cuts_by_arm = {cut["arm_code"]: cut for cut in before}
+        cancelled_arms = set()
         for receipt in no_effect_observations:
             cut = cuts_by_arm[receipt["arm_code"]]
-            if cancelled_buy:
-                _assert_cancelled_observation(reader, receipt, cut)
+            if cancelled_side is not None and _assert_cancelled_observation(reader, receipt, cut, cancelled_side=cancelled_side):
+                cancelled_arms.add(receipt["arm_code"])
             else:
-                _assert_cap_observation(reader, receipt, cut)
+                _assert_cap_observation(reader, receipt, cut, expected_head=2 if cancelled_side == "SELL" else 4)
             _assert_no_effect_receipt(receipt, cut)
+        assert cancelled_arms == ({"A1", "A2"} if cancelled_side is not None else set())
         for receipt in terminal:
             assert receipt["created_at"] == receipt["observed_at"] == sealed_at
             if receipt in no_effect_observations:
