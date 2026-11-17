@@ -8,7 +8,9 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import Connection as PsycopgConnection
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.pool import PoolProxiedConnection
 
 from dayu.contracts.agent_execution import RunOutcomeEnvelopeV1
 from dayu.investment.domain.agent_assessment import (
@@ -25,8 +27,10 @@ from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from dayu.investment.storage.postgres_research_assessments import (
     AcceptedResearchBinding,
+    CommittedResearchAssessment,
     PostgresResearchAssessments,
     ResearchAssessmentReadError,
+    ResearchAssessmentWriteError,
     ResearchInvocationKey,
     ValidatedResearchResult,
 )
@@ -52,7 +56,7 @@ pytestmark = pytest.mark.integration
 _REJECTION_SQL = Path(__file__).resolve().parents[3] / (
     "docs/plans/shadow-execution-owner-20261114/staged-o34-o25-empty-assessment-rejection.sql"
 )
-_REJECTION_PIN = "35760addb7c1dcdd0845c972ba9d4c13eca6e0938217d6e089d511765773728b"
+_REJECTION_PIN = "2f5ec444ce4c9a79ba829fe3123b5631283abe82492433c919f213a7e0f7a53e"
 _COMMITTED_RESULT_SQL = _REJECTION_SQL.with_name("staged-o30-committed-research-result.sql")
 _ACCEPTED_SQL = _REJECTION_SQL.with_name("staged-o34-accepted-assessment.sql")
 _ACCEPTED_PIN = "f7fb2ac184be230e5c4d677d1bcc59904e35ad6984c6d5282f4ca83274bf6bcc"
@@ -62,7 +66,7 @@ _ACCEPTED = text("""
         :result_id,:result_version,:result_sha256,:replay_sha256) b
 """)
 _ACCEPTED_INVALID = "STAGED_ACCEPTED_ASSESSMENT_INVALID"
-_COMMITTED_RESULT_PIN = "75c849f9adb3dbf5c073353e927cd66ba7bafd199c960828bce3fc8432770337"
+_COMMITTED_RESULT_PIN = "f1903054ce4fe0fbc0576dfd3bcf2b60e3ff648766ccfdc2a1964085342320db"
 _ASSESSMENT_SOURCE_SQL = _REJECTION_SQL.with_name("staged-o34-assessment-source.sql")
 _ASSESSMENT_SOURCE_PIN = "bd35df6636ee864b52c3864dd2c8716cddde2e86ca9aaee34439582322054fd7"
 _COMMITTED_RESULT = text("""
@@ -138,13 +142,12 @@ def _assessment_payload(context: AssessmentExpectedContext, case: AssessmentPayl
     })
 
 
-def commit_research_test_payload(
+def commit_research_source(
     admin: Engine, app: Engine, executor: Engine, scope: Row, *, payload_case: AssessmentPayload | AssessmentDecisionV1,
-    monkeypatch: pytest.MonkeyPatch,
     expected_market: tuple[str, str] | None = None, guarded_hold: bool = False,
     build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = research._typed_outcome,
-) -> tuple[Row, Row, bytes, AssessmentExpectedContext]:
-    """从合成单元的原生 Job 提交 O01 并调用受限 Q31 写入。返回父键、结果、原字节及解析上下文，失配时抛异常。"""
+) -> tuple[Row, bytes, AssessmentExpectedContext, str, str]:
+    """提交原生 Job 的合成 C1，返回定位键、原载荷、解析上下文和信封及用量摘要。父链失配时抛异常。"""
     arc = enqueue_and_reserve(admin, app, scope)
     with admin.begin() as conn:
         context, _ = research._read_assessment_context(conn, scope, expected_market)
@@ -156,6 +159,26 @@ def commit_research_test_payload(
     with pytest.raises(ResearchAssessmentReadError, match="RESEARCH_ASSESSMENT_SOURCE_INVALID"):
         read_assessment(executor, keys)
     outcome = commit_generic_fixture(app, arc, envelope=envelope)
+    assert outcome["envelope_sha256"] == envelope.envelope_sha256
+    return keys, raw, context, envelope.envelope_sha256, usage
+
+
+def process_committed_research_job(
+    executor: Engine, keys: Row, *, tenant: UUID | None = None,
+) -> CommittedResearchAssessment:
+    """经运行仓储按真实 Job 续接已提交的研究结果。身份或阶段失败时抛异常。"""
+    tenant_id, job = keys["tenant_id"] if tenant is None else tenant, keys["job_run_id"]
+    assert isinstance(tenant_id, UUID) and isinstance(job, UUID)
+    principal = Principal(tenant_id=TenantId(str(tenant_id)), user_id="synthetic-primary-research").to_scope()
+    return PostgresResearchAssessments(executor).process_committed_job(principal, job)
+
+
+def commit_research_test_payload(
+    admin: Engine, app: Engine, executor: Engine, scope: Row, *, payload_case: AssessmentPayload | AssessmentDecisionV1,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Row, Row, bytes, AssessmentExpectedContext]:
+    """提交实际合成 O01 并单独验收 Q31 写入。返回子键及解析上下文，失配时抛异常。"""
+    keys, raw, context, envelope_sha, usage = commit_research_source(admin, app, executor, scope, payload_case=payload_case)
     v6._assert_rejected(app, _COMMITTED_RESULT, keys, "42501",
                         "permission denied for function stage_committed_research_result_v1")
     v6._assert_rejected(executor, _COMMITTED_RESULT, {**keys, "tenant": uuid4()}, "42501",
@@ -168,7 +191,7 @@ def commit_research_test_payload(
     keys = {**scope, **result, "tenant": scope["tenant_id"]}
     with admin.begin() as reader:
         assert research._durable_raw(reader, result) == raw
-        assert result["generic_envelope_sha256"] == outcome["envelope_sha256"]
+        assert result["generic_envelope_sha256"] == envelope_sha
         assert result["usage_observation_sha256"] == usage
     return keys, result, raw, context
 
@@ -345,6 +368,103 @@ def _verify_accepted_assessment(
         if table != research._Q64 or model.risk_flags:
             v6._assert_rejected(admin, text(f"DELETE FROM dayu_platform.{table} WHERE tenant_id=:tenant_id"),
                                 keys, "55000", "SHADOW_REQUEST_IMMUTABLE")
+
+
+@pytest.mark.parametrize(("payload_case", "lost_at"), [("valid-assessment", 1), ("citation-digest", 3)],
+                         ids=["accepted-q31-ack", "rejected-q39-ack"])
+def test_committed_research_job_process_resumes_after_database_ack_loss(
+    shadow_v6_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, payload_case: RejectedPayload | Literal["valid-assessment"],
+    lost_at: int,
+) -> None:
+    """沿真实 Job 续接 C1，模拟 Q31 或 Q39 提交确认丢失。原父身份或持久结果失配时抛断言。"""
+    admin, app = shadow_v6_pg
+    _, _, scope, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
+    _install_rejection_fixture(admin)
+    with system.staged_system_engine(admin) as executor:
+        keys, raw, _, _, usage = commit_research_source(admin, app, executor, scope, payload_case=payload_case)
+        for engine, target in ((app, None), (executor, uuid4())):
+            with pytest.raises(ResearchAssessmentWriteError, match="RESEARCH_ASSESSMENT_WRITE_INVALID"):
+                process_committed_research_job(engine, keys, tenant=target)
+        with pytest.raises(ResearchAssessmentWriteError, match="RESEARCH_ASSESSMENT_WRITE_INVALID"):
+            process_committed_research_job(executor, {**keys, "job_run_id": uuid4()})
+
+        commit = executor.dialect.do_commit
+        committed = 0
+
+        def lose_ack(connection: PoolProxiedConnection) -> None:
+            """在目标事务实际提交后关闭驱动并模拟响应丢失。"""
+            nonlocal committed
+            commit(connection)
+            committed += 1
+            if committed == lost_at:
+                driver = connection.driver_connection
+                assert isinstance(driver, PsycopgConnection)
+                driver.close()
+                raise OSError("synthetic committed research acknowledgement loss")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(executor.dialect, "do_commit", lose_ack)
+            with pytest.raises(ResearchAssessmentWriteError, match="RESEARCH_ASSESSMENT_WRITE_INVALID"):
+                process_committed_research_job(executor, keys)
+        assert committed == lost_at
+        executor.dispose()
+        counts = text("""
+            SELECT
+                (SELECT count(*) FROM dayu_platform.agent_research_invocation_results WHERE tenant_id=:tenant_id),
+                (SELECT count(*) FROM dayu_platform.unit_primary_treatment_bindings WHERE tenant_id=:tenant_id)
+        """)
+        with admin.begin() as observer:
+            assert observer.execute(counts, keys).one() == (1, 0 if lost_at == 1 else 1)
+        retained = process_committed_research_job(executor, keys)
+        assert process_committed_research_job(executor, keys) == retained
+        assert retained.result.raw_result_sha256 == sha256(raw).hexdigest()
+        if payload_case == "valid-assessment":
+            assert isinstance(retained.binding, AcceptedResearchBinding)
+        else:
+            assert retained.result.assessment is AssessmentRejectionCode.CITATION_INVALID
+        with admin.begin() as observer:
+            assert observer.execute(counts, keys).one() == (1, 1)
+            actual = observer.execute(text("""
+                SELECT r.result_id,r.result_sha256,r.usage_observation_sha256,b.binding_id,b.binding_sha256
+                FROM dayu_platform.agent_research_invocation_results r
+                JOIN dayu_platform.unit_primary_treatment_bindings b USING (tenant_id,invocation_id,invocation_version,intent_sha256)
+                WHERE r.tenant_id=:tenant_id AND r.invocation_id=:invocation_id
+            """), keys).one()
+            assert actual == (
+                retained.result.result_id, retained.result.result_sha256, usage,
+                retained.binding.binding_id, retained.binding.binding_sha256,
+            )
+
+
+@pytest.mark.parametrize("payload_case", ["valid-assessment", "citation-digest"])
+def test_committed_research_job_cancellation_between_result_and_binding(
+    shadow_v6_pg: tuple[Engine, Engine], payload_case: Literal["valid-assessment", "citation-digest"],
+) -> None:
+    """确认已提交 Q31 仍可重放，原 Job 随后取消时不新增 Q34/Q39。关系或状态失配时抛断言。"""
+    admin, app = shadow_v6_pg
+    _, _, scope, _, _ = research._seed_assessment_parents(admin, open_portfolio=None)
+    _install_rejection_fixture(admin)
+    with system.staged_system_engine(admin) as executor:
+        keys, _, _, _, _ = commit_research_source(admin, app, executor, scope, payload_case=payload_case)
+        with executor.begin() as conn:
+            v6._tenant(conn, keys)
+            original = conn.execute(_COMMITTED_RESULT, keys).mappings().one()
+        tenant, job = keys["tenant_id"], keys["job_run_id"]
+        assert isinstance(tenant, UUID) and isinstance(job, UUID)
+        principal = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-primary-research").to_scope()
+        store = PostgresJobStore(create_platform_session_factory(app))
+        store.cancel(principal, JobCancellationRequest(job_id=job, reason="synthetic cancellation after result projection"))
+        with pytest.raises(ResearchAssessmentWriteError, match="RESEARCH_ASSESSMENT_(WRITE|ACCEPT)_INVALID"):
+            process_committed_research_job(executor, keys)
+        with executor.begin() as conn:
+            v6._tenant(conn, keys)
+            assert conn.execute(_COMMITTED_RESULT, keys).mappings().one() == original
+        with admin.begin() as observer:
+            assert observer.execute(text("""
+                SELECT
+                  (SELECT count(*) FROM dayu_platform.agent_assessment_execution_evidence WHERE tenant_id=:tenant_id),
+                  (SELECT count(*) FROM dayu_platform.unit_primary_treatment_bindings WHERE tenant_id=:tenant_id)
+            """), keys).one() == (0, 0)
 
 
 @pytest.mark.parametrize("close_reason", ["cancelled", "deadline"])

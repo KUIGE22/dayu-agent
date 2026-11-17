@@ -25,11 +25,15 @@ from dayu.investment.domain.agent_assessment import (
 from dayu.investment.domain.identifiers import TenantScope
 from dayu.investment.domain.jobs import JobRepositoryFailureError, JsonValue
 from dayu.investment.storage.db import TENANT_CONTEXT_SETTING
-from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_int, _rv_str, _rv_uuid, _validate_scope
+from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_int, _rv_obj, _rv_str, _rv_uuid, _validate_scope
 
 _READ = text("""
     SELECT * FROM dayu_platform.read_staged_research_assessment_source_v1(
         :tenant,:invocation_id,:invocation_version,:intent_sha256)
+""")
+_PROJECT_JOB_RESULT = text("""
+    SELECT r.tenant_id,r.invocation_id,r.invocation_version,r.intent_sha256,r.result_id,r.result_version,r.result_sha256
+    FROM dayu_platform.stage_committed_research_job_result_v1(:tenant,:job_id) r
 """)
 _ACCEPT = text("""
     SELECT b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,b.binding_id,b.binding_sha256,
@@ -38,8 +42,16 @@ _ACCEPT = text("""
         :tenant,:invocation_id,:invocation_version,:intent_sha256,
         :result_id,:result_version,:result_sha256,:replay_sha256) b
 """)
+_REJECT = text("""
+    SELECT b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,b.binding_id,b.binding_sha256,
+           b.assessment_execution_evidence_id,b.evidence_sha256,b.failure_code,b.assessment_present
+    FROM dayu_platform.stage_assessment_rejection_v1(
+        :tenant,:invocation_id,:invocation_version,CAST(:intent_sha256 AS character(64)),
+        :result_id,:result_version,CAST(:result_sha256 AS character(64))) b
+""")
 _TENANT = text(f"SELECT pg_catalog.set_config('{TENANT_CONTEXT_SETTING}',:tenant,true)")
 _READ_INVALID = "RESEARCH_ASSESSMENT_SOURCE_INVALID"
+_WRITE_INVALID = "RESEARCH_ASSESSMENT_WRITE_INVALID"
 _MAX_VERSION = (1 << 63) - 1
 
 
@@ -48,7 +60,8 @@ class ResearchAssessmentReadError(RuntimeError):
 
 
 class ResearchAssessmentWriteError(RuntimeError):
-    """有效评估写入或结果确认失败，只公开稳定诊断。"""
+    """评估写入或结果确认失败，只公开稳定诊断。"""
+
 
 @dataclass(frozen=True, slots=True)
 class ResearchInvocationKey:
@@ -91,6 +104,32 @@ class AcceptedResearchBinding:
     evidence_sha256: str
     assessment_id: UUID
     assessment_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedResearchBinding:
+    """原 Q39 中未生成有效评估的封存证据与绑定身份。"""
+
+    binding_id: UUID
+    binding_sha256: str
+    assessment_execution_evidence_id: UUID
+    evidence_sha256: str
+    failure_code: AssessmentRejectionCode
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedResearchAssessment:
+    """原 Job 提交结果、解析证据和受保护的 Q39 身份。"""
+
+    result: ValidatedResearchResult
+    binding: AcceptedResearchBinding | RejectedResearchBinding
+
+
+def _invocation_key(row: _RowLike) -> ResearchInvocationKey:
+    """从持久结果行取完整调用键。字段类型或定位摘要非法时抛异常。"""
+    return ResearchInvocationKey(
+        _rv_uuid(row, "invocation_id"), _rv_int(row, "invocation_version"), _rv_str(row, "intent_sha256"),
+    )
 
 
 def _expected_context(row: _RowLike) -> AssessmentExpectedContext:
@@ -168,8 +207,36 @@ class PostgresResearchAssessments:
                     "invocation_version": key.invocation_version, "intent_sha256": key.intent_sha256,
                 }).one()
             return _validate_source(row, tenant, key)
-        except (ValueError, KeyError, SQLAlchemyError, JobRepositoryFailureError):
+        except (ValueError, KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
             raise ResearchAssessmentReadError(_READ_INVALID) from None
+
+    def process_committed_job(self, scope: TenantScope, job_id: UUID) -> CommittedResearchAssessment:
+        """从当前租户原 Job 续接已提交研究结果，返回可重放的 Q39 身份。
+
+        Q31 先提交并可独立恢复。各阶段以持久父键收敛。缺失来源、无法校验或写入失败时
+        抛 ResearchAssessmentReadError 或 ResearchAssessmentWriteError。
+        """
+        tenant = UUID(_validate_scope(scope).value)
+        if type(job_id) is not UUID or job_id.int == 0:
+            raise ResearchAssessmentWriteError(_WRITE_INVALID)
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(_TENANT, {"tenant": str(tenant)})
+                row: _RowLike = conn.execute(_PROJECT_JOB_RESULT, {"tenant": tenant, "job_id": job_id}).one()
+                if _rv_uuid(row, "tenant_id") != tenant:
+                    raise ResearchAssessmentWriteError(_WRITE_INVALID)
+                key = _invocation_key(row)
+                projected = (_rv_uuid(row, "result_id"), _rv_int(row, "result_version"), _rv_str(row, "result_sha256"))
+        except (ValueError, KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
+            raise ResearchAssessmentWriteError(_WRITE_INVALID) from None
+        result = self.read(scope, key)
+        if (result.result_id, result.result_version, result.result_sha256) != projected:
+            raise ResearchAssessmentWriteError(_WRITE_INVALID)
+        binding = (
+            self.persist_accepted(scope, result) if isinstance(result.assessment, ParsedAgentAssessmentV1)
+            else self.persist_rejected(scope, result)
+        )
+        return CommittedResearchAssessment(result, binding)
 
     def persist_accepted(self, scope: TenantScope, result: ValidatedResearchResult) -> AcceptedResearchBinding:
         """按原解析结果持久化评估并返回该绑定。数据库从持久父行独立重建全部字段。
@@ -200,3 +267,34 @@ class PostgresResearchAssessments:
                 )
         except (KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
             raise ResearchAssessmentWriteError("RESEARCH_ASSESSMENT_ACCEPT_INVALID") from None
+
+    def persist_rejected(self, scope: TenantScope, result: ValidatedResearchResult) -> RejectedResearchBinding:
+        """让原生写入例程重建拒绝，返回无评估 Q39。
+
+        解析器拒绝原因必须与原生证据完全一致。来源、权限、提交或摘要失配时
+        抛 ResearchAssessmentWriteError，未得到确认时可重放同一身份。
+        """
+        tenant = UUID(_validate_scope(scope).value)
+        code = result.assessment
+        if result.tenant_id != tenant or not isinstance(code, AssessmentRejectionCode):
+            raise ResearchAssessmentWriteError(_WRITE_INVALID)
+        key = result.invocation
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(_TENANT, {"tenant": str(tenant)})
+                row: _RowLike = conn.execute(_REJECT, {
+                    "tenant": tenant, "invocation_id": key.invocation_id, "invocation_version": key.invocation_version,
+                    "intent_sha256": key.intent_sha256, "result_id": result.result_id,
+                    "result_version": result.result_version, "result_sha256": result.result_sha256,
+                }).one()
+                if (
+                    (_rv_uuid(row, "tenant_id"), _invocation_key(row), _rv_str(row, "failure_code")) != (tenant, key, code.value)
+                    or _rv_obj(row, "assessment_present") is not False
+                ):
+                    raise ResearchAssessmentWriteError(_WRITE_INVALID)
+                return RejectedResearchBinding(
+                    _rv_uuid(row, "binding_id"), _rv_str(row, "binding_sha256"),
+                    _rv_uuid(row, "assessment_execution_evidence_id"), _rv_str(row, "evidence_sha256"), code,
+                )
+        except (ValueError, KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
+            raise ResearchAssessmentWriteError(_WRITE_INVALID) from None

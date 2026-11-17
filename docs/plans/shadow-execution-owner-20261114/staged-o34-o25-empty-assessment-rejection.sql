@@ -66,6 +66,7 @@ SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
 AS $body$
 DECLARE
     invocation dayu_platform.agent_research_invocations;
+    job record;
     unit_row dayu_platform.quant_experiment_units;
     result_row dayu_platform.agent_research_invocation_results;
     source dayu_platform.agent_run_outcome_commits;
@@ -87,6 +88,8 @@ BEGIN
     SELECT i.* INTO STRICT invocation FROM dayu_platform.agent_research_invocations i
     WHERE (i.tenant_id,i.invocation_id,i.invocation_version,i.intent_sha256,i.role)
         =(p_tenant,p_invocation,p_invocation_version,p_intent_sha,'PRIMARY');
+    SELECT j.state,j.cancel_requested_at,j.deadline_at INTO STRICT job FROM dayu_platform.job_runs j
+    WHERE (j.tenant_id,j.id)=(p_tenant,invocation.job_run_id) FOR SHARE NOWAIT;
     SELECT u.* INTO STRICT unit_row FROM dayu_platform.quant_experiment_units u
     WHERE (u.tenant_id,u.experiment_id,u.experiment_version,u.experiment_config_sha256,
            u.decision_batch_id,u.decision_batch_version,u.decision_batch_sha256,
@@ -187,7 +190,9 @@ BEGIN
         RETURN retained_binding;
     END IF;
     IF (unit_row.unit_state,unit_row.row_version,unit_row.last_transition_source_kind)
-        IS DISTINCT FROM ('ELIGIBLE',1::bigint,'ELIGIBILITY_RESOLUTION') THEN
+        IS DISTINCT FROM ('ELIGIBLE',1::bigint,'ELIGIBILITY_RESOLUTION')
+       OR (job.state IN ('leased','succeeded') AND job.cancel_requested_at IS NULL
+           AND isfinite(job.deadline_at) AND clock_timestamp()<job.deadline_at) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     INSERT INTO dayu_platform.agent_assessment_execution_evidence SELECT (evidence).*;

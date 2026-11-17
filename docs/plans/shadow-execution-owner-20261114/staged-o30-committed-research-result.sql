@@ -127,3 +127,34 @@ CREATE TRIGGER staged_q31_no_truncate BEFORE TRUNCATE
 ON dayu_platform.agent_research_invocation_results FOR EACH STATEMENT
 EXECUTE FUNCTION dayu_shadow_execution._immutable_request_v1();
 ALTER TABLE dayu_platform.agent_research_invocation_results ENABLE ALWAYS TRIGGER staged_q31_no_truncate;
+
+-- Job 续接只允许定位真实 PRIMARY 调用。存在多个候选时整体拒绝。
+CREATE FUNCTION dayu_platform.stage_committed_research_job_result_v1(p_tenant uuid,p_job uuid)
+RETURNS dayu_platform.agent_research_invocation_results
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+DECLARE
+    invocation record;
+BEGIN
+    PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
+    PERFORM j.id FROM dayu_platform.job_runs j
+    WHERE (j.tenant_id,j.id)=(p_tenant,p_job) FOR SHARE NOWAIT;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_O30_COMMITTED_RESULT_SOURCE_INVALID';
+    END IF;
+    SELECT i.invocation_id,i.invocation_version,i.intent_sha256 INTO STRICT invocation
+    FROM dayu_platform.agent_research_invocations i
+    WHERE (i.tenant_id,i.job_run_id,i.role)=(p_tenant,p_job,'PRIMARY');
+    RETURN dayu_platform.stage_committed_research_result_v1(
+        p_tenant,invocation.invocation_id,invocation.invocation_version,invocation.intent_sha256::text);
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_O30_COMMITTED_RESULT_SOURCE_INVALID';
+WHEN lock_not_available THEN
+    RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='STAGED_O30_COMMITTED_RESULT_RETRY';
+END;
+$body$;
+ALTER FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+GRANT EXECUTE ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid) TO dayu_platform_system_executor;

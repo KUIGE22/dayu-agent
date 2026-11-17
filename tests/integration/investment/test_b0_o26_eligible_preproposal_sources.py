@@ -3178,33 +3178,28 @@ def _verify_o29_on_published_o16(
                 partial(cost_writers._provider_outcome, usage_kind=cost_writers.UsageKindV1.UNAVAILABLE)
                 if native_billing else research._typed_outcome
             )
-            if rejected_payload is not None:
-                assert decision is None
-                keys, _, _, _ = rejected_assessment.commit_research_test_payload(
-                    admin, app, executor, unit, payload_case=rejected_payload, expected_market=expected_market,
-                    monkeypatch=monkeypatch,
+            if rejected_payload is not None or native_accepted:
+                case = rejected_payload if rejected_payload is not None else decision
+                assert case is not None
+                keys, raw, _, _, _ = rejected_assessment.commit_research_source(
+                    admin, app, executor, unit, payload_case=case, expected_market=expected_market,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
-                retained = rejected_assessment.read_assessment(executor, keys)
-                expected_rejection = (
-                    AssessmentRejectionCode.CITATION_INVALID if rejected_payload == "citation-digest"
-                    else AssessmentRejectionCode.SCHEMA_INVALID
-                )
-                assert retained.assessment is expected_rejection and retained.result_sha256 == keys["result_sha256"]
-                binding = cost_writers._commit_and_replay(executor, rejected_assessment._REJECTION, keys, monkeypatch)
-            elif native_accepted:
-                assert decision is not None
-                keys, _, _, _ = rejected_assessment.commit_research_test_payload(
-                    admin, app, executor, unit, payload_case=decision, expected_market=expected_market,
-                    monkeypatch=monkeypatch, guarded_hold=native_billing, build_outcome=build_outcome,
-                )
-                retained = rejected_assessment.read_assessment(executor, keys)
-                assert isinstance(retained.assessment, ParsedAgentAssessmentV1)
-                assert retained.assessment.assessment.decision is decision
-                accepted = rejected_assessment.persist_accepted_assessment(executor, retained)
+                processed = rejected_assessment.process_committed_research_job(executor, keys)
+                assert processed.result.raw_result_sha256 == sha256(raw).hexdigest()
+                if rejected_payload is not None:
+                    expected_rejection = (
+                        AssessmentRejectionCode.CITATION_INVALID if rejected_payload == "citation-digest"
+                        else AssessmentRejectionCode.SCHEMA_INVALID
+                    )
+                    assert processed.result.assessment is expected_rejection
+                else:
+                    parsed = processed.result.assessment
+                    assert isinstance(parsed, ParsedAgentAssessmentV1) and parsed.assessment.decision is decision
                 binding = {
-                    "assessment_execution_evidence_id": accepted.assessment_execution_evidence_id,
-                    "binding_sha256": accepted.binding_sha256, "invocation_id": retained.invocation.invocation_id,
+                    "assessment_execution_evidence_id": processed.binding.assessment_execution_evidence_id,
+                    "evidence_sha256": processed.binding.evidence_sha256, "binding_sha256": processed.binding.binding_sha256,
+                    "invocation_id": processed.result.invocation.invocation_id,
                 }
             else:
                 assert decision is not None
