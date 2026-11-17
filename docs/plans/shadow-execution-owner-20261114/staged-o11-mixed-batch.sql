@@ -1,4 +1,56 @@
 -- 封存混合批次原生终态。沿用原 O11 事件、投影、CAS 和三个原生效果验证器。
+CREATE FUNCTION dayu_platform._mixed_closed_fallback_marker_v1(
+    p_cp dayu_platform.unit_arm_continuation_checkpoints
+) RETURNS text LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    t dayu_platform.treatment_lines;
+    invalid constant text:='MIXED_FALLBACK_TREATMENT_INVALID';
+BEGIN
+    IF p_cp.arm_code NOT IN ('A1','A2') OR p_cp.state<>'SETTLED' THEN
+        RETURN NULL;
+    END IF;
+    SELECT tr.* INTO STRICT t
+    FROM dayu_platform.execution_effect_bundles e
+    JOIN dayu_platform.risk_verdicts r USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,decision_batch_id,decision_batch_version,
+        decision_batch_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id,arm_id,arm_code,
+        portfolio_id,portfolio_version,portfolio_sha256,proposal_id,proposal_version,proposal_sha256,risk_verdict_id,verdict_sha256)
+    JOIN dayu_platform.treatment_lines tr USING (
+        tenant_id,experiment_id,experiment_version,experiment_config_sha256,decision_batch_id,decision_batch_version,
+        decision_batch_sha256,unit_id,unit_version,unit_sha256,candidate_id,security_id,arm_id,arm_code,
+        portfolio_id,portfolio_version,portfolio_sha256,treatment_line_id,treatment_line_version,treatment_line_sha256)
+    WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version,e.portfolio_sha256,e.unit_id,e.unit_version,e.unit_sha256,
+           e.arm_id,e.arm_code,e.execution_window_id,e.execution_effect_bundle_id,e.effect_bundle_version,
+           e.effect_bundle_sha256,e.effect_kind,e.effect_ordinal,e.created_at)
+        =(p_cp.tenant_id,p_cp.portfolio_id,p_cp.portfolio_version,p_cp.portfolio_sha256,p_cp.unit_id,p_cp.unit_version,
+          p_cp.unit_sha256,p_cp.arm_id,p_cp.arm_code,p_cp.execution_window_id,p_cp.last_effect_bundle_id,
+          p_cp.last_effect_bundle_version,p_cp.last_effect_bundle_sha256,p_cp.last_effect_kind,p_cp.last_effect_ordinal,p_cp.closed_at)
+      AND e.effect_kind IN ('FILL','SETTLEMENT') AND tr.created_at<=p_cp.closed_at;
+    IF t.treatment_reason<>'FALLBACK' THEN
+        RETURN NULL;
+    END IF;
+    IF (t.eligibility_disposition='ELIGIBLE'
+        AND t.fallback_marker=t.evidence_state
+        AND t.evidence_state IN ('ABSTAINED','OUTPUT_REJECTED','NO_USABLE_RESULT')
+        AND t.treated_target_quantity=t.baseline_target_quantity AND t.closed_reason IS NULL
+        AND t.consumption_disposition='USABLE' AND p_cp.consumption_disposition='USABLE'
+        AND (t.assessment_execution_evidence_id,t.evidence_version,t.evidence_sha256)
+             =(p_cp.assessment_execution_evidence_id,p_cp.evidence_version,p_cp.evidence_sha256)) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    RETURN t.fallback_marker;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._mixed_closed_fallback_marker_v1(dayu_platform.unit_arm_continuation_checkpoints)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._mixed_closed_fallback_marker_v1(dayu_platform.unit_arm_continuation_checkpoints)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+GRANT UPDATE (fallback_code) ON dayu_platform.quant_decision_disposition_projections TO dayu_platform_function_owner;
+
 DO $install$
 DECLARE
     slot_writer constant regprocedure :=
@@ -20,9 +72,23 @@ BEGIN
         $before$(p_slot.arm_code,p_checkpoint.state) NOT IN (('Q0','SETTLED'),('A1','NO_EFFECT_CLOSED'),('A2','NO_EFFECT_CLOSED'))$before$,
         $after$((p_slot.arm_code IN ('Q0','A1','A2') AND p_checkpoint.state='SETTLED')
             OR (p_slot.arm_code IN ('A1','A2') AND p_checkpoint.state='NO_EFFECT_CLOSED')) IS NOT TRUE$after$);
+    successor:=replace(successor,$before$    first_decision text;$before$,
+        $after$    first_decision text;
+    fallback_marker text;$after$);
     successor:=replace(successor,
-        $before$CASE WHEN p_slot.arm_code='Q0' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END$before$,
-        $after$CASE WHEN p_checkpoint.state='SETTLED' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END$after$);
+        $before$    first_decision:=CASE WHEN p_slot.arm_code='Q0' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END;$before$,
+        $after$    fallback_marker:=dayu_platform._mixed_closed_fallback_marker_v1(p_checkpoint);
+    first_decision:=CASE WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
+        WHEN p_checkpoint.state='SETTLED' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END;$after$);
+    successor:=replace(successor,$before$                'from_disposition',coalesce(prior_projection.disposition,'PENDING'),$before$,
+        $after$                'from_disposition',coalesce(prior_projection.disposition,'PENDING'),
+                'fallback_code',CASE WHEN ordinal=1 THEN fallback_marker END,$after$);
+    successor:=replace(successor,$before$                    closed_at=new_projection.closed_at,projection_sha256=new_projection.projection_sha256$before$,
+        $after$                    closed_at=new_projection.closed_at,fallback_code=new_projection.fallback_code,
+                    projection_sha256=new_projection.projection_sha256$after$);
+    IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'2a4c39411ae5924ffbb3343e4f9cdb7465e807f3d7c5112d456933105c93e601' THEN
+        RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='O11_MIXED_SLOT_INSTALL_CONFLICT';
+    END IF;
     EXECUTE replace(pg_get_functiondef(slot_writer),predecessor.prosrc,successor);
     SELECT * INTO STRICT installed FROM pg_proc WHERE oid=slot_writer;
     IF installed.prosrc IS DISTINCT FROM successor

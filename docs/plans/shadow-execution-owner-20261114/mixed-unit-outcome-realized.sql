@@ -240,19 +240,22 @@ BEGIN
         ELSE
             successor:=replace(successor,$before$    observation_domain text;$before$,$after$    observation_domain text;
     mixed boolean;
-    retained record;$after$);
+    retained record;
+    fallback_marker text;$after$);
             successor:=replace(successor,$before$    IF ROW(approval.policy_snapshot_id,approval.policy_snapshot_version,approval.policy_snapshot_sha256,approval.evaluation_policy_sha256)$before$,$after$    mixed:=approval.method_bytes IS NOT DISTINCT FROM dayu_platform._unit_mixed_metric_method_v1();
     IF ROW(approval.policy_snapshot_id,approval.policy_snapshot_version,approval.policy_snapshot_sha256,approval.evaluation_policy_sha256)$after$);
             successor:=replace(successor,$before$       OR approval.method_bytes IS DISTINCT FROM dayu_platform._unit_realized_metric_method_v1()$before$,$after$       OR (NOT mixed AND approval.method_bytes IS DISTINCT FROM dayu_platform._unit_realized_metric_method_v1())$after$);
             successor:=replace(successor,$before$    observation_domain:=CASE WHEN p_arm='Q0' THEN$before$,$after$    IF mixed THEN
         SELECT v.* INTO STRICT retained FROM dayu_platform._read_mixed_unit_terminal_v1(p_common,c,u) v;
         o:=retained.observation;
+        fallback_marker:=dayu_platform._mixed_closed_fallback_marker_v1(retained.checkpoint);
     ELSE
     observation_domain:=CASE WHEN p_arm='Q0' THEN$after$);
             successor:=replace(successor,$before$            c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1));$before$,$after$            c.ledger_cut_sha256,x.checkpoint_id,x.checkpoint_version),1));
     END IF;$after$);
             successor:=replace(successor,$before$            'algorithm_version',1,'itt_state',CASE WHEN p_arm='Q0' THEN 'ELIGIBLE_TRADE' ELSE 'ELIGIBLE_NO_TRADE' END,$before$,$after$            'algorithm_version',CASE WHEN mixed THEN 2 ELSE 1 END,
-            'itt_state',CASE WHEN o.observed_checkpoint_state='SETTLED' THEN 'ELIGIBLE_TRADE' ELSE 'ELIGIBLE_NO_TRADE' END,$after$);
+            'itt_state',CASE WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
+                WHEN o.observed_checkpoint_state='SETTLED' THEN 'ELIGIBLE_TRADE' ELSE 'ELIGIBLE_NO_TRADE' END,$after$);
             successor:=replace(successor,$before$    IF p_arm='Q0' THEN
         SELECT m.* INTO STRICT mark$before$,$after$    IF o.observed_checkpoint_state='SETTLED' THEN
         SELECT m.* INTO STRICT mark$after$);
@@ -270,7 +273,11 @@ BEGIN
         result.realized_metric_ppm:=0;
     ELSE
         SELECT b.* INTO STRICT binding$after$);
-            IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'f81d4846a723aac794f197109076072606948f1289a92c223987aabc729aef38' THEN
+            successor:=replace(successor,$before$    result.input_manifest_sha256:=$before$,$after$    IF fallback_marker IS NOT NULL THEN
+        proof:=jsonb_build_array('FALLBACK',fallback_marker,proof);
+    END IF;
+    result.input_manifest_sha256:=$after$);
+            IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'fb9b2498b8c8d624f28af960a65c8b8dcd8bbd100c62da05796827691e8896c1' THEN
                 RAISE EXCEPTION USING ERRCODE='55000',MESSAGE=invalid;
             END IF;
         END IF;

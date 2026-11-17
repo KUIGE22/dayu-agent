@@ -118,7 +118,7 @@ def approve_mixed_billing_brief(admin: Engine, keys: Row, monkeypatch: pytest.Mo
 
 
 def publish_and_acknowledge_mixed_billing_brief(
-    admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch,
+    admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch, *, fallback: bool = False,
 ) -> None:
     """验证 Q69/Q60 来源与原子发布，再经应用完成丢失确认后的持久重放。"""
     assert isinstance(tenant := brief_input["tenant_id"], UUID)
@@ -150,6 +150,13 @@ def publish_and_acknowledge_mixed_billing_brief(
     assert isinstance(primary := document["primary_billing_pause"], dict)
     assert primary["predicate"] == "BILLING_ACTUAL_ALWAYS" and primary["billing_limitation_mode"] == "REQUIRE_ACTUAL_ALWAYS"
     assert isinstance(evidence := document["eligible_evidence"], dict) and isinstance(bills := evidence["billing"], list)
+    assert isinstance(outcomes := evidence["outcomes"], dict)
+    assert isinstance(units := outcomes["unit_outcomes"], list)
+    fallback_units = [row for row in units if isinstance(row, dict) and row["itt_state"] == "FALLBACK"]
+    fee_adjusted_return = -((207 * 1_000_000) // (10 * 137))
+    assert sorted((str(row["arm_code"]), str(row["realized_metric_ppm"])) for row in fallback_units) == (
+        [("A1", str(fee_adjusted_return)), ("A2", str(fee_adjusted_return))] if fallback else []
+    )
     assert len(bills) == 2 and primary["retained_bill"] == bills[0]
     assert all(isinstance(bill, dict) and (bill["effective_basis"], bill["billing_status"]) == ("MAX", "UNAVAILABLE")
                for bill in bills)

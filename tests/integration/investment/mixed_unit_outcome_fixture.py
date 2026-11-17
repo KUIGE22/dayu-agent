@@ -22,7 +22,7 @@ from tests.integration.investment import test_b0_unit_outcome_realized as realiz
 from tests.integration.investment.o28_research_parent import Row
 
 _SQL = realized._SQL.with_name("mixed-unit-outcome-realized.sql")
-_PIN = "6fab45f95ec141a2418748699c4c06afe9d302a55bc91311692ec95379051b9c"
+_PIN = "e874a23c3ccb0d033cc721f7dff4f75bf5d503b348370a87b65e45deba7bf869"
 _METHOD = codec._canonical({
     "schema": "investment.unit-realized-metric/v1",
     "method": "UNIT_SIGNED_MARK_VS_EXECUTION_PPM_V1",
@@ -188,7 +188,9 @@ def _materialize_research(conn: Connection, keys: Row, units: list[Row]) -> list
     return rows
 
 
-def _assert_research_sources(conn: Connection, keys: Row, units: list[Row], expected: list[tuple[Row, Row]]) -> None:
+def _assert_research_sources(
+    conn: Connection, keys: Row, units: list[Row], expected: list[tuple[Row, Row]], *, fallback: bool,
+) -> None:
     """独立比对两套原生结果和基准差，拒绝给缺报价单位产生标签。"""
     snapshots = {row["unit_id"]: dict(row) for row in conn.execute(_FORWARDS, keys).mappings()}
     labels = {row["unit_id"]: dict(row) for row in conn.execute(_LABELS, keys).mappings()}
@@ -197,16 +199,22 @@ def _assert_research_sources(conn: Connection, keys: Row, units: list[Row], expe
     reference = {"BUY": ("CAUTION", "INCORRECT", 100_000, 50_000), "SELL": ("REJECT", "CORRECT", 0, -50_000)}
     for unit, (snapshot, label) in zip(units, expected, strict=True):
         assert snapshots[unit["unit_id"]] == snapshot and labels[unit["unit_id"]] == label
-        decision, correctness, security, excess = reference[str(unit["fill_side"])]
+        if fallback and unit["fill_side"] == "SELL":
+            expected_label = ("ABSTAIN", "NOT_APPLICABLE", None, None, None)
+        else:
+            decision, correctness, security, excess = reference[str(unit["fill_side"])]
+            expected_label = (decision, correctness, security, 50_000, excess)
         assert (label["assessment_decision"], label["label"], label["security_return_ppm"],
-                label["benchmark_return_ppm"], label["excess_return_ppm"]) == (decision, correctness, security, 50_000, excess)
+                label["benchmark_return_ppm"], label["excess_return_ppm"]) == expected_label
         assert (snapshot["state"], snapshot["missing_reason"], label["missing_reason"]) == ("SEALED", None, None)
         assert all(label[key] == snapshot[key] for key in (
             "forward_snapshot_id", "forward_snapshot_version", "forward_snapshot_sha256",
         ))
 
 
-def verify_mixed_eligible_outcomes(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row) -> None:
+def verify_mixed_eligible_outcomes(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, keys: Row, *, fallback: bool = False,
+) -> None:
     """按原生成交逐臂验算指标，复核 Q76/Q56 双侧比较和真实提交确认丢失；失配时抛异常。"""
     with admin.begin() as conn:
         v6._tenant(conn, keys)
@@ -253,7 +261,7 @@ def verify_mixed_eligible_outcomes(admin: Engine, app: Engine, monkeypatch: pyte
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
         v6._tenant(conn, keys)
-        _assert_research_sources(conn, keys, units, research)
+        _assert_research_sources(conn, keys, units, research, fallback=fallback)
         outcomes = {(row["unit_id"], row["arm_code"]): row for row in conn.execute(_OUTCOMES, keys).scalars()}
         receipts = {(str(row["unit_id"]), row["arm_code"]): row for row in conn.execute(_RECEIPTS, keys).mappings()}
         expected = {(row["unit_id"], row["arm_code"]): row for row in original[0]}
@@ -270,9 +278,10 @@ def verify_mixed_eligible_outcomes(admin: Engine, app: Engine, monkeypatch: pyte
                 identity = (str(unit["unit_id"]), arm)
                 row, receipt = outcomes[identity], receipts[identity]
                 no_trade = side == "BUY" and arm == "A2"
-                assert (row["itt_state"], row["realized_metric_ppm"], row["algorithm_version"]) == (
-                    "ELIGIBLE_NO_TRADE" if no_trade else "ELIGIBLE_TRADE", metric, 2,
-                )
+                state = "ELIGIBLE_NO_TRADE" if no_trade else "ELIGIBLE_TRADE"
+                if fallback and side == "SELL" and arm != "Q0":
+                    state = "FALLBACK"
+                assert (row["itt_state"], row["realized_metric_ppm"], row["algorithm_version"]) == (state, metric, 2)
                 assert (row["eligible_observed_checkpoint_state"], row["missing_reason"]) == (
                     "NO_EFFECT_CLOSED" if no_trade else "SETTLED", None,
                 )
@@ -291,4 +300,5 @@ def verify_mixed_eligible_outcomes(admin: Engine, app: Engine, monkeypatch: pyte
             assert (row["left_outcome_sha256"], row["right_outcome_sha256"]) == (
                 left["outcome_sha256"], right["outcome_sha256"],
             )
+            assert (row["left_itt_state"], row["right_itt_state"]) == (left["itt_state"], right["itt_state"])
             assert (row["comparison_state"], row["delta_value"]) == ("COMPARABLE", b - a)
