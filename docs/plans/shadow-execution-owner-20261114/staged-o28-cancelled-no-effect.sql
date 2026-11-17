@@ -1,4 +1,55 @@
 -- 取消研究从封存 Q41 收口，按原物理 Q48 边推进，无准入或经济写入。
+CREATE FUNCTION dayu_platform._project_staged_cancelled_q48_v1(
+    p_line dayu_platform.trade_proposal_lines,p_slot dayu_platform.quant_decision_slots,
+    p_treatment dayu_platform.treatment_lines,p_stamp timestamptz
+) RETURNS dayu_platform.unit_arm_continuation_checkpoints
+LANGUAGE plpgsql IMMUTABLE STRICT SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET TimeZone='UTC'
+AS $body$
+DECLARE
+    expected dayu_platform.unit_arm_continuation_checkpoints;
+BEGIN
+    expected:=jsonb_populate_record(NULL::dayu_platform.unit_arm_continuation_checkpoints,
+        to_jsonb(p_line)||jsonb_build_object(
+            'proposal_line_ordinal',p_line.line_ordinal,'proposal_line_sha256',p_line.line_sha256,
+            'assessment_execution_evidence_id',p_treatment.assessment_execution_evidence_id,
+            'evidence_version',p_treatment.evidence_version,'evidence_sha256',p_treatment.evidence_sha256,
+            'execution_window_id',p_slot.execution_window_id,'checkpoint_version',1,'supersession_version',0,
+            'state','NO_EFFECT_CLOSED','consumption_disposition',p_treatment.consumption_disposition,
+            'row_version',3,'created_at',p_stamp,'closed_at',p_stamp));
+    expected.checkpoint_id:=dayu_platform._economic_uuid_v1_internal(dayu_platform.encode_pg_retained_json_value_v1(
+        json_build_array('DAYU_O28_CANCELLED_CHECKPOINT_ID_V1',p_line.tenant_id,p_slot.decision_slot_id,p_slot.slot_sha256,
+                         p_line.portfolio_id,p_line.portfolio_version,p_line.portfolio_sha256),1));
+    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    RETURN expected;
+END;
+$body$;
+
+CREATE FUNCTION dayu_platform._staged_cancelled_effect_absent_v1(
+    p_line dayu_platform.trade_proposal_lines,p_window uuid
+) RETURNS boolean LANGUAGE sql STABLE STRICT SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+    SELECT NOT EXISTS (
+        SELECT 1 FROM dayu_platform.risk_verdicts r
+        WHERE (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_line_ordinal)
+            =(p_line.tenant_id,p_line.proposal_id,p_line.proposal_version,p_line.line_ordinal)
+    ) AND NOT EXISTS (
+        SELECT 1 FROM dayu_platform.execution_effect_bundles e
+        WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version,e.security_id,e.execution_window_id)
+            =(p_line.tenant_id,p_line.portfolio_id,p_line.portfolio_version,p_line.security_id,p_window)
+    )
+$body$;
+
+ALTER FUNCTION dayu_platform._project_staged_cancelled_q48_v1(dayu_platform.trade_proposal_lines,
+    dayu_platform.quant_decision_slots,dayu_platform.treatment_lines,timestamptz) OWNER TO dayu_platform_function_owner;
+ALTER FUNCTION dayu_platform._staged_cancelled_effect_absent_v1(dayu_platform.trade_proposal_lines,uuid)
+    OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._project_staged_cancelled_q48_v1(dayu_platform.trade_proposal_lines,
+    dayu_platform.quant_decision_slots,dayu_platform.treatment_lines,timestamptz),
+    dayu_platform._staged_cancelled_effect_absent_v1(dayu_platform.trade_proposal_lines,uuid)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
 CREATE FUNCTION dayu_platform.close_staged_cancelled_no_effect_v1(
     p_tenant uuid,p_proposal uuid,p_version bigint,p_proposal_sha character,p_ordinal integer,p_line_sha character
 ) RETURNS dayu_platform.unit_arm_continuation_checkpoints
@@ -72,15 +123,7 @@ BEGIN
     WHERE (p.tenant_id,p.portfolio_id,p.portfolio_version,p.portfolio_sha256,p.arm_id,p.arm_code)
         =(line.tenant_id,line.portfolio_id,line.portfolio_version,line.portfolio_sha256,line.arm_id,line.arm_code)
     FOR UPDATE;
-    IF NOT FOUND OR EXISTS (
-        SELECT 1 FROM dayu_platform.risk_verdicts r
-        WHERE (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_line_ordinal)
-            =(p_tenant,p_proposal,p_version,p_ordinal)
-    ) OR EXISTS (
-        SELECT 1 FROM dayu_platform.execution_effect_bundles e
-        WHERE (e.tenant_id,e.portfolio_id,e.portfolio_version,e.security_id,e.execution_window_id)
-            =(p_tenant,line.portfolio_id,line.portfolio_version,line.security_id,slot.execution_window_id)
-    ) THEN
+    IF NOT FOUND OR dayu_platform._staged_cancelled_effect_absent_v1(line,slot.execution_window_id) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     SELECT q.* INTO retained FROM dayu_platform.unit_arm_continuation_checkpoints q
@@ -97,18 +140,7 @@ BEGIN
         AND (retained.checkpoint_id IS NOT NULL OR (batch.input_state,batch.execution_state)=('INPUT_COMPLETE','OPEN'))) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
-    expected:=jsonb_populate_record(NULL::dayu_platform.unit_arm_continuation_checkpoints,
-        to_jsonb(line)||jsonb_build_object(
-            'proposal_line_ordinal',line.line_ordinal,'proposal_line_sha256',line.line_sha256,
-            'assessment_execution_evidence_id',treatment.assessment_execution_evidence_id,
-            'evidence_version',treatment.evidence_version,'evidence_sha256',treatment.evidence_sha256,
-            'execution_window_id',slot.execution_window_id,'checkpoint_version',1,'supersession_version',0,
-            'state','NO_EFFECT_CLOSED','consumption_disposition',treatment.consumption_disposition,
-            'row_version',3,'created_at',stamp,'closed_at',stamp));
-    expected.checkpoint_id:=dayu_platform._economic_uuid_v1_internal(dayu_platform.encode_pg_retained_json_value_v1(
-        json_build_array('DAYU_O28_CANCELLED_CHECKPOINT_ID_V1',p_tenant,slot.decision_slot_id,slot.slot_sha256,
-                         line.portfolio_id,line.portfolio_version,line.portfolio_sha256),1));
-    expected.checkpoint_sha256:=dayu_platform._normal_settlement_q048_hash_v1_internal(expected);
+    expected:=dayu_platform._project_staged_cancelled_q48_v1(line,slot,treatment,stamp);
     IF retained.checkpoint_id IS NOT NULL THEN
         IF retained IS DISTINCT FROM expected THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid; END IF;
         RETURN retained;

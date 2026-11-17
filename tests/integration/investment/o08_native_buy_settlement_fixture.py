@@ -81,12 +81,16 @@ def install_native_settlement_job_routines(admin: Engine) -> None:
     install_staged_o15_claim_fixture(admin)
 
 
-def install_native_buy_settlement(admin: Engine, *, mixed_assessed_buy: bool = False) -> None:
+def install_native_buy_settlement(
+    admin: Engine, *, mixed_assessed_buy: bool = False, job_routines_installed: bool = False,
+) -> None:
     """为已安装公开 BUY 与 O08 的管理引擎装入同库 O15 夹具。
 
-    mixed_assessed_buy 指明要覆盖实际保留评估证据的混合 A1/A2 BUY。无返回值，目录或原校验不符时抛异常。
+    mixed_assessed_buy 指明是否需要混合 A1/A2 的评估证据。job_routines_installed 指明原 Job 例程已装入。
+    无返回值，目录或原校验不符时抛异常。
     """
-    install_native_settlement_job_routines(admin)
+    if not job_routines_installed:
+        install_native_settlement_job_routines(admin)
     with admin.begin() as conn:
         conn.exec_driver_sql(f"""
             GRANT UPDATE (enqueue_state,continuation_job_run_id,job_request_receipt_id,job_request_receipt_version,

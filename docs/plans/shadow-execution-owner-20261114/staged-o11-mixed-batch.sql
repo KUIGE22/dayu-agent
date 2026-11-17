@@ -49,7 +49,7 @@ ALTER FUNCTION dayu_platform._mixed_closed_fallback_marker_v1(dayu_platform.unit
 OWNER TO dayu_platform_function_owner;
 REVOKE ALL ON FUNCTION dayu_platform._mixed_closed_fallback_marker_v1(dayu_platform.unit_arm_continuation_checkpoints)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
-GRANT UPDATE (fallback_code) ON dayu_platform.quant_decision_disposition_projections TO dayu_platform_function_owner;
+GRANT UPDATE (fallback_code,closed_reason) ON dayu_platform.quant_decision_disposition_projections TO dayu_platform_function_owner;
 
 DO $install$
 DECLARE
@@ -74,19 +74,23 @@ BEGIN
             OR (p_slot.arm_code IN ('A1','A2') AND p_checkpoint.state='NO_EFFECT_CLOSED')) IS NOT TRUE$after$);
     successor:=replace(successor,$before$    first_decision text;$before$,
         $after$    first_decision text;
-    fallback_marker text;$after$);
+    fallback_marker text;
+    cancelled boolean;$after$);
     successor:=replace(successor,
         $before$    first_decision:=CASE WHEN p_slot.arm_code='Q0' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END;$before$,
         $after$    fallback_marker:=dayu_platform._mixed_closed_fallback_marker_v1(p_checkpoint);
-    first_decision:=CASE WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
+    cancelled:=(p_checkpoint.state,p_checkpoint.consumption_disposition)
+        IS NOT DISTINCT FROM ('NO_EFFECT_CLOSED','AUDIT_ONLY_CANCELLED');
+    first_decision:=CASE WHEN cancelled THEN 'CANCELLED' WHEN fallback_marker IS NOT NULL THEN 'FALLBACK'
         WHEN p_checkpoint.state='SETTLED' THEN 'TREATMENT_TERMINAL' ELSE 'NO_TRADE' END;$after$);
     successor:=replace(successor,$before$                'from_disposition',coalesce(prior_projection.disposition,'PENDING'),$before$,
         $after$                'from_disposition',coalesce(prior_projection.disposition,'PENDING'),
-                'fallback_code',CASE WHEN ordinal=1 THEN fallback_marker END,$after$);
+                'fallback_code',CASE WHEN ordinal=1 THEN fallback_marker END,
+                'closed_reason',CASE WHEN ordinal=1 AND cancelled THEN 'CANCEL_REQUESTED' END,$after$);
     successor:=replace(successor,$before$                    closed_at=new_projection.closed_at,projection_sha256=new_projection.projection_sha256$before$,
         $after$                    closed_at=new_projection.closed_at,fallback_code=new_projection.fallback_code,
-                    projection_sha256=new_projection.projection_sha256$after$);
-    IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'2a4c39411ae5924ffbb3343e4f9cdb7465e807f3d7c5112d456933105c93e601' THEN
+                    closed_reason=new_projection.closed_reason,projection_sha256=new_projection.projection_sha256$after$);
+    IF encode(sha256(convert_to(successor,'UTF8')),'hex')<>'fee640fea698505680bd45eabb9d311c0207e01c73c07927354c16c4443daa32' THEN
         RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='O11_MIXED_SLOT_INSTALL_CONFLICT';
     END IF;
     EXECUTE replace(pg_get_functiondef(slot_writer),predecessor.prosrc,successor);
@@ -125,7 +129,65 @@ CREATE TRIGGER mixed_batch_no_truncate_v1 BEFORE TRUNCATE ON dayu_o11_stage.mixe
 ALTER TABLE dayu_o11_stage.mixed_batch_v1 ENABLE ALWAYS TRIGGER mixed_batch_no_change_v1;
 ALTER TABLE dayu_o11_stage.mixed_batch_v1 ENABLE ALWAYS TRIGGER mixed_batch_no_truncate_v1;
 
-CREATE FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(p_slot dayu_platform.quant_decision_slots)
+-- 已取消槽沿封存 Q41/Q65 和独立 Q48 取证。此读回不获取经济头锁、不写行。
+CREATE FUNCTION dayu_platform._assert_mixed_cancelled_checkpoint_v1(
+    p_batch dayu_platform.quant_decision_batches,p_slot dayu_platform.quant_decision_slots,
+    p_checkpoint dayu_platform.unit_arm_continuation_checkpoints
+) RETURNS void LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
+AS $body$
+DECLARE
+    proposal dayu_platform.trade_proposals;
+    checked record;
+    line dayu_platform.trade_proposal_lines;
+    treatment dayu_platform.treatment_lines;
+    invalid constant text:='O11_MIXED_CANCELLED_CHECKPOINT_INVALID';
+BEGIN
+    SELECT p.* INTO STRICT proposal FROM dayu_platform.trade_proposals p
+    WHERE (p.tenant_id,p.experiment_id,p.experiment_version,p.experiment_config_sha256,
+           p.decision_batch_id,p.decision_batch_version,p.decision_batch_sha256,p.arm_id,p.arm_code,
+           p.proposal_id,p.proposal_version,p.proposal_sha256,p.state,p.row_version)
+        =(p_slot.tenant_id,p_slot.experiment_id,p_slot.experiment_version,p_slot.experiment_config_sha256,
+          p_slot.decision_batch_id,p_slot.decision_batch_version,p_slot.decision_batch_sha256,p_slot.arm_id,p_slot.arm_code,
+          p_checkpoint.proposal_id,p_checkpoint.proposal_version,p_checkpoint.proposal_sha256,'SEALED',1)
+      AND p.arm_code IN ('A1','A2') AND p.cancelled_count>0;
+    IF (p_batch.ineligible_finalization_state='SEALED'
+        AND p_batch.ineligible_finalized_at>=proposal.sealed_at
+        AND isfinite(p_checkpoint.created_at) AND p_checkpoint.created_at>=p_batch.ineligible_finalized_at
+        AND p_checkpoint.proposal_line_ordinal>=0
+        AND p_checkpoint.proposal_line_ordinal<proposal.expected_line_count) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT * INTO STRICT checked FROM dayu_platform._assert_staged_o26_prefix_v1(p_batch,proposal);
+    line:=(checked.stored_lines)[p_checkpoint.proposal_line_ordinal+1];
+    IF (line.line_disposition,line.treatment_reason,line.closed_reason,line.proposed_target_quantity,
+        line.unit_id,line.unit_version,line.unit_sha256,line.candidate_id,line.security_id)
+       IS DISTINCT FROM ('CANCELLED','CANCELLED','CANCEL_REQUESTED',line.current_quantity,
+                         p_slot.unit_id,p_slot.unit_version,p_slot.unit_sha256,p_slot.candidate_id,p_slot.security_id) THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    SELECT t.* INTO STRICT treatment FROM dayu_platform.treatment_lines t
+    WHERE (t.tenant_id,t.treatment_line_id,t.treatment_line_version,t.treatment_line_sha256)
+        =(line.tenant_id,line.treatment_line_id,line.treatment_line_version,line.treatment_line_sha256)
+      AND (t.eligibility_disposition,t.evidence_state,t.consumption_disposition,t.assessment_present)
+        =('ELIGIBLE','NO_USABLE_RESULT','AUDIT_ONLY_CANCELLED',false);
+    IF p_checkpoint IS DISTINCT FROM dayu_platform._project_staged_cancelled_q48_v1(
+           line,p_slot,treatment,p_checkpoint.created_at)
+       OR dayu_platform._staged_cancelled_effect_absent_v1(line,p_slot.execution_window_id) IS NOT TRUE THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+END;
+$body$;
+ALTER FUNCTION dayu_platform._assert_mixed_cancelled_checkpoint_v1(dayu_platform.quant_decision_batches,
+    dayu_platform.quant_decision_slots,dayu_platform.unit_arm_continuation_checkpoints) OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform._assert_mixed_cancelled_checkpoint_v1(dayu_platform.quant_decision_batches,
+    dayu_platform.quant_decision_slots,dayu_platform.unit_arm_continuation_checkpoints)
+    FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+
+CREATE FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(
+    p_batch dayu_platform.quant_decision_batches,p_slot dayu_platform.quant_decision_slots)
 RETURNS dayu_platform.unit_arm_continuation_checkpoints
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path=pg_catalog,pg_temp SET row_security=on SET TimeZone='UTC'
@@ -151,6 +213,10 @@ BEGIN
         AND checkpoint.failure_code IS NULL AND checkpoint.supersession_version=0
         AND checkpoint.checkpoint_sha256=dayu_platform._normal_settlement_q048_hash_v1_internal(checkpoint)) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
+    IF (checkpoint.state,checkpoint.consumption_disposition)=('NO_EFFECT_CLOSED','AUDIT_ONLY_CANCELLED') THEN
+        PERFORM dayu_platform._assert_mixed_cancelled_checkpoint_v1(p_batch,p_slot,checkpoint);
+        RETURN checkpoint;
     END IF;
     SELECT v.* INTO STRICT risk FROM dayu_platform.risk_verdicts v
     WHERE (v.tenant_id,v.experiment_id,v.experiment_version,v.experiment_config_sha256,
@@ -267,7 +333,7 @@ BEGIN
         END IF;
     END LOOP;
     FOR ordinal IN 1..cardinality(slots) LOOP
-        checkpoints:=array_append(checkpoints,dayu_shadow_execution._read_mixed_o11_checkpoint_v1(slots[ordinal]));
+        checkpoints:=array_append(checkpoints,dayu_shadow_execution._read_mixed_o11_checkpoint_v1(batch,slots[ordinal]));
     END LOOP;
     SELECT s.* INTO seal FROM dayu_o11_stage.mixed_batch_v1 s
     WHERE (s.tenant_id,s.decision_batch_id,s.decision_batch_version)=(p_tenant,p_batch,p_batch_version);
@@ -321,11 +387,11 @@ EXCEPTION
 END;
 $body$;
 
-ALTER FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(dayu_platform.quant_decision_slots)
+ALTER FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(dayu_platform.quant_decision_batches,dayu_platform.quant_decision_slots)
 OWNER TO dayu_platform_function_owner;
 ALTER FUNCTION dayu_platform.stage_o11_mixed_batch_v1(uuid,uuid,bigint,character,uuid,bigint,character)
 OWNER TO dayu_platform_function_owner;
-REVOKE ALL ON FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(dayu_platform.quant_decision_slots),
+REVOKE ALL ON FUNCTION dayu_shadow_execution._read_mixed_o11_checkpoint_v1(dayu_platform.quant_decision_batches,dayu_platform.quant_decision_slots),
     dayu_platform.stage_o11_mixed_batch_v1(uuid,uuid,bigint,character,uuid,bigint,character)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_platform.stage_o11_mixed_batch_v1(uuid,uuid,bigint,character,uuid,bigint,character)

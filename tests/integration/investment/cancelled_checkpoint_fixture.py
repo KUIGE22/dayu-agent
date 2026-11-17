@@ -16,7 +16,7 @@ from tests.integration.investment.o08_native_buy_execution_fixture import _read_
 from tests.integration.investment.o28_research_parent import Row
 
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/staged-o28-cancelled-no-effect.sql"
-_PIN = "a337eba5188a89aa00f63676b80afdee5cd96f2d69cbd2345971412c1af128ff"
+_PIN = "8f84034150e7a8278f30b0111e7663a807fc0db684fe10ac682c5f7b18d9cb6e"
 _ENTRY = "close_staged_cancelled_no_effect_v1"
 _CALL = text(f"""
     SELECT q.* FROM dayu_platform.{_ENTRY}(
@@ -44,17 +44,20 @@ _PROOF = text("""
 """)
 
 
-def _install(conn: Connection) -> None:
-    """加载原物理 Q48 更新守卫及候选，并挂上测试专用的事务失败探针。"""
-    guard = archive._archived_sql(progression._ARCHIVED_STORAGE_GUARD, progression._ARCHIVED_STORAGE_GUARD_SHA)
-    conn.exec_driver_sql(guard.decode(), execution_options=archive._NO_PARAMETERS)
+def _install(conn: Connection, *, guard_installed: bool) -> None:
+    """加载候选和事务失败探针，复用现存的原 Q48 守卫。缺少守卫时加载原归档。"""
+    if not guard_installed:
+        guard = archive._archived_sql(progression._ARCHIVED_STORAGE_GUARD, progression._ARCHIVED_STORAGE_GUARD_SHA)
+        conn.exec_driver_sql(guard.decode(), execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql(f"""
+            ALTER FUNCTION dayu_platform.guard_q048_storage_v1() OWNER TO {v6._OWNER};
+            REVOKE ALL ON FUNCTION dayu_platform.guard_q048_storage_v1()
+                FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+            CREATE TRIGGER tr_q048_storage_v1 BEFORE UPDATE OR DELETE ON {_Q48}
+                FOR EACH ROW EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1();
+            ALTER TABLE {_Q48} ENABLE ALWAYS TRIGGER tr_q048_storage_v1;
+        """, execution_options=archive._NO_PARAMETERS)
     conn.exec_driver_sql(f"""
-        ALTER FUNCTION dayu_platform.guard_q048_storage_v1() OWNER TO {v6._OWNER};
-        REVOKE ALL ON FUNCTION dayu_platform.guard_q048_storage_v1()
-            FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
-        CREATE TRIGGER tr_q048_storage_v1 BEFORE UPDATE OR DELETE ON {_Q48}
-            FOR EACH ROW EXECUTE FUNCTION dayu_platform.guard_q048_storage_v1();
-        ALTER TABLE {_Q48} ENABLE ALWAYS TRIGGER tr_q048_storage_v1;
         CREATE FUNCTION dayu_platform.fixture_cancelled_q48_rollback() RETURNS trigger
         LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $proof$
         BEGIN
@@ -73,7 +76,7 @@ def _install(conn: Connection) -> None:
 
 def verify_cancelled_checkpoints(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID,
-    lines: tuple[Row, ...], economic: tuple[str, ...],
+    lines: tuple[Row, ...], economic: tuple[str, ...], *, guard_installed: bool = False,
 ) -> None:
     """验证两臂的 Q48 首写、整组回滚和真实提交确认恢复。父键或账本失配时抛异常。"""
     a1, a2 = ({**line, "tenant": tenant} for line in lines)
@@ -83,7 +86,7 @@ def verify_cancelled_checkpoints(
               "dayu_platform.shadow_reservations", "dayu_platform.shadow_fills", "dayu_platform.shadow_fee_accruals",
               "dayu_platform.shadow_settlement_obligations")
     with admin.begin() as installer:
-        _install(installer)
+        _install(installer, guard_installed=guard_installed)
         before = _read_economic_rows(installer, tenant, (*tables, _Q48))
     v6._assert_rejected(app, _CALL, a1, "42501", f"permission denied for function {_ENTRY}")
     with system.staged_system_engine(admin) as executor:
