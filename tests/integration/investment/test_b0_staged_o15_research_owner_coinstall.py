@@ -44,7 +44,7 @@ from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
 
 pytestmark = pytest.mark.integration
 _SOURCE = dispatch._SOURCE.with_name("staged-o15-research-owner-coinstall.sql")
-_SHA = "f73db4749cc198c717e099fdfe4a465191336411a31396defc6b46c061430cf2"
+_SHA = "6e2a5da13455df47dee673ecd6bda57ab24be653acfd6dff9fbc7055f732abaa"
 _WORKER = "synthetic-coinstalled-job"
 _NO_WRITE = {
     "job_runs": ("id", "staged_o15_owner_job_no_write_v1"),

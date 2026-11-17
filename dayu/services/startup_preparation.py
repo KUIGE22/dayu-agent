@@ -81,7 +81,7 @@ from dayu.investment.config import (
     load_platform_settings,
 )
 from dayu.investment.connectors.source import FinsSourceConnector, SourceConnectorRegistry
-from dayu.investment.domain.jobs import JobHandlerDescriptor
+from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobHandlerDescriptor
 from dayu.investment.domain.source_sync import SOURCE_SYNC_JOB_DESCRIPTOR
 from dayu.investment.domain.workspace_import import WorkspaceImportRepositoryFailureError
 from dayu.investment.storage.db import (
@@ -91,6 +91,7 @@ from dayu.investment.storage.db import (
 )
 from dayu.investment.storage.postgres_identity import PostgresIdentityRepository
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from dayu.investment.storage.postgres_research_assessments import PostgresResearchAssessments
 from dayu.investment.storage.postgres_schedules import PostgresScheduleStore
 from dayu.investment.storage.postgres_sources import PostgresSourceSyncRepository
 from dayu.investment.storage.postgres_workspace_import import PostgresWorkspaceImportRepository
@@ -117,6 +118,7 @@ from dayu.services.schedule_service import (
     DURABLE_SCHEDULES_SERVICE_NAME,
     ScheduleService,
 )
+from dayu.services.shadow_research_continuation import ShadowResearchContinuationHandler
 from dayu.services.source_sync_execution import (
     SourceSyncExecutionHandler,
     SourceSyncExecutionService,
@@ -630,6 +632,7 @@ def _build_production_services_provider(
     fins_runtime: DefaultFinsRuntime,
     queue_settings: PlatformQueueSettings,
     wakeup_publisher: JobWakeupPublisherProtocol | None,
+    research_system_engine: Engine | None = None,
 ) -> _ProductionServicesProvider:
     """阶段 2：在 Host 构造成功后做内存装配并返回 production provider。
 
@@ -649,6 +652,7 @@ def _build_production_services_provider(
         queue_settings: 已通过 queue admission 的严格数值设置。
         wakeup_publisher: REDIS admission 的 best-effort publisher；
             POSTGRES_ONLY 时为空。
+        research_system_engine: 显式装配的隔离 SYSTEM 引擎，由调用方持有。
 
     Returns:
         精确注册 identity/sources/jobs/schedules 的 concrete provider。
@@ -658,7 +662,9 @@ def _build_production_services_provider(
             identity 断言不闭合时抛出。
     """
 
-    job_store = PostgresJobStore(session_factory=preparation.session_factory)
+    job_store = PostgresJobStore(
+        session_factory=preparation.session_factory, research_continuation_only=research_system_engine is not None,
+    )
     schedule_store = PostgresScheduleStore(preparation.session_factory)
     descriptor_registry = JobHandlerRegistry()
     execution_registry = JobExecutionRegistry(descriptor_registry)
@@ -696,6 +702,11 @@ def _build_production_services_provider(
         tuple[JobHandlerDescriptor, JobExecutionHandlerProtocol],
         ...,
     ] = ((SOURCE_SYNC_JOB_DESCRIPTOR, source_handler),)
+    if research_system_engine is not None:
+        EXPECTED_PRODUCTION_HANDLER_BATCH += ((
+            SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
+            ShadowResearchContinuationHandler(PostgresResearchAssessments(research_system_engine)),
+        ),)
     for descriptor, handler in EXPECTED_PRODUCTION_HANDLER_BATCH:
         descriptor_registry.register_descriptor(descriptor)
         execution_registry.register_handler(descriptor, handler)
@@ -706,8 +717,9 @@ def _build_production_services_provider(
         or not execution_registry.is_sealed
         or descriptor_registry.descriptor_count != len(EXPECTED_PRODUCTION_HANDLER_BATCH)
         or execution_registry.handler_count != len(EXPECTED_PRODUCTION_HANDLER_BATCH)
-        or descriptor_registry.get_descriptor(SOURCE_SYNC_JOB_DESCRIPTOR.job_type) != SOURCE_SYNC_JOB_DESCRIPTOR
-        or execution_registry.get_handler(SOURCE_SYNC_JOB_DESCRIPTOR) is not source_handler
+        or any(descriptor_registry.get_descriptor(descriptor.job_type) != descriptor
+               or execution_registry.get_handler(descriptor) is not handler
+               for descriptor, handler in EXPECTED_PRODUCTION_HANDLER_BATCH)
     ):
         raise PlatformCompositionError("production Source handler registry 装配失败")
     return _ProductionServicesProvider(
@@ -974,6 +986,7 @@ class _HostRuntimePreparationRequest:
         log_module: recovery 日志模块名。
         platform_provider: 可选平台组合提供者。
         shadow_execution_worker: 是否装配专用影子执行网关。
+        research_system_engine: 可选的隔离研究续接 SYSTEM 引擎。
     """
 
     workspace_root: Path
@@ -983,6 +996,7 @@ class _HostRuntimePreparationRequest:
     log_module: str
     platform_provider: PlatformCompositionProviderProtocol | None
     shadow_execution_worker: bool = False
+    research_system_engine: Engine | None = None
 
 
 class _OwnedLifecycleRegistration:
@@ -1319,6 +1333,7 @@ def prepare_platform_queue_runtime_dependencies(
     runtime_label: str,
     log_module: str,
     shadow_execution_worker: bool = False,
+    research_system_engine: Engine | None = None,
 ) -> PreparedPlatformQueueRuntime:
     """准备 Worker/Scheduler 共用的 durable platform queue runtime。
 
@@ -1333,6 +1348,7 @@ def prepare_platform_queue_runtime_dependencies(
         runtime_label: startup recovery 的运行时标签。
         log_module: recovery 日志模块名。
         shadow_execution_worker: 是否为显式选择的专用 Worker 装配网关。
+        research_system_engine: 只接受 integration profile 的显式、调用方持有的 SYSTEM 引擎。
 
     Returns:
         直接持有 concrete Job/Schedule Service、typed admission/settings
@@ -1353,6 +1369,10 @@ def prepare_platform_queue_runtime_dependencies(
         PlatformDeploymentProfile.INTEGRATION,
     ):
         raise PlatformSettingsError("platform queue runtime 只接受 production / integration profile")
+    if research_system_engine is not None and (
+        platform_settings.profile is not PlatformDeploymentProfile.INTEGRATION or shadow_execution_worker
+    ):
+        raise PlatformSettingsError("研究续接要求使用 integration profile 的普通 Worker")
     queue_settings = load_platform_queue_settings(
         os.environ,
         platform_settings.profile,
@@ -1374,6 +1394,7 @@ def prepare_platform_queue_runtime_dependencies(
             log_module=log_module,
             platform_provider=None,
             shadow_execution_worker=shadow_execution_worker,
+            research_system_engine=research_system_engine,
         ),
     )
     job_service = existing_runtime.job_service
@@ -1548,6 +1569,7 @@ def _prepare_host_runtime_after_queue_admission(
                 fins_runtime=fins_runtime,
                 queue_settings=queue_settings,
                 wakeup_publisher=queue_admission.publisher,
+                research_system_engine=request.research_system_engine,
             )
             job_service = services_provider.job_service
             schedule_service = services_provider.schedule_service

@@ -37,6 +37,7 @@ from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
 from dayu.investment.domain.identifiers import TenantId, TenantScope
 from dayu.investment.domain.jobs import (
     SHADOW_EXECUTION_JOB_DESCRIPTOR,
+    SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
     SHADOW_SETTLEMENT_JOB_TYPE,
     AgentRunCorrelation,
     AgentRunCorrelationObservation,
@@ -99,12 +100,19 @@ _AGENT_OUTCOME_MAX_FENCE = 9223372036854775807
 
 _QUEUE_SCOPE = (
     "AND (d.job_type = :settlement_job_type) = :settlement_only "
+    "AND (d.job_type = :research_continuation_type) = :research_continuation_only "
     "AND CASE WHEN :shadow_execution_only THEN "
     "  (d.job_type, d.payload_schema_name, d.payload_schema_version, d.max_attempts, "
     "   d.retry_base_seconds, d.retry_max_seconds, d.lease_duration_seconds) "
     "  = (:shadow_job_type, :shadow_payload_schema, :shadow_payload_version, :shadow_max_attempts, "
     "     :shadow_retry_base, :shadow_retry_max, :shadow_lease_seconds) "
     "ELSE d.job_type <> :shadow_job_type END "
+)
+_RESEARCH_CORRELATION_SCOPE = (
+    "AND (NOT :research_continuation_only OR EXISTS ("
+    f"SELECT 1 FROM {_SCHEMA}.job_runs j0 JOIN {_SCHEMA}.job_definitions d0 "
+    "ON (d0.tenant_id,d0.id)=(j0.tenant_id,j0.definition_id) "
+    "WHERE (j0.tenant_id,j0.id,d0.job_type)=(c.tenant_id,c.job_run_id,:research_continuation_type))) "
 )
 
 # 各查询统一列序常量（供 helper 索引，避免重组 tuple）。
@@ -646,6 +654,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         *,
         settlement_only: bool = False,
         shadow_execution_only: bool = False,
+        research_continuation_only: bool = False,
     ) -> None:
         """初始化仓储及固定的领取与批量收敛范围。
 
@@ -653,6 +662,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             session_factory: 平台 SQLAlchemy ``sessionmaker`` 工厂。
             settlement_only: 仅领取和批量收敛结算工作。
             shadow_execution_only: 仅领取和批量收敛原 v6 影子工作。
+            research_continuation_only: 仅领取和治理已提交研究结果的续接 Job。
 
         Returns:
             无。
@@ -661,9 +671,9 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobInputError: 队列范围参数类型非法。
         """
 
-        if type(settlement_only) is not bool or type(shadow_execution_only) is not bool:
+        if any(type(flag) is not bool for flag in (settlement_only, shadow_execution_only, research_continuation_only)):
             raise JobInputError("专用工作队列范围必须是 bool")
-        if settlement_only and shadow_execution_only:
+        if (settlement_only and shadow_execution_only) or (research_continuation_only and (settlement_only or shadow_execution_only)):
             raise JobInputError("每个仓储只接收一个工作队列")
         self._session_factory = session_factory
 
@@ -674,6 +684,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             "settlement_job_type": SHADOW_SETTLEMENT_JOB_TYPE,
             "settlement_only": settlement_only,
             "shadow_execution_only": shadow_execution_only,
+            "research_continuation_only": research_continuation_only,
+            "research_continuation_type": SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR.job_type,
             "shadow_job_type": descriptor.job_type,
             "shadow_payload_schema": descriptor.payload_schema_name,
             "shadow_payload_version": descriptor.payload_schema_version,
@@ -2587,11 +2599,13 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "ON a.tenant_id = c.tenant_id AND a.id = c.attempt_id "
                     "WHERE c.tenant_id = :tenant_id AND a.state = :attempt_state "
                     "AND a.lease_expires_at <= clock_timestamp() "
+                    f"{_RESEARCH_CORRELATION_SCOPE}"
                     "ORDER BY c.created_at, c.id"
                 ),
                 {
                     "tenant_id": _canonical_uuid(tenant_id.value, "租户标识"),
                     "attempt_state": AttemptState.LEASED.value,
+                    **self._queue_parameters,
                 },
             ).fetchall()
             self._commit_and_close(session)
@@ -2643,6 +2657,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 "state_host_created": CorrelationState.HOST_CREATED.value,
                 "state_host_running": CorrelationState.HOST_RUNNING.value,
                 "limit": limit,
+                **self._queue_parameters,
             }
             keyset_clause = ""
             if cursor is not None:
@@ -2661,7 +2676,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     "AND a.id = c.attempt_id AND a.job_run_id = c.job_run_id "
                     "WHERE c.tenant_id = :tenant_id "
                     "AND c.state IN (:state_reserved, :state_host_created, "
-                    ":state_host_running) " + keyset_clause + " ORDER BY j.deadline_at ASC, c.id ASC LIMIT (:limit + 1)"
+                    ":state_host_running) "
+                    f"{_RESEARCH_CORRELATION_SCOPE}" + keyset_clause + " ORDER BY j.deadline_at ASC, c.id ASC LIMIT (:limit + 1)"
                 ),
                 statement_params,
             ).fetchall()

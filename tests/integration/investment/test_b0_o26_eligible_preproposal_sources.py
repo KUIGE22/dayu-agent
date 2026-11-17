@@ -60,6 +60,7 @@ from tests.integration.investment import test_b0_common_outcome_cut as native_cu
 from tests.integration.investment import test_b0_ineligible_unit_transitions as ineligible_transitions
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_staged_assessment_rejection as rejected_assessment
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import run_research_continuation_job
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -3185,21 +3186,26 @@ def _verify_o29_on_published_o16(
                     admin, app, executor, unit, payload_case=case, expected_market=expected_market,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
-                processed = rejected_assessment.process_committed_research_job(executor, keys)
-                assert processed.result.raw_result_sha256 == sha256(raw).hexdigest()
+                completed = run_research_continuation_job(admin, app, executor, keys)
+                retained = rejected_assessment.read_assessment(executor, keys)
+                assert retained.raw_result_sha256 == sha256(raw).hexdigest()
+                assert completed["result_sha256"] == retained.result_sha256
                 if rejected_payload is not None:
                     expected_rejection = (
                         AssessmentRejectionCode.CITATION_INVALID if rejected_payload == "citation-digest"
                         else AssessmentRejectionCode.SCHEMA_INVALID
                     )
-                    assert processed.result.assessment is expected_rejection
+                    assert retained.assessment is expected_rejection and completed["rejection_code"] == expected_rejection.value
                 else:
-                    parsed = processed.result.assessment
+                    parsed = retained.assessment
                     assert isinstance(parsed, ParsedAgentAssessmentV1) and parsed.assessment.decision is decision
+                    assert completed["rejection_code"] is None
+                evidence_id = completed["assessment_execution_evidence_id"]
+                assert isinstance(evidence_id, str)
                 binding = {
-                    "assessment_execution_evidence_id": processed.binding.assessment_execution_evidence_id,
-                    "evidence_sha256": processed.binding.evidence_sha256, "binding_sha256": processed.binding.binding_sha256,
-                    "invocation_id": processed.result.invocation.invocation_id,
+                    "assessment_execution_evidence_id": UUID(evidence_id),
+                    "evidence_sha256": completed["evidence_sha256"], "binding_sha256": completed["binding_sha256"],
+                    "invocation_id": retained.invocation.invocation_id,
                 }
             else:
                 assert decision is not None

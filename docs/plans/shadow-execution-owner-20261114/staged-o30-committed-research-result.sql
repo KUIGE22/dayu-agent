@@ -158,3 +158,54 @@ ALTER FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid) O
 REVOKE ALL ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid)
 FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
 GRANT EXECUTE ON FUNCTION dayu_platform.stage_committed_research_job_result_v1(uuid,uuid) TO dayu_platform_system_executor;
+
+-- 同一写事务锁定续接 Job，校验实际领取及原生 payload 指向的待处理 Job。
+CREATE FUNCTION dayu_platform.assert_staged_research_continuation_v1(
+    p_tenant uuid,p_job uuid,p_attempt uuid,p_attempt_number integer,p_source_job uuid
+) RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET row_security=on
+AS $body$
+DECLARE
+    wanted bytea;
+    job record;
+    live_at timestamptz;
+BEGIN
+    PERFORM dayu_platform._stage_o15_assert_system_v1(p_tenant);
+    IF current_setting('session_replication_role')<>'origin' OR p_job IS NOT DISTINCT FROM p_source_job THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_RESEARCH_CONTINUATION_INVALID';
+    END IF;
+    SELECT j.definition_id,j.state,j.current_attempt_number,j.cancel_requested_at,
+           j.deadline_at,j.payload_bytes,j.payload_sha256
+    INTO STRICT job
+    FROM dayu_platform.job_runs j WHERE (j.tenant_id,j.id)=(p_tenant,p_job) FOR SHARE NOWAIT;
+    wanted:=dayu_platform.encode_pg_retained_json_value_v1(json_build_object('source_job_id',p_source_job),1);
+    live_at:=clock_timestamp();
+    IF (job.state='leased' AND job.cancel_requested_at IS NULL AND live_at<job.deadline_at
+        AND job.current_attempt_number=p_attempt_number AND job.payload_bytes=wanted
+        AND job.payload_sha256::text=encode(sha256(wanted),'hex')) IS NOT TRUE
+       OR NOT EXISTS (
+        SELECT 1 FROM dayu_platform.job_definitions d
+        JOIN dayu_platform.job_attempts a ON a.tenant_id=d.tenant_id
+        JOIN dayu_platform.job_leases l
+          ON (l.tenant_id,l.job_run_id,l.attempt_id,l.fence,l.token_sha256)
+            =(a.tenant_id,a.job_run_id,a.id,a.fence,a.lease_token_sha256)
+        WHERE (d.tenant_id,d.id,d.job_type,d.payload_schema_name,d.payload_schema_version,
+               d.max_attempts,d.retry_base_seconds,d.retry_max_seconds,d.lease_duration_seconds)
+            =(p_tenant,job.definition_id,'investment.shadow.research.continue.v1','investment.shadow.research-continuation',1,3,1,5,30)
+          AND (a.job_run_id,a.id,a.attempt_number,a.state)=(p_job,p_attempt,p_attempt_number,'leased')
+          AND l.released_at IS NULL AND l.expires_at=a.lease_expires_at AND live_at<l.expires_at
+    ) THEN RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_RESEARCH_CONTINUATION_INVALID'; END IF;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_RESEARCH_CONTINUATION_INVALID';
+WHEN lock_not_available THEN
+    RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='STAGED_RESEARCH_CONTINUATION_RETRY';
+END;
+$body$;
+ALTER FUNCTION dayu_platform.assert_staged_research_continuation_v1(uuid,uuid,uuid,integer,uuid)
+OWNER TO dayu_platform_function_owner;
+REVOKE ALL ON FUNCTION dayu_platform.assert_staged_research_continuation_v1(uuid,uuid,uuid,integer,uuid)
+FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+GRANT EXECUTE ON FUNCTION dayu_platform.assert_staged_research_continuation_v1(uuid,uuid,uuid,integer,uuid)
+TO dayu_platform_system_executor;
+GRANT SELECT (definition_id,payload_bytes,payload_sha256) ON dayu_platform.job_runs TO dayu_platform_function_owner;

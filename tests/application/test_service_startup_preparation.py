@@ -24,6 +24,7 @@ from typing import Callable, Generic, Never, ParamSpec, Protocol, TypeVar
 from uuid import UUID
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -70,7 +71,7 @@ from dayu.investment.connectors.source import (
     SourceConnectorRegistry,
 )
 from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
-from dayu.investment.domain.jobs import JobHandlerDescriptor
+from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobHandlerDescriptor
 from dayu.investment.domain.source_sync import SOURCE_SYNC_JOB_DESCRIPTOR
 from dayu.investment.domain.workspace_import import (
     WORKSPACE_IMPORT_MIGRATION_ID,
@@ -3643,15 +3644,18 @@ def test_queue_preparation_uses_one_admission_and_one_private_composition_root(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("enable_research", [False, True])
 def test_queue_preparation_exposes_typed_job_and_schedule_services_without_mapping_cast(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    enable_research: bool,
 ) -> None:
     """special wrapper 直接持有 concrete services 与 POSTGRES_ONLY shape。
 
     Args:
         monkeypatch: pytest 打桩器。
         tmp_path: 临时工作区。
+        enable_research: 是否显式注入合成研究 SYSTEM 引擎。
 
     Returns:
         无。
@@ -3679,12 +3683,14 @@ def test_queue_preparation_exposes_typed_job_and_schedule_services_without_mappi
         _FakeSessionFactory(),
     )
 
+    system_engine = create_engine("sqlite://") if enable_research else None
     prepared = prepare_platform_queue_runtime_dependencies(
         workspace_root=tmp_path,
         config_root=None,
         execution_options=None,
         runtime_label="platform scheduler",
         log_module="TEST",
+        research_system_engine=system_engine,
     )
 
     assert isinstance(prepared.job_service, JobService)
@@ -3695,7 +3701,10 @@ def test_queue_preparation_exposes_typed_job_and_schedule_services_without_mappi
     assert prepared.queue_admission.publisher is None
     assert prepared.queue_admission.subscriber_factory is None
     assert prepared.queue_admission.redis_client is None
+    assert prepared.job_service.is_execution_available(SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR) is enable_research
     prepared.close()
+    if system_engine is not None:
+        system_engine.dispose()
 
 
 @pytest.mark.unit

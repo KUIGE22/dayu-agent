@@ -5,7 +5,7 @@ from json import loads
 from re import fullmatch
 from uuid import UUID
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from dayu.contracts.agent_execution import (
@@ -23,7 +23,7 @@ from dayu.investment.domain.agent_assessment import (
     parse_agent_assessment_v1,
 )
 from dayu.investment.domain.identifiers import TenantScope
-from dayu.investment.domain.jobs import JobRepositoryFailureError, JsonValue
+from dayu.investment.domain.jobs import SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR, JobExecutionRequest, JobRepositoryFailureError, JsonValue
 from dayu.investment.storage.db import TENANT_CONTEXT_SETTING
 from dayu.investment.storage.postgres_jobs import _RowLike, _rv_bytes, _rv_int, _rv_obj, _rv_str, _rv_uuid, _validate_scope
 
@@ -34,6 +34,10 @@ _READ = text("""
 _PROJECT_JOB_RESULT = text("""
     SELECT r.tenant_id,r.invocation_id,r.invocation_version,r.intent_sha256,r.result_id,r.result_version,r.result_sha256
     FROM dayu_platform.stage_committed_research_job_result_v1(:tenant,:job_id) r
+""")
+_GUARD_CONTINUATION = text("""
+    SELECT dayu_platform.assert_staged_research_continuation_v1(
+        :tenant,:job_id,:attempt_id,:attempt_number,:source_job_id)
 """)
 _ACCEPT = text("""
     SELECT b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,b.binding_id,b.binding_sha256,
@@ -125,6 +129,24 @@ class CommittedResearchAssessment:
     binding: AcceptedResearchBinding | RejectedResearchBinding
 
 
+@dataclass(frozen=True, slots=True)
+class _Continuation:
+    """当前续接领取与原始研究 Job 的持久定位信息。"""
+
+    request: JobExecutionRequest
+    source_job_id: UUID
+
+
+def _guard_continuation(conn: Connection, tenant: UUID, continuation: _Continuation | None) -> None:
+    """在写事务内锁定实际续接领取。Job 或 lease 失配时传播数据库失败。"""
+    if continuation is not None:
+        request = continuation.request
+        conn.execute(_GUARD_CONTINUATION, {
+            "tenant": tenant, "job_id": request.job_id, "attempt_id": request.attempt_id,
+            "attempt_number": request.attempt_number, "source_job_id": continuation.source_job_id,
+        })
+
+
 def _invocation_key(row: _RowLike) -> ResearchInvocationKey:
     """从持久结果行取完整调用键。字段类型或定位摘要非法时抛异常。"""
     return ResearchInvocationKey(
@@ -210,18 +232,25 @@ class PostgresResearchAssessments:
         except (ValueError, KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
             raise ResearchAssessmentReadError(_READ_INVALID) from None
 
-    def process_committed_job(self, scope: TenantScope, job_id: UUID) -> CommittedResearchAssessment:
+    def process_committed_job(
+        self, scope: TenantScope, job_id: UUID, *, continuation_claim: JobExecutionRequest | None = None,
+    ) -> CommittedResearchAssessment:
         """从当前租户原 Job 续接已提交研究结果，返回可重放的 Q39 身份。
 
         Q31 先提交并可独立恢复。各阶段以持久父键收敛。缺失来源、无法校验或写入失败时
         抛 ResearchAssessmentReadError 或 ResearchAssessmentWriteError。
         """
         tenant = UUID(_validate_scope(scope).value)
-        if type(job_id) is not UUID or job_id.int == 0:
+        if type(job_id) is not UUID or job_id.int == 0 or (
+            continuation_claim is not None and (continuation_claim.tenant_id != scope.tenant_id
+                                               or continuation_claim.descriptor != SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR)
+        ):
             raise ResearchAssessmentWriteError(_WRITE_INVALID)
+        continuation = None if continuation_claim is None else _Continuation(continuation_claim, job_id)
         try:
             with self._engine.begin() as conn:
                 conn.execute(_TENANT, {"tenant": str(tenant)})
+                _guard_continuation(conn, tenant, continuation)
                 row: _RowLike = conn.execute(_PROJECT_JOB_RESULT, {"tenant": tenant, "job_id": job_id}).one()
                 if _rv_uuid(row, "tenant_id") != tenant:
                     raise ResearchAssessmentWriteError(_WRITE_INVALID)
@@ -233,12 +262,15 @@ class PostgresResearchAssessments:
         if (result.result_id, result.result_version, result.result_sha256) != projected:
             raise ResearchAssessmentWriteError(_WRITE_INVALID)
         binding = (
-            self.persist_accepted(scope, result) if isinstance(result.assessment, ParsedAgentAssessmentV1)
-            else self.persist_rejected(scope, result)
+            self.persist_accepted(scope, result, continuation=continuation)
+            if isinstance(result.assessment, ParsedAgentAssessmentV1)
+            else self.persist_rejected(scope, result, continuation=continuation)
         )
         return CommittedResearchAssessment(result, binding)
 
-    def persist_accepted(self, scope: TenantScope, result: ValidatedResearchResult) -> AcceptedResearchBinding:
+    def persist_accepted(
+        self, scope: TenantScope, result: ValidatedResearchResult, *, continuation: _Continuation | None = None,
+    ) -> AcceptedResearchBinding:
         """按原解析结果持久化评估并返回该绑定。数据库从持久父行独立重建全部字段。
 
         租户、来源、解析摘要或提交确认失配时抛 ResearchAssessmentWriteError。
@@ -251,6 +283,7 @@ class PostgresResearchAssessments:
         try:
             with self._engine.begin() as conn:
                 conn.execute(_TENANT, {"tenant": str(tenant)})
+                _guard_continuation(conn, tenant, continuation)
                 row: _RowLike = conn.execute(_ACCEPT, {
                     "tenant": tenant, "invocation_id": key.invocation_id, "invocation_version": key.invocation_version,
                     "intent_sha256": key.intent_sha256, "result_id": result.result_id,
@@ -268,7 +301,9 @@ class PostgresResearchAssessments:
         except (KeyError, OSError, SQLAlchemyError, JobRepositoryFailureError):
             raise ResearchAssessmentWriteError("RESEARCH_ASSESSMENT_ACCEPT_INVALID") from None
 
-    def persist_rejected(self, scope: TenantScope, result: ValidatedResearchResult) -> RejectedResearchBinding:
+    def persist_rejected(
+        self, scope: TenantScope, result: ValidatedResearchResult, *, continuation: _Continuation | None = None,
+    ) -> RejectedResearchBinding:
         """让原生写入例程重建拒绝，返回无评估 Q39。
 
         解析器拒绝原因必须与原生证据完全一致。来源、权限、提交或摘要失配时
@@ -282,6 +317,7 @@ class PostgresResearchAssessments:
         try:
             with self._engine.begin() as conn:
                 conn.execute(_TENANT, {"tenant": str(tenant)})
+                _guard_continuation(conn, tenant, continuation)
                 row: _RowLike = conn.execute(_REJECT, {
                     "tenant": tenant, "invocation_id": key.invocation_id, "invocation_version": key.invocation_version,
                     "intent_sha256": key.intent_sha256, "result_id": result.result_id,

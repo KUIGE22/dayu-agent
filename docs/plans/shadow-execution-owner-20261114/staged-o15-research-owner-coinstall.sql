@@ -8,10 +8,14 @@ DECLARE
     policy_name text;
     original_path text := pg_catalog.current_setting('search_path');
     research constant text := $predicate$
-        d.job_type='fixture_research_primary'
+        (d.job_type='fixture_research_primary'
         AND d.payload_schema_name='fixture.research-primary' AND d.payload_schema_version=1
         AND d.max_attempts=1 AND d.retry_base_seconds=1 AND d.retry_max_seconds=1
-        AND d.lease_duration_seconds=300
+        AND d.lease_duration_seconds=300)
+        OR (d.job_type='investment.shadow.research.continue.v1'
+            AND d.payload_schema_name='investment.shadow.research-continuation' AND d.payload_schema_version=1
+            AND d.max_attempts=3 AND d.retry_base_seconds=1 AND d.retry_max_seconds=5
+            AND d.lease_duration_seconds=30)
     $predicate$;
     invalid constant text := 'SHADOW_RESEARCH_COINSTALL_SOURCE_INVALID';
 BEGIN
@@ -45,7 +49,7 @@ BEGIN
                   ON (d.tenant_id,d.id)=(j.tenant_id,j.definition_id)
                 WHERE (j.tenant_id,j.id)=(%I.tenant_id,%I.job_run_id)
                   AND j.tenant_id=NULLIF(pg_catalog.current_setting('app.tenant_id',true),'')::uuid
-                  AND %s
+                  AND (%s)
             )) WITH CHECK (false)
         $alter$,policy_name,qualified_table,pg_catalog.pg_get_expr(target.polqual,target.polrelid,false),
                 qualified_table,qualified_table,research);
@@ -60,7 +64,7 @@ BEGIN
     EXECUTE pg_catalog.format($create$
         CREATE POLICY staged_o15_research_definition_read_v1 ON dayu_platform.job_definitions
         FOR SELECT TO dayu_platform_function_owner USING (
-            job_definitions.tenant_id=NULLIF(pg_catalog.current_setting('app.tenant_id',true),'')::uuid AND %s
+            job_definitions.tenant_id=NULLIF(pg_catalog.current_setting('app.tenant_id',true),'')::uuid AND (%s)
         )
     $create$,pg_catalog.replace(research,'d.','job_definitions.'));
     PERFORM pg_catalog.set_config('search_path',original_path,true);

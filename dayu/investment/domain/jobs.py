@@ -1032,6 +1032,11 @@ SHADOW_EXECUTION_JOB_DESCRIPTOR = JobHandlerDescriptor(
 )
 """原 v6 公开执行入口接受的完整 immutable Job definition。"""
 
+SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR = JobHandlerDescriptor(
+    "investment.shadow.research.continue.v1", "investment.shadow.research-continuation", 1, 3, 1, 5, 30,
+)
+"""已提交研究结果的隔离续接 Job。"""
+
 
 @dataclass(frozen=True, slots=True)
 class JobEnqueueRequest:
