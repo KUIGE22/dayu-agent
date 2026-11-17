@@ -121,6 +121,7 @@ def approve_mixed_billing_brief(admin: Engine, keys: Row, monkeypatch: pytest.Mo
 def publish_and_acknowledge_mixed_billing_brief(
     admin: Engine, app: Engine, brief_input: Row, approval: Row, monkeypatch: pytest.MonkeyPatch, *,
     fallback_side: Literal["BUY", "SELL"] | None, cancelled_side: Literal["BUY", "SELL"] | None = None,
+    rejected_buy: bool = False,
 ) -> None:
     """验证 Q69/Q60 来源与原子发布，再经应用完成丢失确认后的持久重放。"""
     assert isinstance(tenant := brief_input["tenant_id"], UUID)
@@ -167,7 +168,7 @@ def publish_and_acknowledge_mixed_billing_brief(
     assert isinstance(cost := evidence["cost_set"], dict)
     assert (cost["entry_count"], cost["total_effective_minor"]) == (2, 100 if cancelled_side is not None else 200)
     assert len(bills) == (1 if cancelled_side is not None else 2) and primary["retained_bill"] == bills[0]
-    billing_status = "PENDING" if cancelled_side is not None else "UNAVAILABLE"
+    billing_status = "PENDING" if rejected_buy or cancelled_side is not None else "UNAVAILABLE"
     assert all(isinstance(bill, dict) and (bill["effective_basis"], bill["billing_status"]) == ("MAX", billing_status)
                for bill in bills)
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:

@@ -327,7 +327,7 @@ def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: py
 
 def verify_mixed_common_outcome(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row, *,
-    a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None,
+    a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None, rejected_buy: bool = False,
 ) -> tuple[Row, Row]:
     """提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回 Q53 键及预先批准的简报身份。"""
     population = {
@@ -352,7 +352,7 @@ def verify_mixed_common_outcome(
     with admin.begin() as conn:
         approve_mixed_research_policy(conn, {**experiment, "tenant": experiment["tenant_id"]})
         keys = shared._make_draft(
-            conn, experiment, population, cost, forward_count=2, label_count=1 if cancelled_side is not None else 2, calibration_count=16,
+            conn, experiment, population, cost, forward_count=2, label_count=1 if rejected_buy or cancelled_side is not None else 2, calibration_count=16,
         )
         _bind_marks(conn, keys, monkeypatch)
         approve_mixed_unit_metric(conn, keys)

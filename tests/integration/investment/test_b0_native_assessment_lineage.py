@@ -69,6 +69,7 @@ _Q64 = "agent_assessment_risk_flags"
 _Q08 = "quant_evidence_bundle_items"
 
 
+
 @dataclass(frozen=True, slots=True)
 class AssessmentChain:
     """保存原生评估父链的键及来源，用于独立读取。"""
@@ -349,11 +350,10 @@ def _bind_both_arms(conn: Connection, evidence: Row, assessment: Row, arms: Row,
     return row
 
 
-def seed_assessment_chain(
-    engine: Engine, app: Engine, decision: AssessmentDecisionV1,
-    *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None,
-) -> AssessmentChain:
-    """在隔离引擎中提交指定评估并持久化其父键，失配时传播异常。"""
+def _seed_assessment_parents(
+    engine: Engine, *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None,
+) -> tuple[Row, Row, Row, Row, Row]:
+    """从隔离引擎种下组合、单元和已封存证据，并返回两臂及策略父键。失配时传播数据库异常。"""
     with engine.begin() as conn:
         install_fixture_research_routines(conn)
     portfolio, opening = genesis._parents_and_genesis(engine)
@@ -373,6 +373,15 @@ def seed_assessment_chain(
             arms.update({f"{arm.lower()}_arm_id": row["arm_id"], f"{arm.lower()}_arm_code": arm})
         scope, policy = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
         _seed_source_item(conn, portfolio, scope)
+    return portfolio, opening, scope, policy, arms
+
+
+def seed_assessment_chain(
+    engine: Engine, app: Engine, decision: AssessmentDecisionV1,
+    *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None,
+) -> AssessmentChain:
+    """在隔离引擎中提交指定评估并持久化其父键，失配时传播异常。"""
+    portfolio, opening, scope, policy, arms = _seed_assessment_parents(engine, open_portfolio=open_portfolio)
     binding, result, item, parsed, raw = commit_fixture_assessment(engine, app, scope, arms, decision)
     return AssessmentChain(portfolio, opening, scope, policy, binding, result, item, parsed, raw)
 
