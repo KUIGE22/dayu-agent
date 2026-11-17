@@ -238,6 +238,7 @@ API Key 申请地址：
 - 升级后的 Fins 文件 metadata 若提示需要迁移，先停止该工作区的 CLI 运行时，再运行 `dayu-cli init`。init 会在工作区排他锁内为现有 source/rejected 清单补齐显式 `native_history: null`，为 processed body 清单补齐 `file_history` 空引用映射；已有合法引用和文件字节保持原样。有未完成恢复状态、非法清单或路径别名时迁移失败，修复后可重试；普通业务读取不会自动升级格式。此迁移不生成原生版本或历史记录。
 - 升级 dayu 后若运行命令时看到 `HostStore 检测到旧版 SQLite schema 与当前实现不兼容` 报错，按提示处理：优先删除报错信息里 `db_path` 指向的数据库文件后重启（仅丢失 host 运行状态，保留 conversation 历史与 `run.json`）；如果不方便定位，也可以先停止该工作区的 CLI 运行时，再用 `dayu-cli init --reset` 重建初始化产物并清理普通运行状态（保留 Fins 历史与 writer 文件）。
 - `HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID` 表示旧入口遇到已切换的 v3 HostStore。此时普通启动和 `dayu-cli init --reset` 会拒绝打开该工作区的旧写入路径。
+- 在 macOS 和 Linux 上，HostStore 使用拥有者受控的绝对路径。工作区数据库的路径组件不得经过符号链接或可由其他用户写入的目录。维护标记存在时，普通启动和初始化会停止，保留工作区内容。
 - 联网搜索默认可走 `auto`，若配置了 Tavily / Serper，会优先使用对应 provider。
 - 若运行环境需要访问 `localhost`、私网 IP 或内网域名，可在 `workspace/config/run.json` 的 `web_tools_config.allow_private_network_url` 中显式打开内网访问开关。
 - 修改默认模型请参考 [8. 模型配置](#model-config)。

@@ -46,6 +46,7 @@
 - `tests/application/test_host_store_legacy_rebuild.py` 用同库新建目录核对两种旧库升级，验证首次换表前拒绝复制漂移、交换后故障回滚，以及子进程在实际 SQLite 提交前后退出时的独立读回。
 - `tests/application/test_host_store_v3_legacy_admission.py` 用真实 SQLite 验证旧入口拒绝 v3、拒绝仍持有的旧写句柄，并读取尚未 checkpoint 的 WAL 版本。共享启动和工作区 init 的入口测试核对拒绝发生在旧 Host 构造、恢复或配置改写前。
 - `tests/application/test_host_store_v3_maintenance_scope.py` 用冻结向量验证槽位帧和 889 字节维护标记，以真实 POSIX 目录覆盖多字节限额、别名和权限拒绝、跨槽位标记及父目录替换。
+- `tests/application/test_host_store_v3_connection_admission.py` 覆盖准入请求、回执交叉字段、时钟及核验器的调用边界，并确认标记拒绝时实际连接工厂未调用 SQLite。Linux 上的默认 pytest 临时根位于用户私有目录。显式设置 `--basetemp` 时，包含 HostStore 的测试需要受信任的祖先目录。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`

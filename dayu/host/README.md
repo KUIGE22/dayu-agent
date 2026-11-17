@@ -54,7 +54,9 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 旧 HostStore 在配置 SQLite 写连接前只读查询版本，复用句柄和取得写锁后再次核对。v3 文件要求对应的运行时所有者，旧 Host 装配会在构造仓储和执行启动恢复前拒绝。未知非零版本要求显式迁移。
 
-`resolve_host_store_maintenance_scope` 按原始 UTF-8 路径和持有的 POSIX 目录描述符计算维护范围。槽位身份在数据库由缺席变为首次创建时保持稳定，数据库本身的 inode 仍进入独立观察哈希。同目录维护标记以规范 JSON 表示，标记哈希覆盖其余字段。解析器只读取，启动的维护准入使用单独的连接守门契约。
+`resolve_host_store_maintenance_scope` 按原始 UTF-8 路径和持有的 POSIX 目录描述符计算维护范围。槽位身份在数据库由缺席变为首次创建时保持稳定，数据库本身的 inode 仍进入独立观察哈希。同目录维护标记以规范 JSON 表示，标记哈希覆盖其余字段。
+
+POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_connection_admission`，标记存在时在打开 SQLite 前拒绝。受信分支先核对标记和部署身份，再读取一次可信 UTC 并核对外部回执，返回前重新观察槽位和标记。非 POSIX 的既有入口继续核对 SQLite 版本。
 
 ---
 

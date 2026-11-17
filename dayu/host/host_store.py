@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -19,6 +20,14 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from dayu.host.host_store_schema import HOST_STORE_USER_VERSION, _execute_schema_ddl, _LEGACY_USER_VERSION, _tuple_cursor
+from dayu.host.host_store_v3_quiescence import (
+    HOST_STORE_FILESYSTEM_LIMITS_V1,
+    HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+    HostStoreMaintenanceDatabaseStateV1,
+    HostStoreMaintenancePersistenceError,
+    require_host_store_connection_admission,
+    resolve_host_store_maintenance_scope,
+)
 from dayu.log import Log
 
 MODULE = "HOST.STORE"
@@ -348,10 +357,24 @@ def check_legacy_host_store_path(db_path: Path) -> None:
 
     Raises:
         LegacyHostStoreAdmissionError: 已有文件不属于当前旧入口。
+        HostStoreConnectionAdmissionDenied: 当前槽位正在维护。
         sqlite3.Error: SQLite 无法只读打开或查询。
     """
-    if db_path.exists():
-        with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)) as reader:
+    if os.name == "posix":
+        if not db_path.parent.exists():
+            return
+        scope = resolve_host_store_maintenance_scope(os.fspath(db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)
+        require_host_store_connection_admission(
+            scope=scope, request=HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+            trusted_admission_clock=None, trusted_internal_verifier=None,
+        )
+        exists = scope.database_state is HostStoreMaintenanceDatabaseStateV1.EXISTING
+        canonical_path = scope.canonical_db_path
+    else:
+        exists, canonical_path = db_path.exists(), db_path.absolute()
+    if exists:
+        uri = f"{canonical_path.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as reader:
             _require_legacy_host_store_version(reader)
 
 
@@ -367,10 +390,31 @@ def create_host_store_connection(db_path: Path) -> sqlite3.Connection:
 
     Raises:
         LegacyHostStoreAdmissionError: 已切换或未知版本拒绝旧入口。
+        HostStoreMaintenancePersistenceError: 请求的数据库路径无法绑定到已验证的槽位。
+        HostStoreConnectionAdmissionDenied: 当前槽位正在维护或身份已漂移。
         sqlite3.Error: SQLite 建连或 PRAGMA 配置失败时抛出。
     """
+    if not isinstance(db_path, Path):
+        raise HostStoreMaintenancePersistenceError("HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_TYPE_INVALID")
+    try:
+        db_path_text = os.fspath(db_path)
+    except TypeError:
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING",
+        ) from None
+    if type(db_path_text) is not str:
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING",
+        )
+    if os.name == "posix":
+        scope = resolve_host_store_maintenance_scope(db_path_text, filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)
+        require_host_store_connection_admission(
+            scope=scope, request=HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+            trusted_admission_clock=None, trusted_internal_verifier=None,
+        )
+        db_path_text = os.fspath(scope.canonical_db_path)
     conn = sqlite3.connect(
-        str(db_path),
+        db_path_text,
         timeout=_SQLITE_LOCK_TIMEOUT_SEC,
         check_same_thread=False,  # per-thread 模式下由 threading.local 保证线程安全
         isolation_level=None,  # autocommit；写事务统一经 write_transaction 显式开启

@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from dayu.cli.workspace_migrations import apply_all_workspace_migrations
 from dayu.host.host_store import check_legacy_host_store_path, LegacyHostStoreAdmissionError
+from dayu.host.host_store_v3_quiescence import HostStoreConnectionAdmissionDenied, HostStoreMaintenancePersistenceError
 from dayu.investment.domain.workspace_import import WorkspaceImportError
 from dayu.investment.storage.db import DEFAULT_ORGANIZATION_ID
 from dayu.startup.config_file_resolver import resolve_package_assets_path, resolve_package_config_path
@@ -1923,7 +1924,7 @@ def run_init_command(args: Namespace) -> int:
     try:
         try:
             check_legacy_host_store_path(build_host_store_default_path(base_dir))
-        except LegacyHostStoreAdmissionError as exc:
+        except (LegacyHostStoreAdmissionError, HostStoreConnectionAdmissionDenied, HostStoreMaintenancePersistenceError) as exc:
             print(f"\n❌ {exc}")
             return 1
         if reset:
