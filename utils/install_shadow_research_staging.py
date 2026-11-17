@@ -39,6 +39,7 @@ _V6_PINS = (
     ("006_finalizer.sql", "38fe68ef59844f82d9954468ad8fda37014efdcf4f0c6b58a26caea9d52e9a36"),
     ("007_grants.sql", "5050bca2eed30ae51b36ca7cb7a565a978b409623f070283426dff5c5978a963"),
 )
+_JOB_OWNER_PIN = "bece54368c933f5a45e44006da18b03427466834a43ae845b8a5478e17809f65"
 _F0_PIN = "56ffbf67fa47230788e5a761056aa64ceef18a7eaf11b295a6e8274e9b0c731d"
 _O01 = "docs/plans/f0-o01-owner-successor-20261114/literal-o01-functions.sql"
 _O01_PIN = "1bad0aa53ccfa39ceb6444ec87ceecdb7cc08b520d0be6dee596c12f6c72788f"
@@ -139,6 +140,7 @@ def _load_bundle(archive_root: Path) -> tuple[str, ...]:
     bootstrap = _caller_transaction(_read_sql(archive_root / _BOOTSTRAP, _BOOTSTRAP_PIN))
     native = _caller_transaction(_read_sql(archive_root / _NATIVE, _NATIVE_PIN))
     v6 = tuple(_read_sql(archive_root / _V6 / name, digest) for name, digest in _V6_PINS)
+    job_owner = _read_sql(_STAGED / "job-owner-access.sql", _JOB_OWNER_PIN)
     f0 = (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL, *_OWNER_GRANTS)
     if _bundle_sha256(f0) != _F0_PIN:
         raise ShadowResearchInstallError("F0 例程与权限摘要失配")
@@ -149,7 +151,7 @@ def _load_bundle(archive_root: Path) -> tuple[str, ...]:
         raise ShadowResearchInstallError("无法读取固定 O01 ACL Git 对象") from None
     acl = _verified_sql(acl_source, _O01_ACL_PIN, "O01 ACL")
     staged = tuple(_read_sql(_STAGED / name, digest) for name, digest in _STAGED_PINS)
-    return (bootstrap, native, *v6, *f0, o01, acl, *staged)
+    return (bootstrap, native, *v6, job_owner, *f0, o01, acl, *staged)
 
 
 def _verify_protected_routines(conn: Connection) -> None:

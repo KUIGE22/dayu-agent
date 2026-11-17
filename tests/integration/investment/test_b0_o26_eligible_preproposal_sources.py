@@ -8,7 +8,7 @@ from decimal import Decimal
 from hashlib import sha1, sha256
 from json import dumps, loads
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -60,7 +60,11 @@ from tests.integration.investment import test_b0_common_outcome_cut as native_cu
 from tests.integration.investment import test_b0_ineligible_unit_transitions as ineligible_transitions
 from tests.integration.investment import test_b0_native_assessment_lineage as research
 from tests.integration.investment import test_b0_staged_assessment_rejection as rejected_assessment
-from tests.integration.investment.test_b0_shadow_research_continuation_worker import run_research_cli_continuation_job
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
+    run_research_cli_continuation_job,
+)
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
@@ -464,7 +468,7 @@ def _stage_preproposal(
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
     reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
     protected_execution_inputs: bool = False, next_open_lead: timedelta | None = None,
-    mixed_templates: list[tuple[Row, Row, dict[str, Row]]] | None = None,
+    mixed_templates: list[tuple[Row, Row, dict[str, Row]]] | None = None, system_auth_installed: bool = False,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -485,6 +489,7 @@ def _stage_preproposal(
         protected_execution_inputs: 使用原账本的共同开仓时钟和有效成交报价窗口。
         next_open_lead: 从隔离数据库时钟到合成下一开盘的间隔。
         mixed_templates: 提供时只记录 Q13/Q12/Q14 模板，由调用方直接写入本实验完整人口。
+        system_auth_installed: 独立安装已建立原 O15 SYSTEM 授权。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -495,7 +500,7 @@ def _stage_preproposal(
     buy._install(admin)
     with admin.begin() as conn:
         install_genesis8_for_protected_buy(conn)
-        o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256)
+        o02._install(conn, genesis_verifier_sha=GENESIS_VERIFY_SHA256, system_auth_installed=system_auth_installed)
         snapshot_sql, snapshot_sha = phase.snapshots._SQL_FILES[-1]
         conn.exec_driver_sql(_pinned(phase.snapshots._FIXTURE / snapshot_sql, snapshot_sha).decode(),
                              execution_options=_NO_PARAMETERS)
@@ -1096,11 +1101,13 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
 
 @pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
-    admin, app = shadow_v6_candidate_pg
+    independent_install = mode == "citation-rejected-buy-outcome"
+    baseline = "installed_research_pg" if independent_install else "shadow_v6_candidate_pg"
+    admin, app = cast(tuple[Engine, Engine], request.getfixturevalue(baseline))
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
     if mode == "citation-rejected-buy-outcome":
         rejected_payload = "citation-digest"
@@ -1122,7 +1129,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
         admin, monkeypatch, security_weights=weights, forward_reference=True, lot_size=2,
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
         prior_close_minor=137 if protected_mode else 100,
-        protected_execution_inputs=protected_mode, mixed_templates=mixed_templates,
+        protected_execution_inputs=protected_mode, mixed_templates=mixed_templates, system_auth_installed=independent_install,
         next_open_lead=timedelta(minutes=7) if mode in ("settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy") else None,
     )
     assert first_ref is not None
@@ -1275,14 +1282,14 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
             shared_opening=protected_mode,
         )
         if mode in ("eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"):
-            if mode == "rejected-buy-outcome":
+            if mode == "rejected-buy-outcome" and not independent_install:
                 install_native_settlement_job_routines(admin)
             with admin.begin() as installer:
                 name, digest = _O29_SQL
                 installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
-                if cancelled_binding is None:
+                if cancelled_binding is None and not independent_install:
                     research.install_fixture_research_routines(installer)
-                if mode == "rejected-buy-outcome":
+                if mode == "rejected-buy-outcome" and not independent_install:
                     cost_cuts.late.no_send.install_research_owner_coinstall_fixture(installer)
                     rejected_assessment.install_assessment_rejection(installer)
             first_decision: AssessmentDecisionV1 | None = (

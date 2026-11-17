@@ -28,6 +28,7 @@ pytestmark = pytest.mark.integration
 _SQL = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
 _GUARD = Path(__file__).with_name("fixtures") / "q09"
 _AUTH_PIN = "4af13aeb500b170811e6d4aa1ba9e0541fa43410d77e2cad0ec699596b2ca8f6"
+_SYSTEM_AUTH_SHA256 = "b62dda1586c256ad544c31b431e1853cb993a9ccb4e0bcbf78013660ec6a8c14"
 _Q09_SOURCES = (
     ("function.sql", "a10382e8bc913905834456e964c95e691e7c93c5cc7460aa981716e5de7a50b1"),
     ("install.sql", "5903ba76ccacc4d73dfa86da6d7ca21d23fab39aa7e2840ba8d1ec5511946872"),
@@ -82,19 +83,31 @@ _HASH_FUNCTIONS = ("count_pg_retained_nested_payload_nodes_v1", "hash_pg_retaine
                    "profile_pg_retained_target_v1", "sources_pg_retained_business_v1")
 
 
-def _install(conn: Connection, *, genesis_verifier_sha: str = _ORIGINAL_ORIGIN_VERIFIER_SHA) -> None:
-    """参数为隔离事务及所安装 Genesis 校验函数的固定摘要。安装 Q09 和 O08，摘要漂移时抛异常。"""
-    auth_path = _SQL / "staged-o15-buy-t1-confirmation.sql"
-    auth = codec._pinned(auth_path, _AUTH_PIN)
-    conn.exec_driver_sql(full34._definitions(
-        auth, b"CREATE FUNCTION dayu_platform._stage_o15_assert_system_v1",
-        b"CREATE FUNCTION dayu_platform._stage_o15_confirmation_request_v1",
-    ), execution_options=archive._NO_PARAMETERS)
-    conn.exec_driver_sql("""
-        ALTER FUNCTION dayu_platform._stage_o15_assert_system_v1(uuid) OWNER TO dayu_platform_function_owner;
-        REVOKE ALL ON FUNCTION dayu_platform._stage_o15_assert_system_v1(uuid)
-            FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
-    """, execution_options=archive._NO_PARAMETERS)
+def _install(
+    conn: Connection, *, genesis_verifier_sha: str = _ORIGINAL_ORIGIN_VERIFIER_SHA, system_auth_installed: bool = False,
+) -> None:
+    """安装 Q09 和 O08。参数指定隔离事务、Genesis 校验摘要和现有 SYSTEM 授权状态。摘要或权限漂移时抛异常。"""
+    if not system_auth_installed:
+        auth_path = _SQL / "staged-o15-buy-t1-confirmation.sql"
+        auth = codec._pinned(auth_path, _AUTH_PIN)
+        conn.exec_driver_sql(full34._definitions(
+            auth, b"CREATE FUNCTION dayu_platform._stage_o15_assert_system_v1",
+            b"CREATE FUNCTION dayu_platform._stage_o15_confirmation_request_v1",
+        ), execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql("""
+            ALTER FUNCTION dayu_platform._stage_o15_assert_system_v1(uuid) OWNER TO dayu_platform_function_owner;
+            REVOKE ALL ON FUNCTION dayu_platform._stage_o15_assert_system_v1(uuid)
+                FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;
+        """, execution_options=archive._NO_PARAMETERS)
+    # 直接核对同一个 O15 授权函数，独立安装后的 O08 仍复用原函数身份和保护。
+    assert conn.exec_driver_sql("""
+        SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc,'UTF8')),'hex'),
+               pg_catalog.pg_get_userbyid(p.proowner), p.prosecdef,
+               ARRAY(SELECT a.grantee FROM pg_catalog.aclexplode(p.proacl) a
+                     WHERE a.privilege_type='EXECUTE' AND a.grantee <> p.proowner)
+        FROM pg_catalog.pg_proc p
+        WHERE p.oid='dayu_platform._stage_o15_assert_system_v1(uuid)'::pg_catalog.regprocedure
+    """).one() == (_SYSTEM_AUTH_SHA256, "dayu_platform_function_owner", False, [])
     for directory, sources in ((_GUARD, _Q09_SOURCES), (_SQL, _O08_SOURCES)):
         for name, digest in sources:
             source = codec._pinned(directory / name, digest).decode()

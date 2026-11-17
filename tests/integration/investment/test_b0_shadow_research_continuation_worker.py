@@ -370,7 +370,7 @@ def installed_research_pg(empty_research_pg: tuple[PlatformCluster, Engine, str]
     installed = _run_installer(admin, database, archive_root)
     assert installed.returncode == 0, installed.stderr
     assert installed.stdout == (
-        "SHADOW_RESEARCH_STAGING_INSTALLED cbbbf0b3087e725671c27ab0bcc7e15226335dd5892e7ff38e13c0af7e839063\n"
+        "SHADOW_RESEARCH_STAGING_INSTALLED 0c9e5c48d903c2d0585b8ca97aaa5ab6f32ff9798f92d2ce2764d965402ee027\n"
     )
     repeated = _run_installer(admin, database, archive_root)
     assert repeated.returncode == 2 and repeated.stdout == ""

@@ -69,9 +69,11 @@ _DRIFT = text("""
 """)
 
 
-def _install(conn: Connection, *, genesis_verifier_sha: str = o08._ORIGINAL_ORIGIN_VERIFIER_SHA) -> None:
+def _install(
+    conn: Connection, *, genesis_verifier_sha: str = o08._ORIGINAL_ORIGIN_VERIFIER_SHA, system_auth_installed: bool = False,
+) -> None:
     """参数为隔离事务及 Genesis 校验摘要。按序安装 Q09、O08、原 Q02 守卫和 O02 发布链，失败时抛异常。"""
-    o08._install(conn, genesis_verifier_sha=genesis_verifier_sha)
+    o08._install(conn, genesis_verifier_sha=genesis_verifier_sha, system_auth_installed=system_auth_installed)
     conn.exec_driver_sql(codec._pinned(_GUARD, _GUARD_PIN).decode(), execution_options=archive._NO_PARAMETERS)
     conn.exec_driver_sql("ALTER TABLE dayu_platform.quant_artifacts ENABLE ALWAYS TRIGGER tr_q002_storage_v1")
     conn.exec_driver_sql(codec._pinned(_SOURCE, _PIN).decode(), execution_options=archive._NO_PARAMETERS)
