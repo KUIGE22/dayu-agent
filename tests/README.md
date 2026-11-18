@@ -1170,6 +1170,21 @@ FD 目录绑挂及无特权运行对象的读取权限拒绝，两例均须在�
 namespace 对同一合成进程得到一致的启动摘要，各自保留本视图的原生 ticks token。
 这项验收覆盖同一次 Linux 内部单目标元数据。
 
+### F0_CORE P3 Linux self 任务与 FD
+
+隔离客体沿用上节启动方式和只读副本，以无特权身份运行三次。
+
+```bash
+sudo /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/python3 -I -B -c "$bootstrap" "$candidate" "$candidate/$fixture" --native-self-task
+```
+
+真实非 leader 调用核对当前 TID 的 fdinfo、仍存活的 leader 和完整原始表。合成父进程
+独立核对两线程每一轮的所有数字槽和九字段，包括已 unlink 的合成目标和观察 FD。分叉
+反例在预持后切换 worker 的既有槽，保留相同数字槽全集，并由真实比较拒绝。轮间替换
+反例在 A 的真实采样和 roster 复验完成后触发。每次槽读按三次计费，试验核对真实 FD
+峰值、关闭以及 worker 复制表随有界退出释放。宿主便携回归也核对预算边界、末次来源
+复验和关闭错误。回执只记录固定结果，验收范围为 Linux 内部 self task/FD 证据。
+
 ### F0_CORE P3 参数缓冲交接
 
 `tests/test_process_liveness.py` 的 S3a 用例向生产接管函数交付固定合成缓冲。

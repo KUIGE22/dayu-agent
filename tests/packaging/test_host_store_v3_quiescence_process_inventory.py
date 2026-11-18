@@ -11,9 +11,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import selectors
 from shutil import copyfile
 import signal
+import socket
 import stat as stat_module
 from struct import Struct
 import subprocess
@@ -92,6 +94,13 @@ _META_OWNED_ROOT = "/opt"
 _META_UNSHARE = "/usr/bin/unshare"
 _META_PR_SET_SUBREAPER = 36
 _META_HELD_ALLOWANCE = 32
+_SelfTaskMode = Literal["stable", "split", "fd-drift"]
+_SELF_TASK_START = b"start-self-task\n"
+_SELF_TASK_PHASE = b"SELF_TABLE\n"
+_SELF_TASK_FRAME_SIZE = 130
+_SELF_TASK_OUTCOMES: dict[_SelfTaskMode, str] = {
+    "stable": "SAMPLE_ACCEPTED", "split": "TASK_FD_TABLE_DIVERGENT", "fd-drift": "FD_DRIFT",
+}
 _OpenArguments = ParamSpec("_OpenArguments")
 _META_NS_CASES = {
     "clock": b"CLOCK_VIEW_VERIFIED\n",
@@ -127,6 +136,8 @@ class _MetadataFdTracker:
         """初始化独立计数和真实 close，无返回和异常。"""
         self.live: set[int] = set()
         self.peak = 0
+        self.opened = 0
+        self.closed = 0
         self._close = os.close
 
     def opening(self, opener: Callable[_OpenArguments, int]) -> Callable[_OpenArguments, int]:
@@ -136,6 +147,7 @@ class _MetadataFdTracker:
             fd = opener(*args, **kwargs)
             assert fd not in self.live
             self.live.add(fd)
+            self.opened += 1
             self.peak = max(self.peak, len(self.live))
             return fd
 
@@ -146,6 +158,7 @@ class _MetadataFdTracker:
         assert fd in self.live
         self._close(fd)
         self.live.remove(fd)
+        self.closed += 1
 
 
 class _FixtureClock:
@@ -560,6 +573,303 @@ def _run_self_fixture(workspace: Path) -> dict[str, int]:
         _write_control(child, _RELEASE)
         limit = len(_self_payload(_SELF_MAX_BATCHES))
         return _decode_self_output(_wait_output(child, max_stdout=limit))
+
+
+def _fixture_fd_identity(info: os.stat_result) -> source._LinuxTaskIdentity:
+    """由独立 stat 结果投影已知合成对象的九项原生字段，无额外 I/O。"""
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+        info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _self_task_parent_table(directory: Path) -> tuple[source._LinuxFdRow, ...]:
+    """仅由独立合成父进程读取已暂停子线程的完整 FD 表，槽或 stat 失配时拒绝。"""
+    names = os.listdir(directory)
+    assert all(name.isascii() and name.isdigit() and str(int(name)) == name for name in names)
+    return tuple(
+        source._LinuxFdRow(number, _fixture_fd_identity((directory / str(number)).stat()))
+        for number in sorted(map(int, names))
+    )
+
+
+def _self_task_table_digest(table: tuple[source._LinuxFdRow, ...]) -> bytes:
+    """为私有父子夹具管道编码完整表的摘要，无 I/O。"""
+    rows = [(entry.number, entry.stat_identity) for entry in table]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("ascii")).hexdigest().encode("ascii")
+
+
+def _self_task_read_control(size: int) -> bytes:
+    """有界读取独立父进程一次送达的固定长度控制，无新建 FD。"""
+    poll = select.poll()
+    poll.register(0, select.POLLIN)
+    assert poll.poll(int(_READY_SECONDS * 1000))
+    control = os.read(0, size + 1)
+    assert len(control) == size and control.endswith(b"\n")
+    return control
+
+
+def _self_task_receive(oracle: socket.socket, size: int) -> bytes:
+    """在固定期限读满一条已知尺寸的 oracle 帧，EOF 或超期拒绝。"""
+    deadline = monotonic() + _READY_SECONDS
+    frame = bytearray()
+    while len(frame) < size:
+        remaining = deadline - monotonic()
+        assert remaining > 0
+        oracle.settimeout(remaining)
+        chunk = oracle.recv(size - len(frame))
+        assert chunk
+        frame.extend(chunk)
+    return bytes(frame)
+
+
+def _self_task_ask_parent(oracle: socket.socket) -> tuple[bytes, bytes]:
+    """暂停自有扫描，等待独立父进程的两个固定长度摘要，无新建 FD。"""
+    oracle.settimeout(_READY_SECONDS)
+    oracle.sendall(_SELF_TASK_PHASE)
+    frame = _self_task_receive(oracle, _SELF_TASK_FRAME_SIZE)
+    assert frame.endswith(b"\n")
+    leader, worker = frame[:-1].split(b" ")
+    assert len(leader) == len(worker) == 64
+    return leader, worker
+
+
+def _check_self_task_body(
+    *, mode: _SelfTaskMode, worker: int, ambient: frozenset[int], replacement: int,
+    split_files: Callable[[], None], oracle: socket.socket,
+) -> None:
+    """从实际调用者执行私有生产入口，验证原生时序、原始表和计费，失配时拒绝。"""
+    pid, caller = os.getpid(), get_native_id()
+    assert caller == (worker if mode == "stable" else pid)
+    source_pid = Path(_PROC) / str(pid) / "task"
+    assert not _fixture_task(source_pid / str(pid), pid, pid).dead
+    raw_slots = (_STDIO | ambient)
+    held_allowance = _META_HELD_ALLOWANCE + 8
+    budget = source._StrictProcessReadBudgetV1(available_held_fds=held_allowance)
+    start_visits = budget.remaining_descriptor_visits
+    tracker = _MetadataFdTracker()
+    sample_once = source._linux_sample
+    open_observer = source._linux_open_metadata_observer
+    owned_dup2 = os.dup2
+    observed_names: list[bool] = []
+    slot_counts: list[int] = []
+    actual_tids: list[int] = []
+    stable_table: list[tuple[source._LinuxFdRow, ...]] = []
+    sample_entries = 0
+    checkpoints = _controls()
+
+    def observer_witness(
+        handles: list[int], root: int, observer_pid: int, controls: source._LinuxCheckpoint,
+        *, before: source._LinuxMetadataObserver | None = None,
+    ) -> source._LinuxMetadataObserver:
+        """运行真实 observer witness 并独立检查 fresh/原 fdinfo 所属 TID。"""
+        observed = open_observer(handles, root, observer_pid, controls, before=before)
+        assert (observed.pid, observed.tid, get_native_id()) == (pid, caller, caller)
+        assert _fixture_fd_identity(os.fstat(observed.info))[:2] == _fixture_fd_identity(
+            (source_pid / str(caller) / "fdinfo").stat(),
+        )[:2]
+        observed_names.append(before is not None)
+        return observed
+
+    def run_sample(
+        target: int,
+        read: Callable[[], tuple[source._LinuxTaskRow, ...]],
+        scan: Callable[[source._LinuxTaskRow, int], tuple[source._LinuxFdRow, ...]],
+        controls: source._LinuxCheckpoint,
+    ) -> source._LinuxTaskSample:
+        """在真实预持完成后协调 oracle 和变更，再执行真实双轮比较。"""
+        nonlocal sample_entries
+        sample_entries += 1
+        assert target == pid and budget.available_held_fds == 0
+        expect_slots = raw_slots | tracker.live
+        assert not raw_slots.intersection(tracker.live)
+        operations = (tracker.opened, tracker.closed)
+        expected = _self_task_ask_parent(oracle)
+        if mode == "split":
+            split_files()
+            expected = _self_task_ask_parent(oracle)
+
+        def observed_scan(row: source._LinuxTaskRow, remaining: int) -> tuple[source._LinuxFdRow, ...]:
+            """执行实扫并逐项对齐独立父 oracle、所有 FD 和本轮实际计费。"""
+            before = budget.remaining_descriptor_visits
+            result = scan(row, remaining)
+            if not actual_tids:
+                assert row.tid == pid
+            assert row.tid in (pid, worker)
+            assert {entry.number for entry in result} == expect_slots
+            assert _self_task_table_digest(result) == expected[row.tid == worker]
+            assert budget.remaining_descriptor_visits == before - 3 * len(result)
+            assert (tracker.opened, tracker.closed) == operations
+            actual_tids.append(row.tid)
+            slot_counts.append(len(result))
+            if mode == "stable":
+                stable_table.append(result)
+            return result
+
+        def between_rounds() -> None:
+            """仅在真实 A 扫描及 roster 复核完成后获取 B 的独立见证。"""
+            nonlocal expected
+            assert (tracker.opened, tracker.closed) == operations
+            if len(actual_tids) == 2:
+                assert mode != "split"
+                if mode == "fd-drift":
+                    owned_dup2(replacement, _SLOT, inheritable=False)
+                expected = _self_task_ask_parent(oracle)
+
+        return sample_once(pid, read, observed_scan, controls, recheck_metadata_view=between_rounds)
+
+    with (
+        patch("os.open", tracker.opening(os.open)),
+        patch.object(source, "_linux_openat2_bytes", tracker.opening(source._linux_openat2_bytes)),
+        patch.object(source, "_linux_pidfd_open", tracker.opening(source._linux_pidfd_open)),
+        patch("os.close", tracker.closing),
+        patch("os.dup", side_effect=AssertionError("unexpected descriptor duplicate")),
+        patch("os.dup2", side_effect=AssertionError("unexpected descriptor duplicate")),
+        patch.object(source, "_linux_open_metadata_observer", side_effect=observer_witness),
+        patch.object(source, "_linux_sample", side_effect=run_sample),
+    ):
+        try:
+            accepted = source._read_linux_self_task_source(controls=checkpoints, budget=budget)
+        except source._LinuxTaskSourceError as error:
+            assert mode != "stable" and error.code == _SELF_TASK_OUTCOMES[mode]
+        else:
+            assert mode == "stable" and caller != pid
+            assert tuple(row.tid for row in accepted.tasks) == (pid, worker)
+            assert stable_table == [accepted.table] * 4
+            assert source._LinuxFdRow(_SLOT, _fixture_fd_identity(os.fstat(_SLOT))) in accepted.table
+            assert os.fstat(_SLOT).st_nlink == 0
+    assert sample_entries == 1 and observed_names == ([False, True] if mode == "stable" else [False])
+    assert actual_tids == [pid, worker] * (1 if mode == "split" else 2)
+    assert start_visits - budget.remaining_descriptor_visits == 3 * sum(slot_counts)
+    assert budget.available_held_fds == held_allowance
+    assert tracker.opened == tracker.closed and not tracker.live and 0 < tracker.peak <= held_allowance
+
+
+def _self_task_child(workspace: Path, mode: _SelfTaskMode, oracle: socket.socket) -> None:
+    """启动唯一自有合成 worker，控制 split 后释放复制表并有界回收。"""
+    owned_dup2 = os.dup2
+    with source._linux_holding() as handles:
+        original = workspace / _ORIGINAL
+        initial = os.open(original, _FILE_FLAGS)
+        handles.append(initial)
+        alternate = os.open(workspace / _NOISE, _FILE_FLAGS)
+        handles.append(alternate)
+        os.dup2(initial, _SLOT, inheritable=False)
+        handles.append(_SLOT)
+        original.unlink()
+        assert os.fstat(_SLOT).st_nlink == 0
+        ready, begin, split_done, stop = (Event() for _ in range(4))
+        tids: list[int] = []
+        failures: list[Exception] = []
+
+        def split() -> None:
+            """要求已存活的 worker 执行一次明确分叉，收到完成后继续实际扫描。"""
+            assert mode == "split"
+            begin.set()
+            assert split_done.wait(_READY_SECONDS) and not failures
+
+        def observe() -> None:
+            """以真实 caller 运行正常入口并仅使用已开的两份合成数据文件。"""
+            _check_self_task_body(
+                mode=mode, worker=tids[0], ambient=frozenset(handles) | {oracle.fileno()}, replacement=alternate,
+                split_files=split, oracle=oracle,
+            )
+
+        def worker_body() -> None:
+            """稳定模式直接观察，分叉模式仅替换自己的既有目标槽并等待退出。"""
+            tids.append(get_native_id())
+            ready.set()
+            try:
+                assert begin.wait(_CHILD_WAIT)
+                if stop.is_set():
+                    return
+                if mode == "stable":
+                    observe()
+                elif mode == "split":
+                    assert _fixture_libc().unshare(_CLONE_FILES) == 0
+                    owned_dup2(alternate, _SLOT, inheritable=False)
+                    split_done.set()
+                    assert stop.wait(_CHILD_WAIT)
+            except Exception as error:
+                failures.append(error)
+            finally:
+                split_done.set()
+
+        worker = Thread(target=worker_body, daemon=True)
+        worker.start()
+        try:
+            assert ready.wait(_READY_SECONDS) and len(tids) == 1 and tids[0] != os.getpid()
+            print(f"READY {os.getpid()} {tids[0]}", flush=True)
+            assert _self_task_read_control(len(_SELF_TASK_START)) == _SELF_TASK_START
+            if mode == "stable":
+                begin.set()
+                worker.join(_CHILD_WAIT)
+                assert not worker.is_alive()
+            else:
+                observe()
+        finally:
+            stop.set()
+            begin.set()
+            worker.join(_READY_SECONDS)
+            assert not worker.is_alive()
+        if failures:
+            raise failures[0]
+    print(_SELF_TASK_OUTCOMES[mode], flush=True)
+
+
+def _run_native_self_task(workspace: Path, mode: _SelfTaskMode) -> str:
+    """用独立自有父进程核对每轮完整 FD，并只接收预期固定回执。"""
+    (workspace / _ORIGINAL).write_bytes(b"owned unlinked fixture")
+    (workspace / _NOISE).write_bytes(b"owned non-target fixture")
+    alternate = _fixture_fd_identity((workspace / _NOISE).stat())
+    oracle, inherited = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    command = _metadata_command("--self-task-child", str(workspace), mode, str(inherited.fileno()))
+    with oracle, inherited, _metadata_process(command, cwd=workspace, pass_fds=(inherited.fileno(),)) as child:
+        inherited.close()
+        assert child.stdout is not None
+        pid, worker = _read_ready(child.stdout, child.pid)
+        _write_control(child, _SELF_TASK_START)
+        raw = Path(_PROC) / str(pid) / "task"
+        first: tuple[source._LinuxFdRow, ...] = ()
+        for phase in range(2):
+            assert _self_task_receive(oracle, len(_SELF_TASK_PHASE)) == _SELF_TASK_PHASE
+            leader_table = _self_task_parent_table(raw / str(pid) / "fd")
+            worker_table = _self_task_parent_table(raw / str(worker) / "fd")
+            assert child.poll() is None
+            original_slot = next(entry for entry in leader_table if entry.number == _SLOT)
+            if phase == 0:
+                assert not (workspace / _ORIGINAL).exists() and original_slot.stat_identity[3] == 0
+                assert original_slot.stat_identity[:2] != alternate[:2]
+                assert leader_table == worker_table
+                first = leader_table
+            else:
+                replacement = tuple(
+                    source._LinuxFdRow(_SLOT, alternate) if entry.number == _SLOT else entry for entry in first
+                )
+                assert leader_table == (replacement if mode == "fd-drift" else first)
+                assert worker_table == (first if mode == "stable" else replacement)
+            frame = _self_task_table_digest(leader_table) + b" " + _self_task_table_digest(worker_table) + b"\n"
+            assert len(frame) == _SELF_TASK_FRAME_SIZE
+            oracle.settimeout(_READY_SECONDS)
+            oracle.sendall(frame)
+        expected = _SELF_TASK_OUTCOMES[mode]
+        line = expected.encode("ascii") + b"\n"
+        assert _wait_output(child, max_stdout=len(line)) == line
+        return expected
+
+
+def _native_self_task() -> None:
+    """用固定无特权身份运行三种 self task 情形，收尾后仅输出固定回执。"""
+    _native_preflight(unprivileged=True)
+    with TemporaryDirectory(prefix="dayu-p3-self-task-") as tmp:
+        workspace = Path(tmp)
+        cases: tuple[_SelfTaskMode, ...] = ("stable", "split", "fd-drift")
+        results = {mode: _run_native_self_task(workspace, mode) for mode in cases}
+    assert not workspace.exists()
+    print(json.dumps({
+        "cases": results, "case_count": len(cases), "nonleader_observer_verified": True,
+        "synthetic_only": True, "processes_reaped": True, "temporary_root_removed": True,
+    }, sort_keys=True), flush=True)
 
 
 def _native() -> None:
@@ -2353,6 +2663,222 @@ def _exe_stat(
     )
 
 
+class TestSelfTaskSourceContracts(unittest.TestCase):
+    """用受控原生数据替身验证 self 私有入口、真实比较和全部资产回收。"""
+
+    def _run_case(self, case: str, error: str | None, consumed: int) -> None:
+        """执行指定合成变化，核最先拒绝码、真实 slot 计费和关闭。"""
+        raw_leader, raw_worker = _task_fixture(tid=12), _task_fixture(tid=13, tgid=12)
+        leader = source._linux_parse_task(*raw_leader, expected_tid=12, expected_tgid=12)
+        worker = source._linux_parse_task(*raw_worker, expected_tid=13, expected_tgid=12)
+        budget = source._StrictProcessReadBudgetV1(
+            available_held_fds={"base-limit": 31, "task-limit": 39}.get(case, 40),
+            remaining_descriptor_visits=5 if case == "shared-limit" else 100,
+        )
+        available, visits = budget.available_held_fds, budget.remaining_descriptor_visits
+        controls = _controls()
+        original_check = controls.check
+        view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
+        observer = source._LinuxMetadataObserver(12, 13, 44, 41, 4, view, 42)
+        target = source._LinuxPidHold(12, 46, 45, (4, 45))
+        scope = source._LinuxTaskScope(40, (4, 40), 44, target, 47, observer)
+        dirs = {(47, "12"): 80, (47, "13"): 84, (62, "task"): 63, (63, "12"): 90, (63, "13"): 94}
+        for task_fd in (80, 84, 90, 94):
+            dirs.update({(task_fd, name): task_fd + index for index, name in enumerate(("fd", "status", "stat"), 1)})
+        opens: list[int] = []
+        closes: list[int] = []
+        rewinds: list[int] = []
+        operations: list[str] = []
+        slot_reads: list[tuple[int, bool]] = []
+        target_reads: list[int] = []
+        leaves: dict[int, bytes] = dict(zip((82, 83, 86, 87), (*raw_leader, *raw_worker), strict=True))
+
+        def register(handles: list[int], *fds: int) -> None:
+            """登记模拟成功实际获取的 fd，对象生命周期交由真实生产栈。"""
+            handles.extend(fds)
+            opens.extend(fds)
+            operations.extend(("open",) * len(fds))
+
+        def scope_open(
+            handles: list[int], pid: int, observer_pid: int, current: source._LinuxCheckpoint, *, metadata: bool,
+        ) -> source._LinuxTaskScope:
+            """供应已验 native root/observer 范围，核对第一个预留已经扣除。"""
+            assert (pid, observer_pid, current, metadata) == (12, 12, controls, True)
+            assert budget.available_held_fds == available - 32
+            register(handles, *range(40, 48))
+            return scope
+
+        def open_slot(
+            handles: list[int], parent: int, name: str, current: source._LinuxCheckpoint, *,
+            directory: bool, code: source._LinuxTaskCode,
+        ) -> tuple[int, os.stat_result]:
+            """模拟经约束的数字或已知原生叶打开，只接受合成 slot 字典。"""
+            assert current is controls and code == "TASK_ROSTER_DRIFT"
+            fd = dirs[parent, name]
+            if parent == 47:
+                assert budget.available_held_fds == 0
+            if case == "prepare-leaf" and fd == 86:
+                raise source._LinuxTaskSourceError("PROCFS_UNVERIFIED")
+            register(handles, fd)
+            return fd, _exe_stat(inode=fd, mode=stat_module.S_IFDIR if directory else stat_module.S_IFREG)
+
+        def numeric(
+            directory: int, *, limit: int, allow_zero: bool, controls: source._LinuxCheckpoint,
+        ) -> tuple[int, ...]:
+            """提供准备完成后的 roster 或实际扫描的固定 FD 槽。"""
+            assert set(range(80, 88)).issubset(opens)
+            if directory == 47:
+                assert not allow_zero and limit > 1
+                operations.append("roster")
+                return (12,) if case == "roster-missing" else (12, 13)
+            assert allow_zero and directory in (81, 85)
+            operations.append("scan")
+            return (7,)
+
+        def rewind(fd: int, offset: int, whence: int) -> int:
+            """验证只在已持 status/stat 上复读，并可模拟非法返回位置。"""
+            assert fd in (82, 83, 86, 87) and (offset, whence) == (0, os.SEEK_SET)
+            rewinds.append(fd)
+            return int(case == "rewind" and fd == 86)
+
+        def read_leaf(fd: int, limit: int, current: source._LinuxCheckpoint, code: source._LinuxTaskCode) -> bytes:
+            """供应固定原生内容，覆盖同数字源的叶数据失配。"""
+            assert rewinds[-1] == fd and code == "TASK_ROSTER_DRIFT"
+            data = leaves[fd]
+            return data.replace(b"12345", b"12346") if case == "roster-row" and fd == 87 else data
+
+        def slot_stat(name: str, *, dir_fd: int, follow_symlinks: bool) -> os.stat_result:
+            """独立模拟原三次原生 stat，覆盖实际不存在、表分叉和轮间漂移。"""
+            assert name == "7" and dir_fd in (81, 85)
+            slot_reads.append((dir_fd, follow_symlinks))
+            if not follow_symlinks:
+                return _exe_stat(inode=300, mode=stat_module.S_IFLNK)
+            target_reads.append(dir_fd)
+            if case == "fd-gone":
+                raise FileNotFoundError(errno.ENOENT, "synthetic slot")
+            divergent = case == "split" and dir_fd == 85
+            changed = case.startswith("drift") and len(target_reads) >= 3
+            return _exe_stat(inode=302 if divergent or changed else 301)
+
+        def fresh_root(handles: list[int], current: source._LinuxTaskScope, check: source._LinuxCheckpoint) -> int:
+            """在 B 完整读完后登记 fresh root，先行复验属于生产控制。"""
+            assert current is scope and check is controls and target_reads == [81, 85] * 2
+            register(handles, 60)
+            return 60
+
+        def fresh_observer(
+            handles: list[int], root: int, pid: int, check: source._LinuxCheckpoint, *,
+            before: source._LinuxMetadataObserver,
+        ) -> source._LinuxMetadataObserver:
+            """返回 fresh fdinfo，核对已证真实 caller 构造的 before。"""
+            assert (root, pid, check, before) == (60, 12, controls, observer)
+            register(handles, 61)
+            return source._LinuxMetadataObserver(12, 13, 61, 41, 4, view, 42)
+
+        def reopen_pid(
+            handles: list[int], root: int, hold: source._LinuxPidHold, current: source._LinuxCheckpoint, *,
+            code: source._LinuxTaskCode,
+        ) -> int:
+            """登记同已持 target 的 fresh 数字槽，输入不合时拒绝。"""
+            assert (root, hold, current, code) == (60, target, controls, "PROCFS_DRIFT")
+            register(handles, 62)
+            return 62
+
+        def fstat(fd: int) -> os.stat_result:
+            """为同代对象提供相同 inode，可单独扰动每种 fresh 来源。"""
+            inode = 47 if fd == 63 else fd - 10 if fd >= 90 else fd
+            if fd == {"fresh-root": 63, "fresh-task": 94, "fresh-fd": 95,
+                      "fresh-status": 96, "fresh-stat": 97}.get(case):
+                inode += 100
+            kind = stat_module.S_IFREG if fd in (82, 83, 86, 87, 92, 93, 96, 97) else stat_module.S_IFDIR
+            return _exe_stat(inode=inode, mode=kind)
+
+        def close(fd: int) -> None:
+            """核对每次 close 正好对应一个 acquired FD，合成失败保持原始优先级。"""
+            assert fd in opens and fd not in closes
+            closes.append(fd)
+            if (case, fd) in (("close", 97), ("drift-close", 87)):
+                raise OSError(errno.EIO, "synthetic close")
+
+        def checkpoint() -> None:
+            """保留普通真实控制，关闭并退额后才注入 terminal 失效。"""
+            original_check()
+            if case == "late" and opens and budget.available_held_fds == available:
+                assert sorted(closes) == sorted(opens)
+                raise source._LinuxTaskSourceError("DEADLINE_EXCEEDED")
+
+        with (
+            patch.object(source, "_linux_metadata_profile"),
+            patch("os.getpid", return_value=True if case == "bad-pid" else 12),
+            patch.object(source.threading, "get_native_id", return_value=14 if case == "caller-drift" else 13),
+            patch.object(source._LinuxTaskControls, "check", side_effect=checkpoint),
+            patch.object(source, "_linux_observation_scope", side_effect=scope_open),
+            patch.object(source, "_linux_roster", return_value=(leader,) if case == "caller-missing" else (leader, worker)),
+            patch.object(source, "_linux_open_proc_slot", side_effect=open_slot),
+            patch.object(source, "_linux_read_numeric_directory", side_effect=numeric),
+            patch.object(source, "_linux_read_bounded", side_effect=read_leaf),
+            patch.object(source, "_linux_fresh_root", side_effect=fresh_root),
+            patch.object(source, "_linux_open_metadata_observer", side_effect=fresh_observer),
+            patch.object(source, "_linux_verify_pidfd") as verify_pidfd,
+            patch.object(source, "_linux_reopen_pid", side_effect=reopen_pid),
+            patch.object(source, "_LINUX_TASK_STAT_LIMIT", 5 if case == "internal-limit" else 100),
+            patch("os.lseek", side_effect=rewind), patch("os.stat", side_effect=slot_stat),
+            patch("os.fstat", side_effect=fstat), patch("os.close", side_effect=close),
+        ):
+            if error is None:
+                result = source._read_linux_self_task_source(controls=controls, budget=budget)
+                self.assertEqual(result, source._LinuxTaskSample(
+                    (leader, worker), (source._LinuxFdRow(7, _fixture_fd_identity(_exe_stat(inode=301))),),
+                ))
+                verify_pidfd.assert_called_once_with(61, 46, 12, controls)
+            else:
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{error}$"):
+                    source._read_linux_self_task_source(controls=controls, budget=budget)
+        self.assertEqual(budget.available_held_fds, available)
+        self.assertEqual(budget.remaining_descriptor_visits, visits - consumed)
+        self.assertEqual(sorted(closes), sorted(opens))
+        self.assertEqual(len(target_reads), consumed // 3)
+        if error is None:
+            start = operations.index("roster")
+            window = operations[start:operations.index("open", start)]
+            self.assertEqual(window, ["roster", "scan", "scan", "roster", "scan", "scan", "roster"])
+            self.assertEqual(target_reads, [81, 85] * 2)
+            self.assertEqual(slot_reads, [(fd, follow) for fd in target_reads for follow in (False, True, False)])
+            self.assertEqual(closes, [93, 92, 91, 90, 97, 96, 95, 94, 63, 62, 61, 60, *range(87, 79, -1), *range(47, 39, -1)])
+        if case in ("base-limit", "bad-pid", "task-limit", "caller-missing"):
+            self.assertEqual(opens, list(range(40, 48)) if case in ("task-limit", "caller-missing") else [])
+
+    def test_self_preparation_rejects_before_any_table_read(self) -> None:
+        """基额或逐任务少一、caller 缺失、叶失证和原 roster 漂移须先拒绝。"""
+        for case, code in (
+            ("bad-pid", "SELF_UNPROVEN"), ("caller-missing", "SELF_UNPROVEN"),
+            ("base-limit", "RESOURCE_LIMIT"), ("task-limit", "RESOURCE_LIMIT"),
+            ("prepare-leaf", "TASK_ROSTER_DRIFT"), ("rewind", "TASK_ROSTER_DRIFT"),
+            ("roster-missing", "TASK_ROSTER_DRIFT"), ("roster-row", "TASK_ROSTER_DRIFT"),
+        ):
+            with self.subTest(case=case):
+                self._run_case(case, code, 0)
+
+    def test_self_true_double_round_and_failure_accounting(self) -> None:
+        """实际双轮保持跨 TID/轮比较并覆盖两种 visits 限额与失败计费。"""
+        for case, code, consumed in (
+            ("stable", None, 12), ("shared-limit", "RESOURCE_LIMIT", 3), ("internal-limit", "RESOURCE_LIMIT", 3),
+            ("fd-gone", "FD_GONE", 3), ("split", "TASK_FD_TABLE_DIVERGENT", 6),
+            ("drift", "FD_DRIFT", 12), ("drift-close", "FD_DRIFT", 12),
+        ):
+            with self.subTest(case=case):
+                self._run_case(case, code, consumed)
+
+    def test_self_final_fresh_names_and_close_priority(self) -> None:
+        """末次 caller、同号复验对象、关闭与晚控制分支均禁止返回之前的样本。"""
+        for case in ("fresh-root", "fresh-task", "fresh-fd", "fresh-status", "fresh-stat"):
+            with self.subTest(case=case):
+                self._run_case(case, "TASK_ROSTER_DRIFT", 12)
+        self._run_case("caller-drift", "SELF_UNPROVEN", 12)
+        self._run_case("close", "RESOURCE_CLOSE_FAILED", 12)
+        self._run_case("late", "DEADLINE_EXCEEDED", 12)
+
+
 class TestExecutableSourceContracts(unittest.TestCase):
     """用可移植合成字节和 OS 边界替身核对完整运行文件证据。"""
 
@@ -2558,6 +3084,7 @@ if __name__ == "__main__":
         "--native-unprivileged": _native_unprivileged,
         "--native-mount-boundary": _native_mount_boundary,
         "--native-metadata": _native_metadata,
+        "--native-self-task": _native_self_task,
     }
     if len(sys.argv) == 2 and sys.argv[1] in native_cases:
         try:
@@ -2570,6 +3097,15 @@ if __name__ == "__main__":
         _metadata_target(Path(sys.argv[2]), Path(sys.argv[3]))
     elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-exec-target":
         _metadata_exec_target(Path(sys.argv[2]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "--self-task-child":
+        self_mode = sys.argv[3]
+        if self_mode not in ("stable", "split", "fd-drift"):
+            raise SystemExit("invalid self task fixture mode")
+        oracle_fd = int(sys.argv[4])
+        assert oracle_fd > 2
+        with socket.socket(fileno=oracle_fd) as oracle:
+            assert oracle.family == socket.AF_UNIX and oracle.type == socket.SOCK_STREAM
+            _self_task_child(Path(sys.argv[2]), self_mode, oracle)
     elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-parent":
         _metadata_intermediate_parent(int(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-adopted":

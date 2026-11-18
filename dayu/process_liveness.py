@@ -1753,19 +1753,26 @@ def _linux_scan_table(
         directory, _ = _linux_open_proc_slot(
             handles, task, "fd", controls, directory=True, code="FD_UNREADABLE",
         )
-        slots = _linux_read_numeric_directory(directory, limit=_LINUX_TASK_FD_LIMIT, allow_zero=True, controls=controls)
-        entries: list[_LinuxFdRow] = []
-        for slot in slots:
-            controls.check()
-            if remaining < _LINUX_TASK_SLOT_VISITS:
+        return _linux_scan_held_table(directory, controls, remaining, budget=budget)
+
+
+def _linux_scan_held_table(
+    directory: int, controls: _LinuxCheckpoint, remaining: int, *, budget: _StrictProcessReadBudgetV1 | None = None,
+) -> tuple[_LinuxFdRow, ...]:
+    """读取已持 directory 的完整槽表，按 remaining 与共享预算计费，失证时抛固定错误。"""
+    slots = _linux_read_numeric_directory(directory, limit=_LINUX_TASK_FD_LIMIT, allow_zero=True, controls=controls)
+    entries: list[_LinuxFdRow] = []
+    for slot in slots:
+        controls.check()
+        if remaining < _LINUX_TASK_SLOT_VISITS:
+            raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+        remaining -= _LINUX_TASK_SLOT_VISITS
+        if budget is not None:
+            if budget.remaining_descriptor_visits < _LINUX_TASK_SLOT_VISITS:
                 raise _LinuxTaskSourceError("RESOURCE_LIMIT")
-            remaining -= _LINUX_TASK_SLOT_VISITS
-            if budget is not None:
-                if budget.remaining_descriptor_visits < _LINUX_TASK_SLOT_VISITS:
-                    raise _LinuxTaskSourceError("RESOURCE_LIMIT")
-                budget.remaining_descriptor_visits -= _LINUX_TASK_SLOT_VISITS
-            entries.append(_linux_slot_stat(directory, slot, controls))
-        return tuple(entries)
+            budget.remaining_descriptor_visits -= _LINUX_TASK_SLOT_VISITS
+        entries.append(_linux_slot_stat(directory, slot, controls))
+    return tuple(entries)
 
 
 def _linux_sample(
@@ -1854,9 +1861,15 @@ class _LinuxTaskScope:
 
 def _linux_validate_task_input(pid: int, controls: _LinuxTaskControls) -> None:
     """核对 pid 和 controls 的原生范围，无返回值，失配抛固定输入错误。"""
+    if type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31:
+        raise _LinuxTaskSourceError("INPUT_INVALID")
+    _linux_validate_task_controls(controls)
+
+
+def _linux_validate_task_controls(controls: _LinuxTaskControls) -> None:
+    """检查 controls 的期限和期望时钟代，无返回值，失配抛固定输入错误。"""
     if (
-        type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31
-        or type(controls.deadline_monotonic_ns) is not int
+        type(controls.deadline_monotonic_ns) is not int
         or not 1 <= controls.deadline_monotonic_ns <= _LINUX_TASK_MAX_I64
         or type(controls.expected_monotonic_epoch_identity_sha256) is not str
         or _LINUX_TASK_EPOCH.fullmatch(controls.expected_monotonic_epoch_identity_sha256) is None
@@ -1910,11 +1923,12 @@ def _linux_observation_scope(
 
 def _linux_reopen_pid(
     handles: list[int], root: int, hold: _LinuxPidHold, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode,
-) -> None:
-    """独立重开 hold 的数字目录比对身份，无返回值，漂移时抛出 code。"""
-    _, info = _linux_open_proc_slot(handles, root, str(hold.pid), controls, directory=True, code=code)
+) -> int:
+    """独立重开 hold 的数字目录，返回已登记的同一 PID 目录 FD，漂移时抛 code。"""
+    directory, info = _linux_open_proc_slot(handles, root, str(hold.pid), controls, directory=True, code=code)
     if (info.st_dev, info.st_ino) != hold.identity:
         raise _LinuxTaskSourceError(code)
+    return directory
 
 
 def _linux_fresh_root(
@@ -3230,3 +3244,161 @@ def _read_linux_metadata_source(
     except _LinuxTaskSourceError as error:
         code = error.code
     raise StrictProcessObservationErrorV1(detail_code=code, pid=known_pid, tid=None, fd=None)
+
+
+# self 的两轮使用同一组已验证句柄，避免扫描自身时引入瞬态数字槽。
+_LINUX_SELF_BASE_HELD_FDS = 32
+_LINUX_SELF_HELD_FDS_PER_TASK = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxSelfTaskHold:
+    """同一 task 的准备基线和贯穿两轮的四个原生源。"""
+
+    row: _LinuxTaskRow
+    task: int
+    fds: int
+    status: int
+    proc_stat: int
+
+
+def _linux_hold_self_task(
+    handles: list[int], root: int, row: _LinuxTaskRow, controls: _LinuxCheckpoint,
+) -> _LinuxSelfTaskHold:
+    """从已持 root 登记 row 的四个 procfs 源，返回 held 行，失证抛 TASK_ROSTER_DRIFT。"""
+    code = "TASK_ROSTER_DRIFT"
+    task, _ = _linux_open_proc_slot(handles, root, str(row.tid), controls, directory=True, code=code)
+    fds, _ = _linux_open_proc_slot(handles, task, "fd", controls, directory=True, code=code)
+    status, _ = _linux_open_proc_slot(handles, task, "status", controls, directory=False, code=code)
+    proc_stat, _ = _linux_open_proc_slot(handles, task, "stat", controls, directory=False, code=code)
+    return _LinuxSelfTaskHold(row, task, fds, status, proc_stat)
+
+
+def _linux_prepare_self_tasks(
+    handles: list[int], root: int, rows: tuple[_LinuxTaskRow, ...], controls: _LinuxCheckpoint,
+) -> dict[int, _LinuxSelfTaskHold]:
+    """按 rows 顺序预持每个 TID 的源，返回有序表，源失证抛 TASK_ROSTER_DRIFT。"""
+    with _linux_reclassify_proc("TASK_ROSTER_DRIFT"):
+        return {row.tid: _linux_hold_self_task(handles, root, row, controls) for row in rows}
+
+
+def _linux_read_held_self_task(hold: _LinuxSelfTaskHold, controls: _LinuxCheckpoint) -> _LinuxTaskRow:
+    """从 hold 的两片已持叶重新读任务，返回原样一致的行，漂移时抛固定错误。"""
+    code = "TASK_ROSTER_DRIFT"
+    body: list[bytes] = []
+    for fd in (hold.status, hold.proc_stat):
+        if _linux_native(controls, partial(os.lseek, fd, 0, os.SEEK_SET), code=code) != 0:
+            raise _LinuxTaskSourceError(code)
+        body.append(_linux_read_bounded(fd, _LINUX_TASK_METADATA_LIMIT, controls, code))
+    with _linux_reclassify_proc(code, eligible=("TASK_ROSTER_UNPROVEN", "CREDENTIALS_UNPROVEN")):
+        row = _linux_parse_task(body[0], body[1], expected_tid=hold.row.tid, expected_tgid=hold.row.tgid)
+    if row != hold.row:
+        raise _LinuxTaskSourceError(code)
+    return row
+
+
+def _linux_read_held_self_roster(
+    root: int, held: dict[int, _LinuxSelfTaskHold], controls: _LinuxCheckpoint,
+) -> tuple[_LinuxTaskRow, ...]:
+    """复核 root 中的 exact TID 集与 held 各行，返回完整排序表，失证抛固定错误。"""
+    code = "TASK_ROSTER_DRIFT"
+    with _linux_reclassify_proc(code, eligible=("TASK_ROSTER_UNPROVEN",)):
+        tids = _linux_read_numeric_directory(root, limit=_LINUX_TASK_TASK_LIMIT, allow_zero=False, controls=controls)
+    if tids != tuple(held):
+        raise _LinuxTaskSourceError(code)
+    return tuple(_linux_read_held_self_task(hold, controls) for hold in held.values())
+
+
+def _linux_scan_held_self_task(
+    held: dict[int, _LinuxSelfTaskHold], controls: _LinuxCheckpoint, expected: _LinuxTaskRow, remaining: int, *,
+    budget: _StrictProcessReadBudgetV1,
+) -> tuple[_LinuxFdRow, ...]:
+    """重证 expected 的已持源并原样扫描 FD，按剩余额度计费，失证抛固定错误。"""
+    hold = held[expected.tid]
+    if _linux_read_held_self_task(hold, controls) != expected:
+        raise _LinuxTaskSourceError("TASK_ROSTER_DRIFT")
+    return _linux_scan_held_table(hold.fds, controls, remaining, budget=budget)
+
+
+def _linux_self_proc_identity(fd: int, controls: _LinuxCheckpoint) -> tuple[int, int, int]:
+    """从已验证 fd 取 proc 源的 dev/inode/类型，失证抛 TASK_ROSTER_DRIFT。"""
+    info = _linux_native(controls, partial(os.fstat, fd), code="TASK_ROSTER_DRIFT")
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def _linux_verify_self_task_sources(
+    root: int, held: dict[int, _LinuxSelfTaskHold], controls: _LinuxCheckpoint,
+) -> None:
+    """从 fresh root 逐 TID 复核原 held 源，无返回值，漂移时抛固定错误。"""
+    code = "TASK_ROSTER_DRIFT"
+    with _linux_reclassify_proc(code):
+        for original in held.values():
+            with _linux_holding() as handles:
+                fresh = _linux_hold_self_task(handles, root, original.row, controls)
+                old_fds = (original.task, original.fds, original.status, original.proc_stat)
+                fresh_fds = (fresh.task, fresh.fds, fresh.status, fresh.proc_stat)
+                # FD 目录此时含复验器新开句柄，源身份只看 dev/inode/类型。
+                for old, new in zip(old_fds, fresh_fds, strict=True):
+                    if _linux_self_proc_identity(old, controls) != _linux_self_proc_identity(new, controls):
+                        raise _LinuxTaskSourceError(code)
+
+
+def _linux_finish_self_task_source(
+    handles: list[int], scope: _LinuxTaskScope, observer: _LinuxMetadataObserver,
+    held: dict[int, _LinuxSelfTaskHold], sample: _LinuxTaskSample, controls: _LinuxCheckpoint,
+) -> None:
+    """在 scope 与 held 仍有效时复验实际调用者和 fresh 来源，变化时抛固定错误。"""
+    code = "SELF_UNPROVEN"
+    pid = _linux_native(controls, os.getpid, code=code)
+    tid = _linux_native(controls, threading.get_native_id, code=code)
+    if type(pid) is not int or pid != observer.pid or type(tid) is not int or tid != observer.tid:
+        raise _LinuxTaskSourceError(code)
+    fresh_root = _linux_fresh_root(handles, scope, controls)
+    fresh_observer = _linux_open_metadata_observer(handles, fresh_root, pid, controls, before=observer)
+    with _linux_reclassify_proc("PROCFS_DRIFT"):
+        _linux_verify_pidfd(fresh_observer.info, scope.target.pidfd, pid, controls)
+        fresh_pid = _linux_reopen_pid(handles, fresh_root, scope.target, controls, code="PROCFS_DRIFT")
+    with _linux_reclassify_proc("TASK_ROSTER_DRIFT"):
+        fresh_tasks, _ = _linux_open_proc_slot(handles, fresh_pid, "task", controls, directory=True, code="TASK_ROSTER_DRIFT")
+    if _linux_self_proc_identity(scope.tasks, controls) != _linux_self_proc_identity(fresh_tasks, controls):
+        raise _LinuxTaskSourceError("TASK_ROSTER_DRIFT")
+    _linux_verify_self_task_sources(fresh_tasks, held, controls)
+    _linux_check_roster(sample.tasks, partial(_linux_read_held_self_roster, scope.tasks, held, controls))
+
+
+def _read_linux_self_task_source(*, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1) -> _LinuxTaskSample:
+    """见证当前内核调用者的完整 task/FD 双轮，使用共享预算，失证抛固定错误。"""
+    _linux_validate_task_controls(controls)
+    _linux_metadata_profile(controls)
+    pid = _linux_native(controls, os.getpid, code="SELF_UNPROVEN")
+    if type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31:
+        raise _LinuxTaskSourceError("SELF_UNPROVEN")
+    if budget.available_held_fds < _LINUX_SELF_BASE_HELD_FDS:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    budget.available_held_fds -= _LINUX_SELF_BASE_HELD_FDS
+    reserved_tasks = 0
+    try:
+        with _linux_holding() as handles:
+            scope = _linux_observation_scope(handles, pid, pid, controls, metadata=True)
+            observer = scope.observer
+            if observer is None:
+                raise _LinuxTaskSourceError("SELF_UNPROVEN")
+            rows = _linux_roster(scope.tasks, pid, controls)
+            live_tids = {row.tid for row in rows if not row.dead}
+            if pid not in live_tids or observer.tid not in live_tids:
+                raise _LinuxTaskSourceError("SELF_UNPROVEN")
+            task_fds = len(rows) * _LINUX_SELF_HELD_FDS_PER_TASK
+            if budget.available_held_fds < task_fds:
+                raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+            budget.available_held_fds -= task_fds
+            reserved_tasks = task_fds
+            held = _linux_prepare_self_tasks(handles, scope.tasks, rows, controls)
+            sample = _linux_sample(
+                pid, partial(_linux_read_held_self_roster, scope.tasks, held, controls),
+                partial(_linux_scan_held_self_task, held, controls, budget=budget), controls,
+            )
+            _linux_finish_self_task_source(handles, scope, observer, held, sample, controls)
+    finally:
+        budget.available_held_fds += _LINUX_SELF_BASE_HELD_FDS + reserved_tasks
+    controls.check()
+    return sample
