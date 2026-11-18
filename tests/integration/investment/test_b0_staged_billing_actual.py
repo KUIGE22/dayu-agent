@@ -540,6 +540,110 @@ def test_staged_actual_settlement_has_one_writer_under_contention(
         assert _read_actual_write_xid(admin, keys) == writer_xid
 
 
+def _open_next_budget_period(
+    admin: Engine, keys: Row, original_account: dict[str, JsonValue], period_end: datetime,
+) -> tuple[str, datetime]:
+    """在隔离库跨过原期末，按原账户系列写入空的新期，返回新行和期末，写入失败时传播异常。"""
+    next_end = period_end + timedelta(days=1)
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '25s'")
+        conn.execute(text("""
+            SELECT pg_catalog.pg_sleep(GREATEST(0,
+                EXTRACT(EPOCH FROM CAST(:period_end AS timestamptz) - pg_catalog.clock_timestamp())))
+        """), {"period_end": period_end})
+        opened_at = writers._clock(conn)
+        assert period_end <= opened_at < next_end
+        new_account = {
+            **original_account, "budget_account_version": 2, "period_start": period_end, "period_end": next_end,
+            "terminal_charged_minor": 0, "applied_adjustment_minor": 0, "effective_committed_minor": 0,
+            "open_hold_minor": 0, "row_version": 0, "created_at": opened_at,
+        }
+        retained = conn.execute(text("""
+            INSERT INTO dayu_platform.model_budget_accounts AS b
+            SELECT r.* FROM pg_catalog.json_populate_record(
+                NULL::dayu_platform.model_budget_accounts, CAST(:row AS json)) AS r
+            RETURNING row_to_json(b)::text
+        """), {"row": dumps(new_account, default=str)}).scalar_one()
+    assert isinstance(retained, str)
+    return retained, next_end
+
+
+def test_late_actual_settlement_keeps_the_original_budget_period(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收隔离库内原期估算及新期实付，跨期归属或持久重放不一致时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    counts = complete._P09_COMPLETE_COUNTS
+    keys, observed, result = complete._prepare_complete(admin, app, counts, budget_period_end_after=timedelta(seconds=20))
+    assert isinstance(period_start := keys["period_start"], datetime)
+    assert isinstance(period_end := keys["period_end"], datetime)
+    assert isinstance(observed_at := observed["occurred_at"], datetime)
+    assert period_start <= observed_at < period_end
+    with admin.begin() as conn:
+        _install_actual_lane(conn)
+
+    net = 3
+    with (
+        _reviewer_engine(admin) as reviewer,
+        system_login.staged_system_engine(admin) as bill_writer,
+        system_login.staged_system_engine(admin) as cost_writer,
+    ):
+        pending = writers._call(bill_writer, writers._O31, writers._bill_request(bill_writer, keys, observed))
+        initial = {**keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"]}
+        estimate = writers._call(cost_writer, complete._ESTIMATE, initial)
+        complete._check_estimate(admin, keys, result, estimate, counts, Decimal(4))
+        assert isinstance(estimated_at := estimate["created_at"], datetime)
+        assert observed_at <= estimated_at < period_end
+        assert all(estimate[key] == keys[key] for key in native_cost._BUDGET)
+
+        original = writers._snapshot(admin, keys)
+        original_account = writers._only_row(original, writers._Q26)
+        assert (original_account["budget_account_version"], original_account["state"]) == (1, "ACTIVE")
+        next_account, next_end = _open_next_budget_period(admin, keys, original_account, period_end)
+
+        source = _export_request(keys, observed, net, "cross-budget-period")
+        _approve_export(reviewer, source)
+        imported = writers._commit_and_replay(bill_writer, _IMPORT, source, monkeypatch)
+        _check_import(admin, keys, source, imported, observed, net)
+        assert isinstance(batch_json := imported["batch_json"], str)
+        batch: dict[str, JsonValue] = loads(batch_json)
+        assert isinstance(imported_stamp := batch["created_at"], str)
+        imported_at = datetime.fromisoformat(imported_stamp)
+        assert period_end <= imported_at < next_end
+
+        match_params = {**keys, **imported, "prior_match_sha256": pending["match_sha256"]}
+        matched = writers._commit_and_replay(bill_writer, _MATCH, match_params, monkeypatch)
+        _check_match(admin, keys, pending, imported, matched, observed)
+        assert all(matched[key] == keys[key] for key in (
+            *native_cost._EXPERIMENT, "invocation_id", "invocation_version", "intent_sha256",
+            "pricing_snapshot_id", "pricing_snapshot_version", "pricing_snapshot_sha256",
+        ))
+        before_actual = writers._snapshot(admin, keys)
+        assert set(before_actual[writers._Q26]) == {*original[writers._Q26], next_account}
+
+        actual_params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
+        actual = writers._commit_and_replay(cost_writer, _ACTUAL, actual_params, monkeypatch)
+        assert (actual["cost_resolution_version"], actual["effective_cost_basis"], actual["billing_status"],
+                actual["effective_charge_minor"], actual["adjustment_minor"]) == (2, "ACTUAL", "MATCHED", net, net - 4)
+        assert all(actual[key] == estimate[key] for key in native_cost._BUDGET)
+        assert isinstance(settled_at := actual["created_at"], datetime)
+        assert imported_at <= settled_at < next_end
+        after_actual = writers._snapshot(admin, keys)
+        # 单独比较新期完整行，再复用原预约及有符号预算流水的核对。
+        assert len(after_actual[writers._Q26]) == 2 and next_account in after_actual[writers._Q26]
+        original_after = tuple(raw for raw in after_actual[writers._Q26] if raw != next_account)
+        _check_adjustment(
+            {**before_actual, writers._Q26: original[writers._Q26]},
+            {**after_actual, writers._Q26: original_after},
+            actual, net,
+        )
+        writers._verify_cost_authority(admin, keys, actual, estimate, actual)
+        assert writers._call(cost_writer, _ACTUAL, initial) == estimate
+        assert writers._call(cost_writer, _ACTUAL, actual_params) == actual
+        assert writers._snapshot(admin, keys) == after_actual
+
+
 def test_late_invoice_does_not_reopen_initial_unavailable_billing(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

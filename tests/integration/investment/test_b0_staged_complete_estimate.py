@@ -1,7 +1,7 @@
 """验收 COMPLETE 原生回执、配置估算舍入和成本前驱重放。"""
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from hashlib import sha256
 from json import loads
@@ -168,10 +168,10 @@ def _settle_p09_complete(conn: Connection, unit: Row) -> Row:
 
 
 def _prepare_complete(
-    admin: Engine, app: Engine, counts: tuple[int, ...],
+    admin: Engine, app: Engine, counts: tuple[int, ...], *, budget_period_end_after: timedelta | None = None,
 ) -> tuple[Row, Row, Row]:
-    """提交原 O01，并种入由原字节派生的合成 Q31 和物理首条 I/O 前驱。"""
-    keys, _ = no_send._prepare(admin, app, o01_outcome=None)
+    """按用量和可选账期在隔离引擎返回原调用、I/O 回执和 Q31，写入失败时传播异常。"""
+    keys, _ = no_send._prepare(admin, app, o01_outcome=None, budget_period_end_after=budget_period_end_after)
     arc = {**keys, "id": keys["correlation_id"]}
     envelope, usage_hash = _complete_outcome(keys, arc, counts)
     outcome = commit_generic_fixture(app, arc, envelope=envelope)
