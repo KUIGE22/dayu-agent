@@ -29,7 +29,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias, cast
-from types import TracebackType as _Traceback
+from types import ModuleType, TracebackType as _Traceback
 from unittest.mock import Mock
 
 import pytest
@@ -45,7 +45,17 @@ _OUTPUT_CAP = 1048576
 _STAGE_NS = 120000000000
 _CLEANUP_NS = 2000000000
 _GROUPS = ("browser", "web", "test", "dev")
-_COUNTS = (24, 2, 1, 6, 8)
+_COUNTS = (25, 2, 1, 6, 8)
+_DEPENDENCY_TOTAL = 42
+_PSUTIL_REQUIREMENT = "psutil>=7.2.2,<7.3.0"
+_PSUTIL_ROW = b'["BASE","psutil",[],["<7.3.0",">=7.2.2"]]'
+_LEGACY_IMPORT_SHA256 = "b026350e44a8f82f0fe322881438d64258f2b836fae77a4ff5ce9529bfccf8ed"
+_SUCCESSOR_IMPORT_SHA256 = "697eaef57fd3fc278d3593cf7db4d3a4a396ecfefce2bc5e2a27507a5898f359"
+_IMPORT_BYTES = 2369
+_IMPORT_REPLACEMENTS = ((b"len(src)==41", b"len(src)==42"), (b"len(wheel)==41", b"len(wheel)==42"))
+_IMPORT_CHANGED_OFFSETS = (1444, 1871)
+_LEGACY_RECIPE_SHA256 = "a35ab250da88a422066aef433ef522119226b1821952ed48f2b6edad7b3bf26c"
+_SUCCESSOR_PROFILE = "F0_CORE_P3A_C5_SUCCESSOR_V1"
 _NAME = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[([A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*)\])?((?:(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9][A-Za-z0-9._*+!-]*)(?:,(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9][A-Za-z0-9._*+!-]*)*)")
 _SPEC = re.compile(r"(===|==|!=|~=|<=|>=|<|>)([A-Za-z0-9][A-Za-z0-9._*+!-]*)")
 pytestmark = pytest.mark.unit
@@ -148,6 +158,50 @@ def _import_code(recipe: dict[str, str]) -> bytes:
     assert code.isascii() and len(code) == 2369
     assert hashlib.sha256(code).hexdigest() == "b026350e44a8f82f0fe322881438d64258f2b836fae77a4ff5ce9529bfccf8ed"
     return code
+
+
+def _require_successor_import_delta(legacy: bytes, successor: bytes) -> None:
+    """核唯一两个计数字节及机械反向恢复，不改变历史程序。
+
+    Args:
+        legacy: fixture校验后的历史原程序。
+        successor: 当前派生程序。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 任一前像、位置、长度或反向恢复不符。
+    """
+    assert len(legacy) == len(successor) == _IMPORT_BYTES
+    assert hashlib.sha256(legacy).hexdigest() == _LEGACY_IMPORT_SHA256
+    assert hashlib.sha256(successor).hexdigest() == _SUCCESSOR_IMPORT_SHA256
+    assert (
+        tuple(index for index, (before, after) in enumerate(zip(legacy, successor, strict=True)) if before != after)
+        == _IMPORT_CHANGED_OFFSETS
+    )
+    restored = successor
+    for before, after in _IMPORT_REPLACEMENTS:
+        assert legacy.count(before) == successor.count(after) == 1
+        restored = restored.replace(after, before, 1)
+    assert restored == legacy
+
+
+def _p3a_successor_import_code(recipe: dict[str, str]) -> bytes:
+    """从已核历史程序仅派生41到42两个count断言，保留原parser及installed完整比较。
+
+    Args:
+        recipe: 原fixture的历史Recipe。
+    Returns:
+        已核2369byte当前successor程序。
+    Raises:
+        AssertionError: 原序列或派生差异不符。
+    """
+    legacy = _import_code(recipe)
+    successor = legacy
+    for before, after in _IMPORT_REPLACEMENTS:
+        assert successor.count(before) == 1
+        successor = successor.replace(before, after, 1)
+    _require_successor_import_delta(legacy, successor)
+    return successor
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,13 +498,33 @@ def _requirement(group: str, raw: str) -> bytes:
     return _wire([group, _normalized(match.group(1)), list(extras), list(sorted(specs))])
 
 
+def _require_current_psutil(rows: Sequence[bytes]) -> None:
+    """独立锁唯一normalized psutil的精确BASE声明，不从实际源值构建期望。
+
+    Args:
+        rows: 严格parser已产生的canonical依赖行。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 缺失、重复、extra或bounds与固定期望不同。
+        ValueError: 非法JSON行。
+    """
+    selected: list[bytes] = []
+    for row in rows:
+        decoded = cast(_Json, json.loads(row))
+        assert type(decoded) is list and len(decoded) == 4
+        if _text(decoded[1]) == "psutil":
+            selected.append(row)
+    assert selected == [_PSUTIL_ROW]
+
+
 def _source_dependencies(project: _Record) -> tuple[bytes, ...]:
-    """读取24+17完整source multiset并拒绝缺组/额外组/重复。
+    """读取25+17完整source multiset并拒绝缺组/额外组/重复。
 
     Args:
         project: copied pyproject的project表。
     Returns:
-        排序唯一41行。
+        排序唯一42行。
     Raises:
         AssertionError: 任一精确组或声明不符。
     """
@@ -459,12 +533,13 @@ def _source_dependencies(project: _Record) -> tuple[bytes, ...]:
     groups = [("BASE", _strings(project["dependencies"]))] + [(group, _strings(optional[group])) for group in _GROUPS]
     assert tuple(len(values) for _, values in groups) == _COUNTS
     rows = [_requirement(group, raw) for group, values in groups for raw in values]
-    assert len(rows) == len(set(rows)) == 41
+    assert len(rows) == len(set(rows)) == _DEPENDENCY_TOTAL
+    _require_current_psutil(rows)
     return tuple(sorted(rows))
 
 
 def _wheel_dependencies(name: str, extras: Sequence[str], requirements: Sequence[str]) -> tuple[bytes, ...]:
-    """核installed/wheel metadata完整41行和精确literal分发名。
+    """核installed/wheel metadata完整42行和精确literal分发名。
 
     Args:
         name: METADATA Name。
@@ -485,7 +560,8 @@ def _wheel_dependencies(name: str, extras: Sequence[str], requirements: Sequence
             match = re.fullmatch(r' extra == "(browser|web|test|dev)"', marker)
             assert match is not None
             rows.append(_requirement(match.group(1), requirement))
-    assert len(rows) == len(set(rows)) == 41
+    assert len(rows) == len(set(rows)) == _DEPENDENCY_TOTAL
+    _require_current_psutil(rows)
     return tuple(sorted(rows))
 
 
@@ -543,7 +619,7 @@ def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source:
     Args:
         path: 唯一wheel。
         version: copied project版本。
-        dependency_rows: source完整41行。
+        dependency_rows: source完整42行。
         source: verified copy。
     Returns:
         wheel和runtime内容摘要。
@@ -961,7 +1037,7 @@ def _smoke(tmp_path: Path) -> _Record:
     protected = _protected_roots()
     tools = _tool_audit()
     expected_rows: tuple[_FileRow, ...] | None = None
-    receipt: _Record = {"wheel_smoke": "EPHEMERAL_NON_AUTHORITATIVE", "persistent_install": False, "deployment_readiness": False, "global_zero_write_claim": False, "source_authority_root": str(authority), "tool_binding": tools, "forbidden_projection": "named_root_metadata_only_plus_authorized_selected_source_complete_bytes", "stages": []}
+    receipt: _Record = {"wheel_smoke": "EPHEMERAL_NON_AUTHORITATIVE", "persistent_install": False, "deployment_readiness": False, "global_zero_write_claim": False, "source_authority_root": str(authority), "tool_binding": tools, "forbidden_projection": "named_root_metadata_only_plus_authorized_selected_source_complete_bytes", "stages": [], "validation_profile": _SUCCESSOR_PROFILE, "legacy_recipe_sha256": _LEGACY_RECIPE_SHA256, "legacy_import_sha256": _LEGACY_IMPORT_SHA256, "successor_import_sha256": _SUCCESSOR_IMPORT_SHA256, "dependency_group_counts": list(_COUNTS)}
     stages: list[_Json] = []
     receipt["stages"] = stages
     with ExitStack() as stack:
@@ -995,7 +1071,7 @@ def _smoke(tmp_path: Path) -> _Record:
                     receipt["wheel"] = _wheel(wheels[0], version, dependencies, copied)
                     python = str(root / "venv/bin/python")
                     stages.append(_run_stage((python, "-I", "-B", "-m", "pip", "install", "--no-deps", "--no-index", "--disable-pip-version-check", "--no-cache-dir", "--no-compile", str(wheels[0])), environment))
-                    stages.append(_run_stage((python, "-I", "-B", "-c", _import_code(recipe).decode(), str(root / "venv"), str(copied / "pyproject.toml")), environment))
+                    stages.append(_run_stage((python, "-I", "-B", "-c", _p3a_successor_import_code(recipe).decode(), str(root / "venv"), str(copied / "pyproject.toml")), environment))
                     assert _record(stages[3])["stdout"] == recipe["import_success_stdout"].replace("\\n", "\n")
                     assert _record(stages[3])["stderr"] == ""
                     stages.append(_run_stage((str(root / "venv/bin/dayu-host-store-v3"),), environment))
@@ -1053,7 +1129,7 @@ def _definition_source(source: str, name: str) -> str:
 
 
 def _synthetic_project() -> _Record:
-    """建立41行完整synthetic PEP508输入，不读取主仓业务。
+    """建立42行完整synthetic PEP508输入，不读取主仓业务。
 
     Args:
         无。
@@ -1063,7 +1139,9 @@ def _synthetic_project() -> _Record:
         无。
     """
     optional: _Record = {group: [f"{group}-dep{index}>=1,<3" for index in range(count)] for group, count in zip(_GROUPS, _COUNTS[1:], strict=True)}
-    return {"name": "dayu-agent", "version": "1.2.3", "readme": "README.md", "license": {"file": "LICENSE"}, "scripts": {"dayu-host-store-v3": "dayu.packaging.host_store_v3.runtime_broker:main"}, "dependencies": [f"base-dep{index}>=1,<3" for index in range(24)], "optional-dependencies": optional}
+    base: list[_Json] = [f"base-dep{index}>=1,<3" for index in range(24)]
+    base.append(_PSUTIL_REQUIREMENT)
+    return {"name": "dayu-agent", "version": "1.2.3", "readme": "README.md", "license": {"file": "LICENSE"}, "scripts": {"dayu-host-store-v3": "dayu.packaging.host_store_v3.runtime_broker:main"}, "dependencies": base, "optional-dependencies": optional}
 
 
 def _synthetic_requirements(project: _Record) -> list[str]:
@@ -1072,7 +1150,7 @@ def _synthetic_requirements(project: _Record) -> list[str]:
     Args:
         project: synthetic project。
     Returns:
-        41个metadata原声明。
+        42个metadata原声明。
     Raises:
         AssertionError: 值类型不符。
     """
@@ -1200,8 +1278,8 @@ def test_held_source_detects_post_manifest_content_drift(tmp_path: Path) -> None
             assert source.rows != second.rows
 
 
-def test_pep508_full_41_rows_and_operator_order_only_equal() -> None:
-    """完整41行必须相等，operator顺序变化保持同一含义。
+def test_pep508_full_42_rows_and_operator_order_only_equal() -> None:
+    """完整42行必须相等，operator顺序变化保持同一含义。
 
     Args:
         无。
@@ -1235,7 +1313,7 @@ def test_pep508_rejects_grammar_duplicate_url_marker_and_whitespace(requirement:
 
 @pytest.mark.parametrize("mutation", ("missing_base", "extra_base", "changed_bound", "duplicate_base", "missing_optional", "extra_optional", "changed_optional", "duplicate_optional", "missing_group", "unknown_group", "reordered_group", "wheel_marker", "wheel_foreign", "wheel_conjunction", "wheel_bad_extra", "wheel_url", "extra_missing", "extra_additional", "metadata_underscore", "metadata_other"))
 def test_full_dependency_multiset_rejects_every_frozen_hostile(mutation: str) -> None:
-    """source/wheel的所有冻结变异都破坏完整41行等价或严格语法。
+    """source/wheel的所有冻结变异都破坏完整42行等价或严格语法。
 
     Args:
         mutation: 固定敌手分区。
@@ -1976,3 +2054,291 @@ def test_every_postspawn_setup_failure_cleans_group_waits_and_closes_pipes(case:
     if case in ("enter", "fileno", "nonblocking", "register"):
         assert selector.closed
     assert selector_factory.call_count == (0 if case == "capture_allocation" else 1)
+
+
+def test_p3a_successor_retains_history_and_only_two_count_bytes() -> None:
+    """独立核历史前像、exact byte delta和反向恢复，不把successor称原Recipe。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 程序边界或历史语义变化。
+    """
+    recipe = _recipe()
+    legacy = _import_code(recipe)
+    successor = _p3a_successor_import_code(recipe)
+    assert len(legacy) == len(successor) == 2369
+    assert hashlib.sha256(legacy).hexdigest() == "b026350e44a8f82f0fe322881438d64258f2b836fae77a4ff5ce9529bfccf8ed"
+    assert hashlib.sha256(successor).hexdigest() == "697eaef57fd3fc278d3593cf7db4d3a4a396ecfefce2bc5e2a27507a5898f359"
+    assert [i for i in range(len(legacy)) if legacy[i] != successor[i]] == [1444, 1871]
+    assert bytes(successor[i] if i not in (1444, 1871) else ord("1") for i in range(len(successor))) == legacy
+    comparisons = [ast.unparse(node) for node in ast.walk(ast.parse(successor)) if isinstance(node, ast.Compare)]
+    assert "len(src) == 42" in comparisons and "len(wheel) == 42" in comparisons
+    assert "len(src) == 41" in legacy.decode().replace("==", " == ")
+    assert recipe["pep508_source_groups"].startswith("BASE:24,") and recipe["pep508_source_groups"].endswith("total41")
+    assert _source_dependencies(_synthetic_project()).count(b'["BASE","psutil",[],["<7.3.0",">=7.2.2"]]') == 1
+
+
+@pytest.mark.parametrize("case", ("unchanged", "source_only", "wheel_only", "third_byte", "appended", "wrong_legacy"))
+def test_p3a_successor_rejects_any_other_payload_change(case: str) -> None:
+    """少改、额外修改或历史前像变化均不能成为active程序。
+
+    Args:
+        case: 纯bytes变异。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 非唯一delta被接受。
+    """
+    legacy = _import_code(_recipe())
+    successor = _p3a_successor_import_code(_recipe())
+    if case == "unchanged":
+        successor = legacy
+    elif case == "source_only":
+        successor = legacy.replace(b"len(src)==41", b"len(src)==42", 1)
+    elif case == "wheel_only":
+        successor = legacy.replace(b"len(wheel)==41", b"len(wheel)==42", 1)
+    elif case == "third_byte":
+        successor = successor.replace(b"import importlib.metadata", b"import importlib.metadatx", 1)
+    elif case == "appended":
+        successor += b"\n"
+    else:
+        legacy = legacy.replace(b"import importlib.metadata", b"import importlib.metadatx", 1)
+    with pytest.raises(AssertionError):
+        _require_successor_import_delta(legacy, successor)
+
+
+def _mutate_psutil_project(project: _Record, mutation: str) -> None:
+    """保持合法组数时变异psutil的来源/界限，返回前写回合成project。
+
+    Args:
+        project: 独占合成输入。
+        mutation: 固定缺失、额外或声明变异。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 非预期case或源不含唯一精确声明。
+    """
+    base = _strings(project["dependencies"])
+    assert base.count("psutil>=7.2.2,<7.3.0") == 1
+    index = base.index("psutil>=7.2.2,<7.3.0")
+    replacements = {
+        "filler": "unrelated-replacement>=1",
+        "wrong_lower": "psutil>=7.2.1,<7.3.0",
+        "wrong_upper": "psutil>=7.2.2,<7.4.0",
+        "requirement_extra": "psutil[synthetic]>=7.2.2,<7.3.0",
+    }
+    if mutation == "missing":
+        base.pop(index)
+    elif mutation == "extra":
+        base.append("unrelated-extra>=1")
+    elif mutation == "duplicate_normalized":
+        base[0] = "PSUtil>=7.2.2,<7.4.0"
+    elif mutation == "only_optional":
+        base[index] = "unrelated-replacement>=1"
+        optional = _record(project["optional-dependencies"])
+        optional["web"] = ["psutil>=7.2.2,<7.3.0"]
+    else:
+        assert mutation in replacements
+        base[index] = replacements[mutation]
+    project["dependencies"] = list(base)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "missing",
+        "extra",
+        "filler",
+        "wrong_lower",
+        "wrong_upper",
+        "requirement_extra",
+        "duplicate_normalized",
+        "only_optional",
+    ),
+)
+def test_p3a_source_requires_exact_unique_direct_psutil(mutation: str) -> None:
+    """锁/工具中的transitive可用性不能代替完整42行中的唯一BASE声明。
+
+    Args:
+        mutation: 合成source变异。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 缺psutil但generic补足或错误direct声明被接受。
+    """
+    project = _synthetic_project()
+    _mutate_psutil_project(project, mutation)
+    with pytest.raises(AssertionError):
+        _source_dependencies(project)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "missing",
+        "extra",
+        "filler",
+        "wrong_lower",
+        "wrong_upper",
+        "requirement_extra",
+        "duplicate_normalized",
+        "only_optional",
+    ),
+)
+def test_p3a_wheel_requires_exact_unique_direct_psutil(mutation: str) -> None:
+    """独立metadata侧变异，不依赖source先失败来掩盖wheel oracle。
+
+    Args:
+        mutation: 合成wheel声明变异。
+    Returns:
+        无。
+    Raises:
+        AssertionError: metadata的psutil漂移被接受。
+    """
+    project = _synthetic_project()
+    expected = _source_dependencies(project)
+    _mutate_psutil_project(project, mutation)
+    with pytest.raises(AssertionError):
+        _wheel_dependencies("dayu-agent", _GROUPS, _synthetic_requirements(project))
+    assert len(expected) == 42
+
+
+def _execute_installed_successor(
+    source: Path,
+    virtualenv: Path,
+    requirements: Sequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str = "dayu-agent",
+    extras: Sequence[str] = _GROUPS,
+) -> None:
+    """真实exec已核successor，仅替底层installed metadata与owned runtime模块身份。
+
+    Args:
+        source: owned copied pyproject所在根。
+        virtualenv: owned venv路径身份。
+        requirements: 完整合成installed Requires-Dist。
+        monkeypatch: 标准库metadata/module注入生命周期。
+        name: 合成METADATA Name。
+        extras: 合成Provides-Extra顺序。
+    Returns:
+        无。
+    Raises:
+        AssertionError: successor的真实任一谓词失败。
+        OSError: owned测试文件创建失败。
+    """
+    metadata = email.parser.Parser().parsestr(
+        "Metadata-Version: 2.4\nName: "
+        + name
+        + "\n"
+        + "".join("Provides-Extra: " + group + "\n" for group in extras)
+        + "".join("Requires-Dist: " + raw + "\n" for raw in requirements)
+    )
+    distribution = Mock()
+    distribution.metadata = metadata
+    distribution.requires = list(requirements)
+    distribution.entry_points = [
+        importlib.metadata.EntryPoint(
+            name="dayu-host-store-v3", value="dayu.packaging.host_store_v3.runtime_broker:main", group="console_scripts"
+        )
+    ]
+    lookup = Mock(return_value=distribution)
+    monkeypatch.setattr(importlib.metadata, "distribution", lookup)
+    runtime_file = virtualenv / "lib/runtime_broker.py"
+    runtime_file.parent.mkdir(parents=True, mode=0o700)
+    runtime_file.write_bytes(b'"""synthetic module identity only; never executed."""\n')
+    modules = [
+        ModuleType(module_name)
+        for module_name in (
+            "dayu",
+            "dayu.packaging",
+            "dayu.packaging.host_store_v3",
+            "dayu.packaging.host_store_v3.runtime_broker",
+        )
+    ]
+    for module in modules:
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    for parent, child in zip(modules, modules[1:], strict=False):
+        parent.__dict__["__path__"] = []
+        parent.__dict__[child.__name__.rsplit(".", 1)[1]] = child
+    modules[-1].__file__ = str(runtime_file)
+    monkeypatch.setattr(sys, "argv", ["-c", str(virtualenv), str(source / "pyproject.toml")])
+    try:
+        exec(_p3a_successor_import_code(_recipe()).decode("ascii"), {})
+    finally:
+        lookup.assert_called_once_with("dayu-agent")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "none",
+        "missing",
+        "extra",
+        "filler",
+        "wrong_lower",
+        "wrong_upper",
+        "requirement_extra",
+        "duplicate_normalized",
+        "only_optional",
+        "other_41_row",
+        "metadata_name",
+        "extra_order",
+        "foreign_marker",
+    ),
+)
+def test_p3a_installed_program_checks_complete_42_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    """完整运行真实installed比较，不以fake owner的IMPORT_OK代替第4stage谓词。
+
+    Args:
+        tmp_path: owned合成源和venv身份根。
+        monkeypatch: 仅底层metadata/module注入。
+        capsys: 核成功固定输出与失败零输出。
+        mutation: 单侧installed变异，source保持正确25+17。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 错误metadata通过或合法42失败。
+    """
+    source = _tiny_source(tmp_path)
+    project = _complete_tiny_project(source)
+    installed = _synthetic_project()
+    assert len(_source_dependencies(project)) == 42
+    if mutation in (
+        "missing",
+        "extra",
+        "filler",
+        "wrong_lower",
+        "wrong_upper",
+        "requirement_extra",
+        "duplicate_normalized",
+        "only_optional",
+    ):
+        _mutate_psutil_project(installed, mutation)
+    elif mutation == "other_41_row":
+        base = _strings(installed["dependencies"])
+        base[0] = "base-dep0>=2,<3"
+        installed["dependencies"] = list(base)
+    requirements = _synthetic_requirements(installed)
+    if mutation == "foreign_marker":
+        requirements[-1] = "dev-dep7>=1; python_version == '3'"
+    extras = tuple(reversed(_GROUPS)) if mutation == "extra_order" else _GROUPS
+    name = "dayu_agent" if mutation == "metadata_name" else "dayu-agent"
+    if mutation == "none":
+        _execute_installed_successor(source, tmp_path / "venv", requirements, monkeypatch, name=name, extras=extras)
+        captured = capsys.readouterr()
+        assert captured.out == _recipe()["import_success_stdout"].replace("\\n", "\n")
+        assert captured.err == ""
+    else:
+        with pytest.raises(AssertionError):
+            _execute_installed_successor(source, tmp_path / "venv", requirements, monkeypatch, name=name, extras=extras)
+        captured = capsys.readouterr()
+        assert captured.out == captured.err == ""

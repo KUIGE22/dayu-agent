@@ -54,7 +54,7 @@
 - `tests/packaging/test_host_store_v3_p0_contract_goldens.py` 核对冻结 V9 的公共接口、25 份完整载荷及 1944 行准入矩阵的原字节和严格投影。准入测试逐行调用公开编解码、决策和准入入口，并覆盖 10 个时钟边界、12 个路径输入和 11 个路径长度边界。合成启动器清单覆盖空状态、PROCESS 和三种文件描述符角色。
 - `tests/packaging/test_host_store_v3_runtime_broker.py` 验证 P0 固定 NOT_ACTIVATED 回执、四个公开符号、参数拒绝、静态调用图和零运行时资源访问。
 - `tests/packaging/test_host_store_v3_admission_matrix.py` 通过 13 个真实启动与迁移入口检验合成维护标记。共享运行时先在 PDF gate 初始化 HostStore 时拒绝。测试核对实际准入范围、零 SQLite 调用和入口检查顺序，并拒绝新增独立 SQLite 打开入口的合成源码。
-- `tests/packaging/test_host_store_v3_package_distribution.py` 验证 P0 的五阶段临时分发。测试从受控源码副本构建 wheel，核对 41 项依赖元数据，并验证隔离导入和命令行回执。异常路径测试验证进程组与临时文件清理。
+- `tests/packaging/test_host_store_v3_package_distribution.py` 保留 P0 五阶段临时分发及历史 41 项 Recipe；P3a successor 核对当前 25+17=42 项完整依赖元数据、隔离导入、命令行回执与异常清理。临时 wheel 的 no-deps 安装不代表完整依赖安装、持久安装或部署接受。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`
