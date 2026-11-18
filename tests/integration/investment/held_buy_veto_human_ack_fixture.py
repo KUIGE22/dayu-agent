@@ -21,6 +21,7 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_ledger_safety_incident as o45
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.synthetic_brief_session_fixture import verify_synthetic_session_ack
 
 _SETTLED_PARENT = text("""
     SELECT t.* FROM dayu_platform.shadow_ledger_transactions t
@@ -179,4 +180,5 @@ def publish_and_ack_held_buy_veto_brief_fixture(
     v6._assert_rejected(app, bounded._HUMAN_ACK, {**written, **actor, "brief_sha256": "f" * 64},
                         "23514", "PUBLISHED_BRIEF_ACK_TARGET_INVALID")
     threshold._verify_application_adapter(admin, app, written, actor, monkeypatch)
+    verify_synthetic_session_ack(admin, app, written, actor, monkeypatch)
     return written
