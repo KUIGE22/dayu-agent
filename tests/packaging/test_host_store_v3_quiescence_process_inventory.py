@@ -111,9 +111,13 @@ class _ClockViewWitness(TypedDict):
     time_namespace: tuple[int, int]
     ticks_per_second: int
     ticks: int
+    parent_ticks: int
     target_create: str
     parent_create: str
     parent_pid: int
+    boot_digest: str
+    target_start_digest: str
+    parent_start_digest: str
 
 
 class _MetadataFdTracker:
@@ -755,6 +759,57 @@ def _read_metadata_with_fd_peak(
     return sample
 
 
+def _fixture_identity_digest(domain: bytes, fields: dict[str, str | int]) -> str:
+    """独立计算给定的 BOOT 或 START 帧摘要，字段格式失配时抛异常。"""
+    body = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("ascii")
+    return hashlib.sha256(domain + b"\0" + len(body).to_bytes(4, "big") + body).hexdigest()
+
+
+def _verify_native_identities(sample: source._LinuxProcessMetadataSample, pid: int, ppid: int) -> None:
+    """从自有子进程及实际父的原生字段核对类型化身份，任何不符时拒绝。"""
+    proc = Path(_PROC)
+    boot_token = (proc / "sys/kernel/random/boot_id").read_bytes().removesuffix(b"\n").decode("ascii")
+    btime = int(next(line.split()[1] for line in (proc / "stat").read_bytes().splitlines() if line.startswith(b"btime ")))
+    hz = os.sysconf("SC_CLK_TCK")
+    boot = _fixture_identity_digest(
+        b"DAYU_F0_CORE_PROCESS_BOOT_V1", {"native_boot_token": boot_token, "os_family": "LINUX"},
+    )
+    for start, credentials, expected_pid in (
+        (sample.start, sample.credentials, pid), (sample.parent.start, sample.parent.credentials, ppid),
+    ):
+        directory = proc / str(expected_pid)
+        stat_fields = (directory / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        ticks = int(stat_fields[19])
+        if expected_pid == pid:
+            assert int(stat_fields[1]) == ppid
+        created = (btime + ticks / hz).hex()
+        expected_start = _fixture_identity_digest(
+            b"DAYU_F0_CORE_PROCESS_START_V1",
+            {"boot_identity_sha256": boot, "create_time_ieee754_hex": created, "os_family": "LINUX", "pid": expected_pid},
+        )
+        assert (start.os_family, start.pid, start.boot_identity_sha256) == ("LINUX", expected_pid, boot)
+        assert (start.create_time_ieee754_hex, start.kernel_start_token, start.process_start_identity_sha256) == (
+            created, f"LINUX_TICKS:{ticks}", expected_start,
+        )
+        status = (directory / "status").read_bytes().splitlines()
+        uids = tuple(map(int, next(line for line in status if line.startswith(b"Uid:")).split()[1:]))
+        gids = tuple(map(int, next(line for line in status if line.startswith(b"Gid:")).split()[1:]))
+        assert (credentials.real_uid, credentials.effective_uid, credentials.saved_uid, credentials.fs_uid) == uids
+        assert (credentials.real_gid, credentials.effective_gid, credentials.saved_gid, credentials.fs_gid) == gids
+
+
+def _retained_start_bytes(sample: source._LinuxProcessMetadataSample) -> int:
+    """按目标及父启动字段的字节计实际留存量，无 I/O。"""
+    return sum(
+        len(field.encode("ascii"))
+        for start in (sample.start, sample.parent.start)
+        for field in (
+            start.os_family, start.boot_identity_sha256, start.create_time_ieee754_hex,
+            start.kernel_start_token, start.process_start_identity_sha256,
+        )
+    )
+
+
 def _verify_metadata_target(
     child: subprocess.Popen[bytes], tid: int, observed: source._LinuxProcessMetadataSample, workspace: Path,
 ) -> None:
@@ -771,6 +826,7 @@ def _verify_metadata_target(
     assert metadata.parent_create_time_ieee754_hex == (
         metadata.view.boot_time + metadata.parent.start_ticks / metadata.view.ticks_per_second
     ).hex()
+    _verify_native_identities(observed, pid, ppid)
     assert tuple(row.tid for row in observed.task_source.tasks) == tuple(sorted((pid, tid)))
     assert source._LinuxFdRow(_SLOT, source._linux_stat_identity((workspace / _ORIGINAL).stat())) in (
         observed.task_source.table
@@ -796,7 +852,8 @@ def _native_metadata_normal_and_deleted(workspace: Path) -> None:
         assert pre.metadata.cwd_vnode == source._linux_stat_identity(literal.stat())
         assert pre.metadata.executable_vnode == source._linux_stat_identity(Path(sys.executable).stat())
         assert budget.available_held_fds == held_limit
-        assert budget.remaining_retained_metadata_bytes == retained_limit - len(os.fsencode(literal))
+        pre_retained = _retained_start_bytes(pre) + len(os.fsencode(literal))
+        assert budget.remaining_retained_metadata_bytes == retained_limit - pre_retained
         slots = len(pre.task_source.table)
         assert budget.remaining_descriptor_visits == descriptor_limit - 2 * 2 * slots * 3
         old_device, old_ino, *_ = pre.metadata.cwd_vnode
@@ -814,7 +871,7 @@ def _native_metadata_normal_and_deleted(workspace: Path) -> None:
         assert anchored.st_nlink == 0
         assert (anchored.st_dev, anchored.st_ino) == (old_device, old_ino)
         assert post.cwd_path is None and post.metadata.cwd_vnode == source._linux_stat_identity(anchored)
-        assert budget.remaining_retained_metadata_bytes == retained_limit - len(os.fsencode(literal))
+        assert budget.remaining_retained_metadata_bytes == retained_limit - pre_retained - _retained_start_bytes(post)
         _write_control(child, _RELEASE)
         assert _wait_output(child) == b""
 
@@ -1054,12 +1111,18 @@ def _native_metadata_clock_view(workspace: Path) -> None:
     with _metadata_process(command, cwd=workspace) as target:
         assert target.stdout is not None
         _read_ready(target.stdout, target.pid)
-        baseline = _read_metadata(target.pid).metadata
+        sample = _read_metadata(target.pid)
+        _verify_native_identities(sample, target.pid, os.getpid())
+        baseline = sample.metadata
         witness: _ClockViewWitness = {
             "boot_id": baseline.view.boot_id, "btime": baseline.view.boot_time,
             "time_namespace": baseline.view.time_namespace, "ticks_per_second": baseline.view.ticks_per_second,
-            "ticks": baseline.target.start_ticks, "target_create": baseline.target_create_time_ieee754_hex,
+            "ticks": baseline.target.start_ticks, "parent_ticks": baseline.parent.start_ticks,
+            "target_create": baseline.target_create_time_ieee754_hex,
             "parent_create": baseline.parent_create_time_ieee754_hex, "parent_pid": os.getpid(),
+            "boot_digest": sample.start.boot_identity_sha256,
+            "target_start_digest": sample.start.process_start_identity_sha256,
+            "parent_start_digest": sample.parent.start.process_start_identity_sha256,
         }
         payload = json.dumps(witness, sort_keys=True).encode("ascii") + b"\n"
         assert len(payload) <= _META_NAMESPACE_WIRE_LIMIT
@@ -1078,7 +1141,8 @@ def _metadata_nested_clock(pid: int) -> None:
     line = sys.stdin.buffer.readline(_META_NAMESPACE_WIRE_LIMIT + 1)
     assert len(line) <= _META_NAMESPACE_WIRE_LIMIT and line.endswith(b"\n")
     witness: _ClockViewWitness = json.loads(line)
-    observed = _read_metadata(pid).metadata
+    sample = _read_metadata(pid)
+    observed = sample.metadata
     assert observed.view.boot_id == witness["boot_id"]
     assert observed.view.time_namespace != tuple(witness["time_namespace"])
     assert observed.view.ticks_per_second == witness["ticks_per_second"]
@@ -1087,6 +1151,14 @@ def _metadata_nested_clock(pid: int) -> None:
     assert observed.target_create_time_ieee754_hex == witness["target_create"]
     assert observed.parent_create_time_ieee754_hex == witness["parent_create"]
     assert observed.parent.tid == observed.target.ppid == witness["parent_pid"]
+    _verify_native_identities(sample, pid, witness["parent_pid"])
+    for start, earlier_digest, earlier_ticks in (
+        (sample.start, witness["target_start_digest"], witness["ticks"]),
+        (sample.parent.start, witness["parent_start_digest"], witness["parent_ticks"]),
+    ):
+        assert start.boot_identity_sha256 == witness["boot_digest"]
+        assert start.process_start_identity_sha256 == earlier_digest
+        assert start.kernel_start_token != f"LINUX_TICKS:{earlier_ticks}"
 
 
 def _metadata_nested_pid_view(private: bool) -> None:
@@ -1272,6 +1344,8 @@ def _native_metadata() -> None:
     print(json.dumps({
         "cases": cases, "case_count": len(cases), "synthetic_only": True,
         "processes_reaped": True, "temporary_root_removed": True,
+        "typed_target_and_parent_identities_verified": True,
+        "stable_start_digest_with_view_local_ticks": True,
     }, sort_keys=True), flush=True)
 
 
@@ -2197,10 +2271,10 @@ class TestMetadataSourceContracts(unittest.TestCase):
             controls.check.side_effect = source._LinuxTaskSourceError("DEADLINE_EXCEEDED")
             capture = Mock()
 
-            def finish(tasks: source._LinuxTaskSample) -> Path | None:
+            def finish(tasks: source._LinuxTaskSample) -> tuple[source._LinuxMetadataRound, Path | None]:
                 """沿用真实留存函数模拟已验证轮次的最终 Path 计费。"""
                 assert budget.available_held_fds == 0
-                return source._linux_retain_cwd(name, budget)
+                return Mock(spec=source._LinuxMetadataRound), source._linux_retain_cwd(name, budget)
 
             def hold(
                 handles: list[int], pid: int, observer: int, checkpoint: source._LinuxCheckpoint, *, metadata: bool,
@@ -2217,10 +2291,12 @@ class TestMetadataSourceContracts(unittest.TestCase):
                 patch.object(source, "_linux_observation_scope", side_effect=hold),
                 patch.object(source, "_linux_sample"),
                 patch.object(source, "_LinuxMetadataCapture", return_value=capture),
+                patch.object(source, "_linux_build_start_identities") as adapt,
                 patch("os.close", side_effect=OSError("synthetic close") if trigger == "RESOURCE_CLOSE_FAILED" else None) as close,
                 self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{trigger}$"),
             ):
                 source._linux_collect_metadata(12, controls, budget)
+            adapt.assert_not_called()
             close.assert_called_once_with(40)
             self.assertEqual(budget.available_held_fds, _META_HELD_ALLOWANCE)
             self.assertEqual(budget.remaining_retained_metadata_bytes, 0)
@@ -2464,7 +2540,7 @@ class TestExecutableSourceContracts(unittest.TestCase):
                     with self.assertRaisesRegex(source._LinuxTaskSourceError, "^EXE_SOURCE_MISMATCH$"):
                         capture.finish(tasks)
                 else:
-                    self.assertEqual(capture.finish(tasks), source._LinuxProcessMetadataSample(snapshot, None, tasks))
+                    self.assertEqual(capture.finish(tasks), (snapshot, None))
             opath = source._LINUX_METADATA_O_PATH
             open_target.assert_called_once_with("exe", opath | os.O_CLOEXEC, dir_fd=target.directory)
             self.assertEqual(

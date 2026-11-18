@@ -16,6 +16,7 @@ import copy
 import importlib
 import pickle
 import hashlib
+import json
 import pwd
 import signal
 import subprocess
@@ -1919,3 +1920,285 @@ def test_s3a_argv_uses_shared_decoded_budget_during_callback(argv_harness: _Argv
 
     first.consume_for_launcher_classification_v1(consumer=_ArgvConsumer(action=reject_contender))
     assert argv_harness.budget.available_decoded_argv_bytes == 96
+
+
+_START_UUID = "01234567-89ab-cdef-0123-456789abcdef"
+_START_FIXED_BOOT = "2e9b969a2074bdb8933cca64389413c42dbd7350655a152021694b18aeba5916"
+_START_FIXED_TARGET = "83d0a2d620472371b80ef3ffcbebcc0dc6cb2ecd99d729767317b9c28a4386aa"
+_START_FIXED_PARENT = "e5e5b4056eba268b7fce2f1c41db9fcbb4a110d463b0dba0bdfb75f2d1a4a633"
+_START_RESERVATION = (29, 420, 336)
+
+
+def _start_snapshot() -> liveness_module._LinuxMetadataRound:
+    """返回仅用于身份适配的合成已验证轮，无入参和预期异常。"""
+    view = liveness_module._LinuxMetadataView(_START_UUID, (1, 2), 100, 100)
+    target = liveness_module._LinuxTaskRow(4242, 4242, 17, 200, (0, 1, 2, 3), (4, 5, 6, 4294967295), False)
+    parent = liveness_module._LinuxTaskRow(17, 17, 1, 100, (8, 9, 10, 11), (12, 13, 14, 15), False)
+    return liveness_module._LinuxMetadataRound(
+        view, target, parent, (102.0).hex(), (101.0).hex(), (), "0" * 64, (), "1" * 64, "ARM64",
+    )
+
+
+def _start_budget(nodes: int, canonical: int, retained: int) -> liveness_module._StrictProcessReadBudgetV1:
+    """以给定节点和两项字节限额创建预算，无预期异常。"""
+    return liveness_module._StrictProcessReadBudgetV1(
+        remaining_canonical_nodes=nodes, remaining_canonical_upper_bytes=canonical,
+        remaining_retained_metadata_bytes=retained,
+    )
+
+
+def _start_balance(budget: liveness_module._StrictProcessReadBudgetV1) -> tuple[int, int, int]:
+    """返回 budget 中本片三项余额，无预期异常。"""
+    return budget.remaining_canonical_nodes, budget.remaining_canonical_upper_bytes, budget.remaining_retained_metadata_bytes
+
+
+def _start_oracle(domain: bytes, values: Mapping[str, str | int]) -> tuple[bytes, str]:
+    """独立编码 domain 和合成字段映射，返回 body 与摘要，非法类型由标准库拒绝。"""
+    body = json.dumps(dict(values), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return body, hashlib.sha256(domain + b"\0" + len(body).to_bytes(4, "big") + body).hexdigest()
+
+
+def test_s3_start_identity_binds_exact_canonical_vectors_and_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """拦截真实编码后的字节，核对三项精确金样及目标、父凭据，失败抛断言。"""
+    original = liveness_module.encode_canonical_json
+    observed: list[tuple[int, bytes]] = []
+
+    def encode(record: liveness_module.CanonicalRecord, *, max_bytes: int) -> bytes:
+        """调用真实 encoder 并记录 body 和限额，原错误原样传播。"""
+        result = original(record, max_bytes=max_bytes)
+        observed.append((max_bytes, result))
+        return result
+
+    monkeypatch.setattr(liveness_module, "encode_canonical_json", encode)
+    budget = _start_budget(*_START_RESERVATION)
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    target, credentials, parent = liveness_module._linux_build_start_identities(_start_snapshot(), controls, budget)
+
+    boot_domain = b"DAYU_F0_CORE_PROCESS_BOOT_V1"
+    start_domain = b"DAYU_F0_CORE_PROCESS_START_V1"
+    boot, boot_hash = _start_oracle(boot_domain, {"os_family": "LINUX", "native_boot_token": _START_UUID})
+    target_fields: dict[str, str | int] = {
+        "boot_identity_sha256": boot_hash, "os_family": "LINUX", "pid": 4242,
+        "create_time_ieee754_hex": "0x1.9800000000000p+6",
+    }
+    target_body, target_hash = _start_oracle(start_domain, target_fields)
+    parent_body, parent_hash = _start_oracle(
+        start_domain, {**target_fields, "pid": 17, "create_time_ieee754_hex": "0x1.9400000000000p+6"},
+    )
+    assert boot == b'{"native_boot_token":"01234567-89ab-cdef-0123-456789abcdef","os_family":"LINUX"}'
+    assert observed == [(80, boot), (171, target_body), (169, parent_body)]
+    assert boot_hash == target.boot_identity_sha256 == parent.start.boot_identity_sha256 == _START_FIXED_BOOT
+    assert target_hash == target.process_start_identity_sha256 == _START_FIXED_TARGET
+    assert parent_hash == parent.start.process_start_identity_sha256 == _START_FIXED_PARENT
+    assert target.pid == 4242 and target.kernel_start_token == "LINUX_TICKS:200"
+    assert parent.start.pid == 17 and parent.start.kernel_start_token == "LINUX_TICKS:100"
+    assert tuple(asdict(credentials).values()) == (0, 1, 2, 3, 4, 5, 6, 4294967295)
+    assert tuple(asdict(parent.credentials).values()) == (8, 9, 10, 11, 12, 13, 14, 15)
+    assert _start_balance(budget) == (0, 0, 0)
+    assert controls.check.call_count == 3
+    assert all(value not in repr(target) + repr(parent) for value in (
+        _START_FIXED_BOOT, _START_FIXED_TARGET, _START_FIXED_PARENT, "LINUX_TICKS:", "0x1.",
+    ))
+    assert {"StrictProcessCredentialsV1", "StrictProcessStartIdentityV1", "StrictProcessParentIdentityV1"}.isdisjoint(
+        liveness_module.__all__,
+    )
+
+
+def test_s3_start_identity_existing_start_golden_and_boot_change() -> None:
+    """核对既有零摘要 START 金样和修改原生 UUID 后的域分离，失败抛断言。"""
+    snapshot = _start_snapshot()
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    historical = liveness_module._linux_start_identity(
+        snapshot.target, (1.0).hex(), "4242", "200", "0" * 64, 171, controls, "PROCESS_DRIFT",
+    )
+    assert historical.process_start_identity_sha256 == "6047c90a215a74382382e66804a42ecb3067386d41e56c22d8d8f2ddfebde42a"
+    changed = replace(snapshot, view=replace(snapshot.view, boot_id=_START_UUID[:-1] + "e"))
+    target, _, parent = liveness_module._linux_build_start_identities(changed, controls, _start_budget(*_START_RESERVATION))
+    assert target.boot_identity_sha256 == "f59c064d0499bd23b139e254d9040599f7ffcbea3c5759182252089da408f269"
+    assert parent.start.boot_identity_sha256 == target.boot_identity_sha256
+    assert target.process_start_identity_sha256 != _START_FIXED_TARGET
+    assert parent.start.process_start_identity_sha256 != _START_FIXED_PARENT
+
+
+def test_s3_start_identity_time_view_changes_token_not_start_hash() -> None:
+    """验证两个稳定时间视图的原生 ticks 不折入 START，失败抛断言。"""
+    previous = _start_snapshot()
+    changed = replace(
+        previous, view=replace(previous.view, boot_time=99, time_namespace=(1, 3)),
+        target=replace(previous.target, start_ticks=300), parent=replace(previous.parent, start_ticks=200),
+    )
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    assert liveness_module._linux_create_time(changed.view, changed.target) == changed.target_create_time_ieee754_hex
+    assert liveness_module._linux_create_time(changed.view, changed.parent) == changed.parent_create_time_ieee754_hex
+    target, _, parent = liveness_module._linux_build_start_identities(changed, controls, _start_budget(*_START_RESERVATION))
+    assert target.process_start_identity_sha256 == _START_FIXED_TARGET
+    assert parent.start.process_start_identity_sha256 == _START_FIXED_PARENT
+    assert target.kernel_start_token == "LINUX_TICKS:300" and parent.start.kernel_start_token == "LINUX_TICKS:200"
+
+
+@pytest.mark.parametrize("missing", (0, 1, 2))
+def test_s3_start_identity_precharges_all_dimensions(missing: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """每种余额少一均在 AST/DTO 分配前失败，三项均不扣，失败抛断言。"""
+    available = tuple(amount - (index == missing) for index, amount in enumerate(_START_RESERVATION))
+    budget = _start_budget(*available)
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    constructors: list[MagicMock] = []
+    for name in ("CanonicalRecord", "CanonicalInteger", "StrictProcessStartIdentityV1", "StrictProcessCredentialsV1",
+                 "StrictProcessParentIdentityV1", "encode_canonical_json"):
+        deny = MagicMock(side_effect=AssertionError("unexpected allocation"))
+        constructors.append(deny)
+        monkeypatch.setattr(liveness_module, name, deny)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match="^RESOURCE_LIMIT$"):
+        liveness_module._linux_build_start_identities(_start_snapshot(), controls, budget)
+    assert _start_balance(budget) == available
+    controls.check.assert_not_called()
+    for deny in constructors:
+        deny.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ("late", "encode"))
+def test_s3_start_identity_late_or_encoder_error_keeps_charges(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """在真实 BOOT 编码或其后检查失败时保持消费且无原异常链，失败抛断言。"""
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    if failure == "late":
+        controls.check.side_effect = liveness_module._LinuxTaskSourceError("DEADLINE_EXCEEDED")
+        detail = "DEADLINE_EXCEEDED"
+    else:
+        monkeypatch.setattr(
+            liveness_module, "encode_canonical_json", MagicMock(side_effect=ValueError("SYNTHETIC_ENCODING_MARKER")),
+        )
+        detail = "BOOT_UNPROVEN"
+    budget = _start_budget(*_START_RESERVATION)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match=f"^{detail}$") as error:
+        liveness_module._linux_build_start_identities(_start_snapshot(), controls, budget)
+    assert not error.value.__context__ and not error.value.__cause__
+    assert _start_balance(budget) == (0, 0, 0)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match="^RESOURCE_LIMIT$"):
+        liveness_module._linux_build_start_identities(_start_snapshot(), controls, budget)
+
+
+class _IdentityInt(int):
+    """合成 int 子类，严格接口不得接纳。"""
+
+
+@pytest.mark.parametrize("ticks", (0, 18446744073709551615))
+def test_s3_start_identity_accepts_exact_u64_ticks_and_int31_pid(ticks: int) -> None:
+    """零及 U64_MAX 原样放入 token，同时确认 PID 上界，失败抛断言。"""
+    snapshot = _start_snapshot()
+    updated = replace(
+        snapshot, target=replace(snapshot.target, tid=2147483647, tgid=2147483647, start_ticks=ticks),
+    )
+    target, _, _ = liveness_module._linux_build_start_identities(
+        updated, MagicMock(spec=liveness_module._LinuxCheckpoint), liveness_module._StrictProcessReadBudgetV1(),
+    )
+    assert target.pid == 2147483647 and target.kernel_start_token == f"LINUX_TICKS:{ticks}"
+
+
+@pytest.mark.parametrize("ticks", (-1, 18446744073709551616, False, _IdentityInt(5)))
+def test_s3_start_identity_rejects_bad_integer_ticks(ticks: int) -> None:
+    """真实适配器拒绝非法时间整数，费用未动，失配抛断言。"""
+    snapshot = _start_snapshot()
+    updated = replace(snapshot, target=replace(snapshot.target, start_ticks=ticks))
+    budget = _start_budget(*_START_RESERVATION)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match="^PROCESS_DRIFT$"):
+        liveness_module._linux_build_start_identities(updated, MagicMock(spec=liveness_module._LinuxCheckpoint), budget)
+    assert _start_balance(budget) == _START_RESERVATION
+
+
+@pytest.mark.parametrize("token", ("0", "LINUX_TICKS:", "LINUX_TICKS:00", "LINUX_TICKS:+1", "LINUX_TICKS:-1",
+                                   "LINUX_TICKS: 1", "LINUX_TICKS:０", "LINUX_TICKS:18446744073709551616"))
+def test_s3_start_identity_constructor_rejects_noncanonical_tick_token(token: str) -> None:
+    """值类型拒绝不是最短 U64 十进制的 token，无返回，失配抛断言。"""
+    with pytest.raises(ValueError, match="^STRICT_PROCESS_IDENTITY_INVALID$"):
+        liveness_module.StrictProcessStartIdentityV1(
+            os_family="LINUX", boot_identity_sha256="0" * 64, pid=1, create_time_ieee754_hex=(1.0).hex(),
+            kernel_start_token=token, process_start_identity_sha256="1" * 64,
+        )
+
+
+@pytest.mark.parametrize("bad_text", ("inf", "nan", "-0x1.0000000000000p+0", "0x1p+1", "0x1.0000000000000p+00001"))
+def test_s3_start_identity_checks_hex_before_parsing(bad_text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """格式或长度先拒绝，非法 text 不进入 fromhex，失败抛断言。"""
+    forbidden_parse = MagicMock(side_effect=AssertionError("unbounded floating-point parse"))
+    monkeypatch.setattr(liveness_module, "float", MagicMock(fromhex=forbidden_parse), raising=False)
+    snapshot = replace(_start_snapshot(), target_create_time_ieee754_hex=bad_text)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match="^BOOT_UNPROVEN$"):
+        liveness_module._linux_build_start_identities(
+            snapshot, MagicMock(spec=liveness_module._LinuxCheckpoint), _start_budget(*_START_RESERVATION),
+        )
+    forbidden_parse.assert_not_called()
+
+
+@pytest.mark.parametrize("case,detail", (
+    ("uuid-uppercase", "BOOT_UNPROVEN"), ("uuid-lf", "BOOT_UNPROVEN"), ("hex-overflow", "BOOT_UNPROVEN"),
+    ("target-pid-zero", "PROCESS_DRIFT"), ("target-pid-bool", "PROCESS_DRIFT"), ("parent-dead", "PARENT_UNPROVEN"),
+    ("parent-wrong", "PARENT_UNPROVEN"), ("uid-bool", "CREDENTIALS_UNPROVEN"), ("gid-overflow", "CREDENTIALS_UNPROVEN"),
+))
+def test_s3_start_identity_rejects_bad_same_round_values(case: str, detail: str) -> None:
+    """同轮身份和携带值不合法时固定失败，并保持适配前余额，失配抛断言。"""
+    snapshot = _start_snapshot()
+    candidates = {
+        "uuid-uppercase": replace(snapshot, view=replace(snapshot.view, boot_id=_START_UUID.upper())),
+        "uuid-lf": replace(snapshot, view=replace(snapshot.view, boot_id=_START_UUID + "\n")),
+        "hex-overflow": replace(snapshot, target_create_time_ieee754_hex="0x1.fffffffffffffp+9999"),
+        "target-pid-zero": replace(snapshot, target=replace(snapshot.target, tid=0, tgid=0)),
+        "target-pid-bool": replace(snapshot, target=replace(snapshot.target, tid=True, tgid=True)),
+        "parent-dead": replace(snapshot, parent=replace(snapshot.parent, dead=True)),
+        "parent-wrong": replace(snapshot, target=replace(snapshot.target, ppid=19)),
+        "uid-bool": replace(snapshot, target=replace(snapshot.target, uids=(0, True, 2, 3))),
+        "gid-overflow": replace(snapshot, parent=replace(snapshot.parent, gids=(1, 2, 3, 4294967296))),
+    }
+    budget = _start_budget(*_START_RESERVATION)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match=f"^{detail}$"):
+        liveness_module._linux_build_start_identities(candidates[case], MagicMock(spec=liveness_module._LinuxCheckpoint), budget)
+    assert _start_balance(budget) == _START_RESERVATION
+
+
+def test_s3_start_identity_final_checkpoint_follows_native_close_and_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实局部采集在原生关闭后调用实际适配器，末次控制失败无样本，失配抛断言。"""
+    snapshot = _start_snapshot()
+    tasks = liveness_module._LinuxTaskSample((snapshot.target,), ())
+    capture = MagicMock(spec=liveness_module._LinuxMetadataCapture)
+    capture.finish.return_value = (snapshot, None)
+    budget = _start_budget(*_START_RESERVATION)
+    trace: list[str] = []
+    controls = MagicMock(spec=liveness_module._LinuxCheckpoint)
+    original_encode = liveness_module.encode_canonical_json
+
+    def check() -> None:
+        """记录检查位置，并在三份编码后模拟最后一次超时。"""
+        trace.append("check")
+        if trace.count("check") == 5:
+            raise liveness_module._LinuxTaskSourceError("DEADLINE_EXCEEDED")
+
+    def encode(record: liveness_module.CanonicalRecord, *, max_bytes: int) -> bytes:
+        """核原 FD 已释放后才透传 real encoder，失败抛断言。"""
+        assert "close" in trace and budget.available_held_fds == 16384
+        trace.append("encode")
+        return original_encode(record, max_bytes=max_bytes)
+
+    def open_scope(
+        handles: list[int], pid: int, observer: int, checkpoint: liveness_module._LinuxCheckpoint, *, metadata: bool,
+    ) -> MagicMock:
+        """登记一个合成 FD 并返回内部 scope，失败抛断言。"""
+        assert budget.available_held_fds == 16384 - 32 and metadata
+        handles.append(45)
+        return MagicMock(spec=liveness_module._LinuxTaskScope)
+
+    def close(fd: int) -> None:
+        """记录关闭合成 FD 的顺序，错误 FD 抛断言。"""
+        assert fd == 45
+        trace.append("close")
+
+    controls.check.side_effect = check
+    monkeypatch.setattr(liveness_module, "_linux_observer_pid", MagicMock(return_value=11))
+    monkeypatch.setattr(liveness_module, "_linux_metadata_profile", MagicMock())
+    monkeypatch.setattr(liveness_module, "_linux_observation_scope", open_scope)
+    monkeypatch.setattr(liveness_module, "_linux_sample", MagicMock(return_value=tasks))
+    monkeypatch.setattr(liveness_module, "_LinuxMetadataCapture", MagicMock(return_value=capture))
+    monkeypatch.setattr(liveness_module, "encode_canonical_json", encode)
+    monkeypatch.setattr(liveness_module.os, "close", close)
+    with pytest.raises(liveness_module._LinuxTaskSourceError, match="^DEADLINE_EXCEEDED$"):
+        liveness_module._linux_collect_metadata(4242, controls, budget)
+    assert trace == ["close", "check", "encode", "check", "encode", "check", "encode", "check", "check"]
+    assert _start_balance(budget) == (0, 0, 0) and budget.available_held_fds == 16384

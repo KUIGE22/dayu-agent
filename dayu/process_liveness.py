@@ -51,6 +51,7 @@ from struct import Struct
 from pathlib import Path
 from typing import Literal, NoReturn, Self, SupportsIndex, TypeAlias, Protocol, TypeVar, get_args
 
+from dayu.contracts.agent_canonical_json import CanonicalInteger, CanonicalRecord, encode_canonical_json
 from dayu.contracts.official_launcher_evidence import (
     HostStoreQuiescenceCancellationV1, HostStoreQuiescenceMonotonicClockV1,
     OfficialLauncherEvidenceError, OfficialLauncherEvidenceErrorCodeV1,
@@ -2362,6 +2363,108 @@ class _LinuxMetadataRound:
     executable_architecture: _LinuxExecutableArchitecture
 
 
+_LINUX_BOOT_IDENTITY_DOMAIN = b"DAYU_F0_CORE_PROCESS_BOOT_V1"
+_LINUX_START_IDENTITY_DOMAIN = b"DAYU_F0_CORE_PROCESS_START_V1"
+_LINUX_START_TICK_PREFIX = "LINUX_TICKS:"
+_LINUX_START_TICK_DECIMAL = re.compile(r"0|[1-9][0-9]{0,19}")
+_LINUX_START_TIME_HEX = re.compile(r"0x[01]\.[0-9a-f]{13}p[+-](?:0|[1-9][0-9]{0,3})")
+_LINUX_START_TIME_HEX_MAX = 23
+_LINUX_START_BOOT_TEXT_SIZE = 36
+_LINUX_START_BOOT_BODY_SIZE = 80
+_LINUX_START_BODY_FIXED_SIZE = 147  # START 仅另计 PID 十进制和时间 hex 的长度。
+_LINUX_START_GRAPH_NODES = 6 + 5 + 2 * 9  # 样本与 DTO、BOOT、目标及父进程 START。
+_LINUX_START_RETAINED_FIXED_SIZE = 2 * (5 + 64 + 64 + len(_LINUX_START_TICK_PREFIX))
+_STRICT_PROCESS_IDENTITY_INVALID = "STRICT_PROCESS_IDENTITY_INVALID"
+
+
+def _strict_process_id_valid(value: int | None) -> bool:
+    """核对一个 value 是否为精确 U32 凭据，返回布尔，无异常转换。"""
+    return type(value) is int and 0 <= value <= _LINUX_TASK_MAX_U32
+
+
+def _strict_process_time_hex_valid(text: str) -> bool:
+    """先验证 text 的有界语法，再核对 IEEE754 规范表示，坏值返回 False。"""
+    if (
+        type(text) is not str or not 1 <= len(text) <= _LINUX_START_TIME_HEX_MAX
+        or _LINUX_START_TIME_HEX.fullmatch(text) is None
+    ):
+        return False
+    try:
+        value = float.fromhex(text)
+    except (ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and value > 0.0 and value.hex() == text
+
+
+def _strict_linux_ticks_token_valid(token: str) -> bool:
+    """检查 token 的规范 Linux U64 整数表示，坏值返回 False，无原生读取。"""
+    prefix = _LINUX_START_TICK_PREFIX
+    if type(token) is not str or not len(prefix) < len(token) <= len(prefix) + 20 or not token.startswith(prefix):
+        return False
+    decimal = token[len(prefix):]
+    return _LINUX_START_TICK_DECIMAL.fullmatch(decimal) is not None and int(decimal) <= _LINUX_TASK_MAX_U64
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StrictProcessCredentialsV1:
+    """精确保留同一任务的真实、有效、保存及文件系统凭据。"""
+
+    real_uid: int
+    effective_uid: int
+    saved_uid: int
+    fs_uid: int | None
+    real_gid: int
+    effective_gid: int
+    saved_gid: int
+    fs_gid: int | None
+
+    def __post_init__(self) -> None:
+        """校验所有凭据及可空 FS 对，无参数和返回值，非法值抛固定 ValueError。"""
+        ordinary = (self.real_uid, self.effective_uid, self.saved_uid, self.real_gid, self.effective_gid, self.saved_gid)
+        has_filesystem_ids = self.fs_uid is not None or self.fs_gid is not None
+        if not all(map(_strict_process_id_valid, ordinary)) or (
+            has_filesystem_ids and not all(map(_strict_process_id_valid, (self.fs_uid, self.fs_gid)))
+        ):
+            raise ValueError(_STRICT_PROCESS_IDENTITY_INVALID)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StrictProcessStartIdentityV1:
+    """同一 boot 内的进程启动投影，保留独立 Linux 原生 tick。"""
+
+    os_family: Literal["MACOS", "LINUX"]
+    boot_identity_sha256: str = field(repr=False)
+    pid: int
+    create_time_ieee754_hex: str = field(repr=False)
+    kernel_start_token: str = field(repr=False)
+    process_start_identity_sha256: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """检查字段的规范 Linux 值，无参数和返回值，非法值抛固定 ValueError。"""
+        hashes = (self.boot_identity_sha256, self.process_start_identity_sha256)
+        if (
+            type(self.os_family) is not str or self.os_family != "LINUX"
+            or type(self.pid) is not int or not 1 <= self.pid <= _LINUX_TASK_MAX_I31
+            or not all(type(value) is str and _LINUX_TASK_EPOCH.fullmatch(value) is not None for value in hashes)
+            or not _strict_process_time_hex_valid(self.create_time_ieee754_hex)
+            or not _strict_linux_ticks_token_valid(self.kernel_start_token)
+        ):
+            raise ValueError(_STRICT_PROCESS_IDENTITY_INVALID)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StrictProcessParentIdentityV1:
+    """同一被验证父进程的启动身份和完整凭据。"""
+
+    start: StrictProcessStartIdentityV1
+    credentials: StrictProcessCredentialsV1
+
+    def __post_init__(self) -> None:
+        """核对嵌套值类型，无参数和返回值，非法类型抛固定 ValueError。"""
+        if type(self.start) is not StrictProcessStartIdentityV1 or type(self.credentials) is not StrictProcessCredentialsV1:
+            raise ValueError(_STRICT_PROCESS_IDENTITY_INVALID)
+
+
 @dataclass(frozen=True, slots=True)
 class _LinuxProcessMetadataSample:
     """双轮匹配的元数据、可证明的 cwd 路径及共享逐线程证据。"""
@@ -2369,6 +2472,9 @@ class _LinuxProcessMetadataSample:
     metadata: _LinuxMetadataRound
     cwd_path: Path | None = field(repr=False)
     task_source: _LinuxTaskSample
+    start: StrictProcessStartIdentityV1 = field(repr=False)
+    credentials: StrictProcessCredentialsV1 = field(repr=False)
+    parent: StrictProcessParentIdentityV1 = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2839,6 +2945,131 @@ def _linux_create_time(view: _LinuxMetadataView, row: _LinuxTaskRow) -> str:
     return value.hex()
 
 
+def _linux_validate_start_row(row: _LinuxTaskRow, code: _LinuxTaskCode) -> None:
+    """核对 row 的活 leader 和 U64 tick，格式失败抛 code，凭据失证抛固定码。"""
+    if (
+        type(row) is not _LinuxTaskRow or row.dead is not False
+        or type(row.tid) is not int or not 1 <= row.tid <= _LINUX_TASK_MAX_I31
+        or type(row.tgid) is not int or row.tgid != row.tid
+        or type(row.start_ticks) is not int or not 0 <= row.start_ticks <= _LINUX_TASK_MAX_U64
+    ):
+        raise _LinuxTaskSourceError(code)
+    for values in (row.uids, row.gids):
+        if type(values) is not tuple or len(values) != 4 or not all(map(_strict_process_id_valid, values)):
+            raise _LinuxTaskSourceError("CREDENTIALS_UNPROVEN")
+
+
+def _linux_identity_digest(record: CanonicalRecord, domain: bytes, body_size: int, code: _LinuxTaskCode) -> str:
+    """用已预约的 body_size 编码 record 并在 domain 求摘要，失配抛 code。"""
+    try:
+        body = encode_canonical_json(record, max_bytes=body_size)
+    except ValueError:
+        body = b""
+    if len(body) != body_size:
+        raise _LinuxTaskSourceError(code)
+    digest = hashlib.sha256(domain)
+    digest.update(b"\0")
+    digest.update(body_size.to_bytes(4, "big"))
+    digest.update(body)
+    return digest.hexdigest()
+
+
+def _linux_start_identity(
+    row: _LinuxTaskRow, time_hex: str, pid_text: str, ticks_text: str, boot_digest: str, body_size: int,
+    controls: _LinuxCheckpoint, code: _LinuxTaskCode,
+) -> StrictProcessStartIdentityV1:
+    """编码已验证 row 的启动字段，返回身份，构造失证或控制失败抛固定码。"""
+    record = CanonicalRecord((
+        ("boot_identity_sha256", boot_digest),
+        ("create_time_ieee754_hex", time_hex),
+        ("os_family", "LINUX"),
+        ("pid", CanonicalInteger(pid_text)),
+    ))
+    digest = _linux_identity_digest(record, _LINUX_START_IDENTITY_DOMAIN, body_size, code)
+    controls.check()
+    try:
+        return StrictProcessStartIdentityV1(
+            os_family="LINUX", boot_identity_sha256=boot_digest, pid=row.tid,
+            create_time_ieee754_hex=time_hex, kernel_start_token=_LINUX_START_TICK_PREFIX + ticks_text,
+            process_start_identity_sha256=digest,
+        )
+    except ValueError:
+        pass
+    raise _LinuxTaskSourceError(code)
+
+
+def _linux_start_credentials(row: _LinuxTaskRow) -> StrictProcessCredentialsV1:
+    """将已验证 row 的两套四元组投影到凭据值，失证抛固定码。"""
+    real_uid, effective_uid, saved_uid, fs_uid = row.uids
+    real_gid, effective_gid, saved_gid, fs_gid = row.gids
+    try:
+        return StrictProcessCredentialsV1(
+            real_uid=real_uid, effective_uid=effective_uid, saved_uid=saved_uid, fs_uid=fs_uid,
+            real_gid=real_gid, effective_gid=effective_gid, saved_gid=saved_gid, fs_gid=fs_gid,
+        )
+    except ValueError:
+        pass
+    raise _LinuxTaskSourceError("CREDENTIALS_UNPROVEN")
+
+
+def _linux_build_start_identities(
+    snapshot: _LinuxMetadataRound, controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+) -> tuple[StrictProcessStartIdentityV1, StrictProcessCredentialsV1, StrictProcessParentIdentityV1]:
+    """用同一已证 snapshot 和共享预算构造目标及实际父身份，失败抛固定观察错误。"""
+    boot_token = snapshot.view.boot_id
+    target_hex = snapshot.target_create_time_ieee754_hex
+    parent_hex = snapshot.parent_create_time_ieee754_hex
+    if (
+        type(boot_token) is not str or len(boot_token) != _LINUX_START_BOOT_TEXT_SIZE or not boot_token.isascii()
+        or _LINUX_METADATA_BOOT_ID.fullmatch(boot_token.encode("ascii") + b"\n") is None
+        or not _strict_process_time_hex_valid(target_hex) or not _strict_process_time_hex_valid(parent_hex)
+    ):
+        raise _LinuxTaskSourceError("BOOT_UNPROVEN")
+    _linux_validate_start_row(snapshot.target, "PROCESS_DRIFT")
+    _linux_validate_start_row(snapshot.parent, "PARENT_UNPROVEN")
+    if (
+        type(snapshot.target.ppid) is not int or snapshot.target.ppid != snapshot.parent.tid
+        or snapshot.target.tid == snapshot.parent.tid
+    ):
+        raise _LinuxTaskSourceError("PARENT_UNPROVEN")
+
+    # 先量有界 ASCII 标量。校验三项预算之前不分配规范节点或身份对象。
+    target_pid, parent_pid = str(snapshot.target.tid), str(snapshot.parent.tid)
+    target_ticks, parent_ticks = str(snapshot.target.start_ticks), str(snapshot.parent.start_ticks)
+    target_size = _LINUX_START_BODY_FIXED_SIZE + len(target_pid) + len(target_hex)
+    parent_size = _LINUX_START_BODY_FIXED_SIZE + len(parent_pid) + len(parent_hex)
+    body_size = _LINUX_START_BOOT_BODY_SIZE + target_size + parent_size
+    retained = _LINUX_START_RETAINED_FIXED_SIZE + len(target_hex) + len(parent_hex) + len(target_ticks) + len(parent_ticks)
+    if (
+        budget.remaining_canonical_nodes < _LINUX_START_GRAPH_NODES
+        or budget.remaining_canonical_upper_bytes < body_size
+        or budget.remaining_retained_metadata_bytes < retained
+    ):
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    budget.remaining_canonical_nodes -= _LINUX_START_GRAPH_NODES
+    budget.remaining_canonical_upper_bytes -= body_size
+    budget.remaining_retained_metadata_bytes -= retained
+
+    record = CanonicalRecord((("native_boot_token", boot_token), ("os_family", "LINUX")))
+    boot_digest = _linux_identity_digest(record, _LINUX_BOOT_IDENTITY_DOMAIN, _LINUX_START_BOOT_BODY_SIZE, "BOOT_UNPROVEN")
+    controls.check()
+    start = _linux_start_identity(
+        snapshot.target, target_hex, target_pid, target_ticks, boot_digest, target_size, controls, "PROCESS_DRIFT",
+    )
+    parent_start = _linux_start_identity(
+        snapshot.parent, parent_hex, parent_pid, parent_ticks, boot_digest, parent_size, controls, "PARENT_UNPROVEN",
+    )
+    credentials = _linux_start_credentials(snapshot.target)
+    parent_credentials = _linux_start_credentials(snapshot.parent)
+    try:
+        parent = StrictProcessParentIdentityV1(start=parent_start, credentials=parent_credentials)
+    except ValueError:
+        pass
+    else:
+        return start, credentials, parent
+    raise _LinuxTaskSourceError("PARENT_UNPROVEN")
+
+
 class _LinuxMetadataCapture:
     """绑定一次目标采样中的持有锚和两轮元数据。"""
 
@@ -2932,8 +3163,8 @@ class _LinuxMetadataCapture:
         self.snapshot = current
         self.cwd_text = text
 
-    def finish(self, tasks: _LinuxTaskSample) -> _LinuxProcessMetadataSample:
-        """完成根、观察者、双方与运行文件身份验证，扣最终路径预算并返回完整结果。"""
+    def finish(self, tasks: _LinuxTaskSample) -> tuple[_LinuxMetadataRound, Path | None]:
+        """对 tasks 完成末次原生验证，返回快照与计费后的路径，失证抛固定错误。"""
         snapshot = self.snapshot
         parent = self.parent
         assert snapshot is not None and parent is not None
@@ -2953,7 +3184,7 @@ class _LinuxMetadataCapture:
         _linux_check_roster(tasks.tasks, partial(_linux_roster, self.scope.tasks, target.pid, self.controls))
         with _linux_holding() as executable:
             _linux_hold_executable(executable, target.directory, self.controls, expected=snapshot.executable_vnode)
-        return _LinuxProcessMetadataSample(snapshot, _linux_retain_cwd(self.cwd_text, self.budget), tasks)
+        return snapshot, _linux_retain_cwd(self.cwd_text, self.budget)
 
 
 def _linux_collect_metadata(
@@ -2976,9 +3207,12 @@ def _linux_collect_metadata(
                 partial(_linux_scan_table, scope.tasks, controls, budget=budget), controls,
                 capture_metadata=capture.capture, recheck_metadata_view=capture.recheck_view,
             )
-            result = capture.finish(tasks)
+            snapshot, cwd = capture.finish(tasks)
     finally:
         budget.available_held_fds += _LINUX_METADATA_HELD_FDS
+    controls.check()
+    start, credentials, parent = _linux_build_start_identities(snapshot, controls, budget)
+    result = _LinuxProcessMetadataSample(snapshot, cwd, tasks, start, credentials, parent)
     controls.check()
     return result
 
