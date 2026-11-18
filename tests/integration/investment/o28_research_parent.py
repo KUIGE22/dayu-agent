@@ -15,7 +15,11 @@ from dayu.investment.domain.jobs import JobClaim, JobEnqueueRequest, JobHandlerD
 from dayu.investment.storage import postgres_agent_outcomes
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
-from dayu.investment.storage.migrations._f0_parent_security import _OWNER_GRANTS, _POLICY_DDL
+from dayu.investment.storage.migrations._f0_parent_security import (
+    _OWNER_GRANTS,
+    _POLICY_DDL,
+    read_f0_parent_lock_only_ddl,
+)
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_f0_correlation_v2 as b1
@@ -50,8 +54,10 @@ def install_fixture_research_routines(conn: Connection) -> None:
     candidate = o01._SUCCESSOR.read_bytes()
     assert sha256(candidate).hexdigest() == o01._SUCCESSOR_SHA
     # 原 P1 已有 Q01、26 列 ARC 和原生父键。只安装供本隔离测试组合的例程与权限。
-    for sql in (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL, *_OWNER_GRANTS,
-                candidate.decode(), o01._literal("acl", o01._ACL_SHA)):
+    for sql in (
+        *_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL,
+        *read_f0_parent_lock_only_ddl(), *_OWNER_GRANTS, candidate.decode(), o01._literal("acl", o01._ACL_SHA),
+    ):
         conn.exec_driver_sql(sql, execution_options=archive._NO_PARAMETERS)
 
 

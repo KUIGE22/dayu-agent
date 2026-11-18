@@ -29,6 +29,8 @@ from dayu.investment.storage.migrations._f0_parent_security import (
     _APP_UPDATE_COLUMNS,
     _ARC_COLUMNS,
     _AUDIT,
+    _LOCK_ONLY_POLICY,
+    _LOCK_ONLY_TABLES,
     _OWNER,
     _OWNER_GRANTS,
     _TABLES,
@@ -161,6 +163,8 @@ def _restore_guards(connection: Connection) -> None:
 
 def _restore_parent_security(connection: Connection) -> None:
     """撤销仅本版新增的授权，恢复原 ARC app 写权限和五项策略。"""
+    for table in _LOCK_ONLY_TABLES:
+        connection.exec_driver_sql(f"DROP POLICY {_LOCK_ONLY_POLICY} ON dayu_platform.{table} RESTRICT")
     for grant in _OWNER_GRANTS:
         connection.exec_driver_sql(grant.replace("GRANT ", "REVOKE ", 1).replace(" TO ", " FROM ", 1).rstrip(";") + " RESTRICT")
     columns = ", ".join(_APP_UPDATE_COLUMNS["agent_run_correlations"])

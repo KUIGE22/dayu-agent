@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from json import dumps
 from uuid import UUID, uuid4
@@ -12,12 +12,15 @@ from psycopg.errors import InsufficientPrivilege, RaiseException
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
-from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.domain.identifiers import Principal, TenantId
+from dayu.investment.domain.jobs import AttemptReceiptOutcome, JobCompletion
+from dayu.investment.storage.db import PlatformMigrationAdmissionError, create_platform_session_factory
 from dayu.investment.storage.migrations._f0_correlation_guard import install_f0_correlation_guard
 from dayu.investment.storage.migrations._f0_correlation_schema import install_f0_correlation_schema
 from dayu.investment.storage.migrations._f0_correlation_v2 import install_f0_correlation_v2
 from dayu.investment.storage.migrations._f0_parent_security import install_f0_parent_security
 from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock
+from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment.conftest import (
     PlatformCluster,
     _cleanup_cluster,
@@ -30,6 +33,7 @@ from tests.integration.investment.test_b0_f0_authority_roles import _create_role
 from tests.integration.investment.test_b0_f0_predecessor_backfill import _slot_fingerprint
 from tests.integration.investment.test_b0_f0_predecessor_lineage import original_pg as original_pg
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
+from tests.integration.investment.test_postgres_jobs import _descriptor, _make_request, _result
 
 pytestmark = pytest.mark.integration
 
@@ -295,6 +299,39 @@ def _exercise_audit(audit: Engine, audit_login: str, parents: _Parents, correlat
         _assert_denied(connection, f"UPDATE {_TABLE} SET state = 'host_running' WHERE id = :correlation", parameters)
 
 
+def _exercise_app_job_writes(app: Engine, audit: Engine, tenant: UUID) -> None:
+    """经真实应用登录领取、续期和完成合成 Job，再用审计登录读取三张父表；不符时抛断言。"""
+    scope = Principal(tenant_id=TenantId(str(tenant)), user_id="synthetic-f0-parent-job").to_scope()
+    store = PostgresJobStore(create_platform_session_factory(app))
+    with app.begin() as connection:
+        now = connection.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
+    assert isinstance(now, datetime)
+    queued = store.enqueue(scope, _make_request(
+        descriptor=_descriptor(job_type="synthetic.f0-parent-job"),
+        idempotency_key="f0-parent-lock-only",
+        available_at=now,
+        deadline_at=now + timedelta(minutes=10),
+    ))
+    claim = store.claim(scope, "synthetic-f0-parent-worker")
+    assert claim is not None and claim.job_id == queued.job_id
+    active = store.heartbeat(scope, claim.lease)
+    finished = store.complete(scope, active.claim.lease, JobCompletion(_result()))
+    assert finished.outcome is AttemptReceiptOutcome.SUCCEEDED
+
+    with audit.begin() as connection:
+        connection.exec_driver_sql(f"SET LOCAL ROLE {_AUDIT}")
+        _set_tenant(connection, tenant)
+        job, attempt, reason, *versions = connection.exec_driver_sql("""
+            SELECT j.state, a.state, l.release_reason, j.version, a.version, l.version
+            FROM dayu_platform.job_runs j
+            JOIN dayu_platform.job_attempts a ON (a.tenant_id, a.job_run_id) = (j.tenant_id, j.id)
+            JOIN dayu_platform.job_leases l ON (l.tenant_id, l.job_run_id, l.attempt_id) = (j.tenant_id, j.id, a.id)
+            WHERE j.id = %s AND a.id = %s
+        """, (queued.job_id, claim.attempt_id)).one()
+        assert (job, attempt, reason) == ("succeeded", "succeeded", "completion")
+        assert all(type(version) is int and version > 1 for version in versions)
+
+
 def test_f0_four_correlation_v2_calls_use_original_pg_and_exact_runtime_acl(v2_cluster: PlatformCluster) -> None:
     """在原 0008 隔离库验证 B1 实际调用、原始 ACL 切换与独立审计边界。"""
     bootstrap = create_engine(v2_cluster.bootstrap_dsn, hide_parameters=True)
@@ -309,6 +346,7 @@ def test_f0_four_correlation_v2_calls_use_original_pg_and_exact_runtime_acl(v2_c
                 try:
                     correlation, digest = _exercise_app(app, app_login.role, parents)
                     _exercise_audit(audit, audit_login.role, parents, correlation, digest)
+                    _exercise_app_job_writes(app, audit, parents.tenant)
                 finally:
                     audit.dispose()
                     app.dispose()

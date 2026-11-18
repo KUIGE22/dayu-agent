@@ -34,7 +34,10 @@ from dayu.investment.storage.migrations._f0_outcome_catalog import (
     read_f0_outcome_role_dependencies,
 )
 from dayu.investment.storage.migrations._f0_outcome_schema import install_f0_outcome_schema
-from dayu.investment.storage.migrations._f0_parent_security import install_f0_parent_security
+from dayu.investment.storage.migrations._f0_parent_security import (
+    install_f0_parent_security,
+    read_f0_parent_lock_only_ddl,
+)
 from dayu.investment.storage.migrations._f0_migration_attempt import F0MigrationAttemptSources, read_f0_migration_attempt
 from dayu.investment.storage.migrations._f0_prepare_migration_attempt import prepare_f0_first_upgrade_attempt
 from dayu.investment.storage.migrations._f0_reconcile_install import reconcile_f0_first_upgrade
@@ -178,6 +181,9 @@ def _install_components(
             USING ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
             WITH CHECK ((NULLIF(current_setting('app.tenant_id', true), ''))::uuid = id)
         """)
+    if drift == "private-lock-policy-recreate":
+        connection.exec_driver_sql("DROP POLICY f0_parent_owner_lock_only_v1 ON dayu_platform.organizations RESTRICT")
+        connection.exec_driver_sql(read_f0_parent_lock_only_ddl()[0])
     finalize_lock = replace(lock) if drift == "private-lock-substitution" else lock
     finalize_f0_correlation_v2_acl(connection, finalize_lock, b1_witness)
     _assert_b1_runtime_acl(connection, finalized=True)
@@ -199,6 +205,10 @@ def _install_components(
         connection.exec_driver_sql("CREATE TABLE dayu_platform.synthetic_unexpected_endpoint (id integer)")
     if drift == "post-preserved-acl":
         connection.exec_driver_sql("GRANT UPDATE (ticker) ON dayu_platform.securities TO dayu_platform_audit")
+    if drift == "post-owner-membership":
+        connection.exec_driver_sql(
+            "GRANT dayu_platform_app TO dayu_platform_function_owner WITH INHERIT TRUE, SET FALSE, ADMIN FALSE"
+        )
     if drift == "post-replaced-outcome-check":
         connection.exec_driver_sql("""
             ALTER TABLE dayu_platform.agent_run_outcome_commits DROP CONSTRAINT ck_q1_inline_01 RESTRICT;
@@ -233,6 +243,16 @@ def _install_components(
     assert len(catalog["outcome_catalog"]["constraints"]) == 16
     assert loads(evidence.function_owner_catalog_bytes) == final_owner == catalog["function_owner"]
     assert loads(evidence.executor_catalog_bytes) == final_executor == catalog["system_executor"]
+    policies = catalog["b1"]["parent_lock_policies"]
+    assert [item["name"] for item in policies] == ["organizations", "job_runs", "job_attempts", "job_leases"]
+    assert {
+        (dependency["object_oid"], identity["parent_relation_name"], identity["parent_relation_oid"])
+        for dependency in final_owner["shared_dependencies"]
+        if (identity := dependency["local_identity"]) is not None
+        and identity["kind"] == "policy" and identity["object_name"] == "f0_parent_owner_lock_only_v1"
+        and dependency["object_subid"] == 0 and dependency["dependency_type"] == "r"
+    } == {(item["policy_oid"], item["name"], item["relation_oid"]) for item in policies}
+    assert not final_executor["shared_dependencies"]
     assert tuple(connection.exec_driver_sql(_ENDPOINT_COUNTS).one()) == (4, 2, True, 26)
     assert_migration_lock(connection, lock)
     if authority is not None:
@@ -294,9 +314,9 @@ def _exercise_native_outcome(v2_cluster: PlatformCluster, parents: b1._Parents) 
 @pytest.mark.parametrize("branch", (
     "commit", "late-failure", "private-routine-grant", "private-outcome-check",
     "private-outcome-index", "private-b1-grant",
-    "private-parent-grant", "private-policy-recreate", "private-lock-substitution",
+    "private-parent-grant", "private-policy-recreate", "private-lock-policy-recreate", "private-lock-substitution",
     "repeat-b1-finalize", "final-column-grant", "post-unexpected-table", "post-preserved-acl",
-    "post-replaced-outcome-check", "post-arc-check", "post-arc-index",
+    "post-replaced-outcome-check", "post-arc-check", "post-arc-index", "post-owner-membership",
 ))
 def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: str) -> None:
     """在真实根事务验证冻结对象顺序、授权漂移拒绝及末步异常回滚。"""
@@ -336,11 +356,14 @@ def test_f0_component_install_single_root(v2_cluster: PlatformCluster, branch: s
                 "private-b1-grant": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "private-parent-grant": "F0 parent security catalog drift",
                 "private-policy-recreate": "F0_CORRELATION_V2_CATALOG_CONFLICT",
+                "private-lock-policy-recreate": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "private-lock-substitution": "F0_CORRELATION_V2_CATALOG_CONFLICT",
                 "repeat-b1-finalize": "F0 parent security catalog drift",
                 "final-column-grant": "F0_OUTCOME_CATALOG_CONFLICT",
                 "post-unexpected-table": "F0_INSTALLED_CATALOG_CONFLICT",
                 "post-preserved-acl": "MIGRATION_DAG_ORACLE_MISMATCH",
+                # 运行角色的成员关系闭集先于 owner 共享依赖核验。
+                "post-owner-membership": "MIGRATION_DAG_ORACLE_MISMATCH",
                 "post-replaced-outcome-check": "F0_INSTALLED_CATALOG_CONFLICT",
                 "post-arc-check": "MIGRATION_DAG_ORACLE_MISMATCH",
                 "post-arc-index": "MIGRATION_DAG_ORACLE_MISMATCH",

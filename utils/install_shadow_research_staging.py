@@ -13,7 +13,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
-from dayu.investment.storage.migrations._f0_parent_security import _OWNER_GRANTS, _POLICY_DDL
+from dayu.investment.storage.migrations._f0_parent_security import (
+    _OWNER_GRANTS,
+    _POLICY_DDL,
+    read_f0_parent_lock_only_ddl,
+    read_f0_parent_lock_only_identities,
+)
 from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock, assert_migration_lock
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +46,7 @@ _V6_PINS = (
 )
 _JOB_OWNER_PIN = "bece54368c933f5a45e44006da18b03427466834a43ae845b8a5478e17809f65"
 _F0_PIN = "56ffbf67fa47230788e5a761056aa64ceef18a7eaf11b295a6e8274e9b0c731d"
+_F0_PARENT_LOCK_ONLY_PIN = "4f9db647d486497efc446470c2c0d8b3ab66296da40af3ed9887318bc933a9c4"
 _O01 = "docs/plans/f0-o01-owner-successor-20261114/literal-o01-functions.sql"
 _O01_PIN = "1bad0aa53ccfa39ceb6444ec87ceecdb7cc08b520d0be6dee596c12f6c72788f"
 _O01_ACL = (
@@ -141,9 +147,13 @@ def _load_bundle(archive_root: Path) -> tuple[str, ...]:
     native = _caller_transaction(_read_sql(archive_root / _NATIVE, _NATIVE_PIN))
     v6 = tuple(_read_sql(archive_root / _V6 / name, digest) for name, digest in _V6_PINS)
     job_owner = _read_sql(_STAGED / "job-owner-access.sql", _JOB_OWNER_PIN)
-    f0 = (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL, *_OWNER_GRANTS)
-    if _bundle_sha256(f0) != _F0_PIN:
+    f0_before_owner_grants = (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL)
+    owner_grants = _OWNER_GRANTS
+    if _bundle_sha256((*f0_before_owner_grants, *owner_grants)) != _F0_PIN:
         raise ShadowResearchInstallError("F0 例程与权限摘要失配")
+    parent_lock_policies = read_f0_parent_lock_only_ddl()
+    if _bundle_sha256(parent_lock_policies) != _F0_PARENT_LOCK_ONLY_PIN:
+        raise ShadowResearchInstallError("F0 父表行锁策略摘要失配")
     o01 = _read_sql(_ROOT / _O01, _O01_PIN)
     try:
         acl_source = run(["git", "show", _O01_ACL], cwd=_ROOT, check=True, capture_output=True, timeout=10).stdout
@@ -151,7 +161,10 @@ def _load_bundle(archive_root: Path) -> tuple[str, ...]:
         raise ShadowResearchInstallError("无法读取固定 O01 ACL Git 对象") from None
     acl = _verified_sql(acl_source, _O01_ACL_PIN, "O01 ACL")
     staged = tuple(_read_sql(_STAGED / name, digest) for name, digest in _STAGED_PINS)
-    return (bootstrap, native, *v6, job_owner, *f0, o01, acl, *staged)
+    return (
+        bootstrap, native, *v6, job_owner, *f0_before_owner_grants,
+        *parent_lock_policies, *owner_grants, o01, acl, *staged,
+    )
 
 
 def _verify_protected_routines(conn: Connection) -> None:
@@ -187,6 +200,7 @@ def install_shadow_research_staging(engine: Engine, database: str, archive_root:
         for sql in dependents:
             conn.exec_driver_sql(sql, execution_options=_NO_PARAMETERS)
         _verify_protected_routines(conn)
+        read_f0_parent_lock_only_identities(conn)
         assert_migration_lock(conn, witness)
     return digest
 

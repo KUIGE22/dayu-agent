@@ -329,11 +329,13 @@ def reread_f0_installed_receipt_evidence(
     """从已提交的 B 原像和实库重新生成候选 0010 后像。
 
     调用方须已将 baseline_bytes 绑定到当前外部锚、原尝试和 B/F/E/I。
-    全局锁及原四表锁在返回时仍由同一事务持有。实库漂移时拒绝。
+    全局锁、组织表锁及原四表锁在返回时仍由同一事务持有。实库漂移或锁冲突时拒绝。
     """
     assert_migration_lock(connection, lock)
     if connection.exec_driver_sql(_ADMISSION).scalar_one_or_none() is not True:
         raise PlatformMigrationAdmissionError(_DRIFT)
+    # 在首次读取策略前阻止同 OID ALTER POLICY。若调用方已持 Job 锁，NOWAIT 避免反向等待。
+    connection.exec_driver_sql("LOCK TABLE ONLY dayu_platform.organizations IN ACCESS SHARE MODE NOWAIT")
     connection.exec_driver_sql(_LOCK_PARENTS)
     connection.exec_driver_sql("LOCK TABLE ONLY public.alembic_version IN SHARE MODE")
     path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
@@ -353,6 +355,8 @@ def _capture_endpoint(
     b1: F0CorrelationV2InstalledWitness, outcome: F0OutcomeCatalog,
 ) -> F0InstalledReceiptEvidence:
     """组合已核的 B1 与 Q01 对象及实库目录；目录或身份漂移时拒绝。"""
+    if type(b1) is not F0CorrelationV2InstalledWitness:
+        raise PlatformMigrationAdmissionError(_DRIFT)
     baseline = _record(loads(baseline_bytes))
     schema = _record(baseline["schema_acl"])
     if (

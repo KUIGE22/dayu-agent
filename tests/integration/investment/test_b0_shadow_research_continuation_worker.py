@@ -9,7 +9,7 @@ from signal import SIGTERM
 from subprocess import DEVNULL, STDOUT, CompletedProcess, Popen, TimeoutExpired, run
 from sys import executable
 from time import monotonic, sleep
-from typing import Literal
+from typing import Literal, Never
 from uuid import UUID, uuid4
 
 import pytest
@@ -31,7 +31,8 @@ from dayu.investment.domain.jobs import (
     JobExecutionRequest,
     JobRepositoryFailureError,
 )
-from dayu.investment.storage.db import create_platform_session_factory
+from dayu.investment.storage.db import PlatformMigrationAdmissionError, create_platform_session_factory
+from dayu.investment.storage.migrations._f0_parent_security import read_f0_parent_lock_only_ddl
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from dayu.investment.storage.postgres_research_assessments import PostgresResearchAssessments, ResearchAssessmentWriteError
 from dayu.services.job_service import JobExecutionRegistry, JobHandlerRegistry, JobService, JobServiceRuntimeAdapters
@@ -398,13 +399,23 @@ def installed_research_pg(empty_research_pg: tuple[PlatformCluster, Engine, str]
     installed = _run_installer(admin, database, archive_root)
     assert installed.returncode == 0, installed.stderr
     assert installed.stdout == (
-        "SHADOW_RESEARCH_STAGING_INSTALLED 0c9e5c48d903c2d0585b8ca97aaa5ab6f32ff9798f92d2ce2764d965402ee027\n"
+        "SHADOW_RESEARCH_STAGING_INSTALLED 951b384e0d23b41248453d0babd24ecef427967b0ebb1a0e590ef7c59bca2dac\n"
     )
     repeated = _run_installer(admin, database, archive_root)
     assert repeated.returncode == 2 and repeated.stdout == ""
     assert repeated.stderr == "目标必须是独占 PostgreSQL 16.14 的空库并使用管理登录\n"
     login = create_temporary_login(cluster, database, member_of="")
     with admin.begin() as conn:
+        policies = conn.exec_driver_sql("""
+            SELECT tablename, permissive, roles::text[], cmd, qual, with_check
+            FROM pg_catalog.pg_policies
+            WHERE schemaname = 'dayu_platform' AND policyname = 'f0_parent_owner_lock_only_v1'
+            ORDER BY tablename
+        """).all()
+        assert policies == [
+            (table, "RESTRICTIVE", ["dayu_platform_function_owner"], "UPDATE", "true", "false")
+            for table in ("job_attempts", "job_leases", "job_runs", "organizations")
+        ]
         assert conn.exec_driver_sql("SELECT count(*) FROM dayu_platform.job_runs").scalar_one() == 0
         conn.exec_driver_sql(f'ALTER ROLE "{login.role}" NOINHERIT')
         conn.exec_driver_sql(f'GRANT dayu_platform_app TO "{login.role}" WITH INHERIT FALSE, SET TRUE, ADMIN FALSE')
@@ -422,6 +433,24 @@ def _fail_after_install(conn: Connection) -> None:
         "SELECT to_regprocedure('dayu_platform.list_staged_research_continuations_v1(uuid,integer)') IS NOT NULL"
     ).scalar_one() is True
     conn.exec_driver_sql("SELECT 1/0")
+
+
+def _drifted_parent_lock_only_ddl() -> tuple[str, ...]:
+    """返回篡改末项的合成 SQL 元组。原 SQL 摘要失配时传播迁移准入异常。"""
+    policies = read_f0_parent_lock_only_ddl()
+    return (*policies[:-1], policies[-1].replace("WITH CHECK (false)", "WITH CHECK (true)"))
+
+
+def _drift_guard_after_install(conn: Connection) -> None:
+    """在安装事务内改动组织表守卫。策略缺失或改动失败时传播数据库异常。"""
+    conn.exec_driver_sql("""
+        ALTER POLICY f0_parent_owner_lock_only_v1 ON dayu_platform.organizations WITH CHECK (true)
+    """)
+
+
+def _unexpected_install_transaction() -> Never:
+    """没有参数和返回值。安装 SQL 未通过摘要时尝试开事务即报错。"""
+    pytest.fail("行锁策略摘要失配后尝试开启安装事务")
 
 
 def test_research_install_rejects_bad_source_and_rolls_back_late_failure(
@@ -451,8 +480,17 @@ def test_research_install_rejects_bad_source_and_rolls_back_late_failure(
     assert changed.stderr == "SQL 摘要失配 bootstrap.sql\n"
 
     with monkeypatch.context() as patch:
+        patch.setattr(staging, "read_f0_parent_lock_only_ddl", _drifted_parent_lock_only_ddl)
+        patch.setattr(admin, "begin", _unexpected_install_transaction)
+        with pytest.raises(staging.ShadowResearchInstallError, match="F0 父表行锁策略摘要失配"):
+            staging.install_shadow_research_staging(admin, database, archive_root)
+    with monkeypatch.context() as patch:
         patch.setattr(staging, "_verify_protected_routines", _fail_after_install)
         with pytest.raises(DBAPIError, match="division by zero"):
+            staging.install_shadow_research_staging(admin, database, archive_root)
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "_verify_protected_routines", _drift_guard_after_install)
+        with pytest.raises(PlatformMigrationAdmissionError, match="F0 parent security catalog drift"):
             staging.install_shadow_research_staging(admin, database, archive_root)
     admin.dispose()
     with admin.connect() as observer:
@@ -461,6 +499,9 @@ def test_research_install_rejects_bad_source_and_rolls_back_late_failure(
         ).scalar_one() == 0
         assert observer.exec_driver_sql(
             "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname LIKE 'dayu_platform_%%'"
+        ).scalar_one() == 0
+        assert observer.exec_driver_sql(
+            "SELECT count(*) FROM pg_catalog.pg_policy WHERE polname = 'f0_parent_owner_lock_only_v1'"
         ).scalar_one() == 0
     retry = _run_installer(admin, database, archive_root)
     assert retry.returncode == 0, retry.stderr

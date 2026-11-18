@@ -26,7 +26,11 @@ from dayu.investment.storage.migrations._f0_outcome_v1_sql import (
     _PRIVATE_OUTCOME_ACL,
     _RUNTIME_OUTCOME_ACL,
 )
-from dayu.investment.storage.migrations._f0_parent_security import _OWNER, install_f0_parent_security
+from dayu.investment.storage.migrations._f0_parent_security import (
+    _OWNER,
+    install_f0_parent_security,
+    read_f0_parent_lock_only_ddl,
+)
 from dayu.investment.storage.migrations._migration_authority_roles import (
     _MARKER,
     _ROLE_NAMES,
@@ -74,6 +78,7 @@ def apply_f0_upgrade_ddl(
     sql = (_CREATE_OUTCOME_ROUTINES, _PRIVATE_OUTCOME_ACL, _RUNTIME_OUTCOME_ACL)
     if tuple(sha256(statement.encode("utf-8")).hexdigest() for statement in sql) != _OUTCOME_SQL_DIGESTS:
         raise PlatformMigrationAdmissionError(_OUTCOME_SQL_MISMATCH)
+    parent_lock_ddl = read_f0_parent_lock_only_ddl()
     # 第一条 DDL 前重新读取已经同步的 P、尝试、原目录及数据前像。
     if authority != bind_f0_install_authority(
         connection, lock, authority._anchor_path, authority.attempt, authority.baseline,
@@ -95,7 +100,7 @@ def apply_f0_upgrade_ddl(
     _exec_outcome_sql(connection, sql[:2])
     owner_oid = owner["role_oid"]
     outcome_private = read_f0_outcome_catalog(connection, owner_oid, runtime_grants_applied=False)
-    install_f0_parent_security(connection, defer_owner_grants=True)
+    install_f0_parent_security(connection, defer_owner_grants=True, lock_only_ddl=parent_lock_ddl)
     b1_private = install_f0_correlation_v2_private(
         connection, lock, function_owner_oid=owner_oid, executor_oid=executor["role_oid"],
         outcome_installed=True, parent_grants_deferred=True,
