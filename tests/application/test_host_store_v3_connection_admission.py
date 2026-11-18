@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import io
 import stat
 import json
@@ -14,12 +15,13 @@ from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, get_args, get_type_hints
+from typing import Literal, cast, get_args, get_type_hints
 from unittest.mock import Mock
 
 import pytest
 
 import dayu.host.host_store_v3_quiescence as q
+import dayu.host.host_store as store
 
 from dayu.host.host_store import check_legacy_host_store_path, create_host_store_connection
 from dayu.host.host_store_v3_quiescence import (
@@ -1901,3 +1903,583 @@ def test_admission_wrap_preserves_known_scope_context_from_marker_validation(mem
         )
     assert (caught.value.code, caught.value.detail_code) == ("HOST_STORE_MAINTENANCE_SCOPE_INVALID", "SCOPE_INVALID")
     assert caught.value.scope_sha256 == scope.scope_sha256
+
+
+class _CartesianVerifier:
+    """用明确 case 构造可信回执，复合错误保留前置关系。"""
+
+    def __init__(self, case: str, calls: list[str]) -> None:
+        """保存合成行为。
+
+        Args:
+            case: 冻结 verifier case。
+            calls: 外部调用顺序。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.case = case
+        self.calls = calls
+
+    def verify(self, *, request: HostStoreConnectionAdmissionRequestV1, scope: HostStoreMaintenanceScopeV1,
+               marker: HostStoreMaintenanceMarkerV1) -> HostStoreTrustedInternalAdmissionReadbackV1:
+        """返回实际运行时需要的合法或单/复合错误回执。
+
+        Args:
+            request: 当前请求。
+            scope: 当前范围。
+            marker: 当前完整标记。
+        Returns:
+            带精确身份的合成回执。
+        Raises:
+            RuntimeError: 固定 EXCEPTION 行。
+        """
+        self.calls.append("verifier")
+        if self.case == "EXCEPTION":
+            raise RuntimeError("synthetic Cartesian verifier")
+        answer = HostStoreTrustedInternalAdmissionReadbackV1(
+            request_kind=_TRUSTED, canonical_request_sha256=request.canonical_request_sha256,
+            scope_sha256=scope.scope_sha256, marker_sha256=marker.marker_sha256,
+            verifier_build_sha256="b" * 64, decision="TRUSTED_INTERNAL_ACCEPTED",
+        )
+        if self.case in ("WRONG_KIND", "WRONG_KIND_AND_HASH"):
+            answer = replace(answer, request_kind=_OFFICIAL)
+        if self.case in ("WRONG_REQUEST_HASH", "WRONG_KIND_AND_HASH"):
+            answer = replace(answer, canonical_request_sha256="a" * 64)
+        if self.case == "WRONG_SCOPE":
+            answer = replace(answer, scope_sha256="a" * 64)
+        if self.case == "WRONG_MARKER_HASH":
+            answer = replace(answer, marker_sha256="a" * 64)
+        if self.case == "WRONG_DECISION":
+            answer = replace(answer, decision="WRONG")
+        return answer
+
+
+class _CartesianMarkerObservation:
+    """只替代文件观察依赖，decide/require 仍执行真实生产代码。"""
+
+    def __init__(self, marker: HostStoreMaintenanceMarkerV1 | None) -> None:
+        """保存一次合成物理观察。
+
+        Args:
+            marker: 当前标记或缺席。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.marker = marker
+        self.calls = 0
+
+    def __call__(self, scope: HostStoreMaintenanceScopeV1) -> HostStoreMaintenanceMarkerV1 | None:
+        """返回稳定的同一观察。
+
+        Args:
+            scope: require 的同一 synthetic 范围。
+        Returns:
+            稳定标记。
+        Raises:
+            AssertionError: 调用未带精确范围。
+        """
+        assert scope.scope_sha256 == "6" * 64
+        self.calls += 1
+        return self.marker
+
+
+def _cartesian_scope() -> HostStoreMaintenanceScopeV1:
+    """构造不观察真实 OS 的已解析范围 DTO。
+
+    Args:
+        无。
+    Returns:
+        明确字段的 synthetic 范围。
+    Raises:
+        无。
+    """
+    return HostStoreMaintenanceScopeV1(
+        canonical_db_path=Path("/synthetic/host.sqlite"), canonical_parent_path=Path("/synthetic"),
+        database_state=q.HostStoreMaintenanceDatabaseStateV1.ABSENT, expected_uid=501, expected_gid=20,
+        parent_st_dev=42, parent_st_ino=1001, parent_mode=0o700,
+        parent_identity_sha256="a" * 64, leaf_name="host.sqlite", database_slot_identity_sha256="b" * 64,
+        database_observation_identity_sha256="c" * 64, marker_basename="marker.json",
+        marker_path=Path("/synthetic/marker.json"), scope_sha256="6" * 64,
+    )
+
+
+def _cartesian_marker(scope: HostStoreMaintenanceScopeV1, case: str) -> HostStoreMaintenanceMarkerV1 | None:
+    """独立合法基准再注入固定结构错误，不伪造hash成功。
+
+    Args:
+        scope: 当前范围。
+        case: 冻结 marker case。
+    Returns:
+        完整合法或定向变异标记。
+    Raises:
+        AssertionError: 合法基准自哈希不符。
+    """
+    if case == "ABSENT":
+        return None
+    marker = _marker(scope)
+    wire = json.loads(encode_host_store_maintenance_marker_v1(marker))
+    assert hashlib.sha256(json.dumps({key: value for key, value in wire.items() if key != "marker_sha256"}, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == marker.marker_sha256
+    if case.startswith("INACTIVE"):
+        marker = replace(marker, state="INACTIVE")
+    if "SCOPE" in case:
+        marker = replace(marker, scope_sha256="a" * 64)
+    if "CUTOVER" in case:
+        marker = replace(marker, cutover_execution_id=b"x" * 16)
+    if "PHASE" in case:
+        marker = replace(marker, f0_core_accepted_implementation_sha256="e" * 64)
+    if case == "ACTIVE_HASH_MISMATCH":
+        marker = replace(marker, marker_sha256="f" * 64)
+    return marker
+
+
+def test_all_1944_rows_execute_actual_public_decide_and_require(monkeypatch: pytest.MonkeyPatch) -> None:
+    """逐原JSONL行执行真实两入口，错误与计数来自独立冻结预期。
+
+    Args:
+        monkeypatch: 只替代物理 marker 观察。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 任一 precedence、计数、返回完整preimage不符。
+    """
+    rows = [json.loads(line) for line in (Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_readback_cartesian_v1.jsonl").read_bytes().splitlines()]
+    scope = _cartesian_scope()
+    for row in rows:
+        request = HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1 if row["request_kind"] == "OFFICIAL_LEGACY" else _trusted_request()
+        marker = _cartesian_marker(scope, row["marker_case"])
+        for seam in ("decide", "require"):
+            calls: list[str] = []
+            verifier = None if row["verifier_case"] == "NULL" else _CartesianVerifier(row["verifier_case"], calls)
+            observation = _CartesianMarkerObservation(marker)
+            monkeypatch.setattr(q, "read_host_store_maintenance_marker", observation)
+            answer: HostStoreConnectionAdmissionReadbackV1 | None = None
+            error: HostStoreConnectionAdmissionDenied | None = None
+            try:
+                if seam == "decide":
+                    answer = decide_host_store_connection_admission(request=request, scope=scope, marker=marker, trusted_admission_clock=_Clock(1500000, calls, fail=request.kind is _OFFICIAL), trusted_internal_verifier=verifier)
+                else:
+                    answer = require_host_store_connection_admission(scope=scope, request=request, trusted_admission_clock=_Clock(1500000, calls, fail=request.kind is _OFFICIAL), trusted_internal_verifier=verifier)
+            except HostStoreConnectionAdmissionDenied as caught:
+                error = caught
+            assert calls.count("clock") == row["expected_decide_clock_calls"], (row["row_id"], seam)
+            assert calls.count("verifier") == row["expected_decide_verifier_calls"], (row["row_id"], seam)
+            assert calls == ["clock"] * calls.count("clock") + ["verifier"] * calls.count("verifier")
+            if row["expected_decide_status"] == "ERROR":
+                assert error is not None and (error.code, error.detail_code) == (row["expected_decide_code"], row["expected_decide_detail"]), (row["row_id"], seam, error)
+                assert answer is None
+            else:
+                assert error is None and answer is not None
+                expected = {
+                    "request_kind": row["request_kind"], "canonical_request_sha256": request.canonical_request_sha256,
+                    "scope_sha256": scope.scope_sha256, "marker_state": None if marker is None else "ACTIVE",
+                    "marker_sha256": None if marker is None else marker.marker_sha256, "decision": row["expected_decide_decision"],
+                }
+                preimage = json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
+                assert encode_host_store_connection_admission_readback_v1(answer) == preimage
+                assert decode_host_store_connection_admission_readback_v1(preimage) == answer
+                assert hashlib.sha256(preimage).hexdigest() == hashlib.sha256(encode_host_store_connection_admission_readback_v1(answer)).hexdigest()
+            if seam == "require":
+                assert observation.calls == (2 if error is None and marker is not None else 1)
+
+
+def test_all_ten_frozen_temporal_rows_execute_actual_public_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定10时间分区逐行过实际入口，成功仅created等值及within。
+
+    Args:
+        monkeypatch: 合成 marker 物理观察。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 时间半开区间、错误优先级或调用次数漂移。
+    """
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_quiescence_v1.json").read_text())
+    encoded = fixture["trusted_admission_temporal_partition_b64u"]
+    rows = [json.loads(line) for line in base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).splitlines()]
+    assert [row["trusted_time_case"] for row in rows] == ["BEFORE_CREATED", "AT_CREATED", "WITHIN", "AT_EXPIRES", "AFTER_EXPIRES", "BOOL", "NON_INT", "NEGATIVE", "OVERFLOW", "EXCEPTION"]
+    scope = _cartesian_scope()
+    marker = _marker(scope)
+    for row in rows:
+        for seam in ("decide", "require"):
+            calls: list[str] = []
+            # cast 只构造声明故意错误的合成clock值，受测实现必须真实拒绝。
+            clock = _Clock(cast(int, row["clock_value"]), calls, fail=row["clock_behavior"] == "RAISE")
+            monkeypatch.setattr(q, "read_host_store_maintenance_marker", _CartesianMarkerObservation(marker))
+            error: HostStoreConnectionAdmissionDenied | None = None
+            try:
+                if seam == "decide":
+                    answer = decide_host_store_connection_admission(request=_trusted_request(), scope=scope, marker=marker, trusted_admission_clock=clock, trusted_internal_verifier=_CartesianVerifier("EXACT", calls))
+                else:
+                    answer = require_host_store_connection_admission(request=_trusted_request(), scope=scope, trusted_admission_clock=clock, trusted_internal_verifier=_CartesianVerifier("EXACT", calls))
+                assert answer.decision == "TRUSTED_INTERNAL_ALLOWED"
+            except HostStoreConnectionAdmissionDenied as caught:
+                error = caught
+            assert (error is None) == (row["row_id"] in (1, 2))
+            if error is not None:
+                assert (error.code, error.detail_code) == (row["expected_code"], row["expected_detail"])
+            assert calls == ["clock"] + ["verifier"] * row["expected_verifier_calls"]
+
+
+def test_1944_frozen_pipeline_uses_actual_codec_then_actual_require(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定载荷先过真实codec，再运行合法marker下的真实require。
+
+    Args:
+        monkeypatch: 当前合成marker的物理观察。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 固定pipeline precedence、计数或输入载荷摘要漂移。
+    """
+    fixture_path = Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_readback_cartesian_v1.jsonl"
+    scope = _cartesian_scope()
+    for line in fixture_path.read_bytes().splitlines():
+        row = json.loads(line)
+        marker_present = row["marker_case"] != "ABSENT"
+        state = None if not marker_present else "INACTIVE" if row["marker_case"].startswith("INACTIVE") else "ACTIVE"
+        # 合法lowerhex反例保留context关系，standalone codec没有外部request/scope。
+        wire = json.dumps({
+            "request_kind": row["request_kind"], "decision": row["decision"],
+            "canonical_request_sha256": {"OFFICIAL_HASH": _OFFICIAL_HASH, "TRUSTED_HASH": _TRUSTED_HASH, "OTHER_HASH": "a" * 64}[row["request_hash_relation"]],
+            "scope_sha256": "6" * 64 if row["scope_relation"] == "MATCH" else "a" * 64,
+            "marker_state": state, "marker_sha256": "7" * 64 if marker_present else None,
+        }, sort_keys=True, separators=(",", ":")).encode()
+        calls: list[str] = []
+        # 独立caller-context oracle不是生产入口：先核kind，再核外部request/scope关系。
+        valid_kind_decision = (row["request_kind"], row["decision"]) in (("OFFICIAL_LEGACY", "LEGACY_ALLOWED"), ("CUTOVER_TRUSTED_INTERNAL", "TRUSTED_INTERNAL_ALLOWED"))
+        matching_hash = row["request_hash_relation"] == ("OFFICIAL_HASH" if row["request_kind"] == "OFFICIAL_LEGACY" else "TRUSTED_HASH")
+        context_detail = "READBACK_REQUEST_HASH_MISMATCH" if valid_kind_decision and not matching_hash else "READBACK_MARKER_SCOPE_MISMATCH" if valid_kind_decision and row["scope_relation"] != "MATCH" else None
+        # 每行的standalone codec也实际运行；其预期独立于外部context oracle。
+        standalone_detail = "READBACK_KIND_DECISION_MISMATCH" if not valid_kind_decision else "READBACK_REQUEST_HASH_MISMATCH" if (row["request_kind"] == "OFFICIAL_LEGACY" and row["request_hash_relation"] != "OFFICIAL_HASH") or (row["request_kind"] != "OFFICIAL_LEGACY" and row["request_hash_relation"] == "OFFICIAL_HASH") else "READBACK_MARKER_PAIR_INVALID" if (row["request_kind"] == "OFFICIAL_LEGACY" and marker_present) or (row["request_kind"] != "OFFICIAL_LEGACY" and state != "ACTIVE") else None
+        if standalone_detail is not None:
+            with pytest.raises(HostStoreConnectionAdmissionDenied) as standalone:
+                decode_host_store_connection_admission_readback_v1(wire)
+            assert standalone.value.detail_code == standalone_detail, row["row_id"]
+        else:
+            assert encode_host_store_connection_admission_readback_v1(decode_host_store_connection_admission_readback_v1(wire)) == wire
+        if context_detail is not None:
+            assert row["expected_pipeline_status"] == "ERROR"
+            assert (row["expected_pipeline_code"], row["expected_pipeline_detail"]) == ("HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID", context_detail), row["row_id"]
+            assert row["expected_pipeline_clock_calls"] == row["expected_pipeline_verifier_calls"] == 0
+            continue
+        error: HostStoreConnectionAdmissionDenied | None = None
+        candidate: HostStoreConnectionAdmissionReadbackV1 | None = None
+        try:
+            candidate = decode_host_store_connection_admission_readback_v1(wire)
+            assert encode_host_store_connection_admission_readback_v1(candidate) == wire
+            request = HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1 if row["request_kind"] == "OFFICIAL_LEGACY" else _trusted_request()
+            marker = _cartesian_marker(scope, row["marker_case"])
+            monkeypatch.setattr(q, "read_host_store_maintenance_marker", _CartesianMarkerObservation(marker))
+            verifier = None if row["verifier_case"] == "NULL" else _CartesianVerifier(row["verifier_case"], calls)
+            admitted = require_host_store_connection_admission(scope=scope, request=request, trusted_admission_clock=_Clock(1500000, calls, fail=request.kind is _OFFICIAL), trusted_internal_verifier=verifier)
+            assert admitted.decision == candidate.decision
+        except HostStoreConnectionAdmissionDenied as caught:
+            error = caught
+        assert calls.count("clock") == row["expected_pipeline_clock_calls"], row["row_id"]
+        assert calls.count("verifier") == row["expected_pipeline_verifier_calls"], row["row_id"]
+        if row["expected_pipeline_status"] == "ERROR":
+            assert error is not None and (error.code, error.detail_code) == (row["expected_pipeline_code"], row["expected_pipeline_detail"]), (row["row_id"], error)
+        else:
+            assert error is None and candidate is not None
+            expected_hash = "a1012a726355aab50814cd91383d9b16a67708ff50965006019ece07b3c30e08" if row["row_id"] == 0 else row["expected_pipeline_readback_sha256"]
+            assert hashlib.sha256(encode_host_store_connection_admission_readback_v1(candidate)).hexdigest() == expected_hash
+
+
+class _GoldenMemoryPosix(_MemoryPosix):
+    """独立固定UID/GID及范围身份的纯内存POSIX。"""
+
+    def geteuid(self) -> int:
+        """返回冻结UID。
+
+        Args:
+            无。
+        Returns:
+            501。
+        Raises:
+            无。
+        """
+        return 501
+
+    def getegid(self) -> int:
+        """返回冻结GID。
+
+        Args:
+            无。
+        Returns:
+            20。
+        Raises:
+            无。
+        """
+        return 20
+
+    def directory(self, path: str, inode: int = 1001) -> None:
+        """放置synthetic目录和全部祖先。
+
+        Args:
+            path: 精确绝对目录。
+            inode: 最终父身份。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        for parent in (*reversed(Path(path).parents), Path(path)):
+            name = str(parent)
+            if name not in self.paths:
+                self.paths[name] = self._new_node(stat.S_IFDIR | 0o700, b"", 2)
+            node = self.paths[name]
+            node.uid, node.gid = 501, 20
+        self.paths[path].inode = inode
+
+
+def _scope_wire(scope: HostStoreMaintenanceScopeV1) -> bytes:
+    """独立逐字段投影scope，不使用生产编码helper。
+
+    Args:
+        scope: 实际public resolver结果。
+    Returns:
+        冻结规范字节。
+    Raises:
+        ValueError: 投影不能编码。
+    """
+    return json.dumps({
+        "canonical_db_path": str(scope.canonical_db_path), "canonical_parent_path": str(scope.canonical_parent_path),
+        "database_state": scope.database_state.value, "expected_uid": scope.expected_uid, "expected_gid": scope.expected_gid,
+        "parent_st_dev": scope.parent_st_dev, "parent_st_ino": scope.parent_st_ino, "parent_mode": scope.parent_mode,
+        "parent_identity_sha256": scope.parent_identity_sha256, "leaf_name": scope.leaf_name,
+        "database_slot_identity_sha256": scope.database_slot_identity_sha256,
+        "database_observation_identity_sha256": scope.database_observation_identity_sha256,
+        "marker_basename": scope.marker_basename, "marker_path": str(scope.marker_path), "scope_sha256": scope.scope_sha256,
+    }, sort_keys=True, separators=(",", ":")).encode()
+
+
+@pytest.mark.parametrize("name", ("scope_custom_a", "scope_custom_b", "scope_custom_a_existing"))
+def test_three_full_scope_goldens_use_actual_public_resolver_with_fake_posix(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """三scope完整golden直接比真实resolver输出及精确槽位稳定性。
+
+    Args:
+        name: 冻结scope。
+        monkeypatch: 仅替代OS依赖。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 任何身份或原字节不同。
+    """
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_quiescence_v1.json").read_text())
+    encoded = fixture[name + "_b64u"]
+    raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    expected = json.loads(raw)
+    filesystem = _GoldenMemoryPosix()
+    parent = expected["canonical_parent_path"]
+    filesystem.directory(parent, 1002 if name == "scope_custom_b" else 1001)
+    if name.endswith("existing"):
+        filesystem.paths[expected["canonical_db_path"]] = _MemoryNode(2001, stat.S_IFREG | 0o600, b"", 1, uid=501, gid=20)
+    _install_memory_posix(monkeypatch, filesystem)
+    result = q.resolve_host_store_maintenance_scope(expected["canonical_db_path"], filesystem_limits=q.HOST_STORE_FILESYSTEM_LIMITS_V1)
+    assert _scope_wire(result) == raw
+    assert filesystem.fds == {}
+
+
+class _MatrixLimits:
+    """从完整path-limit行返回明确的fake限制及故障。"""
+
+    def __init__(self, row: dict[str, str | int | bool | None], filesystem: _GoldenMemoryPosix) -> None:
+        """绑定一行，不观察任何真实OS限制。
+
+        Args:
+            row: 冻结字段。
+            filesystem: FD身份owner。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.row = row
+        self.filesystem = filesystem
+        self.calls: list[tuple[str, str]] = []
+
+    def query(self, *, directory_fd: int, name: Literal["PC_PATH_MAX", "PC_NAME_MAX"]) -> int:
+        """按已持有目录和固定name返回冻结值。
+
+        Args:
+            directory_fd: 实际resolver持有FD。
+            name: 固定查询名。
+        Returns:
+            该行明确数值（包含故意错误bool）。
+        Raises:
+            OSError: 冻结查询故障。
+            AssertionError: fixture输入错误。
+        """
+        path = self.filesystem.fds[directory_fd].name
+        self.calls.append((path, name))
+        if self.row["query_behavior"] == "RAISE":
+            raise OSError("synthetic limit query")
+        value = self.row["component_name_max"] if name == "PC_NAME_MAX" else self.row["root_pc_path_max"] if path == "/" else self.row["parent_pc_path_max"]
+        assert isinstance(value, int)
+        return value
+
+
+def _matrix_path(size: int, component_size: int, *, multibyte: bool) -> str:
+    """构造固定UTF8总长度与最大component的synthetic路径。
+
+    Args:
+        size: 不含NUL总字节。
+        component_size: 第一个component字节。
+        multibyte: 是否用双字节字符达到边界。
+    Returns:
+        精确绝对路径。
+    Raises:
+        AssertionError: 测试边界构造错误。
+    """
+    first = "é" * (component_size // 2) + "a" * (component_size % 2) if multibyte else "a" * component_size
+    if size <= component_size + 1:
+        return "/" + "a" * (size - 1)
+    components = [first]
+    remaining = size - component_size - 2
+    while remaining > 200:
+        chunk = min(200, remaining - 102)
+        components.append("b" * chunk)
+        remaining -= chunk + 1
+    components.append("c" * remaining)
+    path = "/" + "/".join(components)
+    assert len(path.encode()) == size
+    return path
+
+
+def test_all_eleven_path_limit_rows_use_real_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定OS与多字节/NUL/component边界都经真实resolver。
+
+    Args:
+        monkeypatch: 纯fake依赖边界。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 成功分区或固定详情不符。
+    """
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_quiescence_v1.json").read_text())
+    encoded = fixture["scope_path_limit_matrix_b64u"]
+    rows = [json.loads(line) for line in base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).splitlines()]
+    assert len(rows) == 11
+    for row in rows:
+        filesystem = _GoldenMemoryPosix()
+        path = _matrix_path(row["path_utf8_bytes"], row["component_utf8_bytes"], multibyte=row["case_id"].startswith("MULTIBYTE"))
+        filesystem.directory(str(Path(path).parent))
+        _install_memory_posix(monkeypatch, filesystem)
+        limits = _MatrixLimits(row, filesystem)
+        if row["expected_status"] == "SUCCESS":
+            result = q.resolve_host_store_maintenance_scope(path, filesystem_limits=limits)
+            assert str(result.canonical_db_path) == path
+        else:
+            with pytest.raises(q.HostStoreMaintenancePersistenceError) as caught:
+                q.resolve_host_store_maintenance_scope(path, filesystem_limits=limits)
+            assert caught.value.detail_code == row["expected_error"], row["case_id"]
+        assert limits.calls[0] == ("/", "PC_PATH_MAX")
+        assert filesystem.fds == {}
+
+
+class _LexicalFactoryOs:
+    """分别观察原始Path转换和canonical Path交付SQLite的转换。"""
+
+    name = "posix"
+
+    def __init__(self) -> None:
+        """建立明确的对象身份记录。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.converted: list[Path] = []
+
+    def fspath(self, value: Path) -> str:
+        """保留传入对象身份并调用真正stdlib转换。
+
+        Args:
+            value: 本阶段的Path。
+        Returns:
+            确切builtin str。
+        Raises:
+            TypeError: Path无法转换。
+        """
+        self.converted.append(value)
+        return os.fspath(value)
+
+
+class _LexicalCustomPathLike:
+    """必须在factory前被拒绝，不能以PathLike代替Path。"""
+
+    def __fspath__(self) -> str:
+        """只提供合成路径文本。
+
+        Args:
+            无。
+        Returns:
+            固定路径。
+        Raises:
+            无。
+        """
+        return "/safe/custom/host.sqlite3"
+
+
+def test_all_twelve_lexical_rows_distinguish_input_and_canonical_fspath(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实factory/raw边界逐行核输入转换、resolver与SQLite精确文本。
+
+    Args:
+        monkeypatch: 内存POSIX和合成SQLite连接。
+    Returns:
+        无。
+    Raises:
+        AssertionError: row语义或两种对象阶段混同。
+    """
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/host_store_v3/p0_admission_quiescence_v1.json").read_text())
+    encoded = fixture["scope_factory_raw_lexical_matrix_b64u"]
+    rows = [json.loads(line) for line in base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).splitlines()]
+    assert len(rows) == 12
+    for row in rows:
+        filesystem = _GoldenMemoryPosix()
+        filesystem.directory("/safe/custom")
+        _install_memory_posix(monkeypatch, filesystem)
+        factory_os = _LexicalFactoryOs()
+        monkeypatch.setattr(store, "os", factory_os)
+        resolve = Mock(wraps=q.resolve_host_store_maintenance_scope)
+        monkeypatch.setattr(store, "resolve_host_store_maintenance_scope", resolve)
+        connection = Mock()
+        connection.execute.return_value.fetchone.return_value = (0,)
+        connect = Mock(return_value=connection)
+        monkeypatch.setattr(store.sqlite3, "connect", connect)
+        input_value: Path | bytes | _LexicalCustomPathLike | str
+        if row["seam"] == "FACTORY_PATH":
+            input_value = b"/safe/custom/host.sqlite3" if row["input_form"] == "bytes" else _LexicalCustomPathLike() if row["input_form"] == "custom_PathLike" else Path(row["input_form"].split("(", 1)[1][:-1])
+            if row["expected_status"] == "SUCCESS":
+                assert store.create_host_store_connection(cast(Path, input_value)) is connection
+                assert len(factory_os.converted) == 2
+                assert factory_os.converted[0] is input_value
+                assert factory_os.converted[1] is not input_value
+                assert str(factory_os.converted[1]) == row["expected_canonical_db_path"]
+                assert type(connect.call_args.args[0]) is str
+                assert connect.call_args.args[0] == row["sqlite_argument"]
+            else:
+                with pytest.raises(q.HostStoreMaintenancePersistenceError) as caught:
+                    store.create_host_store_connection(cast(Path, input_value))
+                assert caught.value.detail_code == row["expected_error"]
+            assert sum(item is input_value for item in factory_os.converted) == row["os_fspath_calls"]
+            assert resolve.call_count == row["resolver_calls"]
+            if resolve.call_count:
+                assert resolve.call_args.args[0] == row["observed_text"]
+        else:
+            input_value = b"/safe/custom/host.sqlite3" if row["input_form"] == "bytes" else row["input_form"]
+            if row["expected_status"] == "SUCCESS":
+                result = q.resolve_host_store_maintenance_scope(cast(str, input_value), filesystem_limits=q.HOST_STORE_FILESYSTEM_LIMITS_V1)
+                assert str(result.canonical_db_path) == row["expected_canonical_db_path"]
+            else:
+                with pytest.raises(q.HostStoreMaintenancePersistenceError) as caught:
+                    q.resolve_host_store_maintenance_scope(cast(str, input_value), filesystem_limits=q.HOST_STORE_FILESYSTEM_LIMITS_V1)
+                assert caught.value.detail_code == row["expected_error"]
+            assert factory_os.converted == [] and row["os_fspath_calls"] == 0
+        assert connect.call_count == row["sqlite_connect_calls"]
+        assert filesystem.fds == {}

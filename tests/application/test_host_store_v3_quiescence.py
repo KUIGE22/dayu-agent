@@ -1954,3 +1954,26 @@ def test_c1_m1_preserves_valid_literals_protocols_dtos_and_complex_annotations(a
     source = Path(q.__file__).read_text()
     positive = f"import typing\ndef typed(value: {annotation}) -> None:\n    pass\n"
     assert _c1_publisher_errors((source, positive)) == []
+
+
+@pytest.mark.parametrize("role", ("HOST_STORE_SQLITE", "HOST_STORE_WAL", "HOST_STORE_SHM"))
+def test_portable_registry_fd_goldens_reach_real_public_writer_guard(role: str) -> None:
+    """新增可移植registry完整快照通过真实request和sample1公有链。
+
+    Args:
+        role: 固定三种FD角色。
+    Returns:
+        无。
+    Raises:
+        AssertionError: golden被错误当作无writer成功或仅hash失败。
+    """
+    path = Path(__file__).parents[1] / "fixtures/host_store_v3/official_launcher_registry_v1.json"
+    fixture = _record(cast(_JsonValue, json.loads(path.read_text())))
+    snapshot = _record(_record(fixture["snapshots"])[role])
+    request = _patch_request(official_launcher_registry=snapshot)
+    token, clock, provider, events = _runtime(request, values=(request.official_launcher_registry,))
+    begin = q.begin_host_store_legacy_writer_quiescence_v1(request=request, monotonic_clock=clock, cancellation=token)
+    with pytest.raises(q.HostStoreQuiescenceError) as caught:
+        q.capture_host_store_legacy_writer_quiescence_sample1_v1(request=request, begin=begin, registry_provider=provider, monotonic_clock=clock, cancellation=token)
+    assert (caught.value.code, caught.value.detail_code) == ("HOST_STORE_OFFICIAL_LAUNCHER_WRITER_PRESENT", "WRITER_PRESENT_SAMPLE1")
+    assert events == _SUCCESS[:7]
