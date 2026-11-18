@@ -184,6 +184,8 @@ F0_CORE 接续具体 observation provider 与运行时组合，部署单元接�
   - `dayu.cli` 当前固定拆成四层：`arguments.py` 定义真实的 argparse 参数对象与窄分派协议，`arg_parsing.py` 只负责参数定义，`main.py` 只负责顶层命令分发，`commands/` 负责各子命令执行；CLI 共享运行时装配真源继续集中在 `dependency_setup.py`
   - `commands/write.py` 与 `commands/research_template.py` 只保留入口编排及真实功能绑定；写作与研究模板的具体职责分别由同目录 `_write_*.py` 和 `_research_template_*.py` 私有 owner 模块承载，测试和扩展代码应直接面向真实 owner，而不是新增兼容转发层
   - `dayu.wechat` 当前也固定拆成四层：`arg_parsing.py` 只负责参数定义与上下文解析，`runtime.py` 只负责 WeChat 运行时装配与 service helper，`commands/` 负责 `login / run / service` 子命令执行，`main.py` 只负责顶层分发
+  - 已安装 WeChat runtime 的身份由 `arg_parsing.parse_installed_wechat_runtime_identity_v1` 纯解析，现有 service lookup/list 共用该入口；身份路径和 label 严格校验，非身份 prompt 等原 token 保留，包含长文本和 NFD 文本。它不读取配置、执行 CLI 或核验执行体身份。
+  - `workspace_paths.enumerate_wechat_state_root_evidence_v1` 用 held no-follow 目录 FD、同代绝对期限和取消能力观察完整词法 `wechat-` 候选；坏名字、类型、拥有者和不可读候选保留明确 disposition，根或前后身份不完整则失败。不同大小写且不同 inode 的实例各保留一行；目录存在不代表进程存活。这两个观察 API 尚未组成完整 official-launcher provider。
   - 调用 `dayu.services.startup_preparation` / `dayu.host.startup_preparation` 暴露的启动期 public API，收敛 `Host` 级稳定依赖
   - 不复制 `Host` 装配链，也不显式构造 `SQLiteSessionRegistry`、`SQLiteRunRegistry`、`SQLiteConcurrencyGovernor`、`DefaultScenePreparer`、`DefaultHostExecutor`
   - 显式 `new Service(...)`

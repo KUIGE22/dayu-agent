@@ -6,6 +6,7 @@ import asyncio
 import argparse
 import builtins
 import importlib
+import inspect
 import signal
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from dayu.contracts.toolset_config import ToolsetConfigSnapshot
 from dayu.execution.options import ExecutionOptions, ResolvedExecutionOptions
 from dayu.fins.service_runtime import DefaultFinsRuntime
 from dayu.host import Host
+from dayu.log import LogLevel
 from dayu.services.scene_execution_acceptance import SceneExecutionAcceptancePreparer
 from dayu.services.startup_preparation import PreparedHostRuntimeDependencies
 from dayu.startup.workspace import WorkspaceResources
@@ -1251,10 +1253,222 @@ def test_wechat_main_helper_functions_cover_service_dispatch_and_log_levels(
         "macOS launchd 服务实例尚未安装: default",
     ]
     assert set_levels == [
-        wechat_arg_module.LogLevel.DEBUG,
-        wechat_arg_module.LogLevel.DEBUG,
-        wechat_arg_module.LogLevel.VERBOSE,
-        wechat_arg_module.LogLevel.INFO,
-        wechat_arg_module.LogLevel.ERROR,
-        wechat_arg_module.LogLevel.INFO,
+        LogLevel.DEBUG,
+        LogLevel.DEBUG,
+        LogLevel.VERBOSE,
+        LogLevel.INFO,
+        LogLevel.ERROR,
+        LogLevel.INFO,
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", [(), ("-B",), ("-I",), ("-I", "-B")])
+@pytest.mark.parametrize("equals", [False, True])
+def test_installed_runtime_identity_pure_grammar(prefix: tuple[str, ...], equals: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """新parser只作词法检查，支持已冻结prefix/value形式而不碰运行资源。"""
+    from dayu.wechat.arg_parsing import parse_installed_wechat_runtime_identity_v1
+
+    def forbidden(*_args: str, **_kwargs: str) -> None:
+        raise AssertionError("parser performed filesystem or CLI action")
+
+    monkeypatch.setattr(Path, "resolve", forbidden)
+    monkeypatch.setattr(Path, "stat", forbidden)
+    monkeypatch.setattr(wechat_arg_module, "parse_arguments", forbidden)
+    monkeypatch.setattr(wechat_arg_module.Log, "error", forbidden)
+    options = ("--base=/synthetic/w", "--config=/synthetic/c", "--label=Alpha_2") if equals else (
+        "--base", "/synthetic/w", "--config", "/synthetic/c", "--label", "Alpha_2",
+    )
+    argv = ("/synthetic/python", *prefix, "-m", "dayu.wechat", "run", *options, "--debug-sse", "--temperature", "-1")
+    parsed = parse_installed_wechat_runtime_identity_v1(program_arguments=argv, working_directory=Path("/synthetic/cwd"))
+    assert parsed.python_executable == Path("/synthetic/python")
+    assert parsed.workspace_root == Path("/synthetic/w")
+    assert parsed.config_root == Path("/synthetic/c")
+    assert parsed.instance_label == "Alpha_2"
+    assert parsed.state_dir == Path("/synthetic/w/.dayu/wechat-Alpha_2")
+    assert parsed.program_arguments is argv
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("tail", "detail"), [
+    ((), "OPTION_VALUE_MISSING"), (("--base",), "OPTION_VALUE_MISSING"),
+    (("--base", "--label", "alpha"), "OPTION_VALUE_MISSING"),
+    (("--base=",), "OPTION_VALUE_MISSING"), (("--base", "/w", "--fallback-prompt", ""), "OPTION_VALUE_MISSING"),
+    (("--base", "/w", "--base=/w"), "OPTION_DUPLICATE"),
+    (("--base", "/w", "--debug", "--info"), "OPTION_DUPLICATE"),
+    (("--base", "/w", "--debug", "--debug"), "OPTION_DUPLICATE"),
+    (("--base", "/w", "--debug=true"), "OPTION_UNKNOWN"),
+    (("--base", "/w", "--tempe=0.2"), "OPTION_UNKNOWN"),
+    (("--base", "/w", "--"), "OPTION_UNKNOWN"), (("--base", "/w", "position"), "OPTION_UNKNOWN"),
+    (("--base", "relative"), "PATH_INVALID"), (("--base", "/w/../x"), "PATH_INVALID"),
+    (("--base", "/w//x"), "PATH_INVALID"), (("--base", "/w/./x"), "PATH_INVALID"),
+    (("--base", "/w/"), "PATH_INVALID"), (("--base", "/w\\x"), "PATH_INVALID"),
+    (("--base", "/e\u0301"), "PATH_INVALID"), (("--base", "/w\x00x"), "PATH_INVALID"),
+    (("--base", "/\ud800"), "PATH_INVALID"), (("--base", "/w\x7fx"), "PATH_INVALID"),
+    (("--base", "/w", "--config", "relative"), "PATH_INVALID"),
+    (("--base", "/w", "--label", " alpha"), "LABEL_INVALID"),
+    (("--base", "/w", "--label", "a.b"), "LABEL_INVALID"),
+])
+def test_installed_runtime_identity_rejects_hostile_long_options(tail: tuple[str, ...], detail: str) -> None:
+    """不接受缩写/重复/错值/非规范identity，错误只暴露固定detail。"""
+    from dayu.wechat.arg_parsing import WechatRuntimeIdentityErrorV1, parse_installed_wechat_runtime_identity_v1
+    with pytest.raises(WechatRuntimeIdentityErrorV1) as error:
+        parse_installed_wechat_runtime_identity_v1(
+            program_arguments=("/python", "-m", "dayu.wechat", "run", *tail), working_directory=None,
+        )
+    assert error.value.detail_code == detail
+    assert str(error.value) == detail
+    with pytest.raises(AttributeError):
+        setattr(error.value, "detail_code", detail)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argv", [
+    (), ("/python",), tuple(["/python"] * 257),
+    ("/python", "-B", "-I", "-m", "dayu.wechat", "run", "--base", "/w"),
+    ("/python", "-m", "other", "run", "--base", "/w"),
+    ("/python", "-m", "dayu.wechat", "login", "--base", "/w"),
+    ("python", "-m", "dayu.wechat", "run", "--base", "/w"),
+])
+def test_installed_runtime_identity_rejects_invalid_entry(argv: tuple[str, ...]) -> None:
+    """模块、执行体及总数都受严格grammar约束。"""
+    from dayu.wechat.arg_parsing import WechatRuntimeIdentityErrorV1, parse_installed_wechat_runtime_identity_v1
+    with pytest.raises(WechatRuntimeIdentityErrorV1):
+        parse_installed_wechat_runtime_identity_v1(program_arguments=argv, working_directory=None)
+    with pytest.raises(ValueError):
+        bound = inspect.signature(WechatRuntimeIdentityErrorV1).bind(detail_code="not-a-detail")
+        WechatRuntimeIdentityErrorV1(*bound.args, **bound.kwargs)
+
+
+@pytest.mark.unit
+def test_installed_runtime_identity_checks_typed_inputs_and_defaults() -> None:
+    """坏容器/token/cwd失败，缺席label/config明确保留已有默认。"""
+    from dayu.wechat.arg_parsing import WechatRuntimeIdentityErrorV1, parse_installed_wechat_runtime_identity_v1
+    base = ("/python", "-m", "dayu.wechat", "run", "--base", "/")
+    parsed = parse_installed_wechat_runtime_identity_v1(program_arguments=base, working_directory=None)
+    assert parsed.instance_label == "default" and parsed.config_root is None
+    assert parsed.workspace_root == Path("/")
+    for bad in [list(base), (*base, 4)]:
+        with pytest.raises(WechatRuntimeIdentityErrorV1, match="ARGV_INVALID"):
+            parse_installed_wechat_runtime_identity_v1(program_arguments=bad, working_directory=None)
+    for cwd in [Path("relative"), "not-a-path"]:
+        with pytest.raises(WechatRuntimeIdentityErrorV1, match="PATH_INVALID"):
+            parse_installed_wechat_runtime_identity_v1(program_arguments=base, working_directory=cwd)
+
+
+@pytest.mark.unit
+def test_installed_runtime_observation_options_track_actual_cli_ast() -> None:
+    """独立AST oracle读取真实builder目录，禁止新增CLI选项静默失观测。"""
+    import ast
+    import inspect
+    from dayu.execution import cli_execution_options
+    functions = [
+        wechat_arg_module._add_base_args, wechat_arg_module._add_run_args,
+        wechat_arg_module._add_log_level_args, wechat_arg_module._add_agent_args,
+        cli_execution_options.add_execution_option_arguments,
+    ]
+    flags: set[str] = set()
+    values: set[str] = set()
+    for function in functions:
+        tree = ast.parse(inspect.getsource(function))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "add_argument":
+                continue
+            for argument in node.args:
+                assert isinstance(argument, ast.Constant) and isinstance(argument.value, str)
+                action = next((kw.value for kw in node.keywords if kw.arg == "action"), None)
+                destination = flags if isinstance(action, ast.Constant) and action.value == "store_true" else values
+                destination.add(argument.value)
+    assert flags == wechat_arg_module._INSTALLED_RUN_FLAGS
+    assert values == wechat_arg_module._INSTALLED_RUN_VALUES
+    for option in sorted(flags):
+        wechat_arg_module.parse_installed_wechat_runtime_identity_v1(
+            program_arguments=("/python", "-m", "dayu.wechat", "run", "--base", "/w", option), working_directory=None,
+        )
+    for option in sorted(values - {"--base", "--config", "--label"}):
+        parsed = wechat_arg_module.parse_installed_wechat_runtime_identity_v1(
+            program_arguments=("/python", "-m", "dayu.wechat", "run", "--base", "/w", option, "e\u0301" * 5000),
+            working_directory=None,
+        )
+        assert parsed.program_arguments[-1] == "e\u0301" * 5000
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prompt", ["x" * 4097, "e\u0301"])
+def test_normal_renderer_long_nonidentity_values_reach_real_lookup_list_and_resolve(
+    prompt: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实际CLI builder→renderer的旧服务不因长/NFD prompt失去legacy身份。"""
+    import shlex
+    from dayu.wechat import service_manager
+    from dayu.wechat.arg_parsing import (
+        ResolvedWechatContext, WechatInstalledRuntimeIdentityV1, _build_execution_options, _create_parser,
+        parse_installed_wechat_runtime_identity_v1,
+    )
+    from dayu.wechat.runtime import _build_run_cli_arguments
+    workspace = tmp_path.resolve()
+    args = _create_parser().parse_args([
+        "service", "install", "--base", str(workspace), "--fallback-prompt", prompt,
+    ])
+    context = ResolvedWechatContext(
+        workspace_root=workspace, config_root=workspace / "config", state_dir=workspace / ".dayu/wechat-default",
+        execution_options=_build_execution_options(args),
+    )
+    run_arguments = _build_run_cli_arguments(args, context)
+    argv: tuple[str, ...] = ("/synthetic/python", "-m", "dayu.wechat", *run_arguments)
+    spec = ServiceSpec(
+        backend="systemd", label="com.dayu.wechat.legacy-default", definition_path=workspace / "legacy.service",
+        working_directory=workspace, program_arguments=argv,
+    )
+    rendered = service_manager._render_systemd_unit(spec)
+    exec_start = next(line.removeprefix("ExecStart=") for line in rendered.splitlines() if line.startswith("ExecStart="))
+    installed_argv = tuple(shlex.split(exec_start))
+    assert installed_argv == argv and prompt in installed_argv
+    good = InstalledServiceDefinition(
+        backend="systemd", label=spec.label, definition_path=spec.definition_path,
+        program_arguments=installed_argv, working_directory=workspace,
+    )
+    invalid = InstalledServiceDefinition(
+        backend="systemd", label="bad", definition_path=workspace / "bad.service", program_arguments=("bad",),
+    )
+    other = InstalledServiceDefinition(
+        backend="systemd", label="other", definition_path=workspace / "other.service",
+        program_arguments=("/python", "-m", "dayu.wechat", "run", "--base", "/different", "--label", "other"),
+    )
+    monkeypatch.setattr(wechat_runtime_module, "detect_service_backend", lambda: "systemd")
+    monkeypatch.setattr(wechat_runtime_module, "list_installed_service_definitions", lambda _backend: (invalid, other, good))
+    calls: list[tuple[str, ...]] = []
+
+    def observed_parser(*, program_arguments: tuple[str, ...], working_directory: Path | None) -> WechatInstalledRuntimeIdentityV1:
+        calls.append(program_arguments)
+        return parse_installed_wechat_runtime_identity_v1(program_arguments=program_arguments, working_directory=working_directory)
+
+    monkeypatch.setattr(wechat_runtime_module, "parse_installed_wechat_runtime_identity_v1", observed_parser)
+    monkeypatch.setattr(wechat_runtime_module, "query_service_status", lambda *, label, definition_path, backend: ServiceStatus(
+        backend=backend, label=label, definition_path=definition_path, installed=True, loaded=False,
+    ))
+    monkeypatch.setattr(wechat_runtime_module, "_has_persisted_wechat_login", lambda _state_dir: False)
+    assert wechat_runtime_module._find_installed_service_definition_for_instance(workspace, "default", "systemd") == good
+    assert wechat_runtime_module._find_installed_service_definition_for_instance(workspace, "missing", "systemd") is None
+    views = wechat_runtime_module._list_installed_wechat_services(workspace)
+    assert len(views) == 1 and views[0].service_label == good.label and views[0].instance_label == "default"
+    identity = wechat_runtime_module._resolve_service_identity(args)
+    assert identity.label == good.label and identity.definition_path == good.definition_path
+    assert calls.count(installed_argv) == 4
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("label_bytes", [1024, 1025])
+def test_installed_runtime_identity_label_protocol_byte_boundary(label_bytes: int) -> None:
+    """ASCII身份label按既定1024bytes界限校验，纯路径不受本机NAME_MAX冒充协议。"""
+    from dayu.wechat.arg_parsing import WechatRuntimeIdentityErrorV1, parse_installed_wechat_runtime_identity_v1
+    label = "a" * label_bytes
+    argv = ("/synthetic/python", "-m", "dayu.wechat", "run", "--base", "/synthetic/w", "--label", label)
+    if label_bytes == 1024:
+        result = parse_installed_wechat_runtime_identity_v1(program_arguments=argv, working_directory=None)
+        assert result.instance_label == label and result.program_arguments is argv
+        assert result.state_dir == Path("/synthetic/w/.dayu") / ("wechat-" + label)
+    else:
+        with pytest.raises(WechatRuntimeIdentityErrorV1) as error:
+            parse_installed_wechat_runtime_identity_v1(program_arguments=argv, working_directory=None)
+        assert error.value.detail_code == "LABEL_INVALID"

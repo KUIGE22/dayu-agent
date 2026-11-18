@@ -5,25 +5,165 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias
 
 from dayu.execution.cli_execution_options import (
     add_execution_option_arguments,
     build_execution_options_from_args,
 )
-from dayu.log import Log, LogLevel, set_level_from_flags
+from dayu.log import Log, set_level_from_flags
 from dayu.workspace_paths import DEFAULT_WECHAT_INSTANCE_LABEL, build_wechat_state_dir
 
 if TYPE_CHECKING:
-    from dayu.contracts.toolset_config import ToolsetConfigSnapshot
     from dayu.execution.options import ExecutionOptions
 
 MODULE = "APP.WECHAT.MAIN"
 DEFAULT_TYPING_INTERVAL_SEC = 8.0
 DEFAULT_WECHAT_DELIVERY_MAX_ATTEMPTS = 3
 _WECHAT_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+_WechatIdentityDetailV1: TypeAlias = Literal[
+    "ARGV_INVALID", "MODULE_INVALID", "OPTION_UNKNOWN", "OPTION_DUPLICATE",
+    "OPTION_VALUE_MISSING", "PATH_INVALID", "LABEL_INVALID",
+]
+_IDENTITY_DETAILS = (
+    "ARGV_INVALID", "MODULE_INVALID", "OPTION_UNKNOWN", "OPTION_DUPLICATE",
+    "OPTION_VALUE_MISSING", "PATH_INVALID", "LABEL_INVALID",
+)
+_INSTALLED_RUNTIME_ARGUMENT_LIMIT = 256
+_INSTALLED_IDENTITY_LABEL_BYTES_MAX = 1024
+_INSTALLED_RUN_FLAGS = frozenset((
+    "--debug", "--verbose", "--info", "--quiet", "--debug-sse", "--debug-tool-delta", "--enable-tool-trace",
+))
+_INSTALLED_RUN_VALUES = frozenset((
+    "--base", "--config", "--label", "--typing-interval-sec", "--delivery-max-attempts", "--log-level",
+    "--model-name", "--web-provider", "--temperature", "--debug-sse-sample-rate", "--debug-sse-throttle-sec",
+    "--tool-timeout-seconds", "--tool-trace-dir", "--max-iterations", "--fallback-mode", "--fallback-prompt",
+    "--max-consecutive-failed-tool-batches", "--max-duplicate-tool-calls", "--duplicate-tool-hint-prompt",
+    "--doc-limits-json", "--fins-limits-json",
+))
+_INSTALLED_LOG_FLAGS = frozenset(("--debug", "--verbose", "--info", "--quiet"))
+
+
+class WechatRuntimeIdentityErrorV1(ValueError):
+    """已安装运行定义的有限身份解析错误，不泄漏原始参数。"""
+
+    def __init__(self, *, detail_code: _WechatIdentityDetailV1) -> None:
+        """保存固定诊断；参数为闭集detail，返回无，非法值抛ValueError。"""
+        if type(detail_code) is not str or detail_code not in _IDENTITY_DETAILS:
+            raise ValueError("INVALID_IDENTITY_DETAIL")
+        self._detail_code = detail_code
+        super().__init__(detail_code)
+
+    @property
+    def detail_code(self) -> _WechatIdentityDetailV1:
+        """返回只读诊断；无参数，无异常。"""
+        return self._detail_code
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WechatInstalledRuntimeIdentityV1:
+    """纯词法运行身份；不声称执行体或目录已经实际观测。"""
+
+    python_executable: Path
+    workspace_root: Path
+    config_root: Path | None
+    instance_label: str
+    state_dir: Path
+    program_arguments: tuple[str, ...]
+
+
+def _installed_identity_path(raw: str) -> Path:
+    """验证绝对词法路径；参数为原文本，返回Path，坏路径抛身份错误。"""
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise WechatRuntimeIdentityErrorV1(detail_code="PATH_INVALID") from None
+    if (
+        not raw.startswith("/") or unicodedata.normalize("NFC", raw) != raw
+        or "\\" in raw or any(ord(char) < 32 or ord(char) == 127 for char in raw)
+        or (raw != "/" and any(part in ("", ".", "..") for part in raw[1:].split("/")))
+    ):
+        raise WechatRuntimeIdentityErrorV1(detail_code="PATH_INVALID")
+    return Path(raw)
+
+
+def _installed_run_options(arguments: tuple[str, ...]) -> dict[str, str]:
+    """按固定arity读取long options；返回原值，非法grammar抛身份错误。"""
+    values: dict[str, str] = {}
+    seen: set[str] = set()
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        name, equal, inline = token.partition("=")
+        if name not in _INSTALLED_RUN_FLAGS and name not in _INSTALLED_RUN_VALUES:
+            raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_UNKNOWN")
+        if name in seen or (name in _INSTALLED_LOG_FLAGS and seen & _INSTALLED_LOG_FLAGS):
+            raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_DUPLICATE")
+        seen.add(name)
+        if name in _INSTALLED_RUN_FLAGS:
+            if equal:
+                raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_UNKNOWN")
+        else:
+            if equal:
+                value = inline
+            else:
+                index += 1
+                if index >= len(arguments) or arguments[index].startswith("--"):
+                    raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_VALUE_MISSING")
+                value = arguments[index]
+            if not value:
+                raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_VALUE_MISSING")
+            values[name] = value
+        index += 1
+    return values
+
+
+def parse_installed_wechat_runtime_identity_v1(
+    *, program_arguments: tuple[str, ...], working_directory: Path | None,
+) -> WechatInstalledRuntimeIdentityV1:
+    """纯解析已安装WeChat run身份，不读取文件、配置或当前环境。
+
+    Args:
+        program_arguments: 保留原token的完整安装argv。
+        working_directory: 定义中可选的绝对词法工作目录。
+    Returns:
+        不可变的workspace、label及state路径身份。
+    Raises:
+        WechatRuntimeIdentityErrorV1: 参数、模块或身份词法不符合闭集grammar。
+    """
+    if (
+        type(program_arguments) is not tuple or not 4 <= len(program_arguments) <= _INSTALLED_RUNTIME_ARGUMENT_LIMIT
+        or any(type(token) is not str for token in program_arguments)
+    ):
+        raise WechatRuntimeIdentityErrorV1(detail_code="ARGV_INVALID")
+    python = _installed_identity_path(program_arguments[0])
+    if working_directory is not None:
+        if not isinstance(working_directory, Path):
+            raise WechatRuntimeIdentityErrorV1(detail_code="PATH_INVALID")
+        _installed_identity_path(str(working_directory))
+    index = 1
+    if program_arguments[index:index + 2] == ("-I", "-B"):
+        index += 2
+    elif program_arguments[index] in ("-B", "-I"):
+        index += 1
+    if program_arguments[index:index + 3] != ("-m", "dayu.wechat", "run"):
+        raise WechatRuntimeIdentityErrorV1(detail_code="MODULE_INVALID")
+    values = _installed_run_options(program_arguments[index + 3:])
+    if "--base" not in values:
+        raise WechatRuntimeIdentityErrorV1(detail_code="OPTION_VALUE_MISSING")
+    workspace = _installed_identity_path(values["--base"])
+    config = _installed_identity_path(values["--config"]) if "--config" in values else None
+    label = values.get("--label", DEFAULT_WECHAT_INSTANCE_LABEL)
+    if _WECHAT_LABEL_PATTERN.fullmatch(label) is None or len(label) > _INSTALLED_IDENTITY_LABEL_BYTES_MAX:
+        raise WechatRuntimeIdentityErrorV1(detail_code="LABEL_INVALID")
+    return WechatInstalledRuntimeIdentityV1(
+        python_executable=python, workspace_root=workspace, config_root=config, instance_label=label,
+        state_dir=build_wechat_state_dir(workspace, label=label), program_arguments=program_arguments,
+    )
 
 
 @dataclass(frozen=True)
@@ -449,6 +589,9 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 __all__ = [
+    "WechatInstalledRuntimeIdentityV1",
+    "WechatRuntimeIdentityErrorV1",
+    "parse_installed_wechat_runtime_identity_v1",
     "DEFAULT_TYPING_INTERVAL_SEC",
     "DEFAULT_WECHAT_DELIVERY_MAX_ATTEMPTS",
     "DayuWechatArgumentParser",
