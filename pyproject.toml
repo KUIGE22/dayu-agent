@@ -34,6 +34,7 @@ classifiers = [
 
 # 运行依赖：与 requirements.txt 的“生产依赖”段保持一致。
 dependencies = [
+    "psutil>=7.2.2,<7.3.0",
     "requests>=2.32.2",
     "httpx>=0.28.0",
     "beautifulsoup4>=4.12.3",
