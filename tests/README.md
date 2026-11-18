@@ -52,6 +52,7 @@
 - `tests/contracts/test_official_launcher_evidence.py` 以独立冻结空/非空快照验证中立启动器证据的公开编解码、完整 PROCESS/FD 身份关联、内容根和严格排序，并覆盖重算摘要后的语义变异、全层键集与类型边界。
 - `tests/application/test_host_store_v3_quiescence.py` 用唯一命名的确定 provider、显式合成时钟及取消令牌核对四步 attestor 的完整冻结载荷、五个检查点的优先级和短路、原目标等待及 continuation 重开。它独立重算请求和续接摘要，验证跨请求、前驱、UTC、snapshot 与 inventory 的语义拼接仍被拒绝。
 - `tests/packaging/test_host_store_v3_runtime_broker.py` 验证 P0 固定 NOT_ACTIVATED 回执、四个公开符号、参数拒绝、静态调用图和零运行时资源访问。
+- `tests/packaging/test_host_store_v3_admission_matrix.py` 通过 13 个真实启动与迁移入口检验合成维护标记。共享运行时先在 PDF gate 初始化 HostStore 时拒绝。测试核对实际准入范围、零 SQLite 调用和入口检查顺序，并拒绝新增独立 SQLite 打开入口的合成源码。
 - `tests/architecture/`
   - 依赖边界与架构守护测试
 - `tests/investment/`
