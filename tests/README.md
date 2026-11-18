@@ -1090,3 +1090,24 @@ python -B -m coverage report --data-file="$l0_log_dir/.coverage" --include=dayu/
 E2 与 L0 一起验证时，将上述 pytest 选择器同时包含 `tests/application/test_host_store_v3_quiescence_evidence_recovery.py`，coverage report 的 include 同时包含两个完整生产文件。各 child 的覆盖率只采集这两份 owner，两个文件分别达到单文件目标；不是通过截取新增行或排除失败分支达标。完整受影响回归还包含原 E1 的十一文件范围及 L0 的八文件范围。
 
 OS 返回边界故障不代替 SQLite C 层 FULL 同步，SIGKILL 恢复不等于掉电证明。L0 的既有投影 hostile 使用明确 native SQL 合成损坏，E2 正常成功链由真实 public owner 发布；坏历史注入不能被描述为 public API 可达状态。int64 MAX 只验证纯 checked arithmetic，不伪造约九百亿亿条合法历史。首样本的三种 writer FD 角色由原 P0 拒绝；第二样本新增 FD 先由 exact snapshot guard 拒绝，不伪造非法首样本来命中被支配的 writer 诊断。合成 empty provider 与时钟不代表真实 launcher、进程或停写现场验收。
+
+
+### F0_CORE P2 manager 只读观察
+
+`tests/application/test_wechat_service_manager.py` 的 P2 用例经真实完整 observer，
+使用 owned synthetic 根目录、明确的 OS 元数据映射和 fake manager 输出验证分类、
+非默认来源根、disabled/unloaded、前后漂移、预算/取消、closed grammar 与错误候选保留。
+source hash 另由独立标准库 JSON/长度帧 oracle 复算，不用生产 hash helper。
+P2 修复回归另经公开入口核 NON_DAYU 的 origin/alias/drop-in/PID/catalog、loaded 的完整
+ExecStart/双目录共识、逐序工具身份漂移、第二次 lstat 到 held FD 的 UID/GID 授权、
+双根首选和 launchd 字面自由词/结构前缀歧义；masked 空执行层与合法无关状态仍有正例。
+
+`tests/test_process_liveness.py` 验证八个固定 probe 的 argv/env 与账户 home 身份；
+真实测试仅启动 fixed tiny owned Python child/同组后代，核输出、超时、setup 失败后的
+清理、wait 及两次空组检查。Linux 分支的 pure 替身与受控平台实跑分别记录。
+这些测试不查询本机 manager、账号进程清单或业务文件，不代表 macOS/Linux manager
+格式和完整可见域已完成现场验收；原生格式未知会失败。
+
+```bash
+python -B -m pytest tests/test_process_liveness.py tests/application/test_wechat_service_manager.py --no-cov -p no:cacheprovider
+```

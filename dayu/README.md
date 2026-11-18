@@ -176,6 +176,18 @@ console script 为 `dayu-host-store-v3`。`main` 将参数直接交给唯一 stu
 F0_CORE 接续具体 observation provider 与运行时组合，部署单元接续持久安装及激活。
 源码的分发验收采用临时 wheel 环境，控制台账解析器归外部 Controller 证据。
 
+F0_CORE P2 的只读 manager 观察由 `dayu.wechat.service_manager` 的
+`observe_official_launcher_manager_v1` 完整拥有：先核账户和 catalog，再读取 loaded unit 的
+来源路径、持有全部搜索根、扫描及分类定义，最后复核同一来源图。明确无关定义保留证据；
+未知、不可读或来源变化会失败。`dayu.process_liveness` 只执行八项固定只读 probe，
+约束工具身份、环境、绝对期限、输出与本次子进程组清理。配置存在、无 PID 或查询错误
+不能证明 writer=0；完整六组 provider、真实进程/FD 与 outer 恢复由各自后继组合。
+当前普通 service 安装、查询及停止入口继续使用其原语义；只读 observer 不执行这些动作。
+所有分类均先核 generic origin、执行层与 catalog 共识；NON_DAYU 只跳过 WeChat 状态机。
+Linux 同名定义按完整 root 顺序选首项，再核 FragmentPath；实际 held FD 的 owner 独立授权。
+前后每项 probe 的语义承诺包含工具完整身份。launchd 参数按显式结构前缀逐词保留字面内容，
+不将自由词的百分号、美元号或首尾空白误当 systemd 展开；边界不明确则失败。
+
 ### 2.1 组件简要说明
 
 - `UI`
