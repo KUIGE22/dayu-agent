@@ -47,6 +47,7 @@
 - `tests/application/test_host_store_v3_legacy_admission.py` 用真实 SQLite 验证旧入口拒绝 v3、拒绝仍持有的旧写句柄，并读取尚未 checkpoint 的 WAL 版本。共享启动和工作区 init 的入口测试核对拒绝发生在旧 Host 构造、恢复或配置改写前。
 - `tests/application/test_host_store_v3_maintenance_scope.py` 用冻结向量验证槽位帧和 889 字节维护标记，以真实 POSIX 目录覆盖多字节限额、别名和权限拒绝、跨槽位标记及父目录替换。
 - `tests/application/test_host_store_v3_connection_admission.py` 覆盖准入请求、回执交叉字段、时钟及核验器的调用边界，并确认标记拒绝时实际连接工厂未调用 SQLite。Linux 上的默认 pytest 临时根位于用户私有目录。显式设置 `--basetemp` 时，包含 HostStore 的测试需要受信任的祖先目录。
+- 同一准入测试文件的纯内存 POSIX owner 直接调用 public resolver、umask factory、publish/remove，核对全部 proper prefix、同 inode、能力和元数据、完整读回、移除前后证据及解锁先于 ACK。新增矩阵使用合成 syscall/state，真实进程 umask、线程、子进程和持久 marker 均由受测 owner 的内存替身隔离。双样本测试文件同时以独立 AST oracle 核对全部 Host DTO、三个 Protocol、名义 token、唯一 publisher owner 和 factory 首动作，负向源只解析。
 - `tests/application/test_host_store_v3_marker_publication_recovery.py` 用独立 POSIX 进程验证同一发布锁、暂存前缀和已链接状态恢复、移除意图及完成回执的读回，并覆盖旧标记代迟到发布被拒绝，以及 private 和目标短读、EOF 缺失时原 inode 与字节的保留。
 - `tests/contracts/test_official_launcher_evidence.py` 以独立冻结空/非空快照验证中立启动器证据的公开编解码、完整 PROCESS/FD 身份关联、内容根和严格排序，并覆盖重算摘要后的语义变异、全层键集与类型边界。
 - `tests/application/test_host_store_v3_quiescence.py` 用唯一命名的确定 provider、显式合成时钟及取消令牌核对四步 attestor 的完整冻结载荷、五个检查点的优先级和短路、原目标等待及 continuation 重开。它独立重算请求和续接摘要，验证跨请求、前驱、UTC、snapshot 与 inventory 的语义拼接仍被拒绝。

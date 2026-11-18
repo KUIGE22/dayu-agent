@@ -58,6 +58,8 @@ HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite
 
 POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_connection_admission`，标记存在时在打开 SQLite 前拒绝。受信分支先核对标记和部署身份，再读取一次可信 UTC 并核对外部回执，返回前重新观察槽位和标记。非 POSIX 的既有入口继续核对 SQLite 版本。
 
+准入和维护异常使用固定代码与原因配对，属性只读。维护异常始终提供 `scope_sha256` 和 `path`，公有边界已取得实际范围时附上同一范围及数据库规范路径，前置失败使用显式 `None`。文件系统限制、可信 UTC 和内部核验器的三个 Host Protocol 支持运行时结构检查，精确方法签名由静态类型和合同测试校验。
+
 同槽位的维护标记发布和移除使用同一把永久发布锁。发布进程先取得当前进程的私有创建权限，核对同目录暂存文件后再以硬链接公布。协议读取在同一描述符上核对完整大小、EOF 和前后元数据，短读或 EOF 缺失时保留原文件并拒绝。移除前先持久化精确意图，解除标记后持久化完成回执。同一标记代的后续发布会被拒绝。
 
 `attest_host_store_legacy_writer_quiescence` 按 BEGIN、首样本、续接第二样本、最终核验四个公开步骤组合。调用者显式提供中立启动器快照 provider、单调时钟及取消令牌。成功路径包含五次取消、时钟代和 fresh clock 检查，两次 provider 调用，以及一次指向 BEGIN 既定目标的等待。provider 和等待返回后先检查取消、时钟代、时间及 deadline，再处理外部错误和完整 snapshot 的字节关系。

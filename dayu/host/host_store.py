@@ -395,16 +395,18 @@ def create_host_store_connection(db_path: Path) -> sqlite3.Connection:
         sqlite3.Error: SQLite 建连或 PRAGMA 配置失败时抛出。
     """
     if not isinstance(db_path, Path):
-        raise HostStoreMaintenancePersistenceError("HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_TYPE_INVALID")
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_TYPE_INVALID", scope_sha256=None, path=None,
+        )
     try:
         db_path_text = os.fspath(db_path)
     except TypeError:
         raise HostStoreMaintenancePersistenceError(
-            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING",
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING", scope_sha256=None, path=None,
         ) from None
     if type(db_path_text) is not str:
         raise HostStoreMaintenancePersistenceError(
-            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING",
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING", scope_sha256=None, path=None,
         )
     if os.name == "posix":
         scope = resolve_host_store_maintenance_scope(db_path_text, filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)

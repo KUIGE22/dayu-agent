@@ -1295,3 +1295,662 @@ def test_continuation_and_readback_bounds_apply_after_valid_hash_recomputation(n
     wire[field] = bad
     with pytest.raises(ValueError):
         _CODECS[name](_resign(wire))
+
+
+_C1_FACTORY = "establish_host_store_private_creation_umask_authority_v1"
+_C1_TOKEN = "_HostStorePrivateCreationUmaskFactoryTokenV1"
+_C1_AUTHORITY = "HostStorePrivateCreationUmaskAuthorityV1"
+_C1_TRANSITIONS = frozenset(("threading.Thread", "Thread", "subprocess.Popen", "Popen", "os.fork", "os.open", "os.mkdir", "os.makedirs", "open"))
+_C1_PARAMETERIZED_TYPES = frozenset((
+    "list", "dict", "tuple", "set", "frozenset", "type", "List", "Dict", "Tuple", "Set", "FrozenSet", "Type",
+    "Mapping", "MutableMapping", "Sequence", "MutableSequence", "Iterable", "Iterator", "AsyncIterable",
+    "AsyncIterator", "Generator", "AsyncGenerator", "Awaitable", "Coroutine", "Callable", "Collection",
+    "Container", "Reversible", "AbstractSet", "MutableSet", "DefaultDict", "Deque", "Counter", "OrderedDict",
+    "ChainMap", "ContextManager", "AsyncContextManager", "Pattern", "Match", "Literal", "Optional", "Union", "Annotated",
+))
+
+
+def _c1_call_name(node: ast.expr) -> str:
+    """读取合成或真实AST中的静态调用名字。
+
+    Args:
+        node: 调用目标表达式。
+    Returns:
+        明确名字或表达式占位。
+    Raises:
+        无。
+    """
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return _c1_call_name(node.value) + "." + node.attr
+    return "<expression>"
+
+
+def _c1_annotation_valid(annotation: ast.expr | None) -> bool:
+    """核限定/前向annotation及参数化容器，保留Literal数据字符串。
+
+    Args:
+        annotation: 原annotation AST。
+    Returns:
+        类型语法是否满足静态边界。
+    Raises:
+        无。
+    """
+    if annotation is None:
+        return False
+    pending: list[tuple[ast.AST, bool, bool]] = [(annotation, False, True)]
+    while pending:
+        node, parameterized, type_position = pending.pop()
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and type_position:
+            try:
+                expression = ast.parse(node.value.strip(), mode="eval")
+            except SyntaxError:
+                return False
+            pending.append((expression.body, False, True))
+            continue
+        if isinstance(node, ast.Subscript):
+            name = _c1_call_name(node.value).rsplit(".", 1)[-1]
+            pending.append((node.value, True, True))
+            if name == "Annotated" and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                pending.append((node.slice.elts[0], False, True))
+            else:
+                pending.append((node.slice, False, name != "Literal"))
+            continue
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = _c1_call_name(node).rsplit(".", 1)[-1]
+            if name in ("Any", "object"):
+                return False
+            if type_position and name in _C1_PARAMETERIZED_TYPES and not parameterized:
+                return False
+        pending.extend((child, False, type_position) for child in ast.iter_child_nodes(node))
+    return True
+
+
+class _C1PublisherAstOracle(ast.NodeVisitor):
+    """只读AST的唯一owner、构造、参数类型和main先后顺序oracle。"""
+
+    def __init__(self) -> None:
+        """建立一个source graph的独立观察计数。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.owner: str | None = None
+        self.errors: list[str] = []
+        self.umask_calls = 0
+        self.authority_calls = 0
+        self.token_calls = 0
+        self.token_classes = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        """逐函数核显式typing及组合main第一调用。
+
+        Args:
+            node: 原函数。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        if not _c1_annotation_valid(node.returns):
+            self.errors.append("UNTYPED_OR_OPAQUE_RETURN")
+        arguments = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        if any(argument.arg not in ("self", "cls") and not _c1_annotation_valid(argument.annotation) for argument in arguments):
+            self.errors.append("UNTYPED_OR_OPAQUE_PARAMETER")
+        for argument in (node.args.vararg, node.args.kwarg):
+            if argument is not None and not _c1_annotation_valid(argument.annotation):
+                self.errors.append("UNTYPED_VARIADIC")
+        if node.name in ("main", "composition_main"):
+            calls = sorted((call for call in ast.walk(node) if isinstance(call, ast.Call)), key=lambda call: (call.lineno, call.col_offset))
+            if not calls or _c1_call_name(calls[0].func).rsplit(".", 1)[-1] != _C1_FACTORY:
+                self.errors.append("FACTORY_NOT_FIRST_MAIN_ACTION")
+        previous = self.owner
+        self.owner = node.name
+        self.generic_visit(node)
+        self.owner = previous
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        """该同步publisher图拒绝额外async owner。
+
+        Args:
+            node: 合成异步函数。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.errors.append("UNEXPECTED_ASYNC_OWNER")
+        self.generic_visit(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """核唯一名义token class并拒绝其子类。
+
+        Args:
+            node: 原class。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        if node.name == _C1_TOKEN:
+            self.token_classes += 1
+            if any(isinstance(item, ast.AnnAssign) for item in node.body):
+                self.errors.append("TOKEN_NOT_ZERO_FIELD")
+            dataclasses = [item for item in node.decorator_list if isinstance(item, ast.Call) and _c1_call_name(item.func) == "dataclass"]
+            flags = {keyword.arg: keyword.value.value for item in dataclasses for keyword in item.keywords if isinstance(keyword.value, ast.Constant)}
+            if flags.get("frozen") is not True or flags.get("slots") is not True:
+                self.errors.append("TOKEN_NOT_FROZEN_SLOTTED")
+        if node.name in (_C1_TOKEN, _C1_AUTHORITY) and not any(isinstance(item, ast.Name) and item.id == "final" for item in node.decorator_list):
+            self.errors.append("NOMINAL_CLASS_NOT_FINAL")
+        if any(_c1_call_name(base).rsplit(".", 1)[-1] in (_C1_TOKEN, _C1_AUTHORITY) for base in node.bases):
+            self.errors.append("NOMINAL_SUBCLASS")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """拒绝跨模块私有token/authority导入和umask别名。
+
+        Args:
+            node: 原import。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        if node.module == "dayu.host.host_store_v3_quiescence" and any(alias.name.startswith(("_HostStorePrivate", "_HOST_STORE_PRIVATE")) for alias in node.names):
+            self.errors.append("PRIVATE_CROSS_MODULE_IMPORT")
+        if node.module == "os" and any(alias.name == "umask" for alias in node.names):
+            self.errors.append("UMASK_ALIAS_IMPORT")
+
+    def visit_Call(self, node: ast.Call) -> None:
+        """核syscall和名义constructor的唯一owner及carrier-only排除。
+
+        Args:
+            node: 原调用。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        name = _c1_call_name(node.func)
+        final_name = name.rsplit(".", 1)[-1]
+        if final_name == "umask":
+            self.umask_calls += 1
+            if self.owner != _C1_FACTORY:
+                self.errors.append("SECOND_UMASK_OWNER_OR_RESTORE")
+        if final_name == _C1_AUTHORITY:
+            self.authority_calls += 1
+            if self.owner != _C1_FACTORY:
+                self.errors.append("DIRECT_AUTHORITY_CONSTRUCTOR")
+        if final_name == _C1_TOKEN:
+            self.token_calls += 1
+            if self.owner is not None:
+                self.errors.append("TOKEN_CONSTRUCTOR_OUTSIDE_MODULE_INIT")
+        if self.owner is None and (name in _C1_TRANSITIONS or name.endswith((".mkdir", ".touch", ".start"))):
+            self.errors.append("GLOBAL_TRANSITION_BEFORE_FACTORY")
+        if name == "HostStoreMaintenancePersistenceError" and any(keyword.arg == "detail_code" and isinstance(keyword.value, ast.Constant) and keyword.value.value == "REQUEST_ACCEPTANCE_SEQUENCE_INVALID" for keyword in node.keywords):
+            self.errors.append("HOST_EMITS_CARRIER_ONLY_REASON")
+        self.generic_visit(node)
+
+
+def _c1_publisher_errors(sources: tuple[str, ...]) -> list[str]:
+    """独立核一个完整source graph的owner/顺序/typing闭集。
+
+    Args:
+        sources: owner模块及固定caller源码。
+    Returns:
+        明确错误列表。
+    Raises:
+        SyntaxError: 合成输入语法错误。
+    """
+    oracle = _C1PublisherAstOracle()
+    for source in sources:
+        oracle.visit(ast.parse(source))
+    if (oracle.umask_calls, oracle.authority_calls, oracle.token_calls, oracle.token_classes) != (1, 1, 1, 1):
+        oracle.errors.append("OWNER_OR_CONSTRUCTOR_NOT_UNIQUE")
+    return oracle.errors
+
+
+def test_p0_single_owner_ast_and_valid_composition_first_action() -> None:
+    """当前实际owner和正确synthetic composition main通过独立oracle。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 实际graph或正确首动作被误判。
+    """
+    source = Path(q.__file__).read_text()
+    assert _c1_publisher_errors((source,)) == []
+    caller = "def main() -> None:\n    establish_host_store_private_creation_umask_authority_v1()\n    os.open('protocol', 0)\n"
+    assert _c1_publisher_errors((source, caller)) == []
+
+
+@pytest.mark.parametrize("poison", (
+    "def main() -> None:\n    threading.Thread()\n    establish_host_store_private_creation_umask_authority_v1()\n",
+    "def main() -> None:\n    subprocess.Popen([])\n    establish_host_store_private_creation_umask_authority_v1()\n",
+    "def main() -> None:\n    os.fork()\n    establish_host_store_private_creation_umask_authority_v1()\n",
+    "def main() -> None:\n    os.open('protocol', 0)\n    establish_host_store_private_creation_umask_authority_v1()\n",
+    "def main() -> None:\n    Path('/protocol').mkdir()\n    establish_host_store_private_creation_umask_authority_v1()\n",
+    "def second_owner() -> None:\n    os.umask(63)\n",
+    "def main() -> None:\n    establish_host_store_private_creation_umask_authority_v1()\n    os.umask(18)\n",
+    "authority = HostStorePrivateCreationUmaskAuthorityV1()\n",
+    "authority = q.HostStorePrivateCreationUmaskAuthorityV1()\n",
+    "token = q._HostStorePrivateCreationUmaskFactoryTokenV1()\n",
+    "def second_owner() -> None:\n    q.os.umask(63)\n",
+    "def forged() -> None:\n    _HostStorePrivateCreationUmaskFactoryTokenV1()\n",
+    "second_token = _HostStorePrivateCreationUmaskFactoryTokenV1()\n",
+    "class Duplicate(_HostStorePrivateCreationUmaskFactoryTokenV1):\n    pass\n",
+    "class _HostStorePrivateCreationUmaskFactoryTokenV1:\n    pass\n",
+    "from dayu.host.host_store_v3_quiescence import _HostStorePrivateCreationUmaskFactoryTokenV1\n",
+    "from os import umask as hidden_change\n",
+    "def opaque(value: object) -> None:\n    pass\n",
+    "def opaque(value: 'Any') -> None:\n    pass\n",
+    "def untyped(value) -> None:\n    pass\n",
+    "def untyped(value: int):\n    pass\n",
+    "def carrier_only() -> None:\n    raise HostStoreMaintenancePersistenceError(_LOCK_INVALID, detail_code='REQUEST_ACCEPTANCE_SEQUENCE_INVALID')\n",
+))
+def test_p0_ast_rejects_synthetic_transition_owner_nominal_and_typing_hostiles(poison: str) -> None:
+    """所有negative源只解析不执行，不产生线程、子进程或协议文件。
+
+    Args:
+        poison: 明确合成的违规源码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 独立oracle未拒绝违规graph。
+    """
+    assert _c1_publisher_errors((Path(q.__file__).read_text(), poison))
+
+
+def _c1_protocol_errors(source: str) -> list[str]:
+    """独立核三个Host Protocol精确方法/参数/annotation形状。
+
+    Args:
+        source: owner或合成poison源码。
+    Returns:
+        形状不符的稳定原因。
+    Raises:
+        SyntaxError: 合成源码语法错误。
+    """
+    expected = {
+        "HostStoreFilesystemLimitsV1": ("query", (("directory_fd", "int"), ("name", "_LimitName")), "int"),
+        "HostStoreTrustedAdmissionUtcClockV1": ("now_utc_us", (), "int"),
+        "HostStoreTrustedInternalAdmissionVerifierV1": (
+            "verify", (("request", "HostStoreConnectionAdmissionRequestV1"), ("scope", "HostStoreMaintenanceScopeV1"), ("marker", "HostStoreMaintenanceMarkerV1")), "HostStoreTrustedInternalAdmissionReadbackV1",
+        ),
+    }
+    classes = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)}
+    errors: list[str] = []
+    for name, (method, parameters, returns) in expected.items():
+        if name not in classes:
+            errors.append("PROTOCOL_MISSING")
+            continue
+        declaration = classes[name]
+        methods = [node for node in declaration.body if isinstance(node, ast.FunctionDef)]
+        if len(methods) != 1 or methods[0].name != method:
+            errors.append("METHOD_SET_INVALID")
+            continue
+        function = methods[0]
+        if [argument.arg for argument in function.args.args] != ["self"] or function.args.posonlyargs or function.args.vararg or function.args.kwarg:
+            errors.append("POSITIONAL_SIGNATURE_INVALID")
+        actual = tuple((arg.arg, ast.unparse(arg.annotation) if arg.annotation is not None else "") for arg in function.args.kwonlyargs)
+        if actual != parameters or function.args.defaults or any(default is not None for default in function.args.kw_defaults):
+            errors.append("KEYWORD_SIGNATURE_INVALID")
+        if function.returns is None or ast.unparse(function.returns) != returns:
+            errors.append("RETURN_SIGNATURE_INVALID")
+        if not any(isinstance(decorator, ast.Name) and decorator.id == "runtime_checkable" for decorator in declaration.decorator_list):
+            errors.append("NOT_RUNTIME_CHECKABLE")
+    return errors
+
+
+def test_protocol_ast_rejects_wrong_signature_beyond_runtime_structural_names() -> None:
+    """runtime名字检查之外，用AST拒绝错参数、返回类型、方法或装饰器。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: exact Protocol形状被放宽。
+    """
+    source = Path(q.__file__).read_text()
+    assert _c1_protocol_errors(source) == []
+    mutations = (
+        source.replace("def now_utc_us(self) -> int:", "def now_utc_us(self, extra: int) -> int:", 1),
+        source.replace("def now_utc_us(self) -> int:", "def now_utc_us(self) -> str:", 1),
+        source.replace("name: _LimitName", "name: str", 1),
+        source.replace("class HostStoreFilesystemLimitsV1(Protocol):", "class MissingLimits(Protocol):", 1),
+        source.replace("@runtime_checkable\nclass HostStoreTrustedAdmissionUtcClockV1", "class HostStoreTrustedAdmissionUtcClockV1", 1),
+    )
+    assert all(_c1_protocol_errors(poison) for poison in mutations)
+
+
+_C1_EXPECTED_HOST_DTO_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
+    'HostStorePrivateCreationUmaskAuthorityV1': (
+        ('publisher_pid', 'int'),
+        ('fixed_umask', 'Literal[63]'),
+        ('old_umask_audit', 'int'),
+        ('factory_only_module_token_identity', '_HostStorePrivateCreationUmaskFactoryTokenV1'),
+    ),
+    'HostStoreMaintenanceScopeV1': (
+        ('canonical_db_path', 'Path'),
+        ('canonical_parent_path', 'Path'),
+        ('database_state', 'HostStoreMaintenanceDatabaseStateV1'),
+        ('expected_uid', 'int'),
+        ('expected_gid', 'int'),
+        ('parent_st_dev', 'int'),
+        ('parent_st_ino', 'int'),
+        ('parent_mode', 'int'),
+        ('parent_identity_sha256', 'str'),
+        ('leaf_name', 'str'),
+        ('database_slot_identity_sha256', 'str'),
+        ('database_observation_identity_sha256', 'str'),
+        ('marker_basename', 'str'),
+        ('marker_path', 'Path'),
+        ('scope_sha256', 'str'),
+    ),
+    'HostStoreConnectionAdmissionRequestV1': (
+        ('kind', 'HostStoreConnectionAdmissionKindV1'),
+        ('operation_id', 'str | None'),
+        ('cutover_request_id', 'bytes | None'),
+        ('p0_accepted_implementation_sha256', 'str | None'),
+        ('f0_core_accepted_implementation_sha256', 'str | None'),
+        ('f0_deployment_accepted_implementation_sha256', 'str | None'),
+        ('f0_deployment_install_receipt_sha256', 'str | None'),
+        ('canonical_request_sha256', 'str'),
+    ),
+    'HostStoreConnectionAdmissionReadbackV1': (
+        ('request_kind', 'HostStoreConnectionAdmissionKindV1'),
+        ('canonical_request_sha256', 'str'),
+        ('scope_sha256', 'str'),
+        ('marker_state', 'HostStoreMaintenanceStateV1 | None'),
+        ('marker_sha256', 'str | None'),
+        ('decision', "Literal['LEGACY_ALLOWED', 'TRUSTED_INTERNAL_ALLOWED']"),
+    ),
+    'HostStoreTrustedInternalAdmissionReadbackV1': (
+        ('request_kind', "Literal['CUTOVER_TRUSTED_INTERNAL']"),
+        ('canonical_request_sha256', 'str'),
+        ('scope_sha256', 'str'),
+        ('marker_sha256', 'str'),
+        ('verifier_build_sha256', 'str'),
+        ('decision', "Literal['TRUSTED_INTERNAL_ACCEPTED']"),
+    ),
+    'HostStoreMaintenanceMarkerV1': (
+        ('schema_name', "Literal['HOST_STORE_V3_MAINTENANCE_ACTIVE_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('state', "Literal['ACTIVE']"),
+        ('scope_sha256', 'str'),
+        ('cutover_execution_id', 'bytes'),
+        ('request_nonce_sha256', 'str'),
+        ('p0_accepted_implementation_sha256', 'str'),
+        ('f0_core_accepted_implementation_sha256', 'str'),
+        ('f0_deployment_accepted_implementation_sha256', 'str'),
+        ('f0_deployment_install_receipt_sha256', 'str'),
+        ('created_at_utc_us', 'int'),
+        ('expires_at_utc_us', 'int'),
+        ('marker_sha256', 'str'),
+    ),
+    'HostStoreMaintenanceMarkerReadbackV1': (
+        ('scope_sha256', 'str'),
+        ('marker_path', 'Path'),
+        ('marker_sha256', 'str'),
+        ('marker_size', 'int'),
+        ('marker_st_dev', 'int'),
+        ('marker_st_ino', 'int'),
+        ('marker_uid', 'int'),
+        ('marker_gid', 'int'),
+        ('marker_mode', 'Literal[384]'),
+        ('marker_nlink', 'Literal[1]'),
+        ('disposition', 'HostStoreMaintenanceMarkerPublicationDispositionV1'),
+    ),
+    'HostStoreMaintenanceMarkerRemovalIntentV1': (
+        ('scope_sha256', 'str'),
+        ('expected_marker_sha256', 'str'),
+        ('intent_sha256', 'str'),
+    ),
+    'HostStoreMaintenanceMarkerRemovalReadbackV1': (
+        ('scope_sha256', 'str'),
+        ('expected_marker_sha256', 'str'),
+        ('intent_sha256', 'str'),
+        ('disposition', 'HostStoreMaintenanceMarkerRemovalDispositionV1'),
+        ('completion_sha256', 'str'),
+    ),
+    'HostStoreLegacyWriterQuiescenceRequestV1': (
+        ('schema_name', "Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_REQUEST_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('outer_attempt_id', 'bytes'),
+        ('os_family', "Literal['MACOS', 'LINUX']"),
+        ('workspace_root', 'Path'),
+        ('workspace_identity_sha256', 'str'),
+        ('db_path', 'Path'),
+        ('database_identity_sha256', 'str'),
+        ('parent_path', 'Path'),
+        ('parent_identity_sha256', 'str'),
+        ('p0_accepted_implementation_sha256', 'str'),
+        ('f0_core_accepted_implementation_sha256', 'str'),
+        ('f0_deployment_accepted_implementation_sha256', 'str'),
+        ('f0_deployment_install_receipt_sha256', 'str'),
+        ('admission_block_epoch', 'int'),
+        ('official_launcher_registry', 'OfficialLauncherRegistrySnapshotV1'),
+        ('nonce', 'bytes'),
+        ('issued_at_utc_us', 'int'),
+        ('expires_at_utc_us', 'int'),
+        ('issued_monotonic_ns', 'int'),
+        ('expires_monotonic_ns', 'int'),
+        ('sample_interval_ns', 'Literal[500000000]'),
+        ('canonical_request_sha256', 'str'),
+    ),
+    'HostStoreLegacyWriterQuiescenceBeginV1': (
+        ('schema_name', "Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_BEGIN_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('canonical_request_sha256', 'str'),
+        ('admission_block_epoch', 'int'),
+        ('monotonic_epoch_identity_sha256', 'str'),
+        ('now0_monotonic_ns', 'int'),
+        ('wait_target_monotonic_ns', 'int'),
+        ('begin_sha256', 'str'),
+    ),
+    'HostStoreLegacyWriterQuiescenceSample1ContinuationV1': (
+        ('schema_name', "Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE1_CONTINUATION_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('canonical_request_sha256', 'str'),
+        ('admission_block_epoch', 'int'),
+        ('monotonic_epoch_identity_sha256', 'str'),
+        ('begin_sha256', 'str'),
+        ('now0_monotonic_ns', 'int'),
+        ('wait_target_monotonic_ns', 'int'),
+        ('sample1_monotonic_ns', 'int'),
+        ('sample1_utc_us', 'int'),
+        ('official_launcher_registry', 'OfficialLauncherRegistrySnapshotV1'),
+        ('sample1_snapshot_file_sha256', 'str'),
+        ('sample1_row_count', 'int'),
+        ('sample1_root_sha256', 'str'),
+        ('sample1_writer_count', 'Literal[0]'),
+        ('continuation_sha256', 'str'),
+    ),
+    'HostStoreLegacyWriterQuiescenceSample2ContinuationV1': (
+        ('schema_name', "Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_SAMPLE2_CONTINUATION_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('canonical_request_sha256', 'str'),
+        ('admission_block_epoch', 'int'),
+        ('monotonic_epoch_identity_sha256', 'str'),
+        ('sample1_continuation_sha256', 'str'),
+        ('wait_target_monotonic_ns', 'int'),
+        ('wait_return_monotonic_ns', 'int'),
+        ('sample2_monotonic_ns', 'int'),
+        ('sample2_utc_us', 'int'),
+        ('official_launcher_registry', 'OfficialLauncherRegistrySnapshotV1'),
+        ('sample2_snapshot_file_sha256', 'str'),
+        ('sample2_row_count', 'int'),
+        ('sample2_root_sha256', 'str'),
+        ('sample2_writer_count', 'Literal[0]'),
+        ('continuation_sha256', 'str'),
+    ),
+    'HostStoreLegacyWriterQuiescenceV1': (
+        ('schema_name', "Literal['HOST_STORE_LEGACY_WRITER_QUIESCENCE_V1']"),
+        ('schema_version', 'Literal[1]'),
+        ('canonical_request_sha256', 'str'),
+        ('os_family', "Literal['MACOS', 'LINUX']"),
+        ('official_launcher_registry_schema_name', "Literal['OFFICIAL_LAUNCHER_REGISTRY_SNAPSHOT_V1']"),
+        ('official_launcher_registry_schema_version', 'Literal[1]'),
+        ('official_launcher_discovery_source_sha256', 'str'),
+        ('official_launcher_count', 'int'),
+        ('official_launcher_root_sha256', 'str'),
+        ('sample1_utc_us', 'int'),
+        ('sample1_monotonic_ns', 'int'),
+        ('sample1_row_count', 'int'),
+        ('sample1_root_sha256', 'str'),
+        ('sample2_utc_us', 'int'),
+        ('sample2_monotonic_ns', 'int'),
+        ('sample2_row_count', 'int'),
+        ('sample2_root_sha256', 'str'),
+        ('admission_block_epoch', 'int'),
+        ('writer_count', 'Literal[0]'),
+        ('record_sha256', 'str'),
+    ),
+}
+
+
+def _c1_annotation_shape(annotation: ast.expr) -> str:
+    """把唯一受信Enum literal表达投影到冻结值字面，其余类型原样核对。
+
+    Args:
+        annotation: 当前字段annotation。
+    Returns:
+        与expected同样规范化的AST dump。
+    Raises:
+        SyntaxError: 内部类型文本不能解析。
+    """
+    text = ast.unparse(annotation)
+    text = text.replace("HostStoreConnectionAdmissionKindV1.CUTOVER_TRUSTED_INTERNAL", "'CUTOVER_TRUSTED_INTERNAL'")
+    return ast.dump(ast.parse(text, mode="eval"), include_attributes=False)
+
+
+def _c1_dto_errors(source: str) -> list[str]:
+    """核14个Host DTO的完整字段顺序、type/literal/nullability和冻结flags。
+
+    Args:
+        source: 实际或合成owner源。
+    Returns:
+        所有明确违反的类别。
+    Raises:
+        SyntaxError: 输入类型或source语法不合法。
+    """
+    classes = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)}
+    errors: list[str] = []
+    for name, expected in _C1_EXPECTED_HOST_DTO_FIELDS.items():
+        if name not in classes:
+            errors.append("DTO_MISSING")
+            continue
+        declaration = classes[name]
+        actual = [node for node in declaration.body if isinstance(node, ast.AnnAssign)]
+        names = tuple(node.target.id if isinstance(node.target, ast.Name) else "invalid" for node in actual)
+        if names != tuple(field for field, _ in expected):
+            errors.append("DTO_FIELD_ORDER_INVALID")
+        if any(node.value is not None for node in actual):
+            errors.append("DTO_DEFAULT_FORBIDDEN")
+        for node, (_, annotation) in zip(actual, expected):
+            if _c1_annotation_shape(node.annotation) != ast.dump(ast.parse(annotation, mode="eval"), include_attributes=False):
+                errors.append("DTO_TYPE_LITERAL_NULLABILITY_INVALID")
+        decorators = [node for node in declaration.decorator_list if isinstance(node, ast.Call) and _c1_call_name(node.func) == "dataclass"]
+        if len(decorators) != 1:
+            errors.append("DTO_DATACLASS_INVALID")
+        else:
+            flags = {keyword.arg: keyword.value.value for keyword in decorators[0].keywords if isinstance(keyword.value, ast.Constant)}
+            if any(flags.get(flag) is not True for flag in ("frozen", "slots", "kw_only")):
+                errors.append("DTO_FROZEN_FLAGS_INVALID")
+    return errors
+
+
+def test_complete_host_dto_fields_literals_nullability_order_and_negative_oracle() -> None:
+    """真实14 DTO通过，合成变异的字段/默认/flags/type逐项拒绝。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 公共字段真源或negative oracle无效。
+    """
+    source = Path(q.__file__).read_text()
+    assert _c1_dto_errors(source) == []
+    poisons = (
+        source.replace("publisher_pid: int", "publisher_pid: str", 1),
+        source.replace("fixed_umask: Literal[63]", "fixed_umask: int", 1),
+        source.replace("publisher_pid: int", "publisher_pid: int = 1", 1),
+        source.replace("@dataclass(frozen=True, slots=True, kw_only=True)", "@dataclass(frozen=False, slots=True, kw_only=True)", 1),
+        source.replace("class HostStoreMaintenanceScopeV1:", "class MissingScope:", 1),
+        source.replace("    canonical_db_path: Path\n    canonical_parent_path: Path", "    canonical_parent_path: Path\n    canonical_db_path: Path", 1),
+        source.replace("operation_id: str | None", "operation_id: str", 1),
+    )
+    assert all(_c1_dto_errors(poison) for poison in poisons)
+
+
+def test_nominal_token_layout_and_final_flags_are_part_of_negative_oracle() -> None:
+    """名义token加字段或去掉frozen/slots/final时独立oracle失败。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 名义布局或final约束没有实际检查。
+    """
+    source = Path(q.__file__).read_text()
+    poisons = (
+        source.replace("class _HostStorePrivateCreationUmaskFactoryTokenV1:", "class _HostStorePrivateCreationUmaskFactoryTokenV1:\n    extra: int = 1", 1),
+        source.replace("@final\n@dataclass(frozen=True, slots=True)\nclass _HostStorePrivateCreationUmaskFactoryTokenV1", "@dataclass(frozen=True, slots=True)\nclass _HostStorePrivateCreationUmaskFactoryTokenV1", 1),
+        source.replace("@dataclass(frozen=True, slots=True)\nclass _HostStorePrivateCreationUmaskFactoryTokenV1", "@dataclass(frozen=False, slots=True)\nclass _HostStorePrivateCreationUmaskFactoryTokenV1", 1),
+    )
+    assert all(_c1_publisher_errors((poison,)) for poison in poisons)
+
+
+@pytest.mark.parametrize("annotation", (
+    "typing.Any", "'typing.Any'", "' typing.Any '", "list", "typing.List", "dict", "typing.Dict",
+    "tuple", "set", "type", "collections.abc.Iterator", "builtins.object", "'builtins.object'",
+    "list[typing.Any]", "list['typing.Any']", "dict[str, 'list']", "'list'",
+    "typing.Callable", "typing.Callable[[typing.Any], int]",
+))
+def test_c1_m1_qualified_quoted_and_unparameterized_annotations_fail_complete_owner_oracle(annotation: str) -> None:
+    """M1复现及必要相邻负例经完整source graph oracle拒绝。
+
+    Args:
+        annotation: 仅被解析的敌手类型表达。
+    Returns:
+        无。
+    Raises:
+        AssertionError: Any/object或裸泛型逃逸未被拒绝。
+    """
+    source = Path(q.__file__).read_text()
+    poison = f"import typing\nimport builtins\nimport collections.abc\ndef opaque(value: {annotation}) -> None:\n    pass\n"
+    assert _c1_publisher_errors((source, poison))
+    returns = f"import typing\ndef opaque(value: int) -> {annotation}:\n    pass\n"
+    assert _c1_publisher_errors((source, returns))
+
+
+@pytest.mark.parametrize("annotation", (
+    "int | None", "Path", "HostStoreMaintenanceScopeV1", "HostStoreQuiescenceCancellationV1",
+    "list[int]", "dict[str, list[int | None]]", "tuple[bytes, ...]", "type[BaseException]",
+    "typing.Mapping[str, tuple[int, ...]]", "typing.Callable[[str, list[int]], tuple[bytes, ...]]",
+    "Literal['Any', 'object', 'list']", "typing.Literal['typing.Any', 'builtins.object']",
+    "typing.Annotated[list[int], 'Any metadata']", "'dict[str, list[int]]'", "' Path '",
+))
+def test_c1_m1_preserves_valid_literals_protocols_dtos_and_complex_annotations(annotation: str) -> None:
+    """限定类型修复仍接受当前合法类型图及Literal值字符串。
+
+    Args:
+        annotation: 合法类型表达。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 修复新增不必要的类型限制。
+    """
+    source = Path(q.__file__).read_text()
+    positive = f"import typing\ndef typed(value: {annotation}) -> None:\n    pass\n"
+    assert _c1_publisher_errors((source, positive)) == []

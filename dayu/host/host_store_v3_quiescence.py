@@ -18,7 +18,7 @@ from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, Protocol, TextIO, TypeVar, final
+from typing import Literal, Protocol, TextIO, TypeAlias, TypeVar, final, runtime_checkable
 
 from dayu.contracts.agent_canonical_json import (
     CanonicalArray, CanonicalInteger, CanonicalRecord, CanonicalValue,
@@ -102,13 +102,13 @@ __all__ = (
     'attest_host_store_legacy_writer_quiescence',
 )
 
-_SCOPE_INVALID = "HOST_STORE_MAINTENANCE_SCOPE_INVALID"
+_SCOPE_INVALID: Literal["HOST_STORE_MAINTENANCE_SCOPE_INVALID"] = "HOST_STORE_MAINTENANCE_SCOPE_INVALID"
 _MARKER_INVALID = "HOST_STORE_MAINTENANCE_MARKER_CANONICAL_INVALID"
-_CONNECTION_DENIED = "HOST_STORE_CONNECTION_ADMISSION_DENIED"
-_TRUSTED_ADMISSION_INVALID = "HOST_STORE_TRUSTED_INTERNAL_ADMISSION_INVALID"
-_READBACK_INVALID = "HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID"
-_TRUSTED_CLOCK_INVALID = "HOST_STORE_TRUSTED_ADMISSION_CLOCK_INVALID"
-_MARKER_TEMPORAL_INVALID = "HOST_STORE_MAINTENANCE_MARKER_TEMPORAL_INVALID"
+_CONNECTION_DENIED: Literal["HOST_STORE_CONNECTION_ADMISSION_DENIED"] = "HOST_STORE_CONNECTION_ADMISSION_DENIED"
+_TRUSTED_ADMISSION_INVALID: Literal["HOST_STORE_TRUSTED_INTERNAL_ADMISSION_INVALID"] = "HOST_STORE_TRUSTED_INTERNAL_ADMISSION_INVALID"
+_READBACK_INVALID: Literal["HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID"] = "HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID"
+_TRUSTED_CLOCK_INVALID: Literal["HOST_STORE_TRUSTED_ADMISSION_CLOCK_INVALID"] = "HOST_STORE_TRUSTED_ADMISSION_CLOCK_INVALID"
+_MARKER_TEMPORAL_INVALID: Literal["HOST_STORE_MAINTENANCE_MARKER_TEMPORAL_INVALID"] = "HOST_STORE_MAINTENANCE_MARKER_TEMPORAL_INVALID"
 _CUTOVER_OPERATION = "HOST_STORE_V3_CUTOVER_V1"
 _PATH_CAP_WITH_NUL = 4096
 _MARKER_NAME_BYTES = 101
@@ -170,38 +170,398 @@ class HostStoreMaintenanceMarkerV1:
     marker_sha256: str
 
 
+_MaintenanceErrorCodeV1: TypeAlias = Literal[
+    'HOST_STORE_MAINTENANCE_SCOPE_INVALID',
+    'HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID',
+    'HOST_STORE_PUBLICATION_LOCK_INVALID',
+    'HOST_STORE_PUBLICATION_INODE_BINDING_INVALID',
+    'HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID',
+    'HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT',
+    'HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID',
+    'HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT',
+]
+
+
+_MaintenanceErrorDetailV1: TypeAlias = Literal[
+    'PATH_TYPE_INVALID',
+    'PATH_FSPATH_NON_STRING',
+    'PATH_NOT_ABSOLUTE',
+    'PATH_LEADING_DOUBLE_SLASH_INVALID',
+    'PATH_NOT_NFC',
+    'PATH_UTF8_INVALID',
+    'PATH_LENGTH_INVALID',
+    'PATH_LIMIT_QUERY_FAILED',
+    'PATH_LIMIT_NON_INTEGER',
+    'PATH_LIMIT_NON_POSITIVE',
+    'PATH_LIMIT_UNLIMITED',
+    'PATH_FULL_LENGTH_EXCEEDED',
+    'PATH_COMPONENT_INVALID',
+    'PATH_COMPONENT_OVERLONG',
+    'PATH_COMPONENT_UNSAFE',
+    'PATH_COMPONENT_OWNER_INVALID',
+    'PATH_COMPONENT_MODE_INVALID',
+    'PATH_COMPONENT_TYPE_INVALID',
+    'PARENT_IDENTITY_DRIFT',
+    'LEAF_SYMLINK',
+    'LEAF_TYPE_INVALID',
+    'LEAF_OWNER_INVALID',
+    'LEAF_MODE_INVALID',
+    'LEAF_NLINK_INVALID',
+    'LEAF_IDENTITY_DRIFT',
+    'MARKER_BASENAME_COLLISION',
+    'UMASK_ESTABLISHMENT_FAILED',
+    'UMASK_OLD_VALUE_INVALID',
+    'UMASK_ALREADY_ESTABLISHED',
+    'UMASK_ESTABLISHMENT_LATE',
+    'UMASK_PROCESS_IDENTITY_MISMATCH',
+    'UMASK_CAPABILITY_REQUIRED',
+    'UMASK_FIXED_VALUE_INVALID',
+    'UMASK_CHANGED_OR_RESTORED',
+    'TARGET_LOCK_OPEN_FAILED',
+    'TARGET_LOCK_CAPABILITY_INVALID',
+    'TARGET_LOCK_METADATA_INVALID',
+    'TARGET_LOCK_PATH_FD_IDENTITY_MISMATCH',
+    'TARGET_LOCK_FSYNC_FAILED',
+    'TARGET_LOCK_ACQUIRE_FAILED',
+    'TARGET_LOCK_LIFETIME_INVALID',
+    'TARGET_LOCK_RELEASE_FAILED',
+    'PRIVATE_PATH_FD_IDENTITY_MISMATCH',
+    'TARGET_PATH_FD_IDENTITY_MISMATCH',
+    'REQUEST_ACCEPTANCE_SEQUENCE_INVALID',
+    'PRIVATE_INITIAL_MODE_INVALID',
+    'PRIVATE_STATE_INVALID',
+    'PRIVATE_PREFIX_RECOVERY_INVALID',
+    'PRIVATE_F_GETFL_FAILED',
+    'PRIVATE_F_GETFL_UNSUPPORTED',
+    'PRIVATE_ACCESS_MODE_INVALID',
+    'PRIVATE_STATUS_FLAGS_INVALID',
+    'TARGET_STATE_INVALID',
+    'TARGET_PRIVATE_DIFFERENT_INODE',
+    'EXTRA_LINK_OR_PATH',
+    'MARKER_BYTES_CONFLICT',
+    'REMOVE_EXPECTED_MARKER_MISMATCH',
+    'REMOVE_INTENT_CONFLICT',
+    'REMOVE_COMPLETION_CONFLICT',
+    'REMOVE_ABSENT_WITHOUT_INTENT',
+]
+
+
+_AdmissionErrorCodeV1: TypeAlias = Literal[
+    'HOST_STORE_MAINTENANCE_SCOPE_INVALID',
+    'HOST_STORE_CONNECTION_ADMISSION_DENIED',
+    'HOST_STORE_TRUSTED_INTERNAL_ADMISSION_INVALID',
+    'HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID',
+    'HOST_STORE_TRUSTED_ADMISSION_CLOCK_INVALID',
+    'HOST_STORE_MAINTENANCE_MARKER_TEMPORAL_INVALID',
+]
+
+
+_AdmissionErrorDetailV1: TypeAlias = Literal[
+    'SCOPE_INVALID',
+    'REQUEST_KIND_MATRIX_INVALID',
+    'LEGACY_MARKER_PRESENT',
+    'LEGACY_VERIFIER_MUST_BE_NULL',
+    'TRUSTED_MARKER_REQUIRED',
+    'TRUSTED_MARKER_NOT_ACTIVE',
+    'TRUSTED_MARKER_SCOPE_MISMATCH',
+    'TRUSTED_MARKER_CUTOVER_MISMATCH',
+    'TRUSTED_MARKER_PHASE_IDENTITY_MISMATCH',
+    'TRUSTED_MARKER_HASH_MISMATCH',
+    'TRUSTED_CLOCK_REQUIRED',
+    'TRUSTED_CLOCK_EXCEPTION',
+    'TRUSTED_CLOCK_NON_INTEGER',
+    'TRUSTED_CLOCK_NEGATIVE',
+    'TRUSTED_CLOCK_OUT_OF_RANGE',
+    'TRUSTED_MARKER_NOT_YET_VALID',
+    'TRUSTED_MARKER_EXPIRED',
+    'TRUSTED_VERIFIER_REQUIRED',
+    'TRUSTED_VERIFIER_EXCEPTION',
+    'TRUSTED_VERIFIER_KIND_MISMATCH',
+    'TRUSTED_VERIFIER_REQUEST_HASH_MISMATCH',
+    'TRUSTED_VERIFIER_SCOPE_MISMATCH',
+    'TRUSTED_VERIFIER_MARKER_HASH_MISMATCH',
+    'TRUSTED_VERIFIER_DECISION_MISMATCH',
+    'READBACK_KIND_DECISION_MISMATCH',
+    'READBACK_REQUEST_HASH_MISMATCH',
+    'READBACK_MARKER_PAIR_INVALID',
+    'READBACK_MARKER_SCOPE_MISMATCH',
+]
+
+
+_ScopeErrorDetailV1: TypeAlias = Literal[
+    'PATH_TYPE_INVALID',
+    'PATH_FSPATH_NON_STRING',
+    'PATH_NOT_ABSOLUTE',
+    'PATH_LEADING_DOUBLE_SLASH_INVALID',
+    'PATH_NOT_NFC',
+    'PATH_UTF8_INVALID',
+    'PATH_LENGTH_INVALID',
+    'PATH_LIMIT_QUERY_FAILED',
+    'PATH_LIMIT_NON_INTEGER',
+    'PATH_LIMIT_NON_POSITIVE',
+    'PATH_LIMIT_UNLIMITED',
+    'PATH_FULL_LENGTH_EXCEEDED',
+    'PATH_COMPONENT_INVALID',
+    'PATH_COMPONENT_OVERLONG',
+    'PATH_COMPONENT_UNSAFE',
+    'PATH_COMPONENT_OWNER_INVALID',
+    'PATH_COMPONENT_MODE_INVALID',
+    'PATH_COMPONENT_TYPE_INVALID',
+    'PARENT_IDENTITY_DRIFT',
+    'LEAF_SYMLINK',
+    'LEAF_TYPE_INVALID',
+    'LEAF_OWNER_INVALID',
+    'LEAF_MODE_INVALID',
+    'LEAF_NLINK_INVALID',
+    'LEAF_IDENTITY_DRIFT',
+    'MARKER_BASENAME_COLLISION',
+]
+
+
+_MAINTENANCE_ERROR_PAIRS_V1: dict[_MaintenanceErrorCodeV1, frozenset[_MaintenanceErrorDetailV1]] = {
+    'HOST_STORE_MAINTENANCE_SCOPE_INVALID': frozenset((
+        'PATH_TYPE_INVALID',
+        'PATH_FSPATH_NON_STRING',
+        'PATH_NOT_ABSOLUTE',
+        'PATH_LEADING_DOUBLE_SLASH_INVALID',
+        'PATH_NOT_NFC',
+        'PATH_UTF8_INVALID',
+        'PATH_LENGTH_INVALID',
+        'PATH_LIMIT_QUERY_FAILED',
+        'PATH_LIMIT_NON_INTEGER',
+        'PATH_LIMIT_NON_POSITIVE',
+        'PATH_LIMIT_UNLIMITED',
+        'PATH_FULL_LENGTH_EXCEEDED',
+        'PATH_COMPONENT_INVALID',
+        'PATH_COMPONENT_OVERLONG',
+        'PATH_COMPONENT_UNSAFE',
+        'PATH_COMPONENT_OWNER_INVALID',
+        'PATH_COMPONENT_MODE_INVALID',
+        'PATH_COMPONENT_TYPE_INVALID',
+        'PARENT_IDENTITY_DRIFT',
+        'LEAF_SYMLINK',
+        'LEAF_TYPE_INVALID',
+        'LEAF_OWNER_INVALID',
+        'LEAF_MODE_INVALID',
+        'LEAF_NLINK_INVALID',
+        'LEAF_IDENTITY_DRIFT',
+        'MARKER_BASENAME_COLLISION',
+    )),
+    'HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID': frozenset((
+        'UMASK_ESTABLISHMENT_FAILED',
+        'UMASK_OLD_VALUE_INVALID',
+        'UMASK_ALREADY_ESTABLISHED',
+        'UMASK_ESTABLISHMENT_LATE',
+        'UMASK_PROCESS_IDENTITY_MISMATCH',
+        'UMASK_CAPABILITY_REQUIRED',
+        'UMASK_FIXED_VALUE_INVALID',
+        'UMASK_CHANGED_OR_RESTORED',
+    )),
+    'HOST_STORE_PUBLICATION_LOCK_INVALID': frozenset((
+        'TARGET_LOCK_OPEN_FAILED',
+        'TARGET_LOCK_CAPABILITY_INVALID',
+        'TARGET_LOCK_METADATA_INVALID',
+        'TARGET_LOCK_PATH_FD_IDENTITY_MISMATCH',
+        'TARGET_LOCK_FSYNC_FAILED',
+        'TARGET_LOCK_ACQUIRE_FAILED',
+        'TARGET_LOCK_LIFETIME_INVALID',
+        'TARGET_LOCK_RELEASE_FAILED',
+        'REQUEST_ACCEPTANCE_SEQUENCE_INVALID',
+    )),
+    'HOST_STORE_PUBLICATION_INODE_BINDING_INVALID': frozenset((
+        'PRIVATE_PATH_FD_IDENTITY_MISMATCH',
+        'TARGET_PATH_FD_IDENTITY_MISMATCH',
+    )),
+    'HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID': frozenset((
+        'PRIVATE_INITIAL_MODE_INVALID',
+        'PRIVATE_STATE_INVALID',
+        'PRIVATE_PREFIX_RECOVERY_INVALID',
+        'PRIVATE_F_GETFL_FAILED',
+        'PRIVATE_F_GETFL_UNSUPPORTED',
+        'PRIVATE_ACCESS_MODE_INVALID',
+        'PRIVATE_STATUS_FLAGS_INVALID',
+        'TARGET_STATE_INVALID',
+        'TARGET_PRIVATE_DIFFERENT_INODE',
+        'EXTRA_LINK_OR_PATH',
+    )),
+    'HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT': frozenset((
+        'MARKER_BYTES_CONFLICT',
+    )),
+    'HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID': frozenset((
+        'REMOVE_ABSENT_WITHOUT_INTENT',
+    )),
+    'HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT': frozenset((
+        'REMOVE_EXPECTED_MARKER_MISMATCH',
+        'REMOVE_INTENT_CONFLICT',
+        'REMOVE_COMPLETION_CONFLICT',
+    )),
+}
+
+
+_ADMISSION_ERROR_PAIRS_V1: dict[_AdmissionErrorCodeV1, frozenset[_AdmissionErrorDetailV1]] = {
+    'HOST_STORE_MAINTENANCE_SCOPE_INVALID': frozenset((
+        'SCOPE_INVALID',
+    )),
+    'HOST_STORE_CONNECTION_ADMISSION_DENIED': frozenset((
+        'REQUEST_KIND_MATRIX_INVALID',
+        'LEGACY_MARKER_PRESENT',
+    )),
+    'HOST_STORE_TRUSTED_ADMISSION_CLOCK_INVALID': frozenset((
+        'TRUSTED_CLOCK_REQUIRED',
+        'TRUSTED_CLOCK_EXCEPTION',
+        'TRUSTED_CLOCK_NON_INTEGER',
+        'TRUSTED_CLOCK_NEGATIVE',
+        'TRUSTED_CLOCK_OUT_OF_RANGE',
+    )),
+    'HOST_STORE_MAINTENANCE_MARKER_TEMPORAL_INVALID': frozenset((
+        'TRUSTED_MARKER_NOT_YET_VALID',
+        'TRUSTED_MARKER_EXPIRED',
+    )),
+    'HOST_STORE_CONNECTION_ADMISSION_READBACK_INVALID': frozenset((
+        'LEGACY_VERIFIER_MUST_BE_NULL',
+        'READBACK_KIND_DECISION_MISMATCH',
+        'READBACK_REQUEST_HASH_MISMATCH',
+        'READBACK_MARKER_PAIR_INVALID',
+        'READBACK_MARKER_SCOPE_MISMATCH',
+    )),
+    'HOST_STORE_TRUSTED_INTERNAL_ADMISSION_INVALID': frozenset((
+        'TRUSTED_MARKER_REQUIRED',
+        'TRUSTED_MARKER_NOT_ACTIVE',
+        'TRUSTED_MARKER_SCOPE_MISMATCH',
+        'TRUSTED_MARKER_CUTOVER_MISMATCH',
+        'TRUSTED_MARKER_PHASE_IDENTITY_MISMATCH',
+        'TRUSTED_MARKER_HASH_MISMATCH',
+        'TRUSTED_VERIFIER_REQUIRED',
+        'TRUSTED_VERIFIER_EXCEPTION',
+        'TRUSTED_VERIFIER_KIND_MISMATCH',
+        'TRUSTED_VERIFIER_REQUEST_HASH_MISMATCH',
+        'TRUSTED_VERIFIER_SCOPE_MISMATCH',
+        'TRUSTED_VERIFIER_MARKER_HASH_MISMATCH',
+        'TRUSTED_VERIFIER_DECISION_MISMATCH',
+    )),
+}
+
+
+def _validate_error_context(scope_sha256: str | None, path: Path | None) -> None:
+    """只验证已有错误上下文，不探测路径或产生新的现场身份。
+
+    Args:
+        scope_sha256: 已知槽位摘要，未知时为 None。
+        path: 已绑定的规范路径，未知时为 None。
+    Returns:
+        无。
+    Raises:
+        ValueError: 非空上下文的类型或语法不合法。
+    """
+    if scope_sha256 is not None and (type(scope_sha256) is not str or _HEX64.fullmatch(scope_sha256) is None):
+        raise ValueError("HOST_STORE_ERROR_CONTEXT_INVALID")
+    if path is not None:
+        _q_path(path)
+
+
 @final
 class HostStoreMaintenancePersistenceError(RuntimeError):
-    """维护范围或持久证据错误，公开属性为只读。"""
+    """维护持久化的闭集错误及始终存在的只读 scope/path 上下文。"""
 
-    def __init__(self, code: str, *, detail_code: str) -> None:
-        """构造固定代码和详细原因。
+    def __init__(
+        self, code: _MaintenanceErrorCodeV1, *, detail_code: _MaintenanceErrorDetailV1,
+        scope_sha256: str | None = None, path: Path | None = None,
+    ) -> None:
+        """构造固定合法代码配对与可用的已绑定上下文。
 
         Args:
-            code: 维护错误代码。
-            detail_code: 固定细分原因。
-
+            code: 冻结维护代码。
+            detail_code: 该代码唯一允许组内的细分原因。
+            scope_sha256: 可用范围摘要，未知时为 None。
+            path: 可用规范路径，未知时为 None。
         Returns:
             无。
+        Raises:
+            ValueError: 非冻结配对或上下文类型/语法不合法。
+        """
+        typed_code: _MaintenanceErrorCodeV1 = code
+        typed_detail: _MaintenanceErrorDetailV1 = detail_code
+        if type(code) is not str or type(detail_code) is not str or detail_code not in _MAINTENANCE_ERROR_PAIRS_V1.get(code, ()):
+            raise ValueError("HOST_STORE_MAINTENANCE_ERROR_PAIR_INVALID")
+        _validate_error_context(scope_sha256, path)
+        super().__init__(f"{code} {detail_code}")
+        self._code: _MaintenanceErrorCodeV1 = typed_code
+        self._detail_code: _MaintenanceErrorDetailV1 = typed_detail
+        self._scope_sha256 = scope_sha256
+        self._path = path
 
+    @property
+    def code(self) -> _MaintenanceErrorCodeV1:
+        """读取固定维护代码。
+
+        Args:
+            无。
+        Returns:
+            冻结代码。
         Raises:
             无。
         """
-        super().__init__(f"{code} {detail_code}")
-        self._code = code
-        self._detail_code = detail_code
-
-    @property
-    def code(self) -> str:
-        """返回固定维护错误代码。"""
         return self._code
 
     @property
-    def detail_code(self) -> str:
-        """返回固定细分原因。"""
+    def detail_code(self) -> _MaintenanceErrorDetailV1:
+        """读取冻结维护原因。
+
+        Args:
+            无。
+        Returns:
+            冻结细分原因。
+        Raises:
+            无。
+        """
         return self._detail_code
 
+    @property
+    def scope_sha256(self) -> str | None:
+        """读取可用范围身份。
 
+        Args:
+            无。
+        Returns:
+            已知摘要或 None。
+        Raises:
+            无。
+        """
+        return self._scope_sha256
+
+    @property
+    def path(self) -> Path | None:
+        """读取可用规范路径。
+
+        Args:
+            无。
+        Returns:
+            已绑定路径或 None。
+        Raises:
+            无。
+        """
+        return self._path
+
+
+def _persistence_error_in_scope(
+    error: HostStoreMaintenancePersistenceError, scope: HostStoreMaintenanceScopeV1,
+) -> HostStoreMaintenancePersistenceError:
+    """将已验证的同一范围附到既有固定错误配对。
+
+    Args:
+        error: 已构造的冻结合法配对。
+        scope: 当前已持有并校验的实际范围。
+    Returns:
+        配对相同且带明确上下文的错误。
+    Raises:
+        ValueError: 内部范围的上下文语法不合法。
+    """
+    return HostStoreMaintenancePersistenceError(
+        error.code, detail_code=error.detail_code, scope_sha256=scope.scope_sha256, path=scope.canonical_db_path,
+    )
+
+
+@runtime_checkable
 class HostStoreFilesystemLimitsV1(Protocol):
     """只通过持有的目录 FD 查询文件系统边界。"""
 
@@ -243,7 +603,7 @@ class _PosixFilesystemLimits:
 HOST_STORE_FILESYSTEM_LIMITS_V1: HostStoreFilesystemLimitsV1 = _PosixFilesystemLimits()
 
 
-def _scope_error(detail_code: str) -> HostStoreMaintenancePersistenceError:
+def _scope_error(detail_code: _ScopeErrorDetailV1) -> HostStoreMaintenancePersistenceError:
     """返回不含路径原始值的固定错误。
 
     Args:
@@ -395,7 +755,7 @@ def _read_child(parent_fd: int, name: str) -> os.stat_result | None:
 
 
 def _open_exact(
-    stack: ExitStack, parent_fd: int, name: str, expected: os.stat_result, *, flags: int, error: str
+    stack: ExitStack, parent_fd: int, name: str, expected: os.stat_result, *, flags: int, error: _ScopeErrorDetailV1
 ) -> int:
     """打开同一条目录项并保持描述符直到整段解析完成。
 
@@ -449,7 +809,7 @@ def _validate_leaf(info: os.stat_result, uid: int, gid: int) -> None:
         raise _scope_error("LEAF_NLINK_INVALID")
 
 
-def _revalidate_entry(parent_fd: int, name: str, expected: os.stat_result | None, *, error: str) -> None:
+def _revalidate_entry(parent_fd: int, name: str, expected: os.stat_result | None, *, error: _ScopeErrorDetailV1) -> None:
     """在所有 FD 保持打开时重新核对路径到对象的绑定。
 
     Args:
@@ -566,10 +926,13 @@ def _resolve_scope_and_marker(
         HostStoreMaintenancePersistenceError: 路径、身份或标记无效。
     """
     with _hold_maintenance_scope(db_path_text, filesystem_limits=filesystem_limits) as held:
-        with ExitStack() as marker_stack:
-            marker = _verify_marker_slot(marker_stack, held.parent_fd, held.scope)
-            held.revalidate()
-            return held.scope, marker
+        try:
+            with ExitStack() as marker_stack:
+                marker = _verify_marker_slot(marker_stack, held.parent_fd, held.scope)
+                held.revalidate()
+                return held.scope, marker
+        except HostStoreMaintenancePersistenceError as error:
+            raise _persistence_error_in_scope(error, held.scope) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -979,6 +1342,7 @@ class HostStoreTrustedInternalAdmissionReadbackV1:
     decision: Literal["TRUSTED_INTERNAL_ACCEPTED"]
 
 
+@runtime_checkable
 class HostStoreTrustedAdmissionUtcClockV1(Protocol):
     """受信切换专用 UTC 时间来源。"""
 
@@ -994,6 +1358,7 @@ class HostStoreTrustedAdmissionUtcClockV1(Protocol):
         ...
 
 
+@runtime_checkable
 class HostStoreTrustedInternalAdmissionVerifierV1(Protocol):
     """维护所有者注入的验证器。"""
 
@@ -1019,40 +1384,69 @@ class HostStoreTrustedInternalAdmissionVerifierV1(Protocol):
 
 @final
 class HostStoreConnectionAdmissionDenied(RuntimeError):
-    """连接准入拒绝，同时提供可用的槽位身份。"""
+    """连接准入的闭集代码配对及只读槽位身份。"""
 
-    def __init__(self, code: str, *, detail_code: str, scope_sha256: str | None) -> None:
-        """绑定固定错误和可用槽位。
+    def __init__(
+        self, code: _AdmissionErrorCodeV1, *, detail_code: _AdmissionErrorDetailV1, scope_sha256: str | None,
+    ) -> None:
+        """绑定固定合法配对和已知槽位。
 
         Args:
-            code: 准入错误码。
-            detail_code: 细分原因。
-            scope_sha256: 已验证的范围摘要，未取得时为 None。
-
+            code: 冻结准入代码。
+            detail_code: 与该代码匹配的冻结原因。
+            scope_sha256: 已知槽位摘要，未知时为 None。
         Returns:
             无。
-
         Raises:
-            无。
+            ValueError: 代码配对或 scope 语法不合法。
         """
+        typed_code: _AdmissionErrorCodeV1 = code
+        typed_detail: _AdmissionErrorDetailV1 = detail_code
+        if type(code) is not str or type(detail_code) is not str or detail_code not in _ADMISSION_ERROR_PAIRS_V1.get(code, ()):
+            raise ValueError("HOST_STORE_ADMISSION_ERROR_PAIR_INVALID")
+        _validate_error_context(scope_sha256, None)
         super().__init__(f"{code} {detail_code}")
-        self._code = code
-        self._detail_code = detail_code
+        self._code: _AdmissionErrorCodeV1 = typed_code
+        self._detail_code: _AdmissionErrorDetailV1 = typed_detail
         self._scope_sha256 = scope_sha256
 
     @property
-    def code(self) -> str:
-        """返回固定准入错误码。"""
+    def code(self) -> _AdmissionErrorCodeV1:
+        """读取固定准入代码。
+
+        Args:
+            无。
+        Returns:
+            冻结代码。
+        Raises:
+            无。
+        """
         return self._code
 
     @property
-    def detail_code(self) -> str:
-        """返回固定准入细分原因。"""
+    def detail_code(self) -> _AdmissionErrorDetailV1:
+        """读取冻结准入原因。
+
+        Args:
+            无。
+        Returns:
+            冻结细分原因。
+        Raises:
+            无。
+        """
         return self._detail_code
 
     @property
     def scope_sha256(self) -> str | None:
-        """返回可用的槽位身份。"""
+        """读取可用槽位身份。
+
+        Args:
+            无。
+        Returns:
+            已知摘要或 None。
+        Raises:
+            无。
+        """
         return self._scope_sha256
 
 
@@ -1073,7 +1467,7 @@ def _request_error(scope_sha256: str | None = None) -> HostStoreConnectionAdmiss
     )
 
 
-def _readback_error(detail: str, scope_sha256: str | None = None) -> HostStoreConnectionAdmissionDenied:
+def _readback_error(detail: _AdmissionErrorDetailV1, scope_sha256: str | None = None) -> HostStoreConnectionAdmissionDenied:
     """返回许可回执不一致的错误。
 
     Args:
@@ -1336,7 +1730,7 @@ def decode_host_store_connection_admission_readback_v1(payload: bytes) -> HostSt
 
 
 def _admission_error(
-    scope: HostStoreMaintenanceScopeV1, detail: str, *, code: str = _TRUSTED_ADMISSION_INVALID
+    scope: HostStoreMaintenanceScopeV1, detail: _AdmissionErrorDetailV1, *, code: _AdmissionErrorCodeV1 = _TRUSTED_ADMISSION_INVALID
 ) -> HostStoreConnectionAdmissionDenied:
     """返回绑定已观察槽位的准入拒绝。
 
@@ -1509,7 +1903,7 @@ def read_host_store_maintenance_marker(scope: HostStoreMaintenanceScopeV1) -> Ho
     )
     if observed != scope:
         detail = "PARENT_IDENTITY_DRIFT" if observed.scope_sha256 != scope.scope_sha256 else "LEAF_IDENTITY_DRIFT"
-        raise _scope_error(detail)
+        raise _persistence_error_in_scope(_scope_error(detail), observed)
     return marker
 
 
@@ -1534,8 +1928,10 @@ def require_host_store_connection_admission(
     """
     try:
         marker = read_host_store_maintenance_marker(scope)
-    except HostStoreMaintenancePersistenceError:
-        raise HostStoreConnectionAdmissionDenied(_SCOPE_INVALID, detail_code="SCOPE_INVALID", scope_sha256=None) from None
+    except HostStoreMaintenancePersistenceError as error:
+        raise HostStoreConnectionAdmissionDenied(
+            _SCOPE_INVALID, detail_code="SCOPE_INVALID", scope_sha256=error.scope_sha256,
+        ) from None
     readback = decide_host_store_connection_admission(
         request=request, scope=scope, marker=marker, trusted_admission_clock=trusted_admission_clock,
         trusted_internal_verifier=trusted_internal_verifier,
@@ -1559,13 +1955,13 @@ def require_host_store_connection_admission(
     return readback
 
 
-_UMASK_INVALID = "HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID"
-_LOCK_INVALID = "HOST_STORE_PUBLICATION_LOCK_INVALID"
-_INODE_INVALID = "HOST_STORE_PUBLICATION_INODE_BINDING_INVALID"
-_PUBLICATION_INVALID = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID"
-_PUBLICATION_CONFLICT = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT"
-_REMOVAL_INVALID = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID"
-_REMOVAL_CONFLICT = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT"
+_UMASK_INVALID: Literal["HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID"] = "HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_INVALID"
+_LOCK_INVALID: Literal["HOST_STORE_PUBLICATION_LOCK_INVALID"] = "HOST_STORE_PUBLICATION_LOCK_INVALID"
+_INODE_INVALID: Literal["HOST_STORE_PUBLICATION_INODE_BINDING_INVALID"] = "HOST_STORE_PUBLICATION_INODE_BINDING_INVALID"
+_PUBLICATION_INVALID: Literal["HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID"] = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_INVALID"
+_PUBLICATION_CONFLICT: Literal["HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT"] = "HOST_STORE_MAINTENANCE_MARKER_PUBLICATION_CONFLICT"
+_REMOVAL_INVALID: Literal["HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID"] = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_INVALID"
+_REMOVAL_CONFLICT: Literal["HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT"] = "HOST_STORE_MAINTENANCE_MARKER_REMOVAL_CONFLICT"
 _PRIVATE_FILE_MODE = 0o600
 _PUBLICATION_LOCK_SUFFIX = ".publication-lock-v1"
 _LOCK_OPEN_ATTEMPTS = 3
@@ -1654,18 +2050,23 @@ def _require_private_creation(authority: HostStorePrivateCreationUmaskAuthorityV
     Args:
         authority: 调用者提供的单进程凭据。
 
+    Returns:
+        无。
+
     Raises:
         HostStoreMaintenancePersistenceError: 名义身份、进程或固定值不符。
     """
     if (
         type(authority) is not HostStorePrivateCreationUmaskAuthorityV1
         or authority is not _HOST_STORE_PRIVATE_CREATION_UMASK_AUTHORITY_V1
+        or type(authority.factory_only_module_token_identity) is not _HostStorePrivateCreationUmaskFactoryTokenV1
         or authority.factory_only_module_token_identity is not _HOST_STORE_PRIVATE_CREATION_UMASK_FACTORY_TOKEN_V1
     ):
         raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_CAPABILITY_REQUIRED")
-    if authority.publisher_pid != os.getpid():
+    pid = os.getpid()
+    if type(pid) is not int or pid <= 0 or type(authority.publisher_pid) is not int or authority.publisher_pid != pid:
         raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_PROCESS_IDENTITY_MISMATCH")
-    if authority.fixed_umask != _FIXED_UMASK:
+    if type(authority.fixed_umask) is not int or authority.fixed_umask != _FIXED_UMASK:
         raise HostStoreMaintenancePersistenceError(_UMASK_INVALID, detail_code="UMASK_FIXED_VALUE_INVALID")
 
 
@@ -1786,7 +2187,7 @@ class _MaintenancePublicationLock:
             self._close()
             raise
 
-    def _check_binding(self, detail: str) -> None:
+    def _check_binding(self, detail: _MaintenanceErrorDetailV1) -> None:
         """核对锁文件的 inode、权限和零字节大小。
 
         Args:
@@ -2083,7 +2484,7 @@ def _publish_protocol_link(
 
 def _publish_create_once(
     lock: _MaintenancePublicationLock, *, target: str, private: str, payload: bytes,
-    conflict_code: str, conflict_detail: str,
+    conflict_code: _MaintenanceErrorCodeV1, conflict_detail: _MaintenanceErrorDetailV1,
 ) -> tuple[bool, os.stat_result]:
     """恢复既有目标或在同一把锁内从有界 private 状态发布。
 
@@ -2440,10 +2841,12 @@ def publish_host_store_maintenance_marker_v1(
         raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID") from None
     if marker.scope_sha256 != scope.scope_sha256:
         raise _scope_error("MARKER_BASENAME_COLLISION")
+    bound_scope: HostStoreMaintenanceScopeV1 | None = None
     try:
         with _hold_maintenance_scope(
             os.fspath(scope.canonical_db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1,
         ) as held:
+            bound_scope = held.scope
             if scope != held.scope:
                 raise _scope_error("LEAF_IDENTITY_DRIFT")
             with _MaintenancePublicationLock(held) as lock:
@@ -2453,8 +2856,15 @@ def publish_host_store_maintenance_marker_v1(
                     private=scope.marker_basename + _PUBLISH_COMPONENT + marker.marker_sha256 + _TEMP_SUFFIX,
                     payload=payload, conflict_code=_PUBLICATION_CONFLICT, conflict_detail="MARKER_BYTES_CONFLICT",
                 )
+    except HostStoreMaintenancePersistenceError as error:
+        if bound_scope is None:
+            raise
+        raise _persistence_error_in_scope(error, bound_scope) from None
     except OSError:
-        raise HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID") from None
+        error = HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID")
+        if bound_scope is not None:
+            error = _persistence_error_in_scope(error, bound_scope)
+        raise error from None
     disposition = (HostStoreMaintenanceMarkerPublicationDispositionV1.PUBLISHED if published
                    else HostStoreMaintenanceMarkerPublicationDispositionV1.EXACT_ALREADY_PUBLISHED)
     return HostStoreMaintenanceMarkerReadbackV1(
@@ -2555,16 +2965,25 @@ def remove_host_store_maintenance_marker_v1(
     if type(scope) is not HostStoreMaintenanceScopeV1:
         raise _scope_error("PATH_TYPE_INVALID")
     intent = _removal_intent(scope.scope_sha256, expected_marker_sha256)
+    bound_scope: HostStoreMaintenanceScopeV1 | None = None
     try:
         with _hold_maintenance_scope(
             os.fspath(scope.canonical_db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1,
         ) as held:
+            bound_scope = held.scope
             if scope != held.scope:
                 raise _scope_error("LEAF_IDENTITY_DRIFT")
             with _MaintenancePublicationLock(held) as lock:
                 return _remove_marker_under_lock(lock, intent)
+    except HostStoreMaintenancePersistenceError as error:
+        if bound_scope is None:
+            raise
+        raise _persistence_error_in_scope(error, bound_scope) from None
     except OSError:
-        raise HostStoreMaintenancePersistenceError(_REMOVAL_INVALID, detail_code="TARGET_STATE_INVALID") from None
+        error = HostStoreMaintenancePersistenceError(_PUBLICATION_INVALID, detail_code="TARGET_STATE_INVALID")
+        if bound_scope is not None:
+            error = _persistence_error_in_scope(error, bound_scope)
+        raise error from None
 
 
 _Q_SAMPLE_INTERVAL_NS = 500_000_000
@@ -2690,7 +3109,7 @@ class HostStoreLegacyWriterQuiescenceV1:
 _QuiescenceRecord = HostStoreLegacyWriterQuiescenceRequestV1 | HostStoreLegacyWriterQuiescenceBeginV1 | HostStoreLegacyWriterQuiescenceSample1ContinuationV1 | HostStoreLegacyWriterQuiescenceSample2ContinuationV1 | HostStoreLegacyWriterQuiescenceV1
 _QuiescenceRecordT = TypeVar("_QuiescenceRecordT", bound=_QuiescenceRecord)
 
-_QuiescenceErrorCode = Literal[
+_QuiescenceErrorCode: TypeAlias = Literal[
     'HOST_STORE_QUIESCENCE_CANCELLED',
     'HOST_STORE_QUIESCENCE_CANCELLATION_FAILED',
     'HOST_STORE_QUIESCENCE_TIMEOUT',
@@ -2705,7 +3124,7 @@ _QuiescenceErrorCode = Literal[
     'HOST_STORE_OFFICIAL_LAUNCHER_OBSERVATION_INVALID',
     'HOST_STORE_OFFICIAL_LAUNCHER_WRITER_PRESENT',
 ]
-_QuiescenceErrorDetail = Literal[
+_QuiescenceErrorDetail: TypeAlias = Literal[
     'CANCEL_BEFORE_START',
     'CANCEL_DURING_PROVIDER1',
     'CANCEL_BEFORE_RESUME_WAIT',
