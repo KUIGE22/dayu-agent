@@ -40,7 +40,7 @@ _MATCH_FILE = "staged-o31-provider-billing-actual.sql"
 _ACTUAL_FILE = "staged-o32-billing-actual.sql"
 _IMPORT_PIN = "899d8a6abaf1f7c6385b133fca98a341df81064cce2dcdb3a349427328608403"
 _MATCH_PIN = "f3a8bad68a5215d1956ab0b77e64d99caad4042d791d0d67e98b5175ac1f27e8"
-_ACTUAL_PIN = "d8f9658e95cf28d67d00c2a90d2f4b3538b560019b2700034528b401baa9df3e"
+_ACTUAL_PIN = "13a767a820c1fe83e7f2748b1f44e8be655bb07096132bc8a12e9ffc772e9832"
 _EXPORT_POLICY = "1be4d86fc171d3fc12d99b1a99ea88eb294cb14fc93d4280c0ef8feb3579ca60"
 _REVIEW_ROLE = "dayu_staged_bill_export_reviewer"
 _Q49 = "provider_bill_import_batches"
@@ -209,8 +209,9 @@ def _check_adjustment(before: writers._SourceSnapshot, after: writers._SourceSna
     prior_account = writers._only_row(before, writers._Q26)
     assert prior_account["terminal_charged_minor"] == prior_account["effective_committed_minor"] == 4
     assert prior_account["applied_adjustment_minor"] == prior_account["open_hold_minor"] == 0
+    assert isinstance(prior_version := prior_account["row_version"], int)
     expected = {**prior_account, "applied_adjustment_minor": delta, "effective_committed_minor": net,
-                "row_version": 2 if delta != 0 else 1}
+                "row_version": prior_version + int(delta != 0)}
     if net > 1_000_000:
         expected.update(state="FROZEN", freeze_reason="BUDGET_LIMIT_EXCEEDED")
     assert writers._only_row(after, writers._Q26) == expected
@@ -569,10 +570,20 @@ def _open_next_budget_period(
     return retained, next_end
 
 
+@pytest.mark.parametrize(
+    ("close_original_period", "net"),
+    [
+        pytest.param(False, 3, id="elapsed-active"),
+        pytest.param(True, 3, id="closed-signed-decrease"),
+        pytest.param(True, 4, id="closed-no-adjustment"),
+        pytest.param(True, 1_000_001, id="closed-over-limit-freeze"),
+    ],
+)
 def test_late_actual_settlement_keeps_the_original_budget_period(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    close_original_period: bool, net: int,
 ) -> None:
-    """验收隔离库内原期估算及新期实付，跨期归属或持久重放不一致时抛断言。"""
+    """按给定账户状态及净额验收跨期归属，持久结算或重放不一致时抛断言。"""
     admin, app = shadow_v6_candidate_pg
     counts = complete._P09_COMPLETE_COUNTS
     keys, observed, result = complete._prepare_complete(admin, app, counts, budget_period_end_after=timedelta(seconds=20))
@@ -583,7 +594,6 @@ def test_late_actual_settlement_keeps_the_original_budget_period(
     with admin.begin() as conn:
         _install_actual_lane(conn)
 
-    net = 3
     with (
         _reviewer_engine(admin) as reviewer,
         system_login.staged_system_engine(admin) as bill_writer,
@@ -601,6 +611,18 @@ def test_late_actual_settlement_keeps_the_original_budget_period(
         original_account = writers._only_row(original, writers._Q26)
         assert (original_account["budget_account_version"], original_account["state"]) == (1, "ACTIVE")
         next_account, next_end = _open_next_budget_period(admin, keys, original_account, period_end)
+        if close_original_period:
+            # 由合成期末夹具改变旧账户状态，仍通过真实 Q26 双守卫和 O32 的物理权限。
+            with admin.begin() as conn:
+                v6._tenant(conn, keys)
+                conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                assert conn.execute(text("""
+                    UPDATE dayu_platform.model_budget_accounts
+                    SET state='CLOSED', row_version=row_version+1
+                    WHERE (tenant_id,budget_account_id,budget_account_version,period_start,period_end,currency,budget_policy_sha256)
+                        =(:tenant_id,:budget_account_id,:budget_account_version,:period_start,:period_end,:currency,:budget_policy_sha256)
+                      AND state='ACTIVE' AND open_hold_minor=0 AND pg_catalog.clock_timestamp()>=period_end
+                """), keys).rowcount == 1
 
         source = _export_request(keys, observed, net, "cross-budget-period")
         _approve_export(reviewer, source)
@@ -620,7 +642,11 @@ def test_late_actual_settlement_keeps_the_original_budget_period(
             "pricing_snapshot_id", "pricing_snapshot_version", "pricing_snapshot_sha256",
         ))
         before_actual = writers._snapshot(admin, keys)
-        assert set(before_actual[writers._Q26]) == {*original[writers._Q26], next_account}
+        assert len(before_actual[writers._Q26]) == 2 and next_account in before_actual[writers._Q26]
+        original_before = tuple(raw for raw in before_actual[writers._Q26] if raw != next_account)
+        previous_account = writers._only_row({writers._Q26: original_before}, writers._Q26)
+        expected_account = {**original_account, "state": "CLOSED", "row_version": 2} if close_original_period else original_account
+        assert previous_account == expected_account
 
         actual_params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
         actual = writers._commit_and_replay(cost_writer, _ACTUAL, actual_params, monkeypatch)
@@ -634,7 +660,7 @@ def test_late_actual_settlement_keeps_the_original_budget_period(
         assert len(after_actual[writers._Q26]) == 2 and next_account in after_actual[writers._Q26]
         original_after = tuple(raw for raw in after_actual[writers._Q26] if raw != next_account)
         _check_adjustment(
-            {**before_actual, writers._Q26: original[writers._Q26]},
+            {**before_actual, writers._Q26: original_before},
             {**after_actual, writers._Q26: original_after},
             actual, net,
         )

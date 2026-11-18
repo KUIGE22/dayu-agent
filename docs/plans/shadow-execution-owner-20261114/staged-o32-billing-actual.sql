@@ -283,7 +283,7 @@ BEGIN
     stamp:=clock_timestamp();
     IF (isfinite(stamp) AND stamp>=greatest(prior_cost.created_at,matched.created_at)
         AND head.row_version=head.head_cost_knowledge_commit_ordinal
-        AND head.row_version<9223372036854775807 AND account.state IN ('ACTIVE','FROZEN')) IS NOT TRUE THEN
+        AND head.row_version<9223372036854775807 AND account.state IN ('ACTIVE','FROZEN','CLOSED')) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
     expected:=dayu_platform._plan_staged_o32_actual_v1(invocation,prior_cost,matched,line,stamp,parent.cost_knowledge_commit_ordinal+1);
@@ -293,7 +293,8 @@ BEGIN
         AND (expected.adjustment_minor=0 OR account.row_version<9223372036854775807)) IS NOT TRUE THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='STAGED_ACTUAL_ACCOUNT_RANGE_INVALID';
     END IF;
-    freeze_account:=account.state='ACTIVE' AND new_effective+account.open_hold_minor>account.limit_minor;
+    -- 迟到实付沿用原账户。Q26 允许关账后的差额，超限时转为冻结。
+    freeze_account:=account.state IN ('ACTIVE','CLOSED') AND new_effective+account.open_hold_minor>account.limit_minor;
     expected.cost_knowledge_manifest_root_sha256:=encode(sha256(dayu_platform.knowledge_cost_manifest_preimage_v1(head,parent,expected)),'hex');
     expected.cost_knowledge_commit_sha256:=encode(sha256(dayu_platform.knowledge_cost_commit_preimage_v1(head,parent,expected)),'hex');
     next_commit:=jsonb_populate_record(NULL::dayu_platform.cost_resolution_knowledge_commits,to_jsonb(expected)
