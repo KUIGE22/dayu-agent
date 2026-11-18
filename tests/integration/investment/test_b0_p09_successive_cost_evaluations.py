@@ -19,6 +19,10 @@ from tests.integration.investment import test_b0_staged_billing_actual as actual
 from tests.integration.investment import test_b0_staged_cost_cuts as costs
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.synthetic_brief_session_fixture import verify_synthetic_session_ack
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
@@ -56,7 +60,31 @@ def test_p09_publishes_estimate_and_actual_against_one_market_window(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """以实际旧新费用截点封存两份评估、发布简报并独立恢复人工回执。"""
-    admin, app = shadow_v6_candidate_pg
+    _verify_successive_cost_evaluations(*shadow_v6_candidate_pg, monkeypatch, research_installed=False)
+
+
+def test_p09_publishes_estimate_and_actual_after_research_cli(
+    installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """使用研究 CLI 共装后的实际库验证估算至实付的简报和签名动作。"""
+    _verify_successive_cost_evaluations(*installed_research_pg, monkeypatch, research_installed=True)
+
+
+def _verify_successive_cost_evaluations(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, research_installed: bool,
+) -> None:
+    """验证原估算和实付评估在同一市场窗口各自闭环。
+
+    Args:
+        admin: 合成库管理引擎。
+        app: 同库的受限应用引擎。
+        monkeypatch: 临时时钟及提交后响应丢失注入。
+        research_installed: 原研究安装 CLI 已建立授权和作业入口。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 截点、原账本、签名决策或重放与预期不一致。
+    """
     monkeypatch.setattr(deadline.settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(deadline.settlement, "_DEADLINE_SPAN", timedelta(seconds=40))
     prepare_assessment = partial(
@@ -68,7 +96,7 @@ def test_p09_publishes_estimate_and_actual_against_one_market_window(
         revise_sent_cost=costs._commit_p09_initial_estimate,
     )
     unit, claim, assessment, sources = deadline.eligible.peer.prepare_peer_no_effect(
-        admin, app, monkeypatch, prepare_assessment=prepare_assessment,
+        admin, app, monkeypatch, prepare_assessment=prepare_assessment, research_installed=research_installed,
     )
     deadline.delegation.recovery.install_staged_o15_recovery_fixture(admin)
     assert isinstance(tenant := unit["tenant_id"], UUID) and isinstance(obligation := unit["obligation_id"], UUID)
