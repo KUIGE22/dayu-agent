@@ -165,6 +165,17 @@ hint，Host Worker 不 import concrete Redis adapter。Scheduler 只调用 Servi
 composition 在原子发布前注册并封存 exact-one Source Sync handler，同时发布 identity、sources、jobs、
 schedules 四项 Service；production execution registry 仍无 research/Agent/Broker handler。
 
+### HostStore v3 P0 分发入口
+
+`dayu.packaging.host_store_v3.runtime_broker` 发布固定的 P0 `NOT_ACTIVATED` 回执，
+console script 为 `dayu-host-store-v3`。`main` 将参数直接交给唯一 stub，
+分发入口只使用标准库完成参数检查和回执输出。
+
+中立 launcher snapshot、provider、clock 和 cancellation 契约归
+`dayu.contracts.official_launcher_evidence`，Host 通过显式注入使用这些契约。
+F0_CORE 接续具体 observation provider 与运行时组合，部署单元接续持久安装及激活。
+源码的分发验收采用临时 wheel 环境，控制台账解析器归外部 Controller 证据。
+
 ### 2.1 组件简要说明
 
 - `UI`

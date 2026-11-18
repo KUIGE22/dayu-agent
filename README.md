@@ -163,6 +163,20 @@ dayu-render --help
 dayu-web --help
 ```
 
+`dayu-host-store-v3` 提供 HostStore v3 P0 分发诊断，接受空参数并输出固定回执。
+
+```bash
+dayu-host-store-v3
+```
+
+```json
+{"disposition":"NOT_ACTIVATED","schema_name":"HOST_STORE_V3_P0_RUNTIME_BROKER_READBACK_V1","schema_version":1}
+```
+
+空参数退出码为 0。传入参数时，命令向标准错误输出
+`HOST_STORE_V3_P0_RUNTIME_NOT_ACTIVATED:ARGV`，退出码为 64。
+分发验收采用临时 wheel 环境，核对构建、安装、导入和入口回执。持久运行时安装与激活由后续部署单元验收。
+
 ### 1.3 初始化工作区与配置
 
 安装后运行一次 `init`，交互式完成配置复制、模型供应商选择和 API Key 设置：

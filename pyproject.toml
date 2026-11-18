@@ -123,6 +123,7 @@ dayu-cli = "dayu.cli.main:main"
 dayu-web = "dayu.web.__main__:main"
 dayu-wechat = "dayu.wechat.main:main"
 dayu-render = "dayu.render.render:main"
+dayu-host-store-v3 = "dayu.packaging.host_store_v3.runtime_broker:main"
 
 
 [tool.setuptools.packages.find]
