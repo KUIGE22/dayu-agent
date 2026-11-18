@@ -40,13 +40,14 @@ import unicodedata
 
 if os.name == "posix":
     import pwd
+from _thread import LockType
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from struct import Struct
 from pathlib import Path
-from typing import Literal, TypeAlias, Protocol, TypeVar
+from typing import Literal, NoReturn, Self, SupportsIndex, TypeAlias, Protocol, TypeVar, get_args
 
 from dayu.contracts.official_launcher_evidence import (
     HostStoreQuiescenceCancellationV1, HostStoreQuiescenceMonotonicClockV1,
@@ -1827,3 +1828,351 @@ def _read_linux_task_source(*, pid: int, controls: _LinuxTaskControls) -> _Linux
 
     controls.check()
     return sample
+
+
+_StrictProcessDetailV1: TypeAlias = Literal[
+    "INPUT_INVALID", "DEPENDENCY_INVALID", "ACCOUNT_INVALID", "OS_UNSUPPORTED", "ABI_UNSUPPORTED",
+    "CANCELLED", "CONTROL_FAILED", "CLOCK_INVALID", "CLOCK_EPOCH_DRIFT", "DEADLINE_EXCEEDED", "RESOURCE_LIMIT",
+    "BOOT_UNPROVEN", "BOOT_DRIFT", "CATALOG_UNPROVEN", "CATALOG_LIMIT", "CATALOG_DRIFT", "SELF_UNPROVEN",
+    "PROCESS_UNREADABLE", "PROCESS_GONE", "PROCESS_DRIFT", "CREDENTIALS_UNPROVEN", "PARENT_UNPROVEN",
+    "TASK_ROSTER_UNPROVEN", "TASK_ROSTER_DRIFT", "TASK_FD_TABLE_DIVERGENT", "TASK_CREDENTIALS_DIVERGENT",
+    "PROCFS_UNVERIFIED", "PROCFS_DOMAIN_UNPROVEN", "PROCFS_DRIFT", "EXE_UNPROVEN", "EXE_SOURCE_MISMATCH",
+    "EXE_UNSAFE", "EXE_LIMIT", "AUDIT_GENERATION_MISMATCH", "CODE_PROFILE_UNPROVEN", "CWD_UNPROVEN",
+    "ARGV_SOURCE_UNPROVEN", "ARGV_LIMIT", "ARGV_CLOSED", "ARGV_CONSUMER_FAILED",
+    "FD_UNREADABLE", "FD_GONE", "FD_LIMIT", "FD_FORMAT_INVALID", "FD_TYPE_UNKNOWN", "FD_DRIFT",
+    "NATIVE_PARTIAL", "NATIVE_STATUS_UNKNOWN", "RESOURCE_CLOSE_FAILED",
+]
+_STRICT_PROCESS_DETAIL_CODES = frozenset(get_args(_StrictProcessDetailV1))
+_MIB = 1024 * 1024
+_ARGV_READ_LIMIT = _MIB
+_ARGV_WORD_LIMIT = 4096
+_ARGV_DECODE_SIZE_FACTOR = 4
+_ARGV_DECODE_WORD_OVERHEAD = 80
+_ARGV_NUL = b"\0"
+_ARGV_ERASE_BLOCK = bytes(4096)
+_ARGV_EXPORT_ERROR = "StrictProcessArgumentsV1 cannot be copied or serialized"
+
+
+class StrictProcessObservationErrorV1(RuntimeError):
+    """只携带固定细分码及已知 PID、TID、FD 的进程观察错误。"""
+
+    __slots__ = ("_detail_code", "_pid", "_tid", "_fd")
+
+    def __init__(
+        self, *, detail_code: _StrictProcessDetailV1, pid: int | None, tid: int | None, fd: int | None,
+    ) -> None:
+        """校验细分码及身份字段并初始化错误，无返回，非法字段抛 ValueError。"""
+        if type(detail_code) is not str or detail_code not in _STRICT_PROCESS_DETAIL_CODES:
+            raise ValueError("INPUT_INVALID")
+        for value, minimum in ((pid, 1), (tid, 1), (fd, 0)):
+            if value is not None and (type(value) is not int or not minimum <= value <= _LINUX_TASK_MAX_I31):
+                raise ValueError("INPUT_INVALID")
+        super().__init__(detail_code)
+        self._detail_code = detail_code
+        self._pid = pid
+        self._tid = tid
+        self._fd = fd
+
+    @property
+    def detail_code(self) -> _StrictProcessDetailV1:
+        """无参数，返回细分码，不抛异常。"""
+        return self._detail_code
+
+    @property
+    def pid(self) -> int | None:
+        """无参数，返回已知 PID 或 None，不抛异常。"""
+        return self._pid
+
+    @property
+    def tid(self) -> int | None:
+        """无参数，返回已知 TID 或 None，不抛异常。"""
+        return self._tid
+
+    @property
+    def fd(self) -> int | None:
+        """无参数，返回已知 FD 或 None，不抛异常。"""
+        return self._fd
+
+
+@dataclass(slots=True)
+class _StrictProcessReadBudgetV1:
+    """一次观察的累计读限额和同时持有容量，由同一私有锁保护。"""
+
+    remaining_executable_bytes: int = 512 * _MIB
+    remaining_argv_source_bytes: int = 32 * _MIB
+    remaining_argv_words: int = 131072
+    available_live_argv_bytes: int = 16 * _MIB
+    available_decoded_argv_bytes: int = 96 * _MIB
+    remaining_descriptor_visits: int = 131070
+    available_held_fds: int = 16384
+    remaining_canonical_nodes: int = 2_000_000
+    remaining_retained_metadata_bytes: int = 8 * _MIB
+    remaining_canonical_upper_bytes: int = 64 * _MIB
+
+
+def _strict_argument_checkpoint(controls: _LinuxTaskControls, pid: int) -> None:
+    """用既有 controls 校验 PID 的取消和时钟，无返回，失败抛固定观察错误。"""
+    try:
+        controls.check()
+    except _LinuxTaskSourceError as error:
+        code = error.code
+        if type(code) is not str or code not in (
+            "CANCELLED", "CONTROL_FAILED", "CLOCK_INVALID", "CLOCK_EPOCH_DRIFT", "DEADLINE_EXCEEDED",
+        ):
+            code = "CONTROL_FAILED"
+    except BaseException:
+        code = "CONTROL_FAILED"
+    else:
+        return
+    raise StrictProcessObservationErrorV1(detail_code=code, pid=pid, tid=None, fd=None)
+
+
+def _strict_erase_arguments(raw: bytearray) -> None:
+    """覆盖 raw 的全部字节，无返回，调用者已独占缓冲，异常原样抛出。"""
+    with memoryview(raw) as target:
+        for offset in range(0, len(raw), len(_ARGV_ERASE_BLOCK)):
+            size = min(len(_ARGV_ERASE_BLOCK), len(raw) - offset)
+            target[offset:offset + size] = _ARGV_ERASE_BLOCK[:size]
+
+
+def _strict_argument_end(raw: bytearray, start: int, pid: int) -> int:
+    """在 raw 中查找起点后的首个 NUL，返回索引，边界失效抛固定错误。"""
+    end = raw.find(_ARGV_NUL, start)
+    if end == -1:
+        raise StrictProcessObservationErrorV1(detail_code="ARGV_SOURCE_UNPROVEN", pid=pid, tid=None, fd=None)
+    return end
+
+
+def _strict_decode_argument(raw: bytearray, start: int, end: int, pid: int) -> str:
+    """解码 raw 的单词区间，返回原字面词，UTF-8 失效抛固定错误。"""
+    try:
+        with memoryview(raw)[start:end] as word:
+            return str(word, "utf-8", "strict")
+    except UnicodeDecodeError:
+        pass
+    raise StrictProcessObservationErrorV1(detail_code="ARGV_SOURCE_UNPROVEN", pid=pid, tid=None, fd=None)
+
+
+def _strict_reserve_decoded_arguments(
+    budget: _StrictProcessReadBudgetV1, decoded_size: int, pid: int,
+) -> None:
+    """在持锁时为 PID 预留 decoded_size，无返回，额度不足抛固定错误。"""
+    if decoded_size > budget.available_decoded_argv_bytes:
+        raise StrictProcessObservationErrorV1(detail_code="RESOURCE_LIMIT", pid=pid, tid=None, fd=None)
+    budget.available_decoded_argv_bytes -= decoded_size
+
+
+class StrictProcessArgumentsConsumerV1(Protocol):
+    """同步借用受保护参数用于启动器分类的内部消费者。"""
+
+    def consume_v1(self, *, words: tuple[str, ...]) -> None:
+        """接收原字面词 words 并完成本次分类，无返回，失败交观察者裁决。"""
+        ...
+
+
+class StrictProcessArgumentsV1:
+    """由进程观察模块接管，支持一次同步借用的参数缓冲。"""
+
+    __slots__ = ("_raw", "_state", "_pid", "_controls", "_budget", "_owner_lock", "_decoded_size")
+    _raw: bytearray | None
+    _state: Literal["OPEN", "CLAIMED", "CLOSED"]
+    _pid: int
+    _controls: _LinuxTaskControls
+    _budget: _StrictProcessReadBudgetV1
+    _owner_lock: LockType
+    _decoded_size: int
+
+    def __new__(cls) -> Self:
+        """无输入或返回，直接构造抛 TypeError；实例由模块内部接管缓冲。"""
+        raise TypeError("StrictProcessArgumentsV1 requires an internal owner")
+
+    def __repr__(self) -> str:
+        """无额外参数，返回固定标记，不抛异常。"""
+        return "<StrictProcessArgumentsV1 protected>"
+
+    # 显式保留身份等同性，由 Python 将本类的哈希方法设为 None。
+    __eq__ = object.__eq__
+
+    def __getstate__(self) -> NoReturn:
+        """无输入或返回，状态导出请求抛 TypeError。"""
+        raise TypeError(_ARGV_EXPORT_ERROR)
+
+    def __reduce__(self) -> NoReturn:
+        """无输入或返回，序列化与复制请求一律抛 TypeError。"""
+        raise TypeError(_ARGV_EXPORT_ERROR)
+
+    def __reduce_ex__(self, protocol: SupportsIndex, /) -> NoReturn:
+        """所有序列化或复制协议均无返回，抛 TypeError。"""
+        del protocol
+        self.__reduce__()
+
+    def _require_claimed(self) -> bytearray:
+        """在持锁时返回仍由本次借用持有的缓冲，已关闭则抛固定错误。"""
+        if self._state != "CLAIMED" or self._raw is None:
+            raise StrictProcessObservationErrorV1(detail_code="ARGV_CLOSED", pid=self._pid, tid=None, fd=None)
+        return self._raw
+
+    def _close_locked(self) -> None:
+        """在持锁时清除缓冲并释放 live 容量，无返回，不触发外部回调。"""
+        if self._raw is not None:
+            _strict_erase_arguments(self._raw)
+            self._budget.available_live_argv_bytes += len(self._raw)
+            self._raw = None
+        self._state = "CLOSED"
+
+    def close_v1(self) -> None:
+        """无额外参数，幂等关闭和清零，无返回，不触发外部回调。"""
+        with self._owner_lock:
+            self._close_locked()
+
+    def consume_for_launcher_classification_v1(self, *, consumer: StrictProcessArgumentsConsumerV1) -> None:
+        """同步向 consumer 借出一次参数，无返回，控制、状态或回调异常抛固定错误。"""
+        claimed = False
+        decoded_reserved = False
+        collected: list[str] = []
+        words: tuple[str, ...] = ()
+        try:
+            with self._owner_lock:
+                if self._state != "OPEN":
+                    raise StrictProcessObservationErrorV1(detail_code="ARGV_CLOSED", pid=self._pid, tid=None, fd=None)
+                claimed = True
+                self._state = "CLAIMED"
+
+            _strict_argument_checkpoint(self._controls, self._pid)
+            with self._owner_lock:
+                size = len(self._require_claimed())
+                _strict_reserve_decoded_arguments(self._budget, self._decoded_size, self._pid)
+                decoded_reserved = True
+
+            offset = 0
+            while offset < size:
+                _strict_argument_checkpoint(self._controls, self._pid)
+                with self._owner_lock:
+                    raw = self._require_claimed()
+                    end = _strict_argument_end(raw, offset, self._pid)
+                    collected.append(_strict_decode_argument(raw, offset, end, self._pid))
+                    offset = end + 1
+            with self._owner_lock:
+                self._require_claimed()
+                self._close_locked()
+
+            words = tuple(collected)
+            collected.clear()
+            _strict_argument_checkpoint(self._controls, self._pid)
+            try:
+                callback_failed = consumer.consume_v1(words=words) is not None
+            except BaseException:
+                callback_failed = True
+        finally:
+            words = ()
+            collected.clear()
+            if claimed:
+                with self._owner_lock:
+                    self._close_locked()
+                    if decoded_reserved:
+                        self._budget.available_decoded_argv_bytes += self._decoded_size
+            del consumer
+        if callback_failed:
+            raise StrictProcessObservationErrorV1(
+                detail_code="ARGV_CONSUMER_FAILED", pid=self._pid, tid=None, fd=None,
+            )
+        _strict_argument_checkpoint(self._controls, self._pid)
+
+
+def _strict_validate_argument_words(
+    raw: bytearray, pid: int, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1, owner_lock: LockType,
+) -> int:
+    """校验合成接管缓冲的词边界和 UTF-8，返回解码预留量，失配抛固定错误。"""
+    offset = 0
+    count = 0
+    while offset < len(raw):
+        _strict_argument_checkpoint(controls, pid)
+        with owner_lock:
+            offset = _strict_argument_end(raw, offset, pid) + 1
+            count += 1
+            if count > _ARGV_WORD_LIMIT:
+                raise StrictProcessObservationErrorV1(detail_code="ARGV_LIMIT", pid=pid, tid=None, fd=None)
+
+    decoded_size = _ARGV_DECODE_SIZE_FACTOR * len(raw) + _ARGV_DECODE_WORD_OVERHEAD * count
+    with owner_lock:
+        _strict_reserve_decoded_arguments(budget, decoded_size, pid)
+    try:
+        offset = 0
+        while offset < len(raw):
+            _strict_argument_checkpoint(controls, pid)
+            with owner_lock:
+                if budget.remaining_argv_words <= 0:
+                    raise StrictProcessObservationErrorV1(detail_code="RESOURCE_LIMIT", pid=pid, tid=None, fd=None)
+                end = _strict_argument_end(raw, offset, pid)
+                _strict_decode_argument(raw, offset, end, pid)
+                budget.remaining_argv_words -= 1
+                offset = end + 1
+    finally:
+        with owner_lock:
+            budget.available_decoded_argv_bytes += decoded_size
+    return decoded_size
+
+
+def _take_strict_process_arguments_v1(
+    raw: bytearray, *, pid: int, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1, owner_lock: LockType,
+) -> StrictProcessArgumentsV1:
+    """接管独占的 raw，使用 PID、控制、预算及锁返回参数所有者，失败清零并抛固定错误。"""
+    if type(raw) is not bytearray:
+        del raw
+        raise StrictProcessObservationErrorV1(detail_code="INPUT_INVALID", pid=None, tid=None, fd=None)
+
+    known_pid = pid if type(pid) is int and 1 <= pid <= _LINUX_TASK_MAX_I31 else None
+    live_reserved = False
+    transferred = False
+    try:
+        with owner_lock:
+            size = len(raw)
+            if size > budget.remaining_argv_source_bytes:
+                budget.remaining_argv_source_bytes = 0
+                raise StrictProcessObservationErrorV1(
+                    detail_code="RESOURCE_LIMIT", pid=known_pid, tid=None, fd=None,
+                )
+            budget.remaining_argv_source_bytes -= size
+            if size > _ARGV_READ_LIMIT:
+                raise StrictProcessObservationErrorV1(detail_code="ARGV_LIMIT", pid=known_pid, tid=None, fd=None)
+            if size > budget.available_live_argv_bytes:
+                raise StrictProcessObservationErrorV1(
+                    detail_code="RESOURCE_LIMIT", pid=known_pid, tid=None, fd=None,
+                )
+            budget.available_live_argv_bytes -= size
+            live_reserved = True
+            if (
+                known_pid is None
+                or type(controls) is not _LinuxTaskControls
+                or type(controls.deadline_monotonic_ns) is not int
+                or not 1 <= controls.deadline_monotonic_ns <= _LINUX_TASK_MAX_I64
+                or type(controls.expected_monotonic_epoch_identity_sha256) is not str
+                or _LINUX_TASK_EPOCH.fullmatch(controls.expected_monotonic_epoch_identity_sha256) is None
+            ):
+                raise StrictProcessObservationErrorV1(
+                    detail_code="INPUT_INVALID", pid=known_pid, tid=None, fd=None,
+                )
+            if not raw or raw[-1] != 0:
+                raise StrictProcessObservationErrorV1(
+                    detail_code="ARGV_SOURCE_UNPROVEN", pid=known_pid, tid=None, fd=None,
+                )
+
+        _strict_argument_checkpoint(controls, pid)
+        decoded_size = _strict_validate_argument_words(raw, pid, controls, budget, owner_lock)
+        _strict_argument_checkpoint(controls, pid)
+        arguments = object.__new__(StrictProcessArgumentsV1)
+        arguments._raw = raw
+        arguments._state = "OPEN"
+        arguments._pid = pid
+        arguments._controls = controls
+        arguments._budget = budget
+        arguments._owner_lock = owner_lock
+        arguments._decoded_size = decoded_size
+        transferred = True
+        return arguments
+    finally:
+        if not transferred:
+            with owner_lock:
+                _strict_erase_arguments(raw)
+                if live_reserved:
+                    budget.available_live_argv_bytes += len(raw)

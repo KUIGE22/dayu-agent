@@ -12,20 +12,24 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
+import pickle
 import hashlib
 import pwd
 import signal
 import subprocess
 import time
 from pathlib import Path
-from dataclasses import dataclass, replace
-from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Hashable, Mapping, Sequence
 import os
 import sys
 import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
 from typing import Protocol, cast
 from unittest.mock import MagicMock
 
@@ -1413,3 +1417,505 @@ def test_p2_tool_directory_close_failure_does_not_orphan_file_fd(
         probe_harness.run()
     assert error.value.detail_code == "FD_CLOSE_FAILED" and raised
     assert not live and not probe_harness.processes
+
+
+_ARGV_PID = 4242
+_ARGV_MARKER = "synthetic-argv-marker"
+_ARGV_WAIT_SECONDS = 5
+
+
+class _ArgvCancellation(_ProbeCancel):
+    """可在指定检查点执行同步控制的合成取消来源。"""
+
+    def __init__(self) -> None:
+        """初始化合成计数和空回调，无入参、返回或异常。"""
+        self.checks = 0
+        self.action: Callable[[int], None] | None = None
+
+    def raise_if_cancelled(self) -> None:
+        """记录检查并执行合成动作，无返回，传播测试控制错误。"""
+        self.checks += 1
+        if self.action is not None:
+            self.action(self.checks)
+        super().raise_if_cancelled()
+
+
+@dataclass
+class _ArgvHarness:
+    """测试在同一 owner 下复用控制与预算。"""
+
+    cancellation: _ArgvCancellation = field(default_factory=_ArgvCancellation)
+    clock: _ProbeClock = field(default_factory=_ProbeClock)
+    budget: liveness_module._StrictProcessReadBudgetV1 = field(
+        default_factory=liveness_module._StrictProcessReadBudgetV1,
+    )
+    lock: liveness_module.LockType = field(default_factory=Lock)
+    controls: liveness_module._LinuxTaskControls = field(init=False)
+
+    def __post_init__(self) -> None:
+        """绑定共享期限、时钟和控制对象，无入参、返回或异常。"""
+        self.controls = liveness_module._LinuxTaskControls(
+            deadline_monotonic_ns=2, expected_monotonic_epoch_identity_sha256=_ProbeClock.epoch,
+            clock=self.clock, cancellation=self.cancellation,
+        )
+
+    def take(self, raw: bytearray) -> liveness_module.StrictProcessArgumentsV1:
+        """接管合成 raw，返回参数所有者，失败交由生产工厂清理。"""
+        return liveness_module._take_strict_process_arguments_v1(
+            raw, pid=_ARGV_PID, controls=self.controls, budget=self.budget, owner_lock=self.lock,
+        )
+
+
+@dataclass
+class _ArgvConsumer:
+    """仅记录固定合成词或执行合成消费者动作。"""
+
+    action: Callable[[], None] | None = None
+    received: list[tuple[str, ...]] = field(default_factory=list)
+
+    def consume_v1(self, *, words: tuple[str, ...]) -> None:
+        """记录合成 words 后执行可选动作，无返回，传播动作异常。"""
+        self.received.append(words)
+        if self.action is not None:
+            self.action()
+
+
+@pytest.fixture
+def argv_harness() -> _ArgvHarness:
+    """返回固定时钟的私有合成 owner，无入参和预期异常。"""
+    harness = _ArgvHarness()
+    harness.clock.fixed = 1
+    return harness
+
+
+def _assert_argv_error_opaque(error: liveness_module.StrictProcessObservationErrorV1) -> None:
+    """核查 owner 堆栈及错误链不含合成标记，无返回，失配抛断言。"""
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert _ARGV_MARKER not in repr(error)
+    frame = error.__traceback__
+    while frame is not None:
+        name = frame.tb_frame.f_globals.get("__name__")
+        if name == liveness_module.__name__:
+            assert all(_ARGV_MARKER not in repr(value) for value in frame.tb_frame.f_locals.values())
+        elif name == __name__:
+            assert frame.tb_frame.f_code.co_name != "raise_action"
+        frame = frame.tb_next
+
+
+@pytest.mark.parametrize("words", [("",), ("", "词🚀", "", "e\u0301", "")])
+def test_s3a_argv_opaque_one_borrow(
+    argv_harness: _ArgvHarness, words: tuple[str, ...],
+) -> None:
+    """给定各形状原字面词，验证一次借出、容量归还和关闭，无返回，失配抛断言。"""
+    raw = bytearray("\0".join((*words, "")).encode())
+    allocated = len(raw)
+    baseline = replace(argv_harness.budget)
+    arguments = argv_harness.take(raw)
+    consumer = _ArgvConsumer()
+    assert argv_harness.budget.available_live_argv_bytes == baseline.available_live_argv_bytes - allocated
+    assert argv_harness.budget.remaining_argv_source_bytes == baseline.remaining_argv_source_bytes - allocated
+    assert argv_harness.budget.remaining_argv_words == baseline.remaining_argv_words - len(words)
+    assert arguments.consume_for_launcher_classification_v1(consumer=consumer) is None
+    assert consumer.received == [words] and raw == bytearray(allocated)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^ARGV_CLOSED$"):
+        arguments.consume_for_launcher_classification_v1(consumer=consumer)
+    arguments.close_v1()
+    arguments.close_v1()
+    assert len(consumer.received) == 1
+    assert argv_harness.budget.available_live_argv_bytes == baseline.available_live_argv_bytes
+    assert argv_harness.budget.available_decoded_argv_bytes == baseline.available_decoded_argv_bytes
+
+
+def test_s3a_argv_blocks_ordinary_exports(argv_harness: _ArgvHarness) -> None:
+    """验证合成容器的 repr、普通序列化、复制和字典边界，无返回，失配抛断言。"""
+    raw = bytearray((_ARGV_MARKER + "\0").encode())
+    first = argv_harness.take(raw)
+    second = argv_harness.take(bytearray(raw))
+    admitted = replace(argv_harness.budget)
+    checks = argv_harness.cancellation.checks
+    try:
+        assert first is not second and first != second and first == first
+        assert not isinstance(first, Hashable)
+        assert repr(first) == str(first) == "<StrictProcessArgumentsV1 protected>"
+        assert _ARGV_MARKER not in repr([first])
+        with pytest.raises(TypeError, match="^StrictProcessArgumentsV1 cannot be copied or serialized$"):
+            first.__getstate__()
+        for export in (copy.copy, copy.deepcopy, pickle.dumps, vars, hash):
+            with pytest.raises(TypeError):
+                export(first)
+        with pytest.raises(TypeError):
+            asdict(cast(_ArgvConsumer, first))
+        with pytest.raises(TypeError):
+            first.__reduce__()
+        with pytest.raises(TypeError):
+            liveness_module.StrictProcessArgumentsV1()
+        assert raw == (_ARGV_MARKER + "\0").encode()
+        assert argv_harness.budget == admitted and argv_harness.cancellation.checks == checks
+
+        consumer = _ArgvConsumer()
+        first.consume_for_launcher_classification_v1(consumer=consumer)
+        assert consumer.received == [(_ARGV_MARKER,)]
+    finally:
+        second.close_v1()
+        first.close_v1()
+    assert raw == bytearray(len(raw))
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "words_charged", "controls_seen"),
+    [
+        (b"", "ARGV_SOURCE_UNPROVEN", 0, False),
+        (b"synthetic-argv-marker", "ARGV_SOURCE_UNPROVEN", 0, False),
+        (b"synthetic-argv-marker\0\xff\0", "ARGV_SOURCE_UNPROVEN", 1, True),
+        (b"\0" * 4097, "ARGV_LIMIT", 0, True),
+        (b"x" * (1024 * 1024) + b"\0", "ARGV_LIMIT", 0, False),
+    ],
+)
+def test_s3a_argv_rejected_source_clears_owned_bytes(
+    argv_harness: _ArgvHarness, raw: bytes, expected: str, words_charged: int, controls_seen: bool,
+) -> None:
+    """验证坏格式与上限后的擦除和计费，无返回，失配抛断言。"""
+    owned = bytearray(raw)
+    baseline = replace(argv_harness.budget)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match=f"^{expected}$") as error:
+        argv_harness.take(owned)
+    _assert_argv_error_opaque(error.value)
+    assert owned == bytearray(len(raw))
+    assert bool(argv_harness.cancellation.checks) == controls_seen
+    assert argv_harness.budget == replace(
+        baseline, remaining_argv_source_bytes=baseline.remaining_argv_source_bytes - len(raw),
+        remaining_argv_words=baseline.remaining_argv_words - words_charged,
+    )
+
+
+def test_s3a_argv_single_read_word_limit_is_inclusive(argv_harness: _ArgvHarness) -> None:
+    """验证单次读恰好 4096 词的合法边界，无返回，失配抛断言。"""
+    raw = bytearray(b"\0" * 4096)
+    consumer = _ArgvConsumer()
+    argv_harness.take(raw).consume_for_launcher_classification_v1(consumer=consumer)
+    assert consumer.received == [("",) * 4096]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "capacity", "source_remaining", "checks_seen"),
+    [
+        ("remaining_argv_source_bytes", 3, 0, False),
+        ("available_live_argv_bytes", 3, 32 * 1024 * 1024 - 4, False),
+        ("available_decoded_argv_bytes", 95, 32 * 1024 * 1024 - 4, True),
+        ("remaining_argv_words", 0, 32 * 1024 * 1024 - 4, True),
+    ],
+)
+def test_s3a_argv_checks_owned_budget_dimensions(
+    argv_harness: _ArgvHarness, field_name: str, capacity: int, source_remaining: int, checks_seen: bool,
+) -> None:
+    """验证各类独立限额阻断后续阶段，无返回，失配抛断言。"""
+    argv_harness.budget = replace(argv_harness.budget, **{field_name: capacity})
+    baseline = replace(argv_harness.budget)
+    raw = bytearray(b"abc\0")
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^RESOURCE_LIMIT$"):
+        argv_harness.take(raw)
+    assert raw == bytearray(4)
+    assert bool(argv_harness.cancellation.checks) == checks_seen
+    assert argv_harness.budget == replace(baseline, remaining_argv_source_bytes=source_remaining)
+
+
+def test_s3a_argv_cumulative_budget_remains_spent(argv_harness: _ArgvHarness) -> None:
+    """连续两个接管后核对累计已读取字节与已验证词，无返回，失配抛断言。"""
+    argv_harness.budget = replace(argv_harness.budget, remaining_argv_source_bytes=8, remaining_argv_words=2)
+    first = argv_harness.take(bytearray(b"a\0"))
+    first.close_v1()
+    second = bytearray(b"b\0c\0")
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^RESOURCE_LIMIT$"):
+        argv_harness.take(second)
+    assert second == bytearray(4)
+    assert argv_harness.budget.remaining_argv_words == 0
+    assert argv_harness.budget.remaining_argv_source_bytes == 2
+
+
+@pytest.mark.parametrize(
+    ("pid", "deadline", "epoch"), [(True, 2, "a" * 64), (1, True, "a" * 64), (1, 2, "wrong")],
+)
+def test_s3a_argv_invalid_scalar_fails_before_control(
+    argv_harness: _ArgvHarness, pid: int, deadline: int, epoch: str,
+) -> None:
+    """验证坏标量仍消耗接管读取但不进控制层，无返回，失配抛断言。"""
+    raw = bytearray(b"x\0")
+    baseline = replace(argv_harness.budget)
+    invalid = replace(argv_harness.controls, deadline_monotonic_ns=deadline, expected_monotonic_epoch_identity_sha256=epoch)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^INPUT_INVALID$"):
+        liveness_module._take_strict_process_arguments_v1(
+            raw, pid=pid, controls=invalid, budget=argv_harness.budget, owner_lock=argv_harness.lock,
+        )
+    assert raw == bytearray(2) and argv_harness.cancellation.checks == 0
+    assert argv_harness.budget == replace(baseline, remaining_argv_source_bytes=baseline.remaining_argv_source_bytes - 2)
+
+
+def test_s3a_argv_unowned_source_is_not_read_or_charged(argv_harness: _ArgvHarness) -> None:
+    """验证 bytearray 子类不进入所有权边界，无返回，失配抛断言。"""
+    class Unowned(bytearray):
+        """与当前私有交接类型不符的合成缓冲。"""
+
+    raw = Unowned(b"a\0")
+    baseline = replace(argv_harness.budget)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^INPUT_INVALID$"):
+        argv_harness.take(raw)
+    assert raw == b"a\0" and argv_harness.cancellation.checks == 0
+    assert argv_harness.budget == baseline
+
+
+@pytest.mark.parametrize(
+    ("code", "pid", "tid", "fd"),
+    [
+        ("not-proven", None, None, None), ("ARGV_CLOSED", True, None, None),
+        ("ARGV_CLOSED", 0, None, None), ("ARGV_CLOSED", 1, 2**31, None),
+        ("ARGV_CLOSED", 1, None, -1), ("ARGV_CLOSED", None, None, True),
+    ],
+)
+def test_s3a_observation_error_rejects_invalid_fields(code: str, pid: int | None, tid: int | None, fd: int | None) -> None:
+    """核查固定错误细分码和身份的区间，无返回，失配抛断言。"""
+    with pytest.raises(ValueError, match="^INPUT_INVALID$"):
+        liveness_module.StrictProcessObservationErrorV1(
+            detail_code=cast(liveness_module._StrictProcessDetailV1, code), pid=pid, tid=tid, fd=fd,
+        )
+    valid = liveness_module.StrictProcessObservationErrorV1(
+        detail_code="ARGV_CLOSED", pid=1, tid=2**31 - 1, fd=0,
+    )
+    assert (valid.detail_code, valid.pid, valid.tid, valid.fd, str(valid)) == ("ARGV_CLOSED", 1, 2**31 - 1, 0, "ARGV_CLOSED")
+    for field_name in ("detail_code", "pid", "tid", "fd"):
+        with pytest.raises(AttributeError):
+            setattr(valid, field_name, None)
+
+
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [("cancel", "CANCELLED"), ("late", "DEADLINE_EXCEEDED"), ("format", "CLOCK_INVALID"), ("drift", "CLOCK_EPOCH_DRIFT")],
+)
+def test_s3a_argv_post_source_controls_keep_spent_bytes(
+    argv_harness: _ArgvHarness, kind: str, code: str,
+) -> None:
+    """在首次 post-source 检查时验证旧控制语义和读计费，无返回，失配抛断言。"""
+    if kind in {"cancel", "late"}:
+        argv_harness.clock.fixed = 2
+        argv_harness.cancellation.cancelled = kind == "cancel"
+    else:
+        argv_harness.clock.epoch = "b" * 64 if kind == "drift" else "broken"
+    raw = bytearray(b"word\0")
+    baseline = replace(argv_harness.budget)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match=f"^{code}$"):
+        argv_harness.take(raw)
+    assert raw == bytearray(5) and argv_harness.cancellation.checks == 1
+    assert argv_harness.budget == replace(baseline, remaining_argv_source_bytes=baseline.remaining_argv_source_bytes - 5)
+
+
+@pytest.mark.parametrize("exception", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("control", ["cancel", "clock"])
+@pytest.mark.parametrize("stage", ["factory-first", "factory-last", "predecode", "between", "postdecode", "post-consumer"])
+def test_s3a_argv_controls_sanitize_interruptions(
+    argv_harness: _ArgvHarness, monkeypatch: pytest.MonkeyPatch, stage: str, control: str, exception: type[BaseException],
+) -> None:
+    """验证各阶段控制故障的固定细分码和清理，无返回，失配抛断言。"""
+    raw = bytearray((_ARGV_MARKER + "\0x\0").encode())
+    baseline = replace(argv_harness.budget)
+    consumer = _ArgvConsumer()
+    during_factory = stage.startswith("factory-")
+    wanted_check = {
+        "factory-first": 1, "factory-last": 6, "predecode": 1, "between": 3, "postdecode": 4, "post-consumer": 5,
+    }[stage]
+    arguments = None if during_factory else argv_harness.take(raw)
+    argv_harness.cancellation.checks = 0
+
+    def raise_action(number: int) -> None:
+        """在指定检查 number 抛合成中断，无返回，其余检查通过。"""
+        if number == wanted_check:
+            raise exception(_ARGV_MARKER)
+
+    def read_clock() -> int:
+        """模拟时钟边界中断，否则返回固定纳秒。"""
+        raise_action(argv_harness.cancellation.checks)
+        return 1
+
+    if control == "cancel":
+        argv_harness.cancellation.action = raise_action
+    else:
+        monkeypatch.setattr(argv_harness.clock, "now_monotonic_ns", read_clock)
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^CONTROL_FAILED$") as error:
+        if arguments is None:
+            argv_harness.take(raw)
+        else:
+            arguments.consume_for_launcher_classification_v1(consumer=consumer)
+    _assert_argv_error_opaque(error.value)
+    assert raw == bytearray(len(raw))
+    assert argv_harness.budget == replace(
+        baseline, remaining_argv_source_bytes=baseline.remaining_argv_source_bytes - len(raw),
+        remaining_argv_words=baseline.remaining_argv_words - (0 if stage == "factory-first" else 2),
+    )
+    assert len(consumer.received) == int(stage == "post-consumer")
+    if arguments is not None:
+        with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^ARGV_CLOSED$"):
+            arguments.consume_for_launcher_classification_v1(consumer=consumer)
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_s3a_argv_factory_reserves_before_reentrant_control(
+    argv_harness: _ArgvHarness, concurrent: bool,
+) -> None:
+    """验证同线程重入和双线程重叠只能留一个 raw，无返回，失配抛断言。"""
+    raw = bytearray(b"abc\0")
+    second = bytearray(b"def\0")
+    argv_harness.budget = replace(argv_harness.budget, available_live_argv_bytes=4, remaining_argv_source_bytes=8)
+    started, resume = Event(), Event()
+
+    def reject_second() -> None:
+        """提交同一 owner 的第二缓冲，预期拒绝，失配抛断言。"""
+        with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^RESOURCE_LIMIT$"):
+            argv_harness.take(second)
+        assert argv_harness.cancellation.checks == 1
+        assert second == bytearray(4) and argv_harness.budget.available_live_argv_bytes == 0
+
+    def overlap(number: int) -> None:
+        """在第一项控制检查暂停或直接重入，无返回，等待失败抛断言。"""
+        if number == 1:
+            if concurrent:
+                started.set()
+                assert resume.wait(timeout=_ARGV_WAIT_SECONDS)
+            else:
+                reject_second()
+
+    argv_harness.cancellation.action = overlap
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(argv_harness.take, raw)
+            try:
+                assert started.wait(timeout=_ARGV_WAIT_SECONDS)
+                reject_second()
+            finally:
+                resume.set()
+            first = task.result(timeout=_ARGV_WAIT_SECONDS)
+    else:
+        first = argv_harness.take(raw)
+    first.close_v1()
+    first.close_v1()
+    assert raw == bytearray(4) and argv_harness.budget.available_live_argv_bytes == 4
+    assert argv_harness.budget.remaining_argv_source_bytes == 0
+
+
+@pytest.mark.parametrize("stage", ["between", "consumer"])
+def test_s3a_argv_close_race_returns_only_owned_capacity(
+    argv_harness: _ArgvHarness, stage: str,
+) -> None:
+    """显式关闭与词间或消费者执行竞合时核查两类容量，无返回，失配抛断言。"""
+    raw = bytearray(b"a\0b\0")
+    baseline = replace(argv_harness.budget)
+    subject = argv_harness.take(raw)
+    argv_harness.cancellation.checks = 0
+    started, resume = Event(), Event()
+
+    def pause() -> None:
+        """等待另一个线程关闭同一容器，无返回，超时抛断言。"""
+        started.set()
+        assert resume.wait(timeout=_ARGV_WAIT_SECONDS)
+
+    def between(number: int) -> None:
+        """在第二个词前暂停，无返回，超时抛断言。"""
+        if number == 3:
+            pause()
+
+    consumer = _ArgvConsumer(action=pause if stage == "consumer" else None)
+    if stage == "between":
+        argv_harness.cancellation.action = between
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(subject.consume_for_launcher_classification_v1, consumer=consumer)
+        try:
+            assert started.wait(timeout=_ARGV_WAIT_SECONDS)
+            subject.close_v1()
+            subject.close_v1()
+            assert raw == bytearray(4)
+            assert argv_harness.budget.available_live_argv_bytes == baseline.available_live_argv_bytes
+            assert argv_harness.budget.available_decoded_argv_bytes < baseline.available_decoded_argv_bytes
+        finally:
+            resume.set()
+        if stage == "between":
+            with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^ARGV_CLOSED$"):
+                task.result(timeout=_ARGV_WAIT_SECONDS)
+            assert not consumer.received
+        else:
+            assert task.result(timeout=_ARGV_WAIT_SECONDS) is None
+            assert consumer.received == [("a", "b")]
+    assert argv_harness.budget.available_decoded_argv_bytes == baseline.available_decoded_argv_bytes
+
+
+@pytest.mark.parametrize("failure", ["raise", "return"])
+def test_s3a_argv_consumer_failure_cannot_export_words(
+    argv_harness: _ArgvHarness, failure: str,
+) -> None:
+    """模拟深层抛错或违规返回值，验证固定错误和清理，无返回，失配抛断言。"""
+    raw = bytearray((_ARGV_MARKER + "\0").encode())
+    subject = argv_harness.take(raw)
+
+    def raise_action() -> None:
+        """抛出含合成词的中断，无返回。"""
+        raise KeyboardInterrupt(_ARGV_MARKER)
+
+    class FailingConsumer:
+        """测试携带合成词的不合约回调。"""
+
+        def consume_v1(self, *, words: tuple[str, ...]) -> tuple[str, ...]:
+            """在测试分支返回词或抛合成异常。"""
+            if failure == "raise":
+                raise_action()
+            return words
+
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^ARGV_CONSUMER_FAILED$") as error:
+        subject.consume_for_launcher_classification_v1(
+            consumer=cast(liveness_module.StrictProcessArgumentsConsumerV1, FailingConsumer()),
+        )
+    _assert_argv_error_opaque(error.value)
+    assert raw == bytearray(len(raw))
+
+
+def test_s3a_argv_consumer_reentry_returns_closed(argv_harness: _ArgvHarness) -> None:
+    """消费者重入时只能观察关闭状态，无返回，失配抛断言。"""
+    raw = bytearray(b"a\0")
+    subject = argv_harness.take(raw)
+    nested = _ArgvConsumer()
+
+    def reenter() -> None:
+        """重入同一容器并核对不再借用，无返回，失配抛断言。"""
+        assert raw == bytearray(2)
+        with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^ARGV_CLOSED$"):
+            subject.consume_for_launcher_classification_v1(consumer=nested)
+        subject.close_v1()
+
+    consumer = _ArgvConsumer(action=reenter)
+    subject.consume_for_launcher_classification_v1(consumer=consumer)
+    assert not nested.received and consumer.received == [("a",)]
+
+
+def test_s3a_argv_single_read_byte_limit_is_inclusive(argv_harness: _ArgvHarness) -> None:
+    """验证单次读恰好 1 MiB 的合法边界，无返回，失配抛断言。"""
+    raw = bytearray(b"x" * (1024 * 1024 - 1) + b"\0")
+    owner = argv_harness.take(raw)
+    owner.close_v1()
+    assert raw == bytearray(1024 * 1024)
+    assert argv_harness.budget.remaining_argv_words == 131071
+
+
+def test_s3a_argv_uses_shared_decoded_budget_during_callback(argv_harness: _ArgvHarness) -> None:
+    """并存的缓冲共享消费者当前持有的解码额度，无返回，失配抛断言。"""
+    argv_harness.budget.available_decoded_argv_bytes = 96
+    first = argv_harness.take(bytearray(b"abc\0"))
+    second_raw = bytearray(b"xyz\0")
+    second = argv_harness.take(second_raw)
+    nested = _ArgvConsumer()
+
+    def reject_contender() -> None:
+        """尝试借用第二缓冲，预期资源不足，无返回，失配抛断言。"""
+        assert argv_harness.budget.available_decoded_argv_bytes == 0
+        with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^RESOURCE_LIMIT$"):
+            second.consume_for_launcher_classification_v1(consumer=nested)
+        assert second_raw == bytearray(4) and not nested.received
+        assert argv_harness.budget.available_decoded_argv_bytes == 0
+
+    first.consume_for_launcher_classification_v1(consumer=_ArgvConsumer(action=reject_contender))
+    assert argv_harness.budget.available_decoded_argv_bytes == 96

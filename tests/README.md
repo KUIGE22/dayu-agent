@@ -1140,3 +1140,14 @@ sudo /usr/bin/unshare --mount --propagation private -- /usr/bin/python3 -I -B -c
 夹具自身的 FD 分批读取。第二个命令验证无特权观察者的自有子进程。第三个命令的夹具会自行创建私有挂载命名空间并
 切断传播，核对常规 procfs 叶路径成功及 procfs 文件和 FIFO 的跨挂载拒绝。完整自身观测请求返回
 `SELF_UNPROVEN`，对应的已持目录原语由第一组独立覆盖。
+
+### F0_CORE P3 参数缓冲交接
+
+`tests/test_process_liveness.py` 的 S3a 用例向生产接管函数交付固定合成缓冲。
+覆盖 UTF-8 与空词、容量竞争、取消和回调错误、清零、原始异常隔离及一次同步借用。
+
+```bash
+python -B -m pytest -q --no-cov -p no:cacheprovider tests/test_process_liveness.py -k s3a
+```
+
+测试由有界事件驱动重入和显式关闭竞争。合成缓冲交接与上节原生任务及 FD 采样分别验收。
