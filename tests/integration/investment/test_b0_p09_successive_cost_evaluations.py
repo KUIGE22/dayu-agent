@@ -18,6 +18,7 @@ from tests.integration.investment import test_b0_p09_deadline_observation as dea
 from tests.integration.investment import test_b0_staged_billing_actual as actual
 from tests.integration.investment import test_b0_staged_cost_cuts as costs
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.synthetic_brief_session_fixture import verify_synthetic_session_ack
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlScalar
 
@@ -194,6 +195,9 @@ def test_p09_publishes_estimate_and_actual_against_one_market_window(
                 admin, app, rr, second, new_cost, adjusted, new_allocation, release_v5, actor, monkeypatch,
             )
             verify.verify_cost_evaluation_pair_replay(admin, app, rr, old_brief, new_brief)
+            verify_synthetic_session_ack(
+                admin, app, old_brief.written, old_brief.actor, monkeypatch, successor=new_brief.app_brief,
+            )
 
     assert costs._snapshot(admin, scope) == updated_cost_evidence
     assert deadline._historical_snapshot(admin, first) == historic
