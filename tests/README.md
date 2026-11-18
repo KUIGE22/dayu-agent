@@ -228,6 +228,7 @@
   - `test_b0_o15_deadline_witness.py` 从同一持锁事务的原生到期源生成 Q21 后像、Q75 普通字段与 O02 失败见证预览。独立复算规范字节、摘要和 UUID，覆盖队列记录到期前后及 Q02、账本、知识链和 Job 未写入。
   - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
   - `test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5.py` 从真实研究安装 CLI 启动独占 PG16.14，核对四项 F0 策略和原 O44/O15 正文。同库组合用例走原研究、模拟执行和结算 worker 的混排路径，使用原 SELL 留存字节从后继头重放经济、LOT、CASH 和 QUANTITY 四类回执，并装配截止入口、核对混排守卫继续生效。另一起库的短用例以两个合成租户验证旧目录签发拒绝和新签发首次提交。用新的物理连接恢复到期写入 ACK，复算 Q02 见证及 Q75/Q78 前后像，并核对原 Job 行原样。
+  - 同文件的有费混排用例在真实研究 CLI 创建的独占库走原模拟执行和结算 worker，对同批六个槽使用共同账本截面核对收益、风险和成本。账单缺失时保留原成本口径并发布暂停决策，应用人工确认丢失后通过独立连接读回。原 SELL 留存字节需能从后继头重放四类 O44 回执。
   - `test_b0_staged_billing_cost_writers.py` 从合成 C1 的已提交用量调用 O31/O32，覆盖四次提交 ACK 丢失后的同键读回、单次 MAX 预算扣费、账单冲突零调整，以及 `COMPLETE` 用量进入 MAX 路径时的拒绝和状态不变。
   - `test_b0_staged_complete_estimate.py` 从已提交的合成 C1 和封存 Q25 核验五类费率，用独立 Decimal 计算检验 HALF_EVEN 的两个半值及超 HOLD 回退。覆盖 Q33 与 O32 预算、费用知识链同事务提交和回滚、ACK 丢失恢复、先到的 Q51 冲突按代补齐，以及 `UNAVAILABLE` 沿原 MAX 路径重放。
   - `test_b0_staged_billing_actual.py` 使用独立审核的合成账单和原生账本守卫，覆盖 O30 导入、O31 精确匹配 OBSERVED 操作、O32 有符号差额及三步 ACK 丢失恢复。核对原估算和预约终态、零差额、超预算冻结、并发导入的歧义拒绝及晚到更正账单留存。

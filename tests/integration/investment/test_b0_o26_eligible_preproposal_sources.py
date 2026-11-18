@@ -1127,7 +1127,7 @@ def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
 
 def verify_mixed_cohort_in_database(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    mode: _MixedCohortMode,
+    mode: _MixedCohortMode, *, research_cli_installed: bool = False,
 ) -> None:
     """在指定隔离库核对真实混排经济与产物。
 
@@ -1137,13 +1137,14 @@ def verify_mixed_cohort_in_database(
         monkeypatch: 控制合成市场输入、故障点与 CLI 环境。
         tmp_path: 隔离 worker 临时工作根。
         mode: 原混合批路径；citation 模式使用真实 CLI 已装库。
+        research_cli_installed: 当前库已通过原研究安装 CLI 建立研究和结算入口。
     Returns:
         无。
     Raises:
         AssertionError: 合成父链、覆盖或顺序失配。
         DBAPIError: 原生装配或业务入口拒绝。
     """
-    independent_install = mode == "citation-rejected-buy-outcome"
+    independent_install = research_cli_installed or mode == "citation-rejected-buy-outcome"
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
     if mode == "citation-rejected-buy-outcome":
         rejected_payload = "citation-digest"
@@ -1747,7 +1748,8 @@ def _verify_mixed_o26_o27(
             sibling_sell_market=sibling_sell_market,
             peer_proposals=drafts[1:] if mode in ("costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch") else None,
             buy_all_peers=mode in ("fallback-buy-outcome", "rejected-buy-outcome"), cancelled_lines=cancelled_lines,
-            cancelled_side=cancelled_side, job_routines_installed=rejected_buy or bool(cancelled_lines),
+            cancelled_side=cancelled_side,
+            job_routines_installed=rejected_buy or bool(cancelled_lines) or settlement_cli_workspace is not None,
             settlement_cli_workspace=settlement_cli_workspace,
             execution_workspace=settlement_cli_workspace.with_name("execution") if settlement_cli_workspace is not None else None,
             sell_treatment=("FALLBACK", "ABSTAINED") if mode == "fallback-outcome" else ("RISK_REDUCING", "VALIDATED"),

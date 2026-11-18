@@ -253,6 +253,20 @@ def test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5(
         assert o15._snapshot(observer, keys) == history
 
 
+def test_coinstalled_costed_buy_sell_reconciles_same_cut(
+    installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """在原研究 CLI 创建的同一库执行有费买卖，原账本或人工决策失配时抛断言。"""
+    admin, app = installed_research_pg
+    database = _identity(admin)[:3]
+    with monkeypatch.context() as work:
+        mixed.verify_mixed_cohort_in_database(
+            admin, app, work, tmp_path, "costed-buy-sell", research_cli_installed=True,
+        )
+    assert database == _identity(admin)[:3] == _identity(app)[:3]
+    _verify_mixed_o44(admin)
+
+
 def test_coinstalled_deadline_preserves_sql_and_rejects_stale_release(
     installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
