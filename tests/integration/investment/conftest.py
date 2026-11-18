@@ -371,7 +371,7 @@ def _start_cluster() -> PlatformCluster:
 
 
 def _cleanup_cluster(container_name: str, network_name: str, owner_label: str) -> None:
-    """按已验证 owner 删除本 slice 创建的容器与 network。
+    """按已验证 owner 删除本 slice 的容器、匿名卷与 network。
 
     docker inspect 的 label 以 JSON 形式输出（``"key": "value"``），
     因此 owner 匹配使用 JSON 形式片段，避免与 ``--label key=value``
@@ -399,7 +399,7 @@ def _cleanup_cluster(container_name: str, network_name: str, owner_label: str) -
             continue
         try:
             if kind == "container":
-                _run_docker(["container", "rm", "-f", resource_name])
+                _run_docker(["container", "rm", "-f", "-v", resource_name])
             else:
                 _run_docker(["network", "rm", resource_name])
         except PlatformIntegrationError:
