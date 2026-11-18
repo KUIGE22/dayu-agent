@@ -424,3 +424,110 @@ def test_staged_actual_match_rechecks_bill_lines_after_concurrent_import(
         _check_import(admin, keys, source, imported, observed, 3)
         _check_import(admin, keys, correction, second, observed, 4)
         assert writers._snapshot(admin, keys) == before
+
+
+_ACTUAL_MUTATION_XIDS = text("""
+    SELECT xmin::text FROM dayu_platform.model_budget_accounts WHERE tenant_id=:tenant_id
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.model_budget_effects WHERE tenant_id=:tenant_id AND effect_ordinal=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.model_invocation_cost_resolutions
+    WHERE tenant_id=:tenant_id AND cost_resolution_version=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.cost_resolution_knowledge_commits
+    WHERE tenant_id=:tenant_id AND cost_knowledge_commit_ordinal=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.cost_resolution_knowledge_heads WHERE tenant_id=:tenant_id
+""")
+
+
+
+def _read_actual_write_xid(admin: Engine, keys: Row) -> str:
+    """按合成租户从独立只读连接返回五类行共同的 xmin，身份分裂或缺行时抛断言。"""
+    admin.dispose()
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, keys)
+        xids = reader.execute(_ACTUAL_MUTATION_XIDS, keys).scalars().all()
+    assert len(xids) == 5
+    xid, = set(xids)
+    assert isinstance(xid, str)
+    return xid
+
+
+@pytest.mark.parametrize("first_commits", [
+    pytest.param(True, id="first-commits"),
+    pytest.param(False, id="first-rolls-back"),
+])
+def test_staged_actual_settlement_has_one_writer_under_contention(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], first_commits: bool,
+) -> None:
+    """两条独立 O32 登录竞争同一实际费用，回读原生行及物理写事务。
+
+    Args:
+        shadow_v6_candidate_pg: 全新隔离库的管理和原应用引擎。
+        first_commits: 首次尝试保留提交或在并发连接等待时回滚。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 物理锁等待、持久写入、重放或费用历史不一致。
+    """
+    admin, app = shadow_v6_candidate_pg
+    keys, observed, _ = complete._prepare_complete(admin, app, complete._P09_COMPLETE_COUNTS)
+    with admin.begin() as conn:
+        _install_actual_lane(conn)
+    with (
+        _reviewer_engine(admin) as reviewer,
+        system_login.staged_system_engine(admin) as first,
+        system_login.staged_system_engine(admin) as second,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        assert len({reviewer.url.username, first.url.username, second.url.username}) == 3
+        pending = writers._call(first, writers._O31, writers._bill_request(first, keys, observed))
+        initial = {**keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"]}
+        estimate = writers._call(first, complete._ESTIMATE, initial)
+        assert (estimate["effective_cost_basis"], estimate["effective_charge_minor"]) == ("ESTIMATE", 4)
+        source = _export_request(keys, observed, 3, "o32-contested")
+        _approve_export(reviewer, source)
+        imported = writers._call(first, _IMPORT, source)
+        _check_import(admin, keys, source, imported, observed, 3)
+        matched = writers._call(first, _MATCH, {**source, **imported, "prior_match_sha256": pending["match_sha256"]})
+        _check_match(admin, keys, pending, imported, matched, observed)
+        params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
+        before = writers._snapshot(admin, keys)
+        pids: Queue[int] = Queue()
+        with first.connect() as active, active.begin() as transaction, admin.connect() as observer:
+            v6._tenant(active, params)
+            provisional = dict(active.execute(_ACTUAL, params).mappings().one())
+            locker = active.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(locker, int)
+            waiting = pool.submit(no_send._call_waiting, second, _ACTUAL, params, pids)
+            waiting_pid = pids.get(timeout=no_send._LOCK_WAIT_SECONDS)
+            assert waiting_pid != locker
+            no_send._assert_waiting_on(observer, waiting, locker=locker, waiting=waiting_pid)
+            assert writers._snapshot(admin, keys) == before
+            if first_commits:
+                transaction.commit()
+            else:
+                transaction.rollback()
+
+        settled = waiting.result(timeout=no_send._LOCK_WAIT_SECONDS)
+        assert (settled["cost_resolution_version"], settled["cost_knowledge_commit_ordinal"], settled["effective_cost_basis"],
+                settled["effective_charge_minor"], settled["adjustment_minor"]) == (2, 2, "ACTUAL", 3, -1)
+        if first_commits:
+            assert settled == provisional
+        else:
+            assert settled["cost_resolution_sha256"] != provisional["cost_resolution_sha256"]
+        # 行 xmin 可来自 PL/pgSQL 写子事务，按同一批持久行核对。
+        writer_xid = _read_actual_write_xid(admin, keys)
+
+        after = writers._snapshot(admin, keys)
+        _check_adjustment(before, after, settled, 3)
+        writers._verify_cost_authority(admin, keys, settled, estimate, settled)
+        assert len(after[writers._Q52]) == 2 and len(after[writers._Q86]) == 3
+        assert all(after[table] == before[table] for table in (writers._Q27, writers._Q32, writers._Q51))
+        first.dispose()
+        assert writers._call(first, _ACTUAL, initial) == estimate
+        assert writers._call(first, _ACTUAL, params) == settled
+        assert writers._snapshot(admin, keys) == after
+        assert _read_actual_write_xid(admin, keys) == writer_xid
