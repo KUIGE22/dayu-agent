@@ -1206,7 +1206,7 @@ _LinuxTaskCode = Literal[
     "INPUT_INVALID", "SELF_UNPROVEN", "CANCELLED", "CONTROL_FAILED", "CLOCK_INVALID",
     "CLOCK_EPOCH_DRIFT", "DEADLINE_EXCEEDED",
     "PROCFS_DOMAIN_UNPROVEN", "BOOT_UNPROVEN", "BOOT_DRIFT", "PARENT_UNPROVEN",
-    "PROCESS_DRIFT", "CWD_UNPROVEN", "EXE_UNPROVEN", "EXE_SOURCE_MISMATCH",
+    "PROCESS_DRIFT", "CWD_UNPROVEN", "EXE_UNPROVEN", "EXE_SOURCE_MISMATCH", "EXE_UNSAFE", "EXE_LIMIT",
 ]
 _LinuxTaskIdentity = tuple[int, ...]
 _LinuxTaskIds = tuple[int, int, int, int]
@@ -2307,6 +2307,16 @@ _LINUX_METADATA_TIME_LINK = re.compile(rb"time:\[([1-9][0-9]{0,19})\]")
 _LINUX_METADATA_VIEW_FIELDS = frozenset({b"Pid", b"Tgid", b"NSpid", b"NStgid"})
 _LinuxMetadataMagic = Literal["cwd", "exe", "time"]
 _LinuxMetadataLink = Literal["self", "thread-self", "cwd", "exe", "time"]
+_LinuxExecutableArchitecture = Literal["ARM64", "X86_64"]
+_LINUX_EXECUTABLE_FILE_LIMIT = 128 * _MIB
+_LINUX_EXECUTABLE_READ_BLOCK = 64 * 1024
+_LINUX_EXECUTABLE_ELF_HEADER = Struct("<16sHHIQQQIHHHHHH")
+_LINUX_EXECUTABLE_ELF_IDENT = b"\x7fELF\x02\x01\x01"
+_LINUX_EXECUTABLE_ELF_TYPES = (2, 3)  # ET_EXEC, ET_DYN
+_LINUX_EXECUTABLE_ELF_VERSION = 1
+_LINUX_EXECUTABLE_PROGRAM_HEADER_SIZE = 56
+_LINUX_EXECUTABLE_ELF_PN_XNUM = 0xffff
+_LINUX_EXECUTABLE_ELF_MACHINES: dict[int, _LinuxExecutableArchitecture] = {183: "ARM64", 62: "X86_64"}
 _LINUX_PROC_FAILURES: tuple[_LinuxTaskCode, ...] = ("PROCFS_UNVERIFIED",)
 _LINUX_PID_FAILURES: tuple[_LinuxTaskCode, ...] = (
     "PROCFS_UNVERIFIED", "PROCFS_DRIFT", "TASK_ROSTER_UNPROVEN", "CREDENTIALS_UNPROVEN",
@@ -2348,6 +2358,8 @@ class _LinuxMetadataRound:
     cwd_vnode: _LinuxTaskIdentity
     cwd_hint_sha256: str = field(repr=False)
     executable_vnode: _LinuxTaskIdentity
+    executable_full_bytes_sha256: str = field(repr=False)
+    executable_architecture: _LinuxExecutableArchitecture
 
 
 @dataclass(frozen=True, slots=True)
@@ -2369,6 +2381,7 @@ class _LinuxMetadataObserver:
     ns: int
     mount_id: int
     view: _LinuxMetadataView
+    fds: int
 
 
 @contextmanager
@@ -2432,19 +2445,27 @@ def _linux_metadata_hint(
 
 
 def _linux_metadata_hold_link(
-    handles: list[int], directory: int, name: _LinuxMetadataLink,
-    controls: _LinuxCheckpoint, code: _LinuxTaskCode,
+    handles: list[int], directory: int, name: _LinuxMetadataLink | int,
+    controls: _LinuxCheckpoint, code: _LinuxTaskCode, *, mismatch_code: _LinuxTaskCode | None = None,
 ) -> tuple[int, tuple[int, int, int]]:
-    """在同挂载内持有 procfs 链接自身，返回 FD 和身份，失证时抛固定错误。"""
+    """从 directory 登记固定链接或本次 held FD 的数字链接，返回 FD 和身份，失证时抛固定码。"""
+    if isinstance(name, int):
+        if type(name) is not int or not 0 <= name <= _LINUX_TASK_MAX_I31:
+            raise _LinuxTaskSourceError(code)
+        component = str(name)
+    elif type(name) is str and name in ("self", "thread-self", "cwd", "exe", "time"):
+        component = name
+    else:
+        raise _LinuxTaskSourceError(code)
     flags = _LINUX_METADATA_O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = _linux_native(
-        controls, partial(_linux_openat2, directory, name, flags), code=code,
+        controls, partial(_linux_openat2, directory, component, flags), code=code,
         register=handles.append, flavor="openat2",
     )
     info = _linux_native(controls, partial(os.fstat, fd), code=code)
     if not stat.S_ISLNK(info.st_mode):
-        raise _LinuxTaskSourceError(code)
-    _linux_require_fs_type(fd, controls, _LINUX_TASK_PROC_SUPER_MAGIC, code)
+        raise _LinuxTaskSourceError(mismatch_code or code)
+    _linux_require_fs_type(fd, controls, _LINUX_TASK_PROC_SUPER_MAGIC, mismatch_code or code)
     return fd, (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
 
 
@@ -2597,6 +2618,7 @@ def _linux_open_metadata_observer(
         raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
     with _linux_reclassify_proc(code, eligible=root_failures):
         thread = _linux_observer_witness(handles, root, pid, tid, controls)
+        fds, _ = _linux_open_proc_slot(handles, thread, "fd", controls, directory=True, code=code)
         info, _ = _linux_open_proc_slot(handles, thread, "fdinfo", controls, directory=True, code=code)
         data = _linux_read_at(info, str(root), controls, code=code)
         mnt_id = _linux_one_number(
@@ -2613,7 +2635,7 @@ def _linux_open_metadata_observer(
     view = _linux_metadata_boot_view(root, ns_identity, controls)
     if before is not None:
         _linux_compare_metadata_view(before.view, view)
-    return _LinuxMetadataObserver(pid, tid, info, ns, mnt_id, view)
+    return _LinuxMetadataObserver(pid, tid, info, ns, mnt_id, view, fds)
 
 
 def _linux_cwd_text(raw: bytes) -> str | None:
@@ -2688,14 +2710,125 @@ def _linux_metadata_cwd(
         return _linux_stat_identity(info), hashlib.sha256(raw).hexdigest(), _linux_prove_cwd_path(raw, info, controls)
 
 
-def _linux_metadata_executable(target: int, controls: _LinuxCheckpoint) -> _LinuxTaskIdentity:
-    """只以 O_PATH 确认运行 exe vnode，返回九字段身份，失证时抛固定错误。"""
-    code = "EXE_UNPROVEN"
-    with _linux_holding() as fds:
-        _, info, _ = _linux_hold_magic_target(fds, target, "exe", controls, code)
-        if not stat.S_ISREG(info.st_mode):
+def _linux_executable_elf_architecture(header: bytes | bytearray, size: int) -> _LinuxExecutableArchitecture:
+    """按已证文件 size 校验 ELF64 header，返回其机器架构，格式不符抛 EXE_UNSAFE。"""
+    layout = _LINUX_EXECUTABLE_ELF_HEADER
+    if len(header) != layout.size:
+        raise _LinuxTaskSourceError("EXE_UNSAFE")
+    ident, kind, machine, version, _, phoff, _, _, ehsize, phentsize, phnum, _, _, _ = layout.unpack(header)
+    architecture = _LINUX_EXECUTABLE_ELF_MACHINES.get(machine)
+    if (
+        not ident.startswith(_LINUX_EXECUTABLE_ELF_IDENT)
+        or kind not in _LINUX_EXECUTABLE_ELF_TYPES
+        or version != _LINUX_EXECUTABLE_ELF_VERSION
+        or ehsize != layout.size
+        or phentsize != _LINUX_EXECUTABLE_PROGRAM_HEADER_SIZE
+        or not 1 <= phnum < _LINUX_EXECUTABLE_ELF_PN_XNUM
+        or phoff < layout.size
+        or phoff + phentsize * phnum > size
+        or architecture is None
+    ):
+        raise _LinuxTaskSourceError("EXE_UNSAFE")
+    return architecture
+
+
+def _linux_debit_executable_read(budget: _StrictProcessReadBudgetV1, block: bytes) -> None:
+    """将实际返回的 block 字节数扣入本次 budget，无返回或异常转换。"""
+    budget.remaining_executable_bytes -= len(block)
+
+
+def _linux_read_executable(
+    fd: int, size: int, controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+) -> tuple[str, _LinuxExecutableArchitecture]:
+    """受 controls 和共享 budget 约束读取已证 fd 的 size 字节，返回摘要和架构，失证抛固定错误。"""
+    header_size = _LINUX_EXECUTABLE_ELF_HEADER.size
+    if size < header_size:
+        raise _LinuxTaskSourceError("EXE_UNSAFE")
+    if size > _LINUX_EXECUTABLE_FILE_LIMIT or size > budget.remaining_executable_bytes:
+        raise _LinuxTaskSourceError("EXE_LIMIT")
+
+    debit = partial(_linux_debit_executable_read, budget)
+    header = bytearray()
+    digest = hashlib.sha256()
+    architecture = None
+    remaining_size = size
+    while remaining_size:
+        # 解析完已证明的 ELF 头之前，只读取头部尚缺的字节。
+        block_size = header_size - len(header) if architecture is None else _LINUX_EXECUTABLE_READ_BLOCK
+        request = min(remaining_size, budget.remaining_executable_bytes, block_size)
+        if request <= 0:
+            raise _LinuxTaskSourceError("EXE_LIMIT")
+        block = _linux_native(controls, partial(os.read, fd, request), code="EXE_UNPROVEN", register=debit)
+        if not block:
+            raise _LinuxTaskSourceError("EXE_SOURCE_MISMATCH")
+        digest.update(block)
+        remaining_size -= len(block)
+        if architecture is None:
+            header.extend(block)
+            if len(header) == header_size:
+                architecture = _linux_executable_elf_architecture(header, size)
+                if architecture != "ARM64":  # _linux_metadata_profile 仅允许当前 aarch64 观察 ABI。
+                    raise _LinuxTaskSourceError("EXE_UNSAFE")
+    assert architecture is not None
+    return digest.hexdigest(), architecture
+
+
+def _linux_hold_executable(
+    handles: list[int], target: int, controls: _LinuxCheckpoint, *, expected: _LinuxTaskIdentity | None,
+) -> tuple[int, os.stat_result]:
+    """从 held target 登记 exe O_PATH 并核对 expected，返回 FD 和 stat，失证抛固定错误。"""
+    code = "EXE_UNPROVEN" if expected is None else "EXE_SOURCE_MISMATCH"
+    held_fd, info, _ = _linux_hold_magic_target(handles, target, "exe", controls, code)
+    if expected is not None and _linux_stat_identity(info) != expected:
+        raise _LinuxTaskSourceError("EXE_SOURCE_MISMATCH")
+    if not stat.S_ISREG(info.st_mode):
+        raise _LinuxTaskSourceError("EXE_UNSAFE")
+    return held_fd, info
+
+
+def _linux_check_executable_fds(
+    held_fd: int, reader: int, expected: _LinuxTaskIdentity, controls: _LinuxCheckpoint,
+) -> None:
+    """核对 held_fd 与 reader 同为 expected 的原始普通文件，无返回，变化抛固定错误。"""
+    code = "EXE_SOURCE_MISMATCH"
+    for fd in (held_fd, reader):
+        info = _linux_native(controls, partial(os.fstat, fd), code="EXE_UNPROVEN")
+        if not stat.S_ISREG(info.st_mode) or _linux_stat_identity(info) != expected:
             raise _LinuxTaskSourceError(code)
-        return _linux_stat_identity(info)
+
+
+def _linux_metadata_executable(
+    target: int, observer_fds: int, controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+    *, expected: _LinuxTaskIdentity | None = None,
+) -> tuple[_LinuxTaskIdentity, str, _LinuxExecutableArchitecture]:
+    """从 target 经本次 observer_fds 读取并复验运行对象，返回身份、摘要和架构，失证抛固定错误。"""
+    mismatch = "EXE_SOURCE_MISMATCH"
+    with _linux_holding() as fds:
+        held_fd, info = _linux_hold_executable(fds, target, controls, expected=expected)
+        identity = _linux_stat_identity(info)
+        with _linux_reclassify_proc(mismatch), _linux_holding() as links:
+            _, initial_alias = _linux_metadata_hold_link(
+                links, observer_fds, held_fd, controls, "EXE_UNPROVEN", mismatch_code=mismatch,
+            )
+            # 只跟随刚证明的数字分量，且读权限由内核按原对象检查。
+            flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+            reader = _linux_native(
+                controls, partial(os.open, str(held_fd), flags, dir_fd=observer_fds),
+                code="EXE_UNPROVEN", register=fds.append,
+            )
+            _, alias_before_read = _linux_metadata_hold_link(links, observer_fds, held_fd, controls, mismatch)
+            if alias_before_read != initial_alias:
+                raise _LinuxTaskSourceError(mismatch)
+
+            _linux_check_executable_fds(held_fd, reader, identity, controls)
+            digest, architecture = _linux_read_executable(reader, info.st_size, controls, budget)
+            _linux_check_executable_fds(held_fd, reader, identity, controls)
+            _, alias_after_read = _linux_metadata_hold_link(links, observer_fds, held_fd, controls, mismatch)
+            if alias_after_read != initial_alias:
+                raise _LinuxTaskSourceError(mismatch)
+        with _linux_holding() as fresh:
+            _linux_hold_executable(fresh, target, controls, expected=identity)
+    return identity, digest, architecture
 
 
 def _linux_create_time(view: _LinuxMetadataView, row: _LinuxTaskRow) -> str:
@@ -2711,13 +2844,15 @@ class _LinuxMetadataCapture:
 
     def __init__(
         self, handles: list[int], scope: _LinuxTaskScope, controls: _LinuxCheckpoint,
+        budget: _StrictProcessReadBudgetV1,
     ) -> None:
-        """保存本次 handles、scope 和 controls，无返回，调用方须已验证观察者。"""
+        """保存本次 handles、scope、controls 与共享 budget，无返回，调用方须已验证观察者。"""
         assert scope.observer is not None
         self.handles = handles
         self.scope = scope
         self.observer = scope.observer
         self.controls = controls
+        self.budget = budget
         self.parent: _LinuxPidHold | None = None
         self.snapshot: _LinuxMetadataRound | None = None
         self.cwd_text: str | None = None
@@ -2777,22 +2912,28 @@ class _LinuxMetadataCapture:
         parent = self._parent(target.ppid)
         directory = self.scope.target.directory
         cwd, hint, text = _linux_metadata_cwd(directory, self.controls)
-        executable = _linux_metadata_executable(directory, self.controls)
+        previous = self.snapshot
+        executable, digest, architecture = _linux_metadata_executable(
+            directory, self.observer.fds, self.controls, self.budget,
+            expected=None if previous is None else previous.executable_vnode,
+        )
         current = _LinuxMetadataRound(
             view, target, parent, _linux_create_time(view, target), _linux_create_time(view, parent),
-            cwd, hint, executable,
+            cwd, hint, executable, digest, architecture,
         )
-        previous = self.snapshot
         if previous is not None:
-            if previous.executable_vnode != current.executable_vnode:
+            if (
+                previous.executable_full_bytes_sha256 != digest
+                or previous.executable_architecture != architecture
+            ):
                 raise _LinuxTaskSourceError("EXE_SOURCE_MISMATCH")
             if previous != current or self.cwd_text != text:
                 raise _LinuxTaskSourceError("PROCESS_DRIFT")
         self.snapshot = current
         self.cwd_text = text
 
-    def finish(self, tasks: _LinuxTaskSample, budget: _StrictProcessReadBudgetV1) -> _LinuxProcessMetadataSample:
-        """完成根、观察者和双方身份验证，扣最终路径预算并返回一份全部验收的结果。"""
+    def finish(self, tasks: _LinuxTaskSample) -> _LinuxProcessMetadataSample:
+        """完成根、观察者、双方与运行文件身份验证，扣最终路径预算并返回完整结果。"""
         snapshot = self.snapshot
         parent = self.parent
         assert snapshot is not None and parent is not None
@@ -2810,7 +2951,9 @@ class _LinuxMetadataCapture:
             _linux_reopen_pid(self.handles, fresh_root, parent, self.controls, code="PROCESS_DRIFT")
         self._parent(row.ppid)
         _linux_check_roster(tasks.tasks, partial(_linux_roster, self.scope.tasks, target.pid, self.controls))
-        return _LinuxProcessMetadataSample(snapshot, _linux_retain_cwd(self.cwd_text, budget), tasks)
+        with _linux_holding() as executable:
+            _linux_hold_executable(executable, target.directory, self.controls, expected=snapshot.executable_vnode)
+        return _LinuxProcessMetadataSample(snapshot, _linux_retain_cwd(self.cwd_text, self.budget), tasks)
 
 
 def _linux_collect_metadata(
@@ -2823,17 +2966,17 @@ def _linux_collect_metadata(
     try:
         observer_pid = _linux_observer_pid(pid, controls)
         _linux_metadata_profile(controls)
-        # 固定锚上限为 20 个（原根和新根各 8，外加目标与父重开）。临时
-        # 打开链最多 6 个，路径每步只保留两层，始终低于预留容量。
+        # 固定锚上限为 22 个，含原、新观察者各一个 fd 目录。临时链最多
+        # 6 个，双轮的读 FD 与末次 O_PATH 复验各自退出局部持有范围。
         with _linux_holding() as handles:
             scope = _linux_observation_scope(handles, pid, observer_pid, controls, metadata=True)
-            capture = _LinuxMetadataCapture(handles, scope, controls)
+            capture = _LinuxMetadataCapture(handles, scope, controls, budget)
             tasks = _linux_sample(
                 pid, partial(_linux_roster, scope.tasks, pid, controls),
                 partial(_linux_scan_table, scope.tasks, controls, budget=budget), controls,
                 capture_metadata=capture.capture, recheck_metadata_view=capture.recheck_view,
             )
-            result = capture.finish(tasks, budget)
+            result = capture.finish(tasks)
     finally:
         budget.available_held_fds += _LINUX_METADATA_HELD_FDS
     controls.check()

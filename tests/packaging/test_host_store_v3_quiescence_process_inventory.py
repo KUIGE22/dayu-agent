@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import ctypes
 import errno
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import selectors
 from shutil import copyfile
 import signal
 import stat as stat_module
+from struct import Struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -82,6 +84,8 @@ _META_TIME_OFFSET = 120
 _META_CHILD_READY = b"CWD_CHANGED\n"
 _META_CHDIR = b"change-cwd\n"
 _META_ECHO = b"SYNTHETIC_READY\n"
+_META_EXEC_READY = b"EXEC_READY\n"
+_META_EXEC = b"E"
 _META_NAMESPACE_TIMEOUT = 12.0
 _META_NAMESPACE_WIRE_LIMIT = 640
 _META_OWNED_ROOT = "/opt"
@@ -94,6 +98,8 @@ _META_NS_CASES = {
     "pid-inherited": b"PROCFS_DOMAIN_UNPROVEN\n",
     "pid-private": b"PRIVATE_PID_VIEW_VERIFIED\n",
     "reparent": b"PROCESS_DRIFT\n",
+    "fd-graft": b"PROCFS_DOMAIN_UNPROVEN\n",
+    "execute-only": b"EXE_UNPROVEN\n",
 }
 
 
@@ -717,6 +723,13 @@ def _metadata_target(workspace: Path, alternate: Path) -> None:
         assert not thread.is_alive()
 
 
+def _metadata_exec_target(replacement: Path) -> None:
+    """等待一次管道命令后执行自有 ELF，控制协议错误时拒绝切换。"""
+    assert os.write(1, _META_EXEC_READY) == len(_META_EXEC_READY)
+    assert os.read(0, 1) == _META_EXEC
+    os.execve(replacement, (str(replacement),), {})
+
+
 def _read_metadata(
     pid: int, budget: source._StrictProcessReadBudgetV1 | None = None,
 ) -> source._LinuxProcessMetadataSample:
@@ -807,24 +820,36 @@ def _native_metadata_normal_and_deleted(workspace: Path) -> None:
 
 
 def _native_metadata_exe_replaced(workspace: Path) -> None:
-    """替换运行文件的字面路径，仍以 O_PATH 核对运行进程的旧对象。"""
+    """替换运行文件的字面路径，核对旧对象身份、摘要和完整读取预算。"""
     executable, alternate = workspace / "owned-echo", workspace / "owned-replacement"
     copyfile("/usr/bin/cat", executable)
     copyfile("/usr/bin/false", alternate)
     executable.chmod(0o700)
     alternate.chmod(0o700)
     original = executable.stat()
+    original_digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    replacement_digest = hashlib.sha256(alternate.read_bytes()).hexdigest()
+    assert original_digest != replacement_digest
+    budget = source._StrictProcessReadBudgetV1()
     with _metadata_process((str(executable),), cwd=workspace) as child:
         assert child.stdout is not None
         _write_control(child, _META_ECHO)
         assert _read_fixture_line(child.stdout, len(_META_ECHO)) == _META_ECHO
+        before = _read_metadata(child.pid, budget)
+        assert before.metadata.executable_full_bytes_sha256 == original_digest
+        assert before.metadata.executable_architecture == "ARM64"
+        available = budget.remaining_executable_bytes
         os.replace(alternate, executable)
         replacement = executable.stat()
         assert (original.st_dev, original.st_ino) != (replacement.st_dev, replacement.st_ino)
-        observed = _read_metadata(child.pid)
+        observed = _read_metadata(child.pid, budget)
         live_exe = (Path(_PROC) / str(child.pid) / "exe").stat()
         assert live_exe.st_nlink == 0 and (live_exe.st_dev, live_exe.st_ino) == (original.st_dev, original.st_ino)
         assert observed.metadata.executable_vnode == source._linux_stat_identity(live_exe)
+        assert observed.metadata.executable_full_bytes_sha256 == original_digest
+        assert observed.metadata.executable_full_bytes_sha256 != replacement_digest
+        assert observed.metadata.executable_architecture == "ARM64"
+        assert budget.remaining_executable_bytes == available - 2 * original.st_size
         assert _wait_output(child) == b""
 
 
@@ -873,6 +898,142 @@ def _native_metadata_cwd_drift(workspace: Path) -> None:
             _read_metadata(child.pid)
         _write_control(child, _RELEASE)
         assert _wait_output(child) == b""
+
+
+def _native_metadata_exec_drift(workspace: Path) -> None:
+    """在真实 A 轮后切换同 PID 的运行对象，B 读前拒绝且只扣 A。"""
+    replacement = workspace / "owned-exec-successor"
+    copyfile("/usr/bin/cat", replacement)
+    replacement.chmod(0o700)
+    after = replacement.stat()
+    budget = source._StrictProcessReadBudgetV1()
+    available = budget.remaining_executable_bytes
+    command = _metadata_command("--metadata-exec-target", str(replacement))
+    with _metadata_process(command, cwd=workspace) as child:
+        assert child.stdout is not None
+        assert _read_fixture_line(child.stdout, len(_META_EXEC_READY)) == _META_EXEC_READY
+        proc = Path(_PROC) / str(child.pid)
+        before = (proc / "exe").stat()
+        row = _fixture_task(proc, child.pid, child.pid)
+        assert (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+
+        def exec_after_a() -> None:
+            """令自有目标替换映像后通过新映像回声和原生 inode 确认。"""
+            assert child.stdout is not None
+            _write_control(child, _META_EXEC)
+            _write_control(child, _META_ECHO)
+            assert _read_fixture_line(child.stdout, len(_META_ECHO)) == _META_ECHO
+            live = (proc / "exe").stat()
+            assert (live.st_dev, live.st_ino) == (after.st_dev, after.st_ino)
+            assert _fixture_task(proc, child.pid, child.pid) == row
+            assert child.poll() is None
+
+        with (
+            patch.object(source._LinuxMetadataCapture, "recheck_view", _after_metadata_round_a(exec_after_a)),
+            unittest.TestCase().assertRaisesRegex(source.StrictProcessObservationErrorV1, "^EXE_SOURCE_MISMATCH$"),
+        ):
+            _read_metadata(child.pid, budget)
+        assert budget.remaining_executable_bytes == available - before.st_size
+        assert _wait_output(child) == b""
+
+
+def _native_metadata_fd_graft() -> None:
+    """在独立挂载命名空间绑入合成 fd 目录，验证真实入口在内容读取前拒绝。"""
+    _native_preflight()
+    _enter_private_mount_namespace()
+    with TemporaryDirectory(prefix="dayu-p3-observer-fd-graft-") as tmp:
+        workspace = Path(tmp)
+        target = workspace / "synthetic-fd-directory"
+        target.mkdir()
+        thread = Path(_PROC) / str(os.getpid()) / "task" / str(get_native_id())
+        slot = thread / "fd"
+        original = slot.stat()
+        bound = target.stat()
+        with _metadata_process(("/usr/bin/cat",), cwd=workspace) as child:
+            assert child.stdout is not None
+            _write_control(child, _META_ECHO)
+            assert _read_fixture_line(child.stdout, len(_META_ECHO)) == _META_ECHO
+            try:
+                subprocess.run(
+                    ("/bin/mount", "--bind", str(target), str(slot)),
+                    check=True, stdin=subprocess.DEVNULL, timeout=_REAP_SECONDS, env=_CONTROLLED_ENV,
+                )
+                graft = slot.stat()
+                assert (graft.st_dev, graft.st_ino) == (bound.st_dev, bound.st_ino)
+                with source._linux_holding() as fds:
+                    fds.append(os.open(thread, _DIRECTORY_FLAGS))
+                    with unittest.TestCase().assertRaises(OSError) as failure:
+                        target_fd = source._linux_openat2(fds[0], "fd", _DIRECTORY_FLAGS)
+                        fds.append(target_fd)
+                    assert failure.exception.errno == errno.EXDEV
+                budget = source._StrictProcessReadBudgetV1()
+                available = budget.remaining_executable_bytes
+                with (
+                    patch.object(source, "_linux_read_executable", wraps=source._linux_read_executable) as read,
+                    unittest.TestCase().assertRaisesRegex(
+                        source.StrictProcessObservationErrorV1, "^PROCFS_DOMAIN_UNPROVEN$",
+                    ),
+                ):
+                    _read_metadata(child.pid, budget)
+                read.assert_not_called()
+                assert budget.remaining_executable_bytes == available
+            finally:
+                current = slot.stat()
+                if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
+                    subprocess.run(
+                        ("/bin/umount", str(slot)),
+                        check=True, stdin=subprocess.DEVNULL, timeout=_REAP_SECONDS, env=_CONTROLLED_ENV,
+                    )
+            restored = slot.stat()
+            assert (restored.st_dev, restored.st_ino) == (original.st_dev, original.st_ino)
+            assert _wait_output(child) == b""
+    assert not workspace.exists()
+
+
+def _native_metadata_execute_only() -> None:
+    """由无特权所有者执行只授执行位的合成 ELF，并核对读取拒绝和零内容计费。"""
+    assert os.getuid() == os.geteuid() == _UNPRIVILEGED_ID
+    assert os.getgid() == os.getegid() == _UNPRIVILEGED_ID and not os.getgroups()
+    with TemporaryDirectory(prefix="dayu-p3-execute-only-") as tmp:
+        workspace = Path(tmp)
+        executable = workspace / "owned-execute-only"
+        copyfile("/usr/bin/cat", executable)
+        executable.chmod(0o700)
+        with _metadata_process((str(executable),), cwd=workspace) as child:
+            assert child.stdout is not None
+            _write_control(child, _META_ECHO)
+            assert _read_fixture_line(child.stdout, len(_META_ECHO)) == _META_ECHO
+            before = _read_metadata(child.pid)
+            executable.chmod(0o100)
+            live = (Path(_PROC) / str(child.pid) / "exe").stat()
+            assert (live.st_dev, live.st_ino) == before.metadata.executable_vnode[:2]
+            assert stat_module.S_IMODE(live.st_mode) == 0o100
+            budget = source._StrictProcessReadBudgetV1()
+            available = budget.remaining_executable_bytes
+            actual_open = os.open
+            denied: list[int | None] = []
+            reader_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+
+            def open_observed(name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                """透传真正的系统调用，记录数字 alias 普通打开的实际拒绝。"""
+                try:
+                    return actual_open(name, flags, mode, dir_fd=dir_fd)
+                except PermissionError as error:
+                    if flags == reader_flags and dir_fd is not None and name.isascii() and name.isdecimal():
+                        denied.append(error.errno)
+                    raise
+
+            with (
+                patch("os.open", side_effect=open_observed),
+                patch.object(source, "_linux_read_executable", wraps=source._linux_read_executable) as read,
+                unittest.TestCase().assertRaisesRegex(source.StrictProcessObservationErrorV1, "^EXE_UNPROVEN$"),
+            ):
+                _read_metadata(child.pid, budget)
+            assert denied == [errno.EACCES]
+            read.assert_not_called()
+            assert budget.remaining_executable_bytes == available
+            assert _wait_output(child) == b""
+    assert not workspace.exists()
 
 
 def _run_metadata_namespace(
@@ -1066,6 +1227,10 @@ def _metadata_observer(case: str, arguments: tuple[str, ...]) -> None:
             _metadata_nested_pid_view(private=case == "pid-private")
         elif case == "reparent":
             _metadata_nested_reparent()
+        elif case == "fd-graft":
+            _native_metadata_fd_graft()
+        elif case == "execute-only":
+            _native_metadata_execute_only()
         else:
             raise AssertionError("unsupported metadata observer case")
     sys.stdout.buffer.write(_META_NS_CASES[case])
@@ -1082,14 +1247,15 @@ def _native_metadata() -> None:
         _native_metadata_exe_replaced(workspace)
         _native_metadata_clock_view(workspace)
         _native_metadata_cwd_drift(workspace)
+        _native_metadata_exec_drift(workspace)
     assert not workspace.exists()
     common = (_META_UNSHARE, "--pid", "--fork", "--kill-child")
     _run_metadata_namespace("pid-inherited", prefix=common)
     _run_metadata_namespace("pid-private", prefix=(*common, "--mount", "--propagation", "private", "--mount-proc"))
-    _run_metadata_namespace(
-        "reparent",
-        prefix=("/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"),
-    )
+    unprivileged = ("/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups")
+    _run_metadata_namespace("reparent", prefix=unprivileged)
+    _run_metadata_namespace("fd-graft")
+    _run_metadata_namespace("execute-only", prefix=unprivileged)
     cases = {
         "native_view_and_nfc_cwd": "SAMPLE_ACCEPTED",
         "deleted_cwd_keeps_original_vnode": "SAMPLE_ACCEPTED",
@@ -1099,6 +1265,9 @@ def _native_metadata() -> None:
         "private_proc_view": "SAMPLE_ACCEPTED",
         "cwd_changes_between_rounds": "PROCESS_DRIFT",
         "parent_changes_between_rounds": "PROCESS_DRIFT",
+        "executable_changes_between_rounds": "EXE_SOURCE_MISMATCH",
+        "observer_fd_graft": "PROCFS_DOMAIN_UNPROVEN",
+        "execute_only_executable": "EXE_UNPROVEN",
     }
     print(json.dumps({
         "cases": cases, "case_count": len(cases), "synthetic_only": True,
@@ -1796,7 +1965,7 @@ class TestMetadataSourceContracts(unittest.TestCase):
     def test_fresh_root_does_not_reclassify_a_clock_error(self) -> None:
         """复验根时仅重映射来源失证，取消和时间代仍保持原固定码。"""
         view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
-        before = source._LinuxMetadataObserver(12, 13, 9, 10, 11, view)
+        before = source._LinuxMetadataObserver(12, 13, 9, 10, 11, view, 14)
         codes: tuple[tuple[source._LinuxTaskCode, source._LinuxTaskCode], ...] = (
             ("PROCFS_DOMAIN_UNPROVEN", "PROCFS_DRIFT"), ("PROCFS_UNVERIFIED", "PROCFS_DRIFT"),
             ("CLOCK_EPOCH_DRIFT", "CLOCK_EPOCH_DRIFT"), ("CANCELLED", "CANCELLED"),
@@ -1945,11 +2114,11 @@ class TestMetadataSourceContracts(unittest.TestCase):
     def test_parent_zero_and_self_never_open_parent_handles(self) -> None:
         """目标没有可信父身份时拒绝，在父来源失证前不打开任何句柄。"""
         view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
-        observer = source._LinuxMetadataObserver(11, 11, 41, 42, 43, view)
+        observer = source._LinuxMetadataObserver(11, 11, 41, 42, 43, view, 47)
         scope = source._LinuxTaskScope(
             40, (4, 5), 41, source._LinuxPidHold(12, 44, 45, (4, 6)), 46, observer,
         )
-        capture = source._LinuxMetadataCapture([], scope, _controls())
+        capture = source._LinuxMetadataCapture([], scope, _controls(), source._StrictProcessReadBudgetV1())
         for ppid in (0, 12):
             with (
                 self.subTest(ppid=ppid), patch.object(source, "_linux_hold_pid") as hold,
@@ -2028,10 +2197,10 @@ class TestMetadataSourceContracts(unittest.TestCase):
             controls.check.side_effect = source._LinuxTaskSourceError("DEADLINE_EXCEEDED")
             capture = Mock()
 
-            def finish(tasks: source._LinuxTaskSample, actual_budget: source._StrictProcessReadBudgetV1) -> Path | None:
+            def finish(tasks: source._LinuxTaskSample) -> Path | None:
                 """沿用真实留存函数模拟已验证轮次的最终 Path 计费。"""
-                assert actual_budget is budget and actual_budget.available_held_fds == 0
-                return source._linux_retain_cwd(name, actual_budget)
+                assert budget.available_held_fds == 0
+                return source._linux_retain_cwd(name, budget)
 
             def hold(
                 handles: list[int], pid: int, observer: int, checkpoint: source._LinuxCheckpoint, *, metadata: bool,
@@ -2088,6 +2257,225 @@ class TestMetadataSourceContracts(unittest.TestCase):
         pidfd.assert_not_called()
 
 
+def _elf_header(
+    *, ident: bytes = b"\x7fELF\x02\x01\x01", kind: int = 3, machine: int = 183, version: int = 1,
+    header_size: int = 64, entry_size: int = 56, offset: int = 64, entries: int = 1,
+) -> bytes:
+    """按 Linux ELF64 ABI 构造指定字段的纯合成头，无外部读取。"""
+    return Struct("<16sHHIQQQIHHHHHH").pack(
+        ident, kind, machine, version, 0, offset, 0, 0, header_size, entry_size, entries, 0, 0, 0,
+    )
+
+
+def _exe_stat(
+    *, inode: int = 302, mode: int = stat_module.S_IFREG | 0o700, size: int = 120, changed_ns: int = 9,
+) -> os.stat_result:
+    """生成可独立改变 inode、类型、字节数或纳秒时间的 synthetic fstat 结果。"""
+    return os.stat_result(
+        (mode, inode, 4, 0, 65534, 65534, size, 0, 0, 0),
+        {"st_mtime_ns": 8, "st_ctime_ns": changed_ns},
+    )
+
+
+class TestExecutableSourceContracts(unittest.TestCase):
+    """用可移植合成字节和 OS 边界替身核对完整运行文件证据。"""
+
+    def test_elf64_layout_and_machine_wire_mapping(self) -> None:
+        """匹配两种线格式，拒绝超文件表、错误标志及截断头。"""
+        decode = source._linux_executable_elf_architecture
+        self.assertEqual(source._LINUX_EXECUTABLE_ELF_HEADER.size, 64)
+        self.assertEqual(decode(_elf_header(kind=2), 120), "ARM64")
+        self.assertEqual(decode(_elf_header(machine=62), 120), "X86_64")
+        for bad, size in (
+            (_elf_header(ident=b"\x00ELF\x02\x01\x01"), 120),
+            (_elf_header(ident=b"\x7fELF\x01\x01\x01"), 120),
+            (_elf_header(ident=b"\x7fELF\x02\x02\x01"), 120),
+            (_elf_header(ident=b"\x7fELF\x02\x01\x00"), 120),
+            (_elf_header(kind=1), 120), (_elf_header(version=2), 120),
+            (_elf_header(machine=3), 120), (_elf_header(header_size=63), 120),
+            (_elf_header(entry_size=55), 120), (_elf_header(offset=63), 120),
+            (_elf_header(offset=2**64 - 1), 120), (_elf_header(entries=0), 120),
+            (_elf_header(entries=65535), 4_000_000), (_elf_header(entries=2), 175),
+            (_elf_header(), 119), (_elf_header()[:-1], 120),
+        ):
+            with self.assertRaisesRegex(source._LinuxTaskSourceError, "^EXE_UNSAFE$"):
+                decode(bad, size)
+
+    def test_content_reads_observe_exact_bounds_and_shared_budget(self) -> None:
+        """正短读和完整块按实扣费，预算用完后下次拒绝且没有 EOF 试探。"""
+        block = source._LINUX_EXECUTABLE_READ_BLOCK
+        data = _elf_header() + b"a" * block + b"synthetic-end"
+        size = len(data)
+        budget = source._StrictProcessReadBudgetV1(remaining_executable_bytes=size)
+        with patch("os.read", side_effect=(data[:60], data[60:64], data[64:64 + block], data[64 + block:])) as read:
+            result = source._linux_read_executable(33, size, _controls(), budget)
+            self.assertEqual(result, (hashlib.sha256(data).hexdigest(), "ARM64"))
+            self.assertEqual(budget.remaining_executable_bytes, 0)
+            with self.assertRaisesRegex(source._LinuxTaskSourceError, "^EXE_LIMIT$"):
+                source._linux_read_executable(33, size, _controls(), budget)
+        self.assertEqual([entry.args for entry in read.call_args_list], [(33, 64), (33, 4), (33, block), (33, 13)])
+
+    def test_bounded_read_rejects_unproven_format_eof_and_control(self) -> None:
+        """尺寸拒绝前不读，读完头部或拒绝的实际字节留在共享预算。"""
+        limit = source._LINUX_EXECUTABLE_FILE_LIMIT
+        for size, available, expected in (
+            (63, limit, "EXE_UNSAFE"), (limit + 1, limit + 1, "EXE_LIMIT"), (120, 119, "EXE_LIMIT"),
+        ):
+            budget = source._StrictProcessReadBudgetV1(remaining_executable_bytes=available)
+            with (
+                self.subTest(size=size), patch("os.read") as read,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"),
+            ):
+                source._linux_read_executable(33, size, _controls(), budget)
+            read.assert_not_called()
+            self.assertEqual(budget.remaining_executable_bytes, available)
+        for chunks, checks, expected, remaining in (
+            ((_elf_header(machine=62),), (None, None), "EXE_UNSAFE", 56),
+            ((b"partial", b""), (None, None, None, None), "EXE_SOURCE_MISMATCH", 113),
+            ((b"partial",), (None, source._LinuxTaskSourceError("CANCELLED")), "CANCELLED", 113),
+            ((OSError(errno.EIO, "synthetic"),), (None, None), "EXE_UNPROVEN", 120),
+        ):
+            budget = source._StrictProcessReadBudgetV1(remaining_executable_bytes=120)
+            controls = Mock()
+            controls.check.side_effect = checks
+            with (
+                self.subTest(result=expected), patch("os.read", side_effect=chunks),
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"),
+            ):
+                source._linux_read_executable(33, 120, controls, budget)
+            self.assertEqual(budget.remaining_executable_bytes, remaining)
+
+    def test_alias_fstat_and_held_lifetime_boundaries(self) -> None:
+        """使用生产 alias 校验与真实读循环，验证每个拒绝点的读费和逆序关闭。"""
+        original = _exe_stat()
+        link = _exe_stat(inode=303, mode=stat_module.S_IFLNK)
+        swapped = _exe_stat(inode=304, mode=stat_module.S_IFLNK)
+        data = _elf_header() + b"\x00" * 56
+        identity = source._linux_stat_identity(original)
+        cases = (
+            ("ok", None, (33, 32, 31, 35, 34, 30), 0),
+            ("initial-nonfile", "EXE_UNSAFE", (30,), 120),
+            ("second-vnode", "EXE_SOURCE_MISMATCH", (30,), 120),
+            ("permission", "EXE_UNPROVEN", (31, 30), 120),
+            ("alias-before", "EXE_SOURCE_MISMATCH", (32, 31, 34, 30), 120),
+            ("reader-before", "EXE_SOURCE_MISMATCH", (32, 31, 34, 30), 120),
+            ("held-after", "EXE_SOURCE_MISMATCH", (32, 31, 34, 30), 0),
+            ("alias-after", "EXE_SOURCE_MISMATCH", (33, 32, 31, 34, 30), 0),
+            ("target-after", "EXE_SOURCE_MISMATCH", (33, 32, 31, 35, 34, 30), 0),
+            ("close-only", "RESOURCE_CLOSE_FAILED", (33, 32, 31, 35, 34, 30), 0),
+            ("primary-before-close", "EXE_SOURCE_MISMATCH", (32, 31, 34, 30), 120),
+        )
+        for case, expected, closed, remaining in cases:
+            budget = source._StrictProcessReadBudgetV1(remaining_executable_bytes=120)
+            controls = _controls()
+            initial = _exe_stat(mode=stat_module.S_IFDIR) if case == "initial-nonfile" else original
+            refreshed = _exe_stat(changed_ns=11) if case == "target-after" else original
+            actual_exe = iter(((30, initial), (35, refreshed)))
+            held_stats = iter((original, _exe_stat(size=121) if case == "held-after" else original))
+            changed_reader = case in ("reader-before", "primary-before-close")
+            fstats = {
+                31: link, 32: swapped if case == "alias-before" else link,
+                33: swapped if case == "alias-after" else link,
+                34: _exe_stat(changed_ns=10) if changed_reader else original,
+            }
+
+            def hold(
+                handles: list[int], directory: int, name: str, checkpoint: source._LinuxCheckpoint,
+                code: source._LinuxTaskCode,
+            ) -> tuple[int, os.stat_result, bytes]:
+                """登记真实算法请求的待校验 O_PATH 替身，额外请求断言失败。"""
+                assert directory == 20 and name == "exe" and checkpoint is controls
+                held, info = next(actual_exe)
+                handles.append(held)
+                return held, info, b""
+
+            def fstat(fd: int) -> os.stat_result:
+                """对 O_PATH 与 reader 独立返回 native 字段替身。"""
+                return next(held_stats) if fd == 30 else fstats[fd]
+
+            def close_fd(fd: int) -> None:
+                """合成 FD 不交给系统，单点闭合失败用于核对优先级。"""
+                if (case, fd) in (("close-only", 35), ("primary-before-close", 32)):
+                    raise OSError(errno.EIO, "synthetic close")
+
+            with (
+                self.subTest(case=case), patch.object(source, "_linux_hold_magic_target", side_effect=hold),
+                patch.object(source, "_linux_openat2", side_effect=(31, 32, 33)) as nofollow,
+                patch.object(source, "_linux_require_fs_type"),
+                patch("os.fstat", side_effect=fstat),
+                patch("os.open", return_value=34, side_effect=PermissionError(errno.EACCES, "synthetic")
+                      if case == "permission" else None) as open_reader,
+                patch("os.read", side_effect=(data[:64], data[64:])) as read,
+                patch("os.close", side_effect=close_fd) as close,
+            ):
+                prior = source._linux_stat_identity(_exe_stat(inode=305)) if case == "second-vnode" else None
+                if expected is None:
+                    self.assertEqual(
+                        source._linux_metadata_executable(20, 21, controls, budget, expected=prior),
+                        (identity, hashlib.sha256(data).hexdigest(), "ARM64"),
+                    )
+                else:
+                    with self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"):
+                        source._linux_metadata_executable(20, 21, controls, budget, expected=prior)
+                self.assertEqual(read.call_count, 2 if remaining == 0 else 0)
+                self.assertEqual(budget.remaining_executable_bytes, remaining)
+                self.assertEqual(tuple(entry.args[0] for entry in close.call_args_list), closed)
+                if case in ("initial-nonfile", "second-vnode"):
+                    nofollow.assert_not_called()
+                    open_reader.assert_not_called()
+                else:
+                    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+                    open_reader.assert_called_once_with("30", flags, dir_fd=21)
+                    self.assertTrue(all(entry.args[:2] == (21, "30") for entry in nofollow.call_args_list))
+
+    def test_final_sample_reopens_executable_with_opath_only(self) -> None:
+        """最终复证只取固定 exe 的 O_PATH，变化时拒绝且无需再读取文件内容。"""
+        view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
+        observer = source._LinuxMetadataObserver(11, 11, 41, 42, 43, view, 47)
+        target = source._LinuxPidHold(12, 44, 45, (4, 6))
+        scope = source._LinuxTaskScope(40, (4, 5), 41, target, 46, observer)
+        budget = source._StrictProcessReadBudgetV1(remaining_executable_bytes=1)
+        capture = source._LinuxMetadataCapture([], scope, _controls(), budget)
+        ids: source._LinuxTaskIds = (65534, 65534, 65534, 65534)
+        leader = source._LinuxTaskRow(12, 12, 11, 8, ids, ids, False)
+        parent = source._LinuxTaskRow(11, 11, 10, 4, ids, ids, False)
+        info = _exe_stat()
+        executable = source._linux_stat_identity(info)
+        snapshot = source._LinuxMetadataRound(
+            view, leader, parent, "0x1.0p+8", "0x1.0p+8", executable, "a" * 64, executable, "b" * 64, "ARM64",
+        )
+        capture.snapshot = snapshot
+        capture.parent = source._LinuxPidHold(11, 48, 49, (4, 7))
+        tasks = source._LinuxTaskSample((leader,), ())
+        link = _exe_stat(mode=stat_module.S_IFLNK)
+        for drift in (False, True):
+            latest = _exe_stat(inode=307) if drift else info
+            with (
+                self.subTest(drift=drift), patch.object(source, "_linux_fresh_root", return_value=50),
+                patch.object(source, "_linux_open_metadata_observer", return_value=observer),
+                patch.object(source, "_linux_verify_pidfd"), patch.object(source, "_linux_reopen_pid"),
+                patch.object(source, "_linux_check_roster"), patch.object(capture, "_target", return_value=leader),
+                patch.object(capture, "_parent", return_value=parent),
+                patch.object(source, "_linux_openat2", side_effect=(51, 53)) as nofollow,
+                patch.object(source, "_linux_require_fs_type"), patch("os.fstat", side_effect=(link, latest, link)),
+                patch("os.open", return_value=52) as open_target, patch("os.read") as read, patch("os.close") as close,
+            ):
+                if drift:
+                    with self.assertRaisesRegex(source._LinuxTaskSourceError, "^EXE_SOURCE_MISMATCH$"):
+                        capture.finish(tasks)
+                else:
+                    self.assertEqual(capture.finish(tasks), source._LinuxProcessMetadataSample(snapshot, None, tasks))
+            opath = source._LINUX_METADATA_O_PATH
+            open_target.assert_called_once_with("exe", opath | os.O_CLOEXEC, dir_fd=target.directory)
+            self.assertEqual(
+                [entry.args for entry in nofollow.call_args_list],
+                [(target.directory, "exe", opath | os.O_NOFOLLOW | os.O_CLOEXEC)] * 2,
+            )
+            read.assert_not_called()
+            self.assertEqual([entry.args for entry in close.call_args_list], [(53,), (51,), (52,)])
+            self.assertEqual(budget.remaining_executable_bytes, 1)
+
+
 if __name__ == "__main__":
     native_cases = {
         "--native": _native,
@@ -2104,6 +2492,8 @@ if __name__ == "__main__":
             raise SystemExit(error.detail_code) from None
     elif len(sys.argv) == 4 and sys.argv[1] == "--metadata-target":
         _metadata_target(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-exec-target":
+        _metadata_exec_target(Path(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-parent":
         _metadata_intermediate_parent(int(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-adopted":
