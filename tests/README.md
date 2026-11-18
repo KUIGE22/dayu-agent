@@ -1036,3 +1036,27 @@ env -i PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
 ```
 
 完整验收还包含既有 batch、跨进程 lifecycle、source/processed、SEC/CN、评分、基线与 CLI 初始化的 54 模块回归；逐个修改 production 完整模块按语句与分支综合计数核对至少 80%，并对所有修改 Python 文件运行 Black、Ruff、Pyright 与函数说明/注解审计。聚焦测试不替代完整门槛，格式迁移验证不代表原生历史发布或模拟交易业务闭环已完成。
+
+### P0 HostStore v3 专属验证
+
+使用冻结清单中的独立 preflight、覆盖率生产者和独立 postflight 验证 P0。覆盖率生产者只执行八个清单入口，四个源文件分别检查覆盖率。
+
+```text
+test_path_count=9
+producer_operand_count=8
+standalone_invocation_count=2
+production_include_count=4
+host_public_contract_version=9
+admission_temporal_partition_row_count=10
+resumable_transition_stage_count=4
+launcher_id_grammar=lowerhex64
+maintenance_scope_constructor_version=2
+marker_publication_primitive=HOST_STORE_LOCKED_SAME_DIR_HARDLINK_CREATE_ONCE_V2
+marker_removal_receipts=intent_then_completion
+fixture_count=4
+```
+
+- `tests/validation/test_p0_host_store_v3_lane_manifest.py` 核对执行前后的覆盖率文件状态、测试入口与实际执行命令。
+- `tests/validation/test_p0_host_store_v3_coverage_inputs.py` 用合成输入覆盖准入、维护协议和固定入口。
+- `tests/packaging/test_host_store_v3_package_distribution.py` 用临时工具环境验证 wheel 构建、安装、导入与命令行回执。
+- 固定样本位于 `tests/fixtures/host_store_v3/p0_admission_quiescence_v1.json`、`tests/fixtures/host_store_v3/p0_admission_readback_cartesian_v1.jsonl`、`tests/fixtures/host_store_v3/official_launcher_registry_v1.json` 和 `tests/fixtures/host_store_v3/p0_runtime_stub_v1.json`。
