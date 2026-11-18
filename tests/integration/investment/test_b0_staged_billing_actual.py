@@ -17,6 +17,7 @@ from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from tests.integration.investment import test_b0_buy_fill_review_same_cut as buy_cut
 from tests.integration.investment import test_b0_nonempty_cost_knowledge as native_cost
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
@@ -38,7 +39,7 @@ _IMPORT_FILE = "staged-o30-provider-bill-import.sql"
 _MATCH_FILE = "staged-o31-provider-billing-actual.sql"
 _ACTUAL_FILE = "staged-o32-billing-actual.sql"
 _IMPORT_PIN = "899d8a6abaf1f7c6385b133fca98a341df81064cce2dcdb3a349427328608403"
-_MATCH_PIN = "e8cde58c5b7df29594f08cf157b2e5d279f58bd6e3d5d5af21b97cf587a6b016"
+_MATCH_PIN = "f3a8bad68a5215d1956ab0b77e64d99caad4042d791d0d67e98b5175ac1f27e8"
 _ACTUAL_PIN = "d8f9658e95cf28d67d00c2a90d2f4b3538b560019b2700034528b401baa9df3e"
 _EXPORT_POLICY = "1be4d86fc171d3fc12d99b1a99ea88eb294cb14fc93d4280c0ef8feb3579ca60"
 _REVIEW_ROLE = "dayu_staged_bill_export_reviewer"
@@ -424,6 +425,12 @@ def test_staged_actual_match_rechecks_bill_lines_after_concurrent_import(
         _check_import(admin, keys, source, imported, observed, 3)
         _check_import(admin, keys, correction, second, observed, 4)
         assert writers._snapshot(admin, keys) == before
+        conflict_request = writers._bill_request(matcher, keys, observed, pending=pending)
+        conflict = writers._call(matcher, writers._O31, conflict_request)
+        assert (conflict["bill_match_generation"], conflict["billing_status"]) == (2, "CONFLICT")
+        terminal = writers._snapshot(admin, keys)
+        v6._assert_rejected(matcher, _MATCH, params, "23514", "BILLING_STATUS_TERMINAL_REOPEN")
+        assert writers._snapshot(admin, keys) == terminal
 
 
 _ACTUAL_MUTATION_XIDS = text("""
@@ -531,3 +538,52 @@ def test_staged_actual_settlement_has_one_writer_under_contention(
         assert writers._call(first, _ACTUAL, params) == settled
         assert writers._snapshot(admin, keys) == after
         assert _read_actual_write_xid(admin, keys) == writer_xid
+
+
+def test_late_invoice_does_not_reopen_initial_unavailable_billing(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """从真实 C1 不可用父链留存晚到发票，匹配入口须保留原终态。
+
+    Args:
+        shadow_v6_candidate_pg: 合成 PostgreSQL 的管理与受限应用引擎。
+        monkeypatch: 隔离模拟成交配置及提交响应故障。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 终态、外部证据、拒绝原因或成本历史失配。
+    """
+    admin, app = shadow_v6_candidate_pg
+    buy_cut._install_lanes(admin)
+    unit, _ = buy_cut._fill_buy(admin, app, monkeypatch)
+    unit = {**unit, "tenant": unit["tenant_id"]}
+    terminal_cost = buy_cut._prepare_sent_cost(admin, app, unit)
+    with admin.begin() as conn:
+        v6._tenant(conn, unit)
+        invocation: Row = dict(conn.execute(billing._DURABLE_SOURCE, unit).mappings().one())
+        raw = invocation.pop("envelope_bytes")
+        assert isinstance(raw, bytes)
+        unavailable = billing._q32_from_envelope(invocation, raw)
+        assert (unavailable["state"], unavailable["operation"]) == ("UNAVAILABLE", None)
+        late._install_original_storage_guard(conn, "051")
+        conn.exec_driver_sql("ALTER TABLE dayu_platform.provider_bill_matches ENABLE ALWAYS TRIGGER tr_q051_storage_v1")
+        late._install_candidate(conn, "staged-o31-provider-billing-conflict.sql", writers._O31_PIN)
+        _install_actual_lane(conn)
+    assert (terminal_cost["cost_resolution_version"], terminal_cost["billing_status"],
+            terminal_cost["effective_charge_minor"], terminal_cost["adjustment_minor"]) == (1, "UNAVAILABLE", 100, 0)
+    keys = {**unit, **invocation}
+    # 发票提供自己的操作 ID，Q32 从 C1 持久保留为空。
+    export_operation = {**unavailable, "operation": f"synthetic:late-unattributed:{invocation['invocation_id']}"}
+    source = _export_request(keys, export_operation, 3, "unavailable-terminal")
+    before = writers._snapshot(admin, keys)
+    assert len(before[writers._Q51]) == len(before[writers._Q52]) == 1
+    with _reviewer_engine(admin) as reviewer, system_login.staged_system_engine(admin) as system:
+        _approve_export(reviewer, source)
+        imported = writers._commit_and_replay(system, _IMPORT, source, monkeypatch)
+        _check_import(admin, keys, source, imported, export_operation, 3)
+        params = {**source, **imported, "prior_match_sha256": terminal_cost["billing_source_sha256"]}
+        with pytest.raises(DBAPIError) as denied:
+            writers._call(system, _MATCH, params)
+        assert writers._call(system, _IMPORT, source) == imported
+    assert writers._snapshot(admin, keys) == before
+    runtime._assert_rejection(denied.value, "23514", "BILLING_STATUS_TERMINAL_REOPEN")
