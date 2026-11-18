@@ -1073,3 +1073,18 @@ PYTHONPATH=. python -m pytest tests/application/test_host_store_v3_quiescence_ev
 ```
 
 `f0_core_cutover_protocol_v1.json` 保存唯一冻结 V2 block 的原字节载体和八向量元数据；同名 `.bin` 按 attempt/allocation/binding/begin/sample1/sample2/final/terminal 顺序保存 `u32be(length)||record`，仅为本地测试容器。它们没有定义 outer cutover 生产请求或旧 R6 framing。本测试尚不证明持久分配、真实前驱查询、进程重启、fsync 或 ACK 丢失恢复；P0 专属清单与本片独立覆盖率分别验收。
+
+### F0_CORE L0 外层控制存储验证
+
+`tests/application/test_host_store_v3_cutover_protocol.py` 用独立 stdlib 字段和 framing 构造三个完整 local golden，验证 constructor/codec 对称、严格 keys、重新摘要的语义 hostile、有限错误对，以及固定 DDL 和公开面。物理用例只使用 pytest 私有合成 workspace：每个 driver 以绑定解释器、新 session、受限环境和 `close_fds=True` 启动，先取得一次真实 public umask 权限，再调用真实控制 owner。它们验证 native SQLite/WAL/FULL、原 main/WAL/SHM 的只读预检、scratch 归责清理、真实 marker、双进程永久 lease，以及 COMMIT 前后返回故障、SIGKILL 和全新进程的同 key 精确恢复。
+
+需要收集独立单文件分支覆盖率时，给本次运行分配新目录；该目录还接收各合成 child 的真实 argv、终态及有界原文件 hash/identity ledger。child 覆盖率只和同轮父进程数据合并，不能并入旧轮数据：
+
+```bash
+l0_log_dir="$(mktemp -d /tmp/dayu-L0-XXXXXX)"
+L0_COVERAGE_DIR="$l0_log_dir" python -B -m coverage run --branch --parallel-mode --data-file="$l0_log_dir/.coverage" -m pytest tests/application/test_host_store_v3_cutover_protocol.py --no-cov
+python -B -m coverage combine --data-file="$l0_log_dir/.coverage" "$l0_log_dir"
+python -B -m coverage report --data-file="$l0_log_dir/.coverage" --include=dayu/host/host_store_v3_cutover_protocol.py
+```
+
+OS 返回边界故障不代替 SQLite C 层 FULL 同步，SIGKILL 恢复不等于掉电证明。E2 投影仅由测试 native SQL 合成既有 fixture，并经真实 public codec/P0 四步骤核验；L0 生产代码没有 allocator 或 state writer。合成 empty provider 与时钟不代表真实 launcher、进程或停写现场验收。

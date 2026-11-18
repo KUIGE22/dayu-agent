@@ -70,6 +70,12 @@ POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_conne
 
 attempt builder 只消费调用方明确提供的 scope 摘要和原始十六字节 outer ID。该纯接口不分配 epoch、不创建 outer request，也不证明 ID 已持久化。它不查询真实前驱、执行 CAS 或恢复 ACK 丢失；存储所有者和现场 provider 仍需独立验收，不能用 codec 往返代替持久化与停写证明。
 
+`host_store_v3_cutover_protocol.py` 提供外层 intent、PREPARED 和可归责 abort 的三个不可变记录、规范字节 codec，以及固定控制存储 owner。调用者传入 workspace、真实 P0 scope 和当前进程的私有创建权限，存储路径固定为 `.dayu/host-store-v3/quiescence-evidence-v2/evidence.sqlite3`。永久 `owner.lock` 保护完整 lease，SQLite 短事务不跨 provider 或等待。首次按同一个原始十六字节 outer ID 读取，真正不存在才创建 intent；已存在时重读原 nonce、UTC、R0 和 issue，不重新生成。PREPARED 发布前核对原 intent 对应的实际 public marker；关闭前核对真实前驱摘要。
+
+已有 control 文件先经持锁只读 main/WAL/SHM 快照、私有 scratch 内的 native SQLite 完整目录分类、原文件精确复核及归责清理，之后才打开实际写连接。副本不能提供 ACK。actual 连接使用 WAL、FULL、外键、递归触发器及非阻塞 busy timeout，提交后从同一实际控制库精确读回并再次核对路径与 held FD。COMMIT 响应不确定会永久失效旧 Control/Lease，确认关闭后只能重新 open/acquire；关闭或解锁不确定则拒绝该父进程再次打开，要求其退出后由新进程恢复。
+
+此 owner 不打开业务 SQLite 连接，不分配 epoch、不写 V2 state、不停止 launcher、不执行切换或解除维护。统一五表格式由这里创建；后三表已有记录仅用于核验本地 audit 的前驱。真实 scope resolver 的短暂业务叶文件身份观察在返回前关闭；control metadata FD 不成为业务 source FD。PREPARED 消费显式 typed 输入，现场 stop/provider、E2 持久链、broker 和运行时装配各有独立验收边界。
+
 ---
 
 ## 3. 公共入口与装配
