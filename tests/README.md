@@ -1111,3 +1111,19 @@ ExecStart/双目录共识、逐序工具身份漂移、第二次 lstat 到 held 
 ```bash
 python -B -m pytest tests/test_process_liveness.py tests/application/test_wechat_service_manager.py --no-cov -p no:cacheprovider
 ```
+
+### F0_CORE P3 Linux 逐线程源
+
+`tests/packaging/test_host_store_v3_quiescence_process_inventory.py` 的主机回归覆盖目录记录 ABI、短批次与 EOF、逐线程身份与凭据、文件表漂移、就绪协议和资源回收。可在开发环境执行纯控件。
+
+```bash
+python -m pytest -q tests/packaging/test_host_store_v3_quiescence_process_inventory.py tests/test_process_liveness.py
+```
+
+原生回归使用隔离 Colima 客体、Linux `6.8.0-117-generic`、AArch64、glibc 2.39 和 Python 3.11 或更新版本。以客体 root 执行并保留 `CAP_SETUID` 和 `CAP_SETGID`。脚本只需要标准库，执行三次以核对五个固定合成场景的结果。
+
+```bash
+sudo /usr/bin/python3 -I -B test_host_store_v3_quiescence_process_inventory.py --native
+```
+
+五个场景覆盖同构线程的两轮完整文件表、同号 FD 的 inode 分叉、仅文件系统凭据分叉、主线程退出后存活线程仍持有原对象，以及自观察的多批读至 EOF 与临时 FD 副本。结果范围限于夹具自有进程及其合成文件。
