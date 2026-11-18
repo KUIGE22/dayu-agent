@@ -12,6 +12,8 @@ import struct
 import sys
 import time
 import unicodedata
+from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NoReturn, TypeAlias, TypeVar
@@ -2979,17 +2981,17 @@ def _publication_projection(
 def _readback(
     db: sqlite3.Connection, control: HostStoreCutoverControlV2, raw: bytes
 ) -> HostStoreCutoverOuterReadbackV2 | None:
-    """从actual连接读完整canonical前驱；partial、orphan、跨scope不冒作None。
+    """保留L0原全局优先级，再调用共享已选谱系读取。
 
     Args:
-        db: lease内唯一actual SQLite连接。
-        control: 签名明确列出的control字段；语义见本函数概览。
-        raw: 既有原始十六字节outer标识。
+        db: 唯一实际连接。
+        control: 已绑定的控制所有者。
+        raw: 原始执行标识。
     Returns:
-        本函数概览所述的 HostStoreCutoverOuterReadbackV2 | None 结果。
+        完整已选记录或真实缺席。
     Raises:
-        HostStoreCutoverOuterErrorV2: 字段、谱系、资源身份或持久性核验不成立。
-        OSError, sqlite3.Error: 仅底层内部操作传播原异常，由公开owner映射；P0公开错误保留原合同。
+        HostStoreCutoverOuterErrorV2: 格式、全局历史或已选图错误。
+        ValueError, sqlite3.Error: 原公开codec或实际SQLite失败。
     """
     _bytes(raw, 16)
     if _rows(db, "PRAGMA foreign_key_check") or _catalog(db) != _expected_catalog():
@@ -3011,6 +3013,26 @@ def _readback(
         )
     ):
         raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+    return _selected_readback(db, control, raw)
+
+
+def _selected_readback(
+    db: sqlite3.Connection, control: HostStoreCutoverControlV2, raw: bytes
+) -> HostStoreCutoverOuterReadbackV2 | None:
+    """从actual连接读完整canonical前驱；partial、orphan、跨scope不冒作None。
+
+    Args:
+        db: lease内唯一actual SQLite连接。
+        control: 签名明确列出的control字段；语义见本函数概览。
+        raw: 既有原始十六字节outer标识。
+    Returns:
+        本函数概览所述的 HostStoreCutoverOuterReadbackV2 | None 结果。
+    Raises:
+        HostStoreCutoverOuterErrorV2: 字段、谱系、资源身份或持久性核验不成立。
+        OSError, sqlite3.Error: 仅底层内部操作传播原异常，由公开owner映射；P0公开错误保留原合同。
+    """
+    _bytes(raw, 16)
+    scope = control._scope.scope_sha256
     requests = _rows(db, "SELECT * FROM f0_core_outer_cutover_requests_v2 WHERE outer_attempt_id=?", (raw,))
     events = _rows(db, "SELECT * FROM f0_core_outer_cutover_events_v2 WHERE outer_attempt_id=? ORDER BY slot", (raw,))
     if not requests:
@@ -3077,6 +3099,263 @@ class HostStoreCutoverControlLeaseV2:
         """
         self._control = control
         self._live_flag = True
+
+    def _evidence_receiver_v2(self) -> HostStoreCutoverControlV2:
+        """在candidate codec之前纯校验创建能力/PID，不触达FD或SQL。
+
+        Args:
+            无。
+        Returns:
+            原登记的实际Control。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 伪造、closed、fork或poison。
+        """
+        try:
+            c = self._control
+            if type(c) is not HostStoreCutoverControlV2 or c._lease is not self or not self._live_flag:
+                raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID")
+            c._pid_check()
+            if c._closed or c._poisoned or c._close_uncertain or c._pid in _UNCERTAIN_PIDS or not c._locked:
+                raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID")
+        except AttributeError:
+            raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID") from None
+        return c
+
+    def _evidence_transaction_v2(self) -> AbstractContextManager[sqlite3.Connection]:
+        """先纯校验能力，再返回唯一连接的短事务上下文。
+
+        Args:
+            无。
+        Returns:
+            同源实际连接上下文，不允许caller替换连接。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 能力校验失败。
+        """
+        self._evidence_receiver_v2()
+        return self._evidence_transaction_body_v2()
+
+    def _evidence_bound_connection_v2(self, *, active: bool) -> sqlite3.Connection:
+        """核对 E2 原连接的物理绑定和事务状态，失败时永久失效。
+
+        Args:
+            active: 本次调用是否必须位于已开启的事务中。
+        Returns:
+            租约唯一的实际 SQLite 连接。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 能力、物理绑定或事务状态未证明。
+        """
+        c = self._evidence_receiver_v2()
+        try:
+            db = self._connection()
+            if db.in_transaction is not active:
+                raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID")
+        except BaseException as error:
+            try:
+                c._invalidate()
+            finally:
+                if isinstance(error, HostStoreCutoverOuterErrorV2) and error.detail_code == "CLOSE_FAILED":
+                    c._uncertain()
+            if isinstance(error, HostStoreCutoverOuterErrorV2):
+                raise
+            raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID") from None
+        return db
+
+    @contextmanager
+    def _evidence_transaction_body_v2(self) -> Iterator[sqlite3.Connection]:
+        """实际入场时重核物理绑定，未知退出永久失效。
+
+        Args:
+            无。
+        Returns:
+            唯一连接的生成器，供固定上下文使用。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 事务或持久性未证明。
+            BaseException: 已知回滚后的原业务失败。
+        """
+        db = self._evidence_bound_connection_v2(active=False)
+        c = self._control
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            c._invalidate()
+            raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID") from None
+        try:
+            yield db
+        except BaseException as error:
+            if c._db is db and not c._poisoned:
+                try:
+                    db.rollback()
+                    if db.in_transaction:
+                        raise sqlite3.OperationalError("E2_ROLLBACK_PENDING")
+                except BaseException:
+                    c._invalidate()
+                    raise _error("OUTER_DURABILITY_UNPROVEN", "COMMIT_UNKNOWN") from None
+            if isinstance(error, (sqlite3.Error, OSError)):
+                if not c._poisoned:
+                    c._invalidate()
+                detail: _Detail = "FORMAT_INVALID" if isinstance(error, sqlite3.Error) else "ROOT_INVALID"
+                raise _error("OUTER_BINDING_INVALID", detail) from None
+            raise
+        else:
+            c._commit()
+            try:
+                if c._db is not db or db.in_transaction:
+                    raise _error("OUTER_DURABILITY_UNPROVEN", "COMMIT_UNKNOWN")
+                c._live()
+                _fsync(c._tree.root_fd)
+            except BaseException:
+                if not c._poisoned:
+                    c._invalidate()
+                raise
+
+    def _evidence_outer_readback_v2(
+        self,
+        *,
+        maintenance_scope: HostStoreMaintenanceScopeV1,
+        outer: HostStoreCutoverOuterReadyV2,
+        private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1,
+    ) -> HostStoreCutoverOuterReadbackV2:
+        """在当前事务读取完整已选事实，不以其它历史撤销旧exact。
+
+        Args:
+            maintenance_scope: 构造时绑定的完整范围。
+            outer: 原不可变准备聚合。
+            private_creation_umask_authority: 原真实创建权限。
+        Returns:
+            实际连接中完整已选记录。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 能力、范围或已选图不一致。
+            ValueError, sqlite3.Error: 原codec或实际SQL失败。
+        """
+        db = self._evidence_bound_connection_v2(active=True)
+        if type(outer) is not HostStoreCutoverOuterReadyV2:
+            raise _error("OUTER_CODEC_INVALID", "FIELD_INVALID")
+        _check_authority(private_creation_umask_authority)
+        if private_creation_umask_authority is not self._control._authority:
+            raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID")
+        if type(maintenance_scope) is not HostStoreMaintenanceScopeV1 or maintenance_scope != self._control._scope:
+            raise _error("OUTER_BINDING_INVALID", "SCOPE_INVALID")
+        if _catalog(db) != _expected_catalog():
+            raise _error("OUTER_BINDING_INVALID", "FORMAT_INVALID")
+        _ready_context(outer.request, outer.preparation)
+        value = _selected_readback(db, self._control, outer.request.outer_attempt_id)
+        if value is None or value.preparation is None:
+            raise _error("OUTER_BINDING_INVALID", "PREPARATION_REQUIRED")
+        if value.request != outer.request or value.preparation != outer.preparation:
+            raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+        return value
+
+    def _evidence_current_outer_readback_v2(
+        self,
+        *,
+        maintenance_scope: HostStoreMaintenanceScopeV1,
+        outer: HostStoreCutoverOuterReadyV2,
+        private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1,
+    ) -> HostStoreCutoverOuterReadbackV2:
+        """同事务审计scope双向谱系，只有真实唯一current可新增。
+
+        Args:
+            maintenance_scope: 已绑定完整范围。
+            outer: 原不可变准备聚合。
+            private_creation_umask_authority: 原真实创建权限。
+        Returns:
+            唯一合法current的实际完整记录。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 当前性、孤立项或历史链不成立。
+            ValueError, sqlite3.Error: 原codec或实际SQL失败。
+        """
+        selected = self._evidence_outer_readback_v2(
+            maintenance_scope=maintenance_scope,
+            outer=outer,
+            private_creation_umask_authority=private_creation_umask_authority,
+        )
+        if selected.abort is not None:
+            raise _error("OUTER_BINDING_INVALID", "CLOSED_ATTEMPT")
+        db = self._evidence_bound_connection_v2(active=True)
+        scope = maintenance_scope.scope_sha256
+        requests = _rows(
+            db,
+            "SELECT outer_attempt_id,scope_sha256,canonical_outer_request_bytes,canonical_outer_request_file_sha256 FROM f0_core_outer_cutover_requests_v2 WHERE scope_sha256=? ORDER BY outer_attempt_id",
+            (scope,),
+        )
+        events = _rows(
+            db,
+            "SELECT outer_attempt_id,scope_sha256,slot,kind,event_sha256,event_bytes FROM f0_core_outer_cutover_events_v2 WHERE scope_sha256=? OR outer_attempt_id IN (SELECT outer_attempt_id FROM f0_core_outer_cutover_requests_v2 WHERE scope_sha256=?) ORDER BY outer_attempt_id,slot",
+            (scope, scope),
+        )
+        witnesses = _rows(
+            db,
+            "SELECT r.outer_attempt_id,r.scope_sha256,c.outer_attempt_id AS closed_raw,c.scope_sha256 AS closed_scope,c.slot,c.kind,c.event_sha256,c.event_bytes FROM f0_core_outer_cutover_requests_v2 AS r LEFT JOIN f0_core_outer_cutover_events_v2 AS c ON c.outer_attempt_id=r.outer_attempt_id AND c.slot='CLOSED' WHERE r.scope_sha256=? ORDER BY r.outer_attempt_id",
+            (scope,),
+        )
+        orphans = _rows(
+            db,
+            "SELECT a.attempt_key_sha256,a.scope_sha256,a.outer_attempt_id,a.admission_block_epoch,a.attempt_key_bytes,a.allocation_bytes,a.allocation_sha256 FROM quiescence_attempt_v2 AS a LEFT JOIN f0_core_outer_cutover_requests_v2 AS r ON r.scope_sha256=a.scope_sha256 AND r.outer_attempt_id=a.outer_attempt_id WHERE a.scope_sha256=? AND r.outer_attempt_id IS NULL ORDER BY a.admission_block_epoch,a.attempt_key_sha256",
+            (scope,),
+        )
+        if orphans:
+            raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+        checked: dict[bytes, HostStoreCutoverOuterReadbackV2] = {}
+        current: list[bytes] = []
+        for row in requests:
+            raw = _sql_blob(row, "outer_attempt_id")
+            value = _selected_readback(db, self._control, raw)
+            if value is None or raw in checked or _sql_text(row, "scope_sha256") != scope:
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+            checked[raw] = value
+            if value.abort is None:
+                current.append(raw)
+        for row in events:
+            raw = _sql_blob(row, "outer_attempt_id")
+            if raw not in checked or _sql_text(row, "scope_sha256") != scope:
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+        for row in witnesses:
+            raw = _sql_blob(row, "outer_attempt_id")
+            fields = tuple(
+                row[k] is None for k in ("closed_raw", "closed_scope", "slot", "kind", "event_sha256", "event_bytes")
+            )
+            if raw not in checked or (any(fields) and not all(fields)):
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+            if all(fields) != (checked[raw].abort is None):
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+        for row in db.execute(
+            "SELECT attempt_key_sha256,scope_sha256,outer_attempt_id,admission_block_epoch,attempt_key_bytes,allocation_bytes,allocation_sha256 FROM quiescence_attempt_v2 WHERE scope_sha256=? ORDER BY admission_block_epoch,attempt_key_sha256",
+            (scope,),
+        ):
+            if type(row) is not sqlite3.Row or len(row) != 7:
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+            value = checked.get(_sql_blob(row, "outer_attempt_id"))
+            if value is None or value.preparation is None:
+                raise _error("OUTER_CODEC_INVALID", "CONTEXT_MISMATCH")
+            _history_head(db, value)
+        if current != [outer.request.outer_attempt_id]:
+            raise _error("OUTER_CREATE_CONFLICT", "UNFINISHED_SCOPE_ATTEMPT")
+        return selected
+
+    def _invalidate_evidence_control_v2(self) -> None:
+        """使ACK不确定的旧能力永久失效，清理未知保持优先。
+
+        Args:
+            无。
+        Returns:
+            无返回。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 能力无效或关闭未知。
+        """
+        self._control._pid_check()
+        if self._control._close_uncertain:
+            raise _error("OUTER_DURABILITY_UNPROVEN", "CLOSE_FAILED")
+        if (
+            self._control._poisoned
+            and self._control._closed
+            and self._control._db is None
+            and not self._control._locked
+        ):
+            # 下层已经确认失效时只确认事实，不重试SQL close/FD close/unlock。
+            return
+        if not self._live_flag or self._control._poisoned:
+            raise _error("OUTER_BINDING_INVALID", "HANDLE_INVALID")
+        self._control._invalidate()
 
     def _connection(self) -> sqlite3.Connection:
         """先核唯一live登记和PID/物理绑定；失效旧能力I/O0拒绝。

@@ -2382,7 +2382,10 @@ from tests.application.test_host_store_v3_cutover_protocol import _run_child_cas
 original_connect = sqlite3.connect
 original_ops = (os.pread, os.write, os.fsync, os.unlink, os.rmdir, fcntl.flock, os.open, os.mkdir, os.close, os.fstat)
 try:
-    if sys.argv[3].startswith('m1-'):
+    if sys.argv[3].startswith('e2-'):
+        from tests.application.test_host_store_v3_quiescence_evidence_recovery import _run_e2_child_case
+        _run_e2_child_case(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[3].startswith('m1-'):
         _run_commit_exit_case(Path(sys.argv[2]), sys.argv[3])
     else:
         _run_child_case(Path(sys.argv[2]), sys.argv[3])
@@ -2410,7 +2413,14 @@ def _child_command(tmp_path: Path, case: str) -> tuple[list[str], dict[str, str]
     coverage_dir = os.environ.get("L0_COVERAGE_DIR")
     if coverage_dir:
         data = Path(coverage_dir) / (".coverage.child-" + tmp_path.name + "-" + case)
-        command += ["-m", "coverage", "run", "--branch", "--data-file=" + str(data)]
+        command += [
+            "-m",
+            "coverage",
+            "run",
+            "--branch",
+            "--include=*/dayu/host/host_store_v3_cutover_protocol.py,*/dayu/host/host_store_v3_quiescence_evidence.py",
+            "--data-file=" + str(data),
+        ]
     command += [str(driver), str(repo), str(tmp_path / "workspace"), case]
     env = {"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": "", "PYTHONDONTWRITEBYTECODE": "1"}
     return command, env
@@ -2698,3 +2708,38 @@ def test_m1_native_commit_non_sqlite_exits_invalidate_before_cleanup(tmp_path: P
     if any(case.endswith(x) for x in ("close-runtime", "close-sigint", "unlock-sigint", "fdclose-runtime")):
         recovery = "m1-recover-before" if case.startswith("m1-before") else "m1-recover-after"
         assert '"fresh_actual_exact_or_absent": true' in _child(tmp_path, recovery).stdout
+
+
+def test_e2_private_lease_abi_exact_same_owner() -> None:
+    """四项Host私有ABI精确，不扩大L0公开面或接入第二store。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: ABI或实际同源落点漂移。
+    """
+    tree = ast.parse(Path(p.__file__).read_text())
+    lease = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HostStoreCutoverControlLeaseV2")
+    methods = {n.name: n for n in lease.body if isinstance(n, ast.FunctionDef)}
+    signatures = {
+        "_evidence_transaction_v2": "def f(self) -> AbstractContextManager[sqlite3.Connection]: pass",
+        "_evidence_outer_readback_v2": "def f(self, *, maintenance_scope: HostStoreMaintenanceScopeV1, outer: HostStoreCutoverOuterReadyV2, private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1) -> HostStoreCutoverOuterReadbackV2: pass",
+        "_evidence_current_outer_readback_v2": "def f(self, *, maintenance_scope: HostStoreMaintenanceScopeV1, outer: HostStoreCutoverOuterReadyV2, private_creation_umask_authority: HostStorePrivateCreationUmaskAuthorityV1) -> HostStoreCutoverOuterReadbackV2: pass",
+        "_invalidate_evidence_control_v2": "def f(self) -> None: pass",
+    }
+    for name, signature in signatures.items():
+        expected = ast.parse(signature).body[0]
+        assert isinstance(expected, ast.FunctionDef) and expected.returns is not None
+        actual = methods[name]
+        assert actual.returns is not None
+        assert ast.dump(actual.args) == ast.dump(expected.args)
+        assert ast.dump(actual.returns) == ast.dump(expected.returns)
+    assert all(name not in p.__all__ for name in signatures)
+    selected = ast.unparse(methods["_evidence_outer_readback_v2"])
+    current = ast.unparse(methods["_evidence_current_outer_readback_v2"])
+    assert "_selected_readback" in selected and "foreign_key_check" not in selected
+    assert "_history_head" in current and "LEFT JOIN" in current
+    transaction = ast.unparse(methods["_evidence_transaction_body_v2"])
+    assert "_connection" in transaction and "_commit" in transaction and "db.in_transaction" in transaction

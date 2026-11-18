@@ -1064,15 +1064,15 @@ fixture_count=4
 - 固定样本位于 `tests/fixtures/host_store_v3/p0_admission_quiescence_v1.json`、`tests/fixtures/host_store_v3/p0_admission_readback_cartesian_v1.jsonl`、`tests/fixtures/host_store_v3/official_launcher_registry_v1.json` 和 `tests/fixtures/host_store_v3/p0_runtime_stub_v1.json`。
 
 
-### F0_CORE V2 纯证据字节验证
+### F0_CORE V2 字节与持久恢复验证
 
-`tests/application/test_host_store_v3_quiescence_evidence_recovery.py` 当前验证纯 V2 DTO 和 codec：独立提取的八个原始 golden、域分离自摘要、嵌套 P0 原字节、字段闭集、重新计算摘要后的语义 hostile，以及公开面和类型 AST 的定向 poison。运行：
+`tests/application/test_host_store_v3_quiescence_evidence_recovery.py` 验证 V2 DTO、codec 和同源持久 owner：独立提取的八个原始 golden、域分离自摘要、嵌套 P0 原字节、字段闭集、重新计算摘要后的语义 hostile，以及公开面和类型 AST 的定向 poison。运行：
 
 ```bash
 PYTHONPATH=. python -m pytest tests/application/test_host_store_v3_quiescence_evidence_recovery.py --no-cov
 ```
 
-`f0_core_cutover_protocol_v1.json` 保存唯一冻结 V2 block 的原字节载体和八向量元数据；同名 `.bin` 按 attempt/allocation/binding/begin/sample1/sample2/final/terminal 顺序保存 `u32be(length)||record`，仅为本地测试容器。它们没有定义 outer cutover 生产请求或旧 R6 framing。本测试尚不证明持久分配、真实前驱查询、进程重启、fsync 或 ACK 丢失恢复；P0 专属清单与本片独立覆盖率分别验收。
+`f0_core_cutover_protocol_v1.json` 保存唯一冻结 V2 block 的原字节载体和八向量元数据；同名 `.bin` 按 attempt/allocation/binding/begin/sample1/sample2/final/terminal 顺序保存 `u32be(length)||record`，仅为本地测试容器。它们没有定义 outer cutover 生产请求或旧 R6 framing。golden 部分只证明字节合同。持久用例另在独占合成 workspace 中调用真实 L0 和 E2 owner、原 P0 四步骤及显式合成 provider/clock/cancel，验证首次 epoch 0、同事务分配、完整前驱读取、历史 exact 与新写 fence、真实 marker 和物理身份漂移。原十四重启切点保留，wait 前后分为两例：父进程只收事件，kill/reap 后才 fresh lease 读取实际控制库。首样本恢复只 resume，第二样本只纯 finalize，final/terminal 重放外部调用为零。测试还覆盖实际 COMMIT 前后异常、原连接 poison、fresh exact ACK、关闭未知、重新摘要的 S2 hostile、完整 scope census、双进程唯一租约，以及新绑定的 scope/database identity 诊断；它们不代表真实 launcher 停写或现场 provider 验收。
 
 ### F0_CORE L0 外层控制存储验证
 
@@ -1087,4 +1087,6 @@ python -B -m coverage combine --data-file="$l0_log_dir/.coverage" "$l0_log_dir"
 python -B -m coverage report --data-file="$l0_log_dir/.coverage" --include=dayu/host/host_store_v3_cutover_protocol.py
 ```
 
-OS 返回边界故障不代替 SQLite C 层 FULL 同步，SIGKILL 恢复不等于掉电证明。E2 投影仅由测试 native SQL 合成既有 fixture，并经真实 public codec/P0 四步骤核验；L0 生产代码没有 allocator 或 state writer。合成 empty provider 与时钟不代表真实 launcher、进程或停写现场验收。
+E2 与 L0 一起验证时，将上述 pytest 选择器同时包含 `tests/application/test_host_store_v3_quiescence_evidence_recovery.py`，coverage report 的 include 同时包含两个完整生产文件。各 child 的覆盖率只采集这两份 owner，两个文件分别达到单文件目标；不是通过截取新增行或排除失败分支达标。完整受影响回归还包含原 E1 的十一文件范围及 L0 的八文件范围。
+
+OS 返回边界故障不代替 SQLite C 层 FULL 同步，SIGKILL 恢复不等于掉电证明。L0 的既有投影 hostile 使用明确 native SQL 合成损坏，E2 正常成功链由真实 public owner 发布；坏历史注入不能被描述为 public API 可达状态。int64 MAX 只验证纯 checked arithmetic，不伪造约九百亿亿条合法历史。首样本的三种 writer FD 角色由原 P0 拒绝；第二样本新增 FD 先由 exact snapshot guard 拒绝，不伪造非法首样本来命中被支配的 writer 诊断。合成 empty provider 与时钟不代表真实 launcher、进程或停写现场验收。

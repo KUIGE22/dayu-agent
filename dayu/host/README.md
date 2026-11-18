@@ -66,15 +66,17 @@ POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_conne
 
 首样本及第二样本 continuation 带完整 snapshot、文件摘要、请求与前驱指针以及 Host inventory 根。持久所有者可以编码保存首样本，重开后只调用 `resume_host_store_legacy_writer_quiescence_sample2_v1`，第二样本保存后只调用纯 `finalize_host_store_legacy_writer_quiescence_v1`。公开步骤验证这些关系并返回完整证据，持久保存与现场进程观察由调用者所有者负责。最终回执保留规定的 roots、counts、时钟和请求绑定字段。
 
-`host_store_v3_quiescence_evidence.py` 是 F0_CORE V2 记录的唯一纯字节 owner。它公开八个冻结 DTO、七种持久记录的 typed union、只读闭集错误，以及 `build_quiescence_attempt_key_v2` 和单条记录的 encode/decode。codec 核对规范 JSON、域分离自摘要、记录本地前驱相等关系和嵌套 P0 public codec 的完整字节。`HostStoreQuiescenceEvidenceStateV2` 仅为只读聚合，不具有 wire codec。
+`host_store_v3_quiescence_evidence.py` 是 F0_CORE V2 记录的唯一字节与持久链 owner。它公开八个冻结 DTO、七种持久记录的 typed union、只读闭集错误，以及 `build_quiescence_attempt_key_v2` 和单条记录的 encode/decode。codec 核对规范 JSON、域分离自摘要、记录本地前驱相等关系和嵌套 P0 public codec 的完整字节。`HostStoreQuiescenceEvidenceStateV2` 仅为只读聚合，不具有 wire codec。
 
-attempt builder 只消费调用方明确提供的 scope 摘要和原始十六字节 outer ID。该纯接口不分配 epoch、不创建 outer request，也不证明 ID 已持久化。它不查询真实前驱、执行 CAS 或恢复 ACK 丢失；存储所有者和现场 provider 仍需独立验收，不能用 codec 往返代替持久化与停写证明。
+attempt builder 只消费调用方明确提供的 scope 摘要和原始十六字节 outer ID。该纯接口不分配 epoch、不创建 outer request，也不证明 ID 已持久化。`HostStoreQuiescenceEvidenceOwnerV2` 绑定同一真实 L0 lease、完整 scope 和已持久 outer/PREPARED，提供 epoch 分配、请求绑定、BEGIN/双样本/final 发布、完整读取及可归责终态七个方法。首次 epoch 为零；counter CAS 与不可变 attempt mapping 在同一实际事务提交。每次读取核完整已选前驱图，包含第二样本时调用原 P0 纯 finalize。已有完整相同记录先精确返回，新写才核当前 scope 全部 outer/关闭谱系、连续 counter、实际 target 和 ACTIVE marker。新绑定分别报告 scope 和 database identity 漂移。
+
+`run_host_store_quiescence_evidence_v2` 从持久边界组合原 P0 四步骤。已保存首样本只 resume，第二样本只 pure finalize，final/terminal 历史重放不再调用 provider、时钟、取消或等待。BEGIN 的单次观测适配器仅记录原步骤实际读取；明确的同次时钟代变化、到期及四个 later-phase 诊断可以终态化，其他失败保留原错误。开始下一次 BEGIN/capture/resume 前先退出准入短事务，发布时再次确认并 CAS。实际 COMMIT 后另开短读事务完整重建 ACK；COMMIT、读回或关闭结果不确定会永久失效旧能力，恢复须 fresh L0 open/acquire 后按同 key 核原字节。owner 不另建连接、DDL、ID、nonce 或业务 source FD。
 
 `host_store_v3_cutover_protocol.py` 提供外层 intent、PREPARED 和可归责 abort 的三个不可变记录、规范字节 codec，以及固定控制存储 owner。调用者传入 workspace、真实 P0 scope 和当前进程的私有创建权限，存储路径固定为 `.dayu/host-store-v3/quiescence-evidence-v2/evidence.sqlite3`。永久 `owner.lock` 保护完整 lease，SQLite 短事务不跨 provider 或等待。首次按同一个原始十六字节 outer ID 读取，真正不存在才创建 intent；已存在时重读原 nonce、UTC、R0 和 issue，不重新生成。PREPARED 发布前核对原 intent 对应的实际 public marker；关闭前核对真实前驱摘要。
 
 已有 control 文件先经持锁只读 main/WAL/SHM 快照、私有 scratch 内的 native SQLite 完整目录分类、原文件精确复核及归责清理，之后才打开实际写连接。副本不能提供 ACK。actual 连接使用 WAL、FULL、外键、递归触发器及非阻塞 busy timeout，提交后从同一实际控制库精确读回并再次核对路径与 held FD。COMMIT 响应不确定会永久失效旧 Control/Lease，确认关闭后只能重新 open/acquire；关闭或解锁不确定则拒绝该父进程再次打开，要求其退出后由新进程恢复。
 
-此 owner 不打开业务 SQLite 连接，不分配 epoch、不写 V2 state、不停止 launcher、不执行切换或解除维护。统一五表格式由这里创建；后三表已有记录仅用于核验本地 audit 的前驱。真实 scope resolver 的短暂业务叶文件身份观察在返回前关闭；control metadata FD 不成为业务 source FD。PREPARED 消费显式 typed 输入，现场 stop/provider、E2 持久链、broker 和运行时装配各有独立验收边界。
+L0 owner 不打开业务 SQLite 连接、不停止 launcher、不执行切换或解除维护。统一五表格式由 L0 创建；E2 仅通过同源 lease 的私有短事务能力分配 epoch 和追加后三表，outer 两表仍由 L0 所有。旧 L0 公共读取保留全局格式、外键及 counter 校验；E2 的历史精确重放只核完整已选图，新写另核全 scope。真实 scope resolver 的短暂业务叶文件身份观察在返回前关闭；control metadata FD 不成为业务 source FD。PREPARED 消费显式 typed 输入，现场 stop/provider、broker 和运行时装配各有独立验收边界。
 
 ---
 
