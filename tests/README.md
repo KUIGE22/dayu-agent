@@ -1114,16 +1114,29 @@ python -B -m pytest tests/test_process_liveness.py tests/application/test_wechat
 
 ### F0_CORE P3 Linux 逐线程源
 
-`tests/packaging/test_host_store_v3_quiescence_process_inventory.py` 的主机回归覆盖目录记录 ABI、短批次与 EOF、逐线程身份与凭据、文件表漂移、就绪协议和资源回收。可在开发环境执行纯控件。
+`tests/packaging/test_host_store_v3_quiescence_process_inventory.py` 与工程模块
+`dayu.process_liveness` 共用逐线程及 FD 读取逻辑。纯控件覆盖目录记录 ABI、到达 EOF、
+同一操作中的控制错误优先级、叶节点读取前拒绝、文件表漂移、统计限额和 FD 回收。
 
 ```bash
-python -m pytest -q tests/packaging/test_host_store_v3_quiescence_process_inventory.py tests/test_process_liveness.py
+python -B -m pytest -q --no-cov -p no:cacheprovider tests/packaging/test_host_store_v3_quiescence_process_inventory.py tests/test_process_liveness.py
 ```
 
-原生回归使用隔离 Colima 客体、Linux `6.8.0-117-generic`、AArch64、glibc 2.39 和 Python 3.11 或更新版本。以客体 root 执行并保留 `CAP_SETUID` 和 `CAP_SETGID`。脚本只需要标准库，执行三次以核对五个固定合成场景的结果。
+原生用例需要 Linux `6.8.0-117-generic`、AArch64、glibc 2.39 和 Python 3.11
+或更新版本。用无主机挂载的隔离客体，按摘要复制候选的 `dayu` 模块、契约依赖和测试
+文件。将 `candidate` 设为客体源码根的绝对路径，另准备字节相同、目录为 0555、文件
+为 0444 的 `unprivileged_candidate`。以三种执行方式核对自有合成进程。
 
 ```bash
-sudo /usr/bin/python3 -I -B test_host_store_v3_quiescence_process_inventory.py --native
+bootstrap='import runpy,sys; sys.path.insert(0,sys.argv[1]); del sys.argv[:2]; runpy.run_path(sys.argv[0],run_name="__main__")'
+fixture=tests/packaging/test_host_store_v3_quiescence_process_inventory.py
+sudo /usr/bin/python3 -I -B -c "$bootstrap" "$candidate" "$candidate/$fixture" --native
+sudo /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/python3 -I -B -c "$bootstrap" "$unprivileged_candidate" "$unprivileged_candidate/$fixture" --native-unprivileged
+sudo /usr/bin/unshare --mount --propagation private -- /usr/bin/python3 -I -B -c "$bootstrap" "$candidate" "$candidate/$fixture" --native-mount-boundary
 ```
 
-五个场景覆盖同构线程的两轮完整文件表、同号 FD 的 inode 分叉、仅文件系统凭据分叉、主线程退出后存活线程仍持有原对象，以及自观察的多批读至 EOF 与临时 FD 副本。结果范围限于夹具自有进程及其合成文件。
+第一个命令以客体 root 保留 `CAP_SETUID` 和 `CAP_SETGID`，连续运行三次。五个场景
+覆盖同构线程、同号 FD 指向不同对象、文件系统凭据分叉、主线程退出，以及从已持目录对
+夹具自身的 FD 分批读取。第二个命令验证无特权观察者的自有子进程。第三个命令的夹具会自行创建私有挂载命名空间并
+切断传播，核对常规 procfs 叶路径成功及 procfs 文件和 FIFO 的跨挂载拒绝。完整自身观测请求返回
+`SELF_UNPROVEN`，对应的已持目录原语由第一组独立覆盖。

@@ -2,67 +2,53 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
 import errno
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
-import select
 import selectors
 import stat as stat_module
-from struct import Struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, get_native_id
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 from typing import IO, Literal
 import unittest
 from unittest.mock import Mock, patch
 
+from dayu import process_liveness as source
+from dayu.contracts.official_launcher_evidence import (
+    HostStoreQuiescenceCancellationV1,
+    OfficialLauncherEvidenceError,
+    OfficialLauncherEvidenceErrorCodeV1,
+)
+from dayu.process_liveness import (
+    _LINUX_TASK_ALIGNMENT as _ALIGNMENT,
+    _LINUX_TASK_ARCH as _ARCH,
+    _LINUX_TASK_BATCH_BYTES as _BATCH_BYTES,
+    _LINUX_TASK_DIRENT as _DIRENT,
+    _LINUX_TASK_DOT_SLOTS as _DOT_SLOTS,
+    _LINUX_TASK_DT_DIR as _DT_DIR,
+    _LINUX_TASK_DT_LNK as _DT_LNK,
+    _LINUX_TASK_DT_UNKNOWN as _DT_UNKNOWN,
+    _LINUX_TASK_FD_LIMIT as _FD_LIMIT,
+    _LINUX_TASK_KERNEL as _KERNEL,
+    _LINUX_TASK_LIBC_VERSION as _LIBC_VERSION,
+    _LINUX_TASK_MAX_I31 as _MAX_I31,
+    _LINUX_TASK_MAX_U32 as _MAX_U32,
+    _LINUX_TASK_METADATA_LIMIT as _METADATA_LIMIT,
+)
 
-_Code = Literal[
-    "ABI_UNSUPPORTED", "PROCFS_UNVERIFIED", "PROCFS_DRIFT", "RESOURCE_LIMIT",
-    "TASK_ROSTER_UNPROVEN", "TASK_ROSTER_DRIFT", "CREDENTIALS_UNPROVEN",
-    "TASK_CREDENTIALS_DIVERGENT", "TASK_FD_TABLE_DIVERGENT", "FD_FORMAT_INVALID",
-    "FD_UNREADABLE", "FD_GONE", "FD_DRIFT", "RESOURCE_CLOSE_FAILED",
-]
+
 _Mode = Literal["shared", "different-object", "filesystem-credentials", "leader-exit", "self"]
-_Identity = tuple[int, ...]
-_Ids = tuple[int, int, int, int]
-
-_DIRENT = Struct("<QqHB")
-_FS_TYPE = Struct("<q")
-_ALIGNMENT = 8
-_MIN_DIRENT = 24
-_DT_UNKNOWN, _DT_DIR, _DT_LNK = 0, 4, 10
-_DOT_SLOTS = {b".": -1, b"..": -2}
-_PROC_SUPER_MAGIC = 0x9FA0
-_MAX_I31 = (1 << 31) - 1
-_MAX_U32 = (1 << 32) - 1
-_MAX_U64 = (1 << 64) - 1
-_BATCH_BYTES = 4096
-_STATFS_BYTES = 256
-_METADATA_LIMIT = 65536
-_TASK_LIMIT = 4096
-_FD_LIMIT = 65535
-_STAT_LIMIT = 131070
-_START_INDEX = 19
-_STATES = frozenset(bytes((state,)) for state in b"RSDTtXZPI")
-_DEAD = {b"X", b"Z"}
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
-_DIRECTORY_FLAGS = _FILE_FLAGS | os.O_DIRECTORY
-_VANISHED = {errno.ENOENT, errno.ESRCH}
-_READ_FIELDS = frozenset({b"Pid", b"Tgid", b"PPid", b"State", b"Uid", b"Gid"})
-_KERNEL = "6.8.0-117-generic"
-_ARCH = "aarch64"
-_LIBC_VERSION = "glibc 2.39"
 _CAP_CREDENTIALS = (1 << 6) | (1 << 7)
 _CLONE_FILES = 0x00000400
+_CLONE_NEWNS = 0x00020000
 _READY_BYTES = 32
 _READY_SECONDS = 8.0
 _REAP_SECONDS = 5.0
@@ -80,440 +66,118 @@ _EXIT_LEADER = b"exit-leader\n"
 _PROC = "/proc"
 _ORIGINAL = "synthetic-original"
 _NOISE = "synthetic-noise"
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+_DIRECTORY_FLAGS = _FILE_FLAGS | os.O_DIRECTORY
+_BOOTSTRAP = (
+    'import runpy,sys; sys.path.insert(0,sys.argv[1]); del sys.argv[:2]; runpy.run_path(sys.argv[0],run_name="__main__")'
+)
+_FIXTURE = Path(__file__).resolve()
+_SOURCE_ROOT = _FIXTURE.parents[2]
+_EPOCH = "a" * 64
+_NATIVE_DEADLINE_NS = 8_000_000_000
+_UNPRIVILEGED_ID = 65534
 
 
-@dataclass(frozen=True, slots=True)
-class _Task:
-    """同一 held 任务目录中核对过的身份和凭据。"""
+class _FixtureClock:
+    """只给自有夹具使用的单调时钟和固定合成代。"""
 
-    tid: int
-    tgid: int
-    ppid: int
-    start_ticks: int
-    uids: _Ids
-    gids: _Ids
-    dead: bool
+    def monotonic_epoch_identity_sha256(self) -> str:
+        """返回合成代，无参数和预期异常。"""
+        return _EPOCH
 
+    def now_monotonic_ns(self) -> int:
+        """返回当前纳秒，无参数和预期异常。"""
+        return monotonic_ns()
 
-@dataclass(frozen=True, slots=True)
-class _Fd:
-    """数字槽和从目标对象直接取得的 stat 身份。"""
-
-    number: int
-    stat_identity: _Identity
+    def wait_until_monotonic_ns(
+        self, *, target_monotonic_ns: int, cancellation: HostStoreQuiescenceCancellationV1,
+    ) -> None:
+        """S2 没有等待路径，任何等待调用都作为夹具错误拒绝。"""
+        raise AssertionError("unexpected wait")
 
 
-class _TaskReadError(RuntimeError):
-    """局部观察失败的固定错误类别。"""
+class _FixtureCancellation:
+    """普通合成采样中保持可用的取消能力。"""
 
-    def __init__(self, code: _Code) -> None:
-        """存储固定码 code，无返回值，不转换底层错误文本。"""
-        super().__init__(code)
-        self.code = code
+    def raise_if_cancelled(self) -> None:
+        """未取消时返回，无参数和异常。"""
 
 
-@dataclass(frozen=True, slots=True)
-class _Sample:
-    """局部成功观测中的排序任务和逐任务文件表。"""
-
-    tasks: tuple[_Task, ...]
-    tables: tuple[tuple[_Fd, ...], ...]
-
-
-def _decimal(raw: bytes, minimum: int, maximum: int, code: _Code) -> int:
-    """校验 raw 的规范十进制和范围，返回整数，失配抛出 code。"""
-    if (
-        not raw.isdigit() or len(raw) > len(str(maximum))
-        or (len(raw) > 1 and raw.startswith(b"0"))
-    ):
-        raise _TaskReadError(code)
-    value = int(raw)
-    if not minimum <= value <= maximum:
-        raise _TaskReadError(code)
-    return value
-
-
-def _decode_dirents(packet: bytes, *, allow_zero: bool) -> tuple[int, ...]:
-    """解析 packet，保留点记录用于跨批查重，畸形记录抛固定错误。"""
-    names: set[bytes] = set()
-    slots: list[int] = []
-    offset = 0
-    while offset < len(packet):
-        remaining = len(packet) - offset
-        if remaining < _MIN_DIRENT:
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        _, _, length, kind = _DIRENT.unpack_from(packet, offset)
-        if not _MIN_DIRENT <= length <= remaining or length % _ALIGNMENT:
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        name, nul, _ = packet[offset + _DIRENT.size:offset + length].partition(b"\0")
-        raw_length = _DIRENT.size + len(name) + 1
-        aligned_length = (raw_length + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
-        if not nul or length != aligned_length or name in names:
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        offset += length
-        names.add(name)
-        if name in _DOT_SLOTS:
-            if kind != _DT_DIR:
-                raise _TaskReadError("FD_FORMAT_INVALID")
-            slots.append(_DOT_SLOTS[name])
-            continue
-        if kind not in {_DT_UNKNOWN, _DT_LNK if allow_zero else _DT_DIR}:
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        slots.append(_decimal(name, 0 if allow_zero else 1, _MAX_I31, "FD_FORMAT_INVALID"))
-    return tuple(slots)
-
-
-def _parse_dirents(packet: bytes, *, allow_zero: bool) -> tuple[int, ...]:
-    """返回 packet 的实际数字槽，allow_zero 决定预期类型，畸形时拒绝。"""
-    return tuple(slot for slot in _decode_dirents(packet, allow_zero=allow_zero) if slot >= 0)
+def _controls() -> source._LinuxTaskControls:
+    """返回有界夹具 controls，无参数和异常。"""
+    return source._LinuxTaskControls(monotonic_ns() + _NATIVE_DEADLINE_NS, _EPOCH, _FixtureClock(), _FixtureCancellation())
 
 
 @lru_cache(maxsize=1)
-def _libc() -> ctypes.CDLL:
-    """返回固定 Linux profile 的 libc 绑定，缺少符号时抛 ABI_UNSUPPORTED。"""
-    try:
-        lib = ctypes.CDLL(None, use_errno=True)
-        lib.getdents64.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
-        lib.getdents64.restype = ctypes.c_ssize_t
-        lib.fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
-        lib.fstatfs.restype = ctypes.c_int
-        lib.unshare.argtypes = (ctypes.c_int,)
-        lib.unshare.restype = ctypes.c_int
-        lib.pthread_exit.argtypes = (ctypes.c_void_p,)
-        lib.pthread_exit.restype = None
-        lib.pidfd_open.argtypes = (ctypes.c_int, ctypes.c_uint)
-        lib.pidfd_open.restype = ctypes.c_int
-        for get_ids in (lib.getresuid, lib.getresgid):
-            get_ids.argtypes = (ctypes.POINTER(ctypes.c_uint),) * 3
-            get_ids.restype = ctypes.c_int
-        for setter in (lib.setfsuid, lib.setfsgid):
-            setter.argtypes = (ctypes.c_uint,)
-            setter.restype = ctypes.c_int
-    except (AttributeError, OSError) as error:
-        raise _TaskReadError("ABI_UNSUPPORTED") from error
+def _fixture_libc() -> ctypes.CDLL:
+    """返回只供负控夹具使用的 Linux 绑定，缺少符号时抛原生错误。"""
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.unshare.argtypes = (ctypes.c_int,)
+    lib.unshare.restype = ctypes.c_int
+    lib.pthread_exit.argtypes = (ctypes.c_void_p,)
+    lib.pthread_exit.restype = None
+    for getter in (lib.getresuid, lib.getresgid):
+        getter.argtypes = (ctypes.POINTER(ctypes.c_uint),) * 3
+        getter.restype = ctypes.c_int
+    for setter in (lib.setfsuid, lib.setfsgid):
+        setter.argtypes = (ctypes.c_uint,)
+        setter.restype = ctypes.c_int
     return lib
 
 
-def _getdents64(held_fd: int, buffer: ctypes.Array[ctypes.c_char]) -> int:
-    """将 held_fd 的一批记录读入 buffer，返回 libc 字节数或负错误。"""
-    return int(_libc().getdents64(held_fd, buffer, len(buffer)))
+def _parse_dirents(packet: bytes, *, allow_zero: bool) -> tuple[int, ...]:
+    """从真实解码器投影测试关心的数字槽，畸形时传播固定错误。"""
+    return tuple(slot for slot in source._linux_decode_dirents(packet, allow_zero=allow_zero) if slot >= 0)
 
 
-def _read_numeric_directory(held_fd: int, *, limit: int, allow_zero: bool) -> tuple[int, ...]:
-    """复用 held_fd 读至 EOF，返回排序数字槽，超 limit 或源失败时抛固定错误。"""
-    code: _Code = "FD_UNREADABLE" if allow_zero else "TASK_ROSTER_UNPROVEN"
-    try:
-        if os.lseek(held_fd, 0, os.SEEK_SET) != 0:
-            raise _TaskReadError(code)
-    except OSError as error:
-        raise _TaskReadError(code) from error
-
-    buffer = ctypes.create_string_buffer(_BATCH_BYTES)
-    seen: set[int] = set()
-    # 两个点记录可各占一批，最后一次调用必须实际读到零。
-    for batch in range(limit + 3):
-        size = _getdents64(held_fd, buffer)
-        if size == 0:
-            return tuple(sorted(slot for slot in seen if slot >= 0))
-        if size < 0:
-            raise _TaskReadError(code)
-        if size > len(buffer):
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        if batch == limit + 2:
-            raise _TaskReadError("RESOURCE_LIMIT")
-        present = _decode_dirents(buffer.raw[:size], allow_zero=allow_zero)
-        if not seen.isdisjoint(present):
-            raise _TaskReadError("FD_FORMAT_INVALID")
-        seen.update(present)
-        if len(seen) - sum(slot in seen for slot in _DOT_SLOTS.values()) > limit:
-            raise _TaskReadError("RESOURCE_LIMIT")
-    raise AssertionError("unreachable EOF bound")
+def _fixture_capabilities() -> int:
+    """读取自有 runner 的能力位，缺项时抛固定错误。"""
+    data = Path("/proc/self/status").read_bytes()
+    (bits,) = source._linux_fields(data, frozenset({b"CapEff"}), "ABI_UNSUPPORTED")[b"CapEff"]
+    return int(bits, 16)
 
 
-def _fields(data: bytes, keys: frozenset[bytes], code: _Code) -> dict[bytes, tuple[bytes, ...]]:
-    """返回 data 中指定 keys 的单值记录，缺失或重复抛出 code。"""
-    fields: dict[bytes, tuple[bytes, ...]] = {}
-    for line in data.split(b"\n"):
-        key, separator, values = line.partition(b":")
-        if key in keys:
-            if not separator or key in fields:
-                raise _TaskReadError(code)
-            fields[key] = tuple(values.split())
-    if fields.keys() != keys:
-        raise _TaskReadError(code)
-    return fields
+def _native_preflight(*, unprivileged: bool = False) -> None:
+    """核验该合成 runner 的原生 profile 与权限，失配抛固定错误。"""
+    source._linux_profile(_controls())
+    expected_id = _UNPRIVILEGED_ID if unprivileged else 0
+    lib = _fixture_libc()
+    for getter in (lib.getresuid, lib.getresgid):
+        ids = (ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint())
+        if getter(*(ctypes.byref(value) for value in ids)) != 0 or any(value.value != expected_id for value in ids):
+            raise source._LinuxTaskSourceError("ABI_UNSUPPORTED")
+    capabilities = _fixture_capabilities()
+    if unprivileged:
+        if os.getgroups() or capabilities:
+            raise source._LinuxTaskSourceError("ABI_UNSUPPORTED")
+    elif capabilities & _CAP_CREDENTIALS != _CAP_CREDENTIALS:
+        raise source._LinuxTaskSourceError("ABI_UNSUPPORTED")
 
 
-def _one_number(fields: tuple[bytes, ...], minimum: int, maximum: int, code: _Code) -> int:
-    """将单个字段解析为指定范围内整数，字段缺失或额外时抛出 code。"""
-    if len(fields) != 1:
-        raise _TaskReadError(code)
-    return _decimal(fields[0], minimum, maximum, code)
-
-
-def _credentials(values: tuple[bytes, ...]) -> _Ids:
-    """提取 values 的四项真实、有效、保存和文件系统 ID，失配抛固定错误。"""
-    code = "CREDENTIALS_UNPROVEN"
-    if len(values) != 4:
-        raise _TaskReadError(code)
-    real, effective, saved, filesystem = (_decimal(value, 0, _MAX_U32, code) for value in values)
-    return real, effective, saved, filesystem
-
-
-def _parse_task(status: bytes, stat: bytes, *, expected_tid: int, expected_tgid: int) -> _Task:
-    """核对 status/stat 和期望 TID/TGID，返回同一任务身份，失配时抛固定错误。"""
-    if max(len(status), len(stat)) > _METADATA_LIMIT:
-        raise _TaskReadError("RESOURCE_LIMIT")
-    code = "TASK_ROSTER_UNPROVEN"
-    fields = _fields(status, _READ_FIELDS, code)
-    tid = _one_number(fields[b"Pid"], 1, _MAX_I31, code)
-    tgid = _one_number(fields[b"Tgid"], 1, _MAX_I31, code)
-    ppid = _one_number(fields[b"PPid"], 0, _MAX_I31, code)
-    lead, opening, _ = stat.partition(b" (")
-    prefix, closing, raw_tail = stat.rpartition(b") ")
-    tail = raw_tail.split()
-    if (
-        tid != expected_tid or tgid != expected_tgid or not opening or not closing
-        or len(prefix) < len(lead) + len(opening) or len(tail) <= _START_INDEX
-        or _decimal(lead, 1, _MAX_I31, code) != tid
-        or _decimal(tail[1], 0, _MAX_I31, code) != ppid
-        or not fields[b"State"] or fields[b"State"][0] not in _STATES or tail[0] not in _STATES
-    ):
-        raise _TaskReadError(code)
-    return _Task(tid, tgid, ppid, _decimal(tail[_START_INDEX], 0, _MAX_U64, code),
-                 _credentials(fields[b"Uid"]), _credentials(fields[b"Gid"]),
-                 fields[b"State"][0] in _DEAD or tail[0] in _DEAD)
-
-
-def _close_all(fds: list[int], *, primary_failure: bool) -> None:
-    """逐个关闭 fds，保留已有 primary failure，否则报告关闭失败。"""
-    close_failed = False
-    for fd in reversed(fds):
-        try:
-            os.close(fd)
-        except OSError:
-            close_failed = True
-    if close_failed and not primary_failure:
-        raise _TaskReadError("RESOURCE_CLOSE_FAILED")
-
-
-@contextmanager
-def _holding() -> Iterator[list[int]]:
-    """提供本层已拥有的 FD 列表，异常时完成清理后重抛 primary。"""
-    fds: list[int] = []
-    failed = False
-    try:
-        yield fds
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        _close_all(fds, primary_failure=failed)
-
-
-def _read_owned(fd: int) -> bytes:
-    """读取所持 fd 至 EOF，返回有界内容，超额或读取失败时抛异常。"""
-    content = bytearray()
-    while block := os.read(fd, min(_BATCH_BYTES, _METADATA_LIMIT + 1 - len(content))):
-        content.extend(block)
-        if len(content) > _METADATA_LIMIT:
-            raise _TaskReadError("RESOURCE_LIMIT")
-    return bytes(content)
-
-
-def _read_at(parent: int | None, name: str) -> bytes:
-    """无链接打开 parent 下的 name，返回元数据，源失败时传播异常。"""
-    with _holding() as handles:
-        fd = os.open(name, _FILE_FLAGS, dir_fd=parent)
-        handles.append(fd)
-        return _read_owned(fd)
-
-
-def _native_preflight() -> None:
-    """核对隔离客体的 ABI 和观察者凭据，失配时抛 ABI_UNSUPPORTED。"""
-    host = os.uname()
-    try:
-        if (
-            host.sysname != "Linux" or host.release != _KERNEL or host.machine != _ARCH
-            or sys.byteorder != "little" or ctypes.sizeof(ctypes.c_long) != 8
-            or os.confstr("CS_GNU_LIBC_VERSION") != _LIBC_VERSION
-        ):
-            raise _TaskReadError("ABI_UNSUPPORTED")
-        lib = _libc()
-        for get_ids in (lib.getresuid, lib.getresgid):
-            ids = (ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint())
-            if get_ids(*(ctypes.byref(value) for value in ids)) != 0 or any(value.value for value in ids):
-                raise _TaskReadError("ABI_UNSUPPORTED")
-        fields = _fields(_read_at(None, "/proc/self/status"), frozenset({b"CapEff"}), "ABI_UNSUPPORTED")
-        (bits,) = fields[b"CapEff"]
-        if int(bits, 16) & _CAP_CREDENTIALS != _CAP_CREDENTIALS:
-            raise _TaskReadError("ABI_UNSUPPORTED")
-    except (AttributeError, OSError, ValueError) as error:
-        raise _TaskReadError("ABI_UNSUPPORTED") from error
-
-
-def _proc_directory(handles: list[int], parent: int | None, name: str, code: _Code) -> int:
-    """持有 procfs 下的目录 name 到 handles，返回其 FD，无法核验时拒绝。"""
-    try:
-        fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
-    except OSError as error:
-        raise _TaskReadError(code) from error
-    handles.append(fd)
-    buffer = ctypes.create_string_buffer(_STATFS_BYTES)
-    if _libc().fstatfs(fd, buffer) != 0 or _FS_TYPE.unpack_from(buffer.raw)[0] != _PROC_SUPER_MAGIC:
-        raise _TaskReadError("PROCFS_UNVERIFIED")
-    return fd
-
-
-def _directory_identity(fd: int) -> tuple[int, int]:
-    """返回已持目录 fd 的设备号和 inode，源失败时拒绝。"""
-    try:
-        item = os.fstat(fd)
-    except OSError as error:
-        raise _TaskReadError("PROCFS_DRIFT") from error
-    return item.st_dev, item.st_ino
-
-
-def _task_at(task: int, tid: int, pid: int) -> _Task:
-    """从同一持有目录 task 返回目标 tid/pid，源失败时抛固定错误。"""
-    try:
-        return _parse_task(_read_at(task, "status"), _read_at(task, "stat"), expected_tid=tid, expected_tgid=pid)
-    except OSError as error:
-        raise _TaskReadError("TASK_ROSTER_UNPROVEN") from error
-
-
-def _roster(root: int, pid: int) -> tuple[_Task, ...]:
-    """完整读取受控任务目录 root 的 pid，返回排序任务，源失败时拒绝。"""
-    result: list[_Task] = []
-    for tid in _read_numeric_directory(root, limit=_TASK_LIMIT, allow_zero=False):
-        with _holding() as handles:
-            task = _proc_directory(handles, root, str(tid), "TASK_ROSTER_UNPROVEN")
-            result.append(_task_at(task, tid, pid))
-    return tuple(result)
-
-
-def _stat_identity(item: os.stat_result) -> _Identity:
-    """投影 item 的九项原生身份字段，无额外 I/O 或异常转换。"""
-    return (
-        item.st_dev, item.st_ino, item.st_mode, item.st_nlink, item.st_uid,
-        item.st_gid, item.st_size, item.st_mtime_ns, item.st_ctime_ns,
-    )
-
-
-def _slot_stat(directory: int, number: int) -> _Fd:
-    """对 directory 的数字槽 number 执行 stat，保留消失与无法读取的区别。"""
-    try:
-        item = os.stat(str(number), dir_fd=directory, follow_symlinks=True)
-    except OSError as error:
-        code: _Code = "FD_GONE" if error.errno in _VANISHED else "FD_UNREADABLE"
-        raise _TaskReadError(code) from error
-    return _Fd(number, _stat_identity(item))
-
-
-def _scan_table(root: int, expected: _Task, remaining: int) -> tuple[_Fd, ...]:
-    """核 expected 身份后读取 root 下的 FD 表，超出剩余 stat 预算时拒绝。"""
-    with _holding() as handles:
-        task = _proc_directory(handles, root, str(expected.tid), "TASK_ROSTER_DRIFT")
-        try:
-            observed = _task_at(task, expected.tid, expected.tgid)
-        except _TaskReadError as error:
-            if error.code == "TASK_ROSTER_UNPROVEN":
-                raise _TaskReadError("TASK_ROSTER_DRIFT") from error
-            raise
-        if observed != expected:
-            raise _TaskReadError("TASK_ROSTER_DRIFT")
-        directory = _proc_directory(handles, task, "fd", "FD_UNREADABLE")
-        slots = _read_numeric_directory(directory, limit=_FD_LIMIT, allow_zero=True)
-        if len(slots) > remaining:
-            raise _TaskReadError("RESOURCE_LIMIT")
-        return tuple(_slot_stat(directory, slot) for slot in slots)
-
-
-def _account_matches(rows: tuple[_Task, ...], account: int) -> bool:
-    """返回 rows 任一 TID 的四个 UID 是否含 account，无 I/O 或额外异常。"""
+def _account_matches(rows: tuple[source._LinuxTaskRow, ...], account: int) -> bool:
+    """返回任一已知合成线程的四个 UID 是否含 account，无外部 I/O。"""
     return any(account in task.uids for task in rows)
 
 
-def _check_roster(initial: tuple[_Task, ...], read: Callable[[], tuple[_Task, ...]]) -> None:
-    """重读任务并核对 initial，任务源消失或身份变化时抛漂移错误。"""
-    try:
-        current = read()
-    except _TaskReadError as error:
-        if error.code in {"TASK_ROSTER_UNPROVEN", "CREDENTIALS_UNPROVEN"}:
-            raise _TaskReadError("TASK_ROSTER_DRIFT") from error
-        raise
-    if current != initial:
-        raise _TaskReadError("TASK_ROSTER_DRIFT")
+def _fixture_task(path: Path, tid: int, pid: int) -> source._LinuxTaskRow:
+    """从自有进程 path 的身份叶取对照记录，失配时抛异常。"""
+    return source._linux_parse_task((path / "status").read_bytes(), (path / "stat").read_bytes(),
+                       expected_tid=tid, expected_tgid=pid)
 
-
-def _sample(
-    pid: int, read: Callable[[], tuple[_Task, ...]], scan: Callable[[_Task, int], tuple[_Fd, ...]],
-) -> _Sample:
-    """用 read/scan 采集 pid 的局部双轮证据，一致性或资源失配时拒绝。"""
-    initial = read()
-    if not any(row.tid == pid for row in initial) or any(row.dead for row in initial):
-        raise _TaskReadError("TASK_ROSTER_UNPROVEN")
-    if any((row.uids, row.gids) != (initial[0].uids, initial[0].gids) for row in initial):
-        raise _TaskReadError("TASK_CREDENTIALS_DIVERGENT")
-
-    passes: list[tuple[tuple[_Fd, ...], ...]] = []
-    remaining = _STAT_LIMIT
-    for _ in range(2):
-        tables: list[tuple[_Fd, ...]] = []
-        for row in initial:
-            table = scan(row, remaining)
-            remaining -= len(table)
-            if remaining < 0:
-                raise _TaskReadError("RESOURCE_LIMIT")
-            tables.append(table)
-        if any(table != tables[0] for table in tables):
-            raise _TaskReadError("TASK_FD_TABLE_DIVERGENT")
-        passes.append(tuple(tables))
-        _check_roster(initial, read)
-    if passes[0] != passes[1]:
-        raise _TaskReadError("FD_DRIFT")
-    return _Sample(initial, passes[0])
-
-
-def _verify_pidfd(info_dir: int, pidfd: int, pid: int) -> None:
-    """用持有的 info_dir 核对 pidfd 的受控 pid 和存活状态，失配时拒绝。"""
-    code = "PROCFS_DRIFT"
-    try:
-        fields = _fields(_read_at(info_dir, str(pidfd)), frozenset({b"Pid"}), code)
-        poller = select.poll()
-        poller.register(pidfd, select.POLLIN)
-        if _one_number(fields[b"Pid"], 1, _MAX_I31, code) != pid or poller.poll(0):
-            raise _TaskReadError(code)
-    except OSError as error:
-        raise _TaskReadError(code) from error
-
-
-def _observe(root: int, target: int, tasks: int, info_dir: int, pidfd: int, pid: int) -> _Sample:
-    """通过同一持有来源观察已拥有的 pid，返回局部证据，身份或表漂移时拒绝。"""
-    root_id = _directory_identity(root)
-    target_id = _directory_identity(target)
-    _verify_pidfd(info_dir, pidfd, pid)
-    sample = _sample(pid, lambda: _roster(tasks, pid), lambda row, budget: _scan_table(tasks, row, budget))
-    _verify_pidfd(info_dir, pidfd, pid)
-    with _holding() as handles:
-        current = _proc_directory(handles, root, str(pid), "PROCFS_DRIFT")
-        if _directory_identity(root) != root_id or _directory_identity(current) != target_id:
-            raise _TaskReadError("PROCFS_DRIFT")
-    return sample
 
 
 def _parse_ready(line: bytes, expected_pid: int) -> tuple[int, int]:
     """核对受控完整就绪行与 PID，返回 pid/tid，语法失配时抛固定错误。"""
     code = "TASK_ROSTER_UNPROVEN"
     if not line.endswith(b"\n") or len(line) > _READY_BYTES:
-        raise _TaskReadError(code)
+        raise source._LinuxTaskSourceError(code)
     parts = line[:-1].split(b" ")
     if len(parts) != 3 or parts[0] != b"READY":
-        raise _TaskReadError(code)
-    pid = _decimal(parts[1], 1, _MAX_I31, code)
-    tid = _decimal(parts[2], 1, _MAX_I31, code)
+        raise source._LinuxTaskSourceError(code)
+    pid = source._linux_decimal(parts[1], 1, _MAX_I31, code)
+    tid = source._linux_decimal(parts[2], 1, _MAX_I31, code)
     if pid != expected_pid:
-        raise _TaskReadError(code)
+        raise source._LinuxTaskSourceError(code)
     return pid, tid
 
 
@@ -527,14 +191,14 @@ def _read_ready(stdout: IO[bytes], expected_pid: int) -> tuple[int, int]:
         while len(message) < _READY_BYTES:
             remaining = deadline - monotonic()
             if remaining <= 0 or not selector.select(remaining):
-                raise _TaskReadError(code)
+                raise source._LinuxTaskSourceError(code)
             block = os.read(stdout.fileno(), _READY_BYTES - len(message))
             if not block or monotonic() > deadline:
-                raise _TaskReadError(code)
+                raise source._LinuxTaskSourceError(code)
             message.extend(block)
             if b"\n" in message:
                 return _parse_ready(bytes(message), expected_pid)
-    raise _TaskReadError(code)
+    raise source._LinuxTaskSourceError(code)
 
 
 def _reap_child(child: subprocess.Popen[bytes], *, primary_failure: bool) -> None:
@@ -556,14 +220,14 @@ def _reap_child(child: subprocess.Popen[bytes], *, primary_failure: bool) -> Non
     except (OSError, subprocess.TimeoutExpired):
         failed = True
     if failed and not primary_failure:
-        raise _TaskReadError("RESOURCE_CLOSE_FAILED")
+        raise source._LinuxTaskSourceError("RESOURCE_CLOSE_FAILED")
 
 
 @contextmanager
 def _owned_child(mode: _Mode, workspace: Path) -> Iterator[subprocess.Popen[bytes]]:
     """启动仅用合成管道的自有子进程 mode，泄漏或回收异常时失败。"""
     child = subprocess.Popen(
-        [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--child", mode, str(workspace)],
+        [sys.executable, "-I", "-B", "-c", _BOOTSTRAP, str(_SOURCE_ROOT), str(_FIXTURE), "--child", mode, str(workspace)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         close_fds=True, bufsize=0, cwd="/", env=_CONTROLLED_ENV,
     )
@@ -577,14 +241,14 @@ def _owned_child(mode: _Mode, workspace: Path) -> Iterator[subprocess.Popen[byte
         _reap_child(child, primary_failure=failed)
 
 
-def _profile_worker(mode: _Mode, source: int, finished: Event, ready: Event, tids: list[int]) -> None:
+def _profile_worker(mode: _Mode, input_fd: int, finished: Event, ready: Event, tids: list[int]) -> None:
     """根据合成 mode 设置本线程，记录就绪 TID，失败通过线程状态报出。"""
     try:
         if mode == "different-object":
-            assert _libc().unshare(_CLONE_FILES) == 0
-            os.dup2(source, _SLOT, inheritable=False)
+            assert _fixture_libc().unshare(_CLONE_FILES) == 0
+            os.dup2(input_fd, _SLOT, inheritable=False)
         elif mode == "filesystem-credentials":
-            lib = _libc()
+            lib = _fixture_libc()
             assert lib.setfsgid(_RELATED_GID) == 0 and lib.setfsgid(_MAX_U32) == _RELATED_GID
             assert lib.setfsuid(_RELATED_UID) == 0 and lib.setfsuid(_MAX_U32) == _RELATED_UID
         tids.append(get_native_id())
@@ -598,26 +262,26 @@ def _profile_worker(mode: _Mode, source: int, finished: Event, ready: Event, tid
 
 def _fixture_child(mode: _Mode, workspace: Path) -> None:
     """在 workspace 运行受控双线程 mode，夹具异常时终止本子进程。"""
-    with _holding() as handles:
-        source = os.open(workspace / _ORIGINAL, _FILE_FLAGS)
-        handles.append(source)
+    with source._linux_holding() as handles:
+        input_fd = os.open(workspace / _ORIGINAL, _FILE_FLAGS)
+        handles.append(input_fd)
         if mode == "different-object":
-            with _holding() as noise:
+            with source._linux_holding() as noise:
                 noise.append(os.open(workspace / _NOISE, _FILE_FLAGS))
                 os.dup2(noise[0], _SLOT, inheritable=False)
         else:
-            os.dup2(source, _SLOT, inheritable=False)
+            os.dup2(input_fd, _SLOT, inheritable=False)
         handles.append(_SLOT)
         ready, finished = Event(), Event()
         tids: list[int] = []
-        thread = Thread(target=_profile_worker, args=(mode, source, finished, ready, tids), daemon=True)
+        thread = Thread(target=_profile_worker, args=(mode, input_fd, finished, ready, tids), daemon=True)
         thread.start()
         assert ready.wait(_READY_SECONDS) and len(tids) == 1
         print(f"READY {os.getpid()} {tids[0]}", flush=True)
         if mode == "leader-exit":
             assert sys.stdin.buffer.readline() == _EXIT_LEADER
             finished.set()
-            _libc().pthread_exit(None)
+            _fixture_libc().pthread_exit(None)
             raise AssertionError("leader pthread_exit returned")
         assert sys.stdin.buffer.readline() == _RELEASE
         finished.set()
@@ -625,10 +289,10 @@ def _fixture_child(mode: _Mode, workspace: Path) -> None:
         assert not thread.is_alive()
 
 
-def _wait_zombie(leader: int, pid: int) -> None:
+def _wait_zombie(leader: Path, pid: int) -> None:
     """在有界时间内确认已持 leader 的状态，等待超时则标记夹具失败。"""
     deadline = monotonic() + _READY_SECONDS
-    while not _task_at(leader, pid, pid).dead:
+    while not _fixture_task(leader, pid, pid).dead:
         assert monotonic() < deadline
         sleep(0.025)
 
@@ -645,7 +309,7 @@ def _shutdown_remaining(deadline: float) -> float:
     """返回同一收尾 deadline 的剩余秒数，达到截止时抛固定错误。"""
     remaining = deadline - monotonic()
     if remaining <= 0:
-        raise _TaskReadError("RESOURCE_CLOSE_FAILED")
+        raise source._LinuxTaskSourceError("RESOURCE_CLOSE_FAILED")
     return remaining
 
 
@@ -665,7 +329,7 @@ def _wait_output(child: subprocess.Popen[bytes], *, max_stdout: int = 0) -> byte
             while selector.get_map():
                 events = selector.select(_shutdown_remaining(deadline))
                 if not events:
-                    raise _TaskReadError(code)
+                    raise source._LinuxTaskSourceError(code)
                 for key, _ in events:
                     _shutdown_remaining(deadline)
                     reading_result = key.data is True and not output.endswith(b"\n")
@@ -673,15 +337,15 @@ def _wait_output(child: subprocess.Popen[bytes], *, max_stdout: int = 0) -> byte
                     # 额外读取至多一个字节，用来判定越界或在完整报文后核对 EOF。
                     block = os.read(key.fd, available + 1)
                     if len(block) > available or b"\n" in block[:-1]:
-                        raise _TaskReadError(code)
+                        raise source._LinuxTaskSourceError(code)
                     if block:
                         output.extend(block)
                     else:
                         selector.unregister(key.fd)
         if child.wait(timeout=_shutdown_remaining(deadline)) != 0:
-            raise _TaskReadError(code)
+            raise source._LinuxTaskSourceError(code)
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise _TaskReadError(code) from error
+        raise source._LinuxTaskSourceError(code) from error
     return bytes(output)
 
 
@@ -698,76 +362,65 @@ def _decode_self_output(payload: bytes) -> dict[str, int]:
         result: dict[str, int] = json.loads(payload)
         batches = result["data_batches"]
     except (KeyError, TypeError, ValueError) as error:
-        raise _TaskReadError(code) from error
+        raise source._LinuxTaskSourceError(code) from error
     if type(batches) is not int or not 2 <= batches <= _SELF_MAX_BATCHES or payload != _self_payload(batches):
-        raise _TaskReadError(code)
+        raise source._LinuxTaskSourceError(code)
     return result
 
 
 def _run_task_fixture(mode: _Mode, workspace: Path) -> str:
-    """运行受控双线程 mode，核对局部结果和反例真值，返回该固定结果。"""
-    original = _stat_identity((workspace / _ORIGINAL).stat())
-    noise = _stat_identity((workspace / _NOISE).stat())
+    """运行受控双线程 mode，核实际源结果和独立真值，返回固定结果。"""
+    original = source._linux_stat_identity((workspace / _ORIGINAL).stat())
+    noise = source._linux_stat_identity((workspace / _NOISE).stat())
     expected = {
         "different-object": "TASK_FD_TABLE_DIVERGENT",
         "filesystem-credentials": "TASK_CREDENTIALS_DIVERGENT",
         "leader-exit": "TASK_ROSTER_UNPROVEN",
     }
-    with _owned_child(mode, workspace) as child, _holding() as handles:
+    with _owned_child(mode, workspace) as child:
         assert child.stdout is not None
         pid, tid = _read_ready(child.stdout, child.pid)
         assert tid != pid
-        pidfd = int(_libc().pidfd_open(pid, 0))
-        if pidfd < 0:
-            raise _TaskReadError("PROCFS_DRIFT")
-        handles.append(pidfd)
-        root = _proc_directory(handles, None, _PROC, "PROCFS_UNVERIFIED")
-        observer = _proc_directory(handles, root, str(os.getpid()), "PROCFS_UNVERIFIED")
-        info = _proc_directory(handles, observer, "fdinfo", "PROCFS_UNVERIFIED")
-        leader = _proc_directory(handles, root, str(pid), "TASK_ROSTER_UNPROVEN")
-        tasks = _proc_directory(handles, leader, "task", "TASK_ROSTER_UNPROVEN")
-        worker = _proc_directory(handles, tasks, str(tid), "TASK_ROSTER_UNPROVEN")
-        assert _task_at(leader, pid, pid).ppid == os.getpid()
-        _verify_pidfd(info, pidfd, pid)
+        leader = Path(_PROC) / str(pid)
+        worker = leader / "task" / str(tid)
+        assert _fixture_task(leader, pid, pid).ppid == os.getpid()
 
         if mode == "leader-exit":
             _write_control(child, _EXIT_LEADER)
             _wait_zombie(leader, pid)
         try:
-            sample = _observe(root, leader, tasks, info, pidfd, pid)
-        except _TaskReadError as error:
+            sample = source._read_linux_task_source(pid=pid, controls=_controls())
+        except source._LinuxTaskSourceError as error:
             assert error.code == expected.get(mode)
             outcome = error.code
         else:
             assert mode == "shared"
             assert tuple(row.tid for row in sample.tasks) == tuple(sorted((pid, tid)))
             assert all(row.ppid == os.getpid() and not row.dead for row in sample.tasks)
-            assert all(_Fd(_SLOT, original) in table for table in sample.tables)
+            assert source._LinuxFdRow(_SLOT, original) in sample.table
             outcome = "SAMPLE_ACCEPTED"
 
         if mode == "filesystem-credentials":
-            head, sibling = _task_at(leader, pid, pid), _task_at(worker, tid, pid)
+            head, sibling = _fixture_task(leader, pid, pid), _fixture_task(worker, tid, pid)
             assert head.uids == head.gids == (0, 0, 0, 0)
             assert sibling.uids == (0, 0, 0, _RELATED_UID)
             assert sibling.gids == (0, 0, 0, _RELATED_GID)
             assert _account_matches((head, sibling), _RELATED_UID)
             assert not _account_matches((head,), _RELATED_UID)
         elif mode in {"different-object", "leader-exit"}:
-            worker_fd = _proc_directory(handles, worker, "fd", "FD_UNREADABLE")
-            assert _slot_stat(worker_fd, _SLOT).stat_identity == original
+            assert source._linux_stat_identity((worker / "fd" / str(_SLOT)).stat()) == original
             if mode == "different-object":
-                head_fd = _proc_directory(handles, leader, "fd", "FD_UNREADABLE")
-                assert _slot_stat(head_fd, _SLOT).stat_identity == noise
+                assert source._linux_stat_identity((leader / "fd" / str(_SLOT)).stat()) == noise
 
-        _verify_pidfd(info, pidfd, pid)
+        assert child.poll() is None
         _write_control(child, _RELEASE)
         assert _wait_output(child) == b""
     return outcome
 
 
-def _self_snapshot(inventory: int, expected: frozenset[int], batches: list[int]) -> tuple[_Fd, ...]:
+def _self_snapshot(inventory: int, expected: frozenset[int], batches: list[int]) -> tuple[source._LinuxFdRow, ...]:
     """沿已持 inventory 核对 expected 数字槽，记录批次并拒绝未知描述符。"""
-    actual = _getdents64
+    actual = source._linux_getdents64
 
     def trace(fd: int, buffer: ctypes.Array[ctypes.c_char]) -> int:
         """记录同一个 fd 上 buffer 的原生读取大小，传播原错误。"""
@@ -775,10 +428,10 @@ def _self_snapshot(inventory: int, expected: frozenset[int], batches: list[int])
         batches.append(size)
         return size
 
-    with patch(f"{__name__}._getdents64", side_effect=trace):
-        slots = _read_numeric_directory(inventory, limit=_FD_LIMIT, allow_zero=True)
+    with patch.object(source, "_linux_getdents64", side_effect=trace):
+        slots = source._linux_read_numeric_directory(inventory, limit=_FD_LIMIT, allow_zero=True, controls=_controls())
     assert frozenset(slots) == expected
-    return tuple(_slot_stat(inventory, slot) for slot in slots)
+    return tuple(source._linux_slot_stat(inventory, slot, _controls()) for slot in slots)
 
 
 def _self_fixture(workspace: Path) -> None:
@@ -787,10 +440,15 @@ def _self_fixture(workspace: Path) -> None:
     pid = os.getpid()
     print(f"READY {pid} {pid}", flush=True)
     assert sys.stdin.buffer.readline() == _RELEASE
-    with _holding() as handles:
-        root = _proc_directory(handles, None, _PROC, "PROCFS_UNVERIFIED")
-        own = _proc_directory(handles, root, str(pid), "PROCFS_UNVERIFIED")
-        inventory = _proc_directory(handles, own, "fd", "FD_UNREADABLE")
+    with source._linux_holding() as handles:
+        controls = _controls()
+        root, _ = source._linux_proc_root(handles, controls)
+        own, _ = source._linux_open_proc_slot(
+            handles, root, str(pid), controls, directory=True, code="PROCFS_UNVERIFIED",
+        )
+        inventory, _ = source._linux_open_proc_slot(
+            handles, own, "fd", controls, directory=True, code="FD_UNREADABLE",
+        )
         for _ in range(_CONTROLLED_FDS):
             handles.append(os.open(workspace / _ORIGINAL, _FILE_FLAGS))
         expected = _STDIO.union(handles)
@@ -801,15 +459,15 @@ def _self_fixture(workspace: Path) -> None:
         standard = {int(name) for name in os.listdir(inventory)}
         transient = standard - expected
         assert expected < standard and len(transient) == 1
-        with unittest.TestCase().assertRaisesRegex(_TaskReadError, "^FD_GONE$"):
-            _slot_stat(inventory, next(iter(transient)))
+        with unittest.TestCase().assertRaisesRegex(source._LinuxTaskSourceError, "^FD_GONE$"):
+            source._linux_slot_stat(inventory, next(iter(transient)), controls)
         batches_b: list[int] = []
         second = _self_snapshot(inventory, expected, batches_b)
         assert len(batches_a) >= 3 and batches_a[-1] == batches_b[-1] == 0
         assert batches_a == batches_b and all(size > 0 for size in batches_a[:-1])
         assert {entry.number for entry in first} == expected
         assert first == second
-        assert _slot_stat(inventory, inventory).stat_identity == _stat_identity(os.fstat(inventory))
+        assert source._linux_slot_stat(inventory, inventory, controls).stat_identity == source._linux_stat_identity(os.fstat(inventory))
     sys.stdout.buffer.write(_self_payload(len(batches_a) - 1))
     sys.stdout.buffer.flush()
 
@@ -842,6 +500,101 @@ def _native() -> None:
         "synthetic_only": True, "processes_reaped": True, "temporary_root_removed": True,
     }
     print(json.dumps(record, sort_keys=True), flush=True)
+
+
+def _native_unprivileged() -> None:
+    """以约定的无特权账户执行本进程的自有子进程用例，失配时拒绝。"""
+    _native_preflight(unprivileged=True)
+    with TemporaryDirectory(prefix="dayu-p3-unprivileged-") as tmp:
+        workspace = Path(tmp)
+        (workspace / _ORIGINAL).write_bytes(b"synthetic original")
+        (workspace / _NOISE).write_bytes(b"synthetic alternate")
+        outcome = _run_task_fixture("shared", workspace)
+    assert not workspace.exists() and outcome == "SAMPLE_ACCEPTED"
+    ids = _UNPRIVILEGED_ID
+    print(json.dumps({
+        "case": outcome, "uids": [ids] * 3, "gids": [ids] * 3, "supplementary_groups": [],
+        "effective_capabilities": 0, "synthetic_only": True,
+        "processes_reaped": True, "temporary_root_removed": True,
+    }, sort_keys=True), flush=True)
+
+
+def _verify_mount_boundary(pid: int, leaf: Path, graft: Path) -> None:
+    """在夹具命名空间替换自有进程的 leaf，核对拒绝及卸载后的原身份。"""
+    original, replacement = leaf.stat(), graft.stat()
+    assert (original.st_dev, original.st_ino) != (replacement.st_dev, replacement.st_ino)
+    try:
+        subprocess.run(
+            ["/bin/mount", "--bind", str(graft), str(leaf)],
+            check=True, stdin=subprocess.DEVNULL, timeout=_REAP_SECONDS, env=_CONTROLLED_ENV,
+        )
+        mounted = leaf.stat()
+        assert (mounted.st_dev, mounted.st_ino, stat_module.S_IFMT(mounted.st_mode)) == (
+            replacement.st_dev, replacement.st_ino, stat_module.S_IFMT(replacement.st_mode),
+        )
+        # 即使挂载源是真实 procfs 常规文件，读取也会在跨挂载的 openat2 被阻止。
+        with unittest.TestCase().assertRaisesRegex(source._LinuxTaskSourceError, "^PROCFS_UNVERIFIED$"):
+            source._read_linux_task_source(pid=pid, controls=_controls())
+    finally:
+        # 命令可能在内核完成 bind 后超时，也要按叶身份判定并解除该次挂载。
+        current = leaf.stat()
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            assert (current.st_dev, current.st_ino) == (replacement.st_dev, replacement.st_ino)
+            subprocess.run(
+                ["/bin/umount", str(leaf)],
+                check=True, stdin=subprocess.DEVNULL, timeout=_REAP_SECONDS, env=_CONTROLLED_ENV,
+            )
+            restored = leaf.stat()
+            assert (restored.st_dev, restored.st_ino) == (original.st_dev, original.st_ino)
+
+
+def _enter_private_mount_namespace() -> None:
+    """为本夹具新建挂载命名空间并切断传播，失配时拒绝后续挂载。"""
+    own_mount_namespace = Path("/proc/self/ns/mnt")
+    original = own_mount_namespace.stat()
+    if _fixture_libc().unshare(_CLONE_NEWNS) != 0:
+        raise source._LinuxTaskSourceError("PROCFS_UNVERIFIED")
+    current = own_mount_namespace.stat()
+    if (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino):
+        raise source._LinuxTaskSourceError("PROCFS_UNVERIFIED")
+    subprocess.run(
+        ["/bin/mount", "--make-rprivate", "/"],
+        check=True, stdin=subprocess.DEVNULL, timeout=_REAP_SECONDS, env=_CONTROLLED_ENV,
+    )
+    mountinfo = Path("/proc/self/mountinfo").read_bytes().splitlines()
+    if not mountinfo or any(
+        field.startswith((b"shared:", b"master:"))
+        for mount in mountinfo for field in mount.partition(b" - ")[0].split()[6:]
+    ):
+        raise source._LinuxTaskSourceError("PROCFS_UNVERIFIED")
+
+
+def _native_mount_boundary() -> None:
+    """在本夹具新建的私有挂载命名空间核对叶拒绝及资源回收。"""
+    _native_preflight()
+    _enter_private_mount_namespace()
+    with TemporaryDirectory(prefix="dayu-p3-mount-boundary-") as tmp:
+        workspace = Path(tmp)
+        (workspace / _ORIGINAL).write_bytes(b"synthetic original")
+        fifo = workspace / _NOISE
+        os.mkfifo(fifo, 0o600)
+        with _owned_child("shared", workspace) as child:
+            assert child.stdout is not None
+            pid, _ = _read_ready(child.stdout, child.pid)
+            task = Path(_PROC) / str(pid) / "task" / str(pid)
+            observed = source._read_linux_task_source(pid=pid, controls=_controls())
+            assert any(row.tid == pid for row in observed.tasks)
+
+            _verify_mount_boundary(pid, task / "status", task / "stat")
+            _verify_mount_boundary(pid, task / "status", fifo)
+            assert child.poll() is None
+            _write_control(child, _RELEASE)
+            assert _wait_output(child) == b""
+    assert not workspace.exists()
+    print(json.dumps({
+        "ordinary_proc_leaf_opened": True, "same_proc_filesystem_bind_rejected": True,
+        "synthetic_fifo_bind_rejected": True, "processes_reaped": True, "temporary_root_removed": True,
+    }, sort_keys=True), flush=True)
 
 
 def _record(
@@ -890,7 +643,7 @@ class TestTaskSourceContracts(unittest.TestCase):
             _record(b"1") + _record(b"1"),
         )
         for packet in failures:
-            with self.subTest(packet=packet), self.assertRaisesRegex(_TaskReadError, "^FD_FORMAT_INVALID$"):
+            with self.subTest(packet=packet), self.assertRaisesRegex(source._LinuxTaskSourceError, "^FD_FORMAT_INVALID$"):
                 _parse_dirents(packet, allow_zero=False)
 
     def test_first_dirent_cannot_swallow_an_adjacent_slot(self) -> None:
@@ -899,7 +652,7 @@ class TestTaskSourceContracts(unittest.TestCase):
         self.assertEqual(_parse_dirents(first + second, allow_zero=False), (2, 3))
         _, _, _, kind = _DIRENT.unpack_from(first)
         inflated = _DIRENT.pack(1, -17, len(first) + len(second), kind) + first[_DIRENT.size:]
-        with self.assertRaisesRegex(_TaskReadError, "^FD_FORMAT_INVALID$"):
+        with self.assertRaisesRegex(source._LinuxTaskSourceError, "^FD_FORMAT_INVALID$"):
             _parse_dirents(inflated + second, allow_zero=False)
 
     def test_short_batches_continue_to_actual_eof(self) -> None:
@@ -912,8 +665,8 @@ class TestTaskSourceContracts(unittest.TestCase):
             buffer[:len(packet)] = packet
             return len(packet)
 
-        with patch("os.lseek", return_value=0) as seek, patch(f"{__name__}._getdents64", side_effect=read) as native:
-            self.assertEqual(_read_numeric_directory(8, limit=2, allow_zero=False), (2, 7))
+        with patch("os.lseek", return_value=0) as seek, patch.object(source, "_linux_getdents64", side_effect=read) as native:
+            self.assertEqual(source._linux_read_numeric_directory(8, limit=2, allow_zero=False, controls=_controls()), (2, 7))
         seek.assert_called_once_with(8, 0, os.SEEK_SET)
         self.assertEqual(native.call_count, 3)
 
@@ -925,10 +678,10 @@ class TestTaskSourceContracts(unittest.TestCase):
         ):
             with (
                 self.subTest(code=code), patch("os.lseek", return_value=0),
-                patch(f"{__name__}._getdents64", return_value=size),
-                self.assertRaisesRegex(_TaskReadError, f"^{code}$"),
+                patch.object(source, "_linux_getdents64", return_value=size),
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"),
             ):
-                _read_numeric_directory(8, limit=2, allow_zero=allow_zero)
+                source._linux_read_numeric_directory(8, limit=2, allow_zero=allow_zero, controls=_controls())
 
     def test_directory_budget_and_cross_batch_duplicates(self) -> None:
         """验证更换批次不重置数字槽唯一性或总量预算。"""
@@ -946,16 +699,16 @@ class TestTaskSourceContracts(unittest.TestCase):
 
             with (
                 self.subTest(code=code), patch("os.lseek", return_value=0),
-                patch(f"{__name__}._getdents64", side_effect=read),
-                self.assertRaisesRegex(_TaskReadError, f"^{code}$"),
+                patch.object(source, "_linux_getdents64", side_effect=read),
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"),
             ):
-                _read_numeric_directory(8, limit=1, allow_zero=False)
+                source._linux_read_numeric_directory(8, limit=1, allow_zero=False, controls=_controls())
 
     def test_status_and_stat_agree_on_identity_and_allow_scheduler_changes(self) -> None:
         """接受 comm 的括号、未变身份和不同瞬时状态，保留第四项凭据。"""
-        task = _parse_task(*_task_fixture(uids=b"0 0 0 65020", gids=b"0 0 0 65021"),
+        task = source._linux_parse_task(*_task_fixture(uids=b"0 0 0 65020", gids=b"0 0 0 65021"),
                            expected_tid=12, expected_tgid=12)
-        self.assertEqual(task, _Task(12, 12, 5, 12345, (0, 0, 0, 65020), (0, 0, 0, 65021), False))
+        self.assertEqual(task, source._LinuxTaskRow(12, 12, 5, 12345, (0, 0, 0, 65020), (0, 0, 0, 65021), False))
         self.assertNotIn(_RELATED_UID, task.uids[:3])
         self.assertTrue(_account_matches((task,), _RELATED_UID))
         self.assertFalse(_account_matches((task,), _RELATED_GID))
@@ -966,15 +719,15 @@ class TestTaskSourceContracts(unittest.TestCase):
             for status_state, stat_state in ((state, b"S"), (b"S", state)):
                 with (
                     self.subTest(status=status_state, stat=stat_state),
-                    self.assertRaisesRegex(_TaskReadError, "^TASK_ROSTER_UNPROVEN$"),
+                    self.assertRaisesRegex(source._LinuxTaskSourceError, "^TASK_ROSTER_UNPROVEN$"),
                 ):
-                    _parse_task(*_task_fixture(status_state=status_state, stat_state=stat_state),
+                    source._linux_parse_task(*_task_fixture(status_state=status_state, stat_state=stat_state),
                                 expected_tid=12, expected_tgid=12)
 
     def test_zombie_and_dead_states_are_detected_from_either_source(self) -> None:
         """任一来源的 Z 或 X 都使任务失去健康状态。"""
         for status_state, stat_state in ((b"Z", b"S"), (b"S", b"Z"), (b"X", b"S"), (b"S", b"X")):
-            self.assertTrue(_parse_task(*_task_fixture(status_state=status_state, stat_state=stat_state),
+            self.assertTrue(source._linux_parse_task(*_task_fixture(status_state=status_state, stat_state=stat_state),
                                         expected_tid=12, expected_tgid=12).dead)
 
     def test_all_four_credentials_are_required(self) -> None:
@@ -982,9 +735,9 @@ class TestTaskSourceContracts(unittest.TestCase):
         for values in (b"0 0 0", b"0 0 0 0 0", b"0 0 0 4294967296", b"0 0 0 00"):
             for uids, gids in ((values, b"0 0 0 0"), (b"0 0 0 0", values)):
                 with self.subTest(uids=uids, gids=gids), self.assertRaisesRegex(
-                    _TaskReadError, "^CREDENTIALS_UNPROVEN$",
+                    source._LinuxTaskSourceError, "^CREDENTIALS_UNPROVEN$",
                 ):
-                    _parse_task(*_task_fixture(uids=uids, gids=gids), expected_tid=12, expected_tgid=12)
+                    source._linux_parse_task(*_task_fixture(uids=uids, gids=gids), expected_tid=12, expected_tgid=12)
 
     def test_identity_and_metadata_bounds(self) -> None:
         """拒绝跨 PID/TGID、不同父 PID、重复字段和超长元数据。"""
@@ -997,40 +750,286 @@ class TestTaskSourceContracts(unittest.TestCase):
             (status, proc_stat.replace(b"12 (", b"13 (", 1)),
         ):
             with self.subTest(status=first, stat=second), self.assertRaisesRegex(
-                _TaskReadError, "^TASK_ROSTER_UNPROVEN$",
+                source._LinuxTaskSourceError, "^TASK_ROSTER_UNPROVEN$",
             ):
-                _parse_task(first, second, expected_tid=12, expected_tgid=12)
-        with self.assertRaisesRegex(_TaskReadError, "^RESOURCE_LIMIT$"):
-            _parse_task(status.ljust(_METADATA_LIMIT + 1), proc_stat, expected_tid=12, expected_tgid=12)
+                source._linux_parse_task(first, second, expected_tid=12, expected_tgid=12)
+        with self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_LIMIT$"):
+            source._linux_parse_task(status.ljust(_METADATA_LIMIT + 1), proc_stat, expected_tid=12, expected_tgid=12)
 
     def test_roster_and_table_changes_map_to_their_exact_failure(self) -> None:
         """区分任务漂移、同轮 FD 表分叉和两轮 FD 表漂移。"""
-        leader = _Task(12, 12, 5, 8, (0, 0, 0, 0), (0, 0, 0, 0), False)
-        worker = _Task(13, 12, 5, 9, leader.uids, leader.gids, False)
+        leader = source._LinuxTaskRow(12, 12, 5, 8, (0, 0, 0, 0), (0, 0, 0, 0), False)
+        worker = source._LinuxTaskRow(13, 12, 5, 9, leader.uids, leader.gids, False)
         initial = (leader, worker)
-        original, alternate = (_Fd(3, (1,)),), (_Fd(3, (2,)),)
+        original, alternate = (source._LinuxFdRow(3, (1,)),), (source._LinuxFdRow(3, (2,)),)
         for rosters, tables, code in (
             ((initial, (leader,)), (original, original), "TASK_ROSTER_DRIFT"),
             ((initial,), (original, alternate), "TASK_FD_TABLE_DIVERGENT"),
             ((initial, initial, initial), (original, original, alternate, alternate), "FD_DRIFT"),
         ):
-            with self.subTest(code=code), self.assertRaisesRegex(_TaskReadError, f"^{code}$"):
-                _sample(12, Mock(side_effect=rosters), Mock(side_effect=tables))
+            with self.subTest(code=code), self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"):
+                source._linux_sample(12, Mock(side_effect=rosters), Mock(side_effect=tables), _controls())
 
     def test_credential_or_leader_failure_precedes_fd_scan(self) -> None:
         """对同 TID 集的凭据分叉和已死主线程拒绝扫描文件表。"""
-        zeros: _Ids = (0, 0, 0, 0)
-        leader = _Task(12, 12, 5, 8, zeros, zeros, False)
-        worker = _Task(13, 12, 5, 9, (0, 0, 0, _RELATED_UID), zeros, False)
-        dead_leader = _Task(12, 12, 5, 8, zeros, zeros, True)
+        zeros: source._LinuxTaskIds = (0, 0, 0, 0)
+        leader = source._LinuxTaskRow(12, 12, 5, 8, zeros, zeros, False)
+        worker = source._LinuxTaskRow(13, 12, 5, 9, (0, 0, 0, _RELATED_UID), zeros, False)
+        dead_leader = source._LinuxTaskRow(12, 12, 5, 8, zeros, zeros, True)
         scan = Mock()
         for rows, code in (
             ((leader, worker), "TASK_CREDENTIALS_DIVERGENT"),
             ((dead_leader, worker), "TASK_ROSTER_UNPROVEN"),
         ):
-            with self.subTest(code=code), self.assertRaisesRegex(_TaskReadError, f"^{code}$"):
-                _sample(12, Mock(return_value=rows), scan)
+            with self.subTest(code=code), self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"):
+                source._linux_sample(12, Mock(return_value=rows), scan, _controls())
         scan.assert_not_called()
+
+    def test_control_order_and_safe_errors(self) -> None:
+        """核对取消优先、时钟规则和固定异常不保留底层原因。"""
+        for cancellation_failure, epoch, now, code, calls in (
+            (OfficialLauncherEvidenceError(OfficialLauncherEvidenceErrorCodeV1.CANCELLED, detail_code="synthetic"),
+             _EPOCH, 1, "CANCELLED", (0, 0)),
+            (RuntimeError("synthetic"), _EPOCH, 1, "CONTROL_FAILED", (0, 0)),
+            (None, "invalid", 1, "CLOCK_INVALID", (1, 0)),
+            (None, "b" * 64, 1, "CLOCK_EPOCH_DRIFT", (1, 0)),
+            (None, _EPOCH, True, "CLOCK_INVALID", (1, 1)),
+            (None, _EPOCH, 100, "DEADLINE_EXCEEDED", (1, 1)),
+        ):
+            with self.subTest(code=code):
+                clock, cancellation = Mock(), Mock()
+                clock.monotonic_epoch_identity_sha256.return_value = epoch
+                clock.now_monotonic_ns.return_value = now
+                cancellation.raise_if_cancelled.side_effect = cancellation_failure
+                controls = source._LinuxTaskControls(100, _EPOCH, clock, cancellation)
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$") as failure:
+                    controls.check()
+                self.assertIsNone(failure.exception.__context__)
+                self.assertIsNone(failure.exception.__cause__)
+                cancellation.raise_if_cancelled.assert_called_once_with()
+                self.assertEqual(
+                    (clock.monotonic_epoch_identity_sha256.call_count, clock.now_monotonic_ns.call_count), calls,
+                )
+
+    def test_unsupported_libc_query_is_fixed_and_post_cancel_has_priority(self) -> None:
+        """未知 libc 配置键产生固定码，且同次后置取消优先于配置错误。"""
+        for want_cancel, code in ((False, "ABI_UNSUPPORTED"), (True, "CANCELLED")):
+            config = Mock(side_effect=ValueError("synthetic unknown libc configuration name"))
+            cancellation = Mock()
+
+            def check_after_query() -> None:
+                """仅在本轮配置操作之后提交合成取消。"""
+                if want_cancel and config.called:
+                    raise OfficialLauncherEvidenceError(
+                        OfficialLauncherEvidenceErrorCodeV1.CANCELLED, detail_code="synthetic post-query",
+                    )
+
+            cancellation.raise_if_cancelled.side_effect = check_after_query
+            controls = source._LinuxTaskControls(
+                monotonic_ns() + _NATIVE_DEADLINE_NS, _EPOCH, _FixtureClock(), cancellation,
+            )
+            with (
+                self.subTest(code=code), patch("sys.platform", "linux"), patch("os.getpid", return_value=11),
+                patch("os.uname"), patch("os.confstr", config), patch("os.open") as opened,
+                patch.object(source, "_linux_libc") as libc, patch.object(source, "_linux_pidfd_open") as pidfd,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$") as failure,
+            ):
+                source._read_linux_task_source(pid=12, controls=controls)
+            config.assert_called_once_with("CS_GNU_LIBC_VERSION")
+            self.assertIsNone(failure.exception.__context__)
+            self.assertIsNone(failure.exception.__cause__)
+            opened.assert_not_called()
+            libc.assert_not_called()
+            pidfd.assert_not_called()
+
+    def test_mount_namespace_creation_failure_precedes_mount_and_child(self) -> None:
+        """从旧命名空间拆分失败时，挂载命令和合成子进程均未启动。"""
+        for outcome in (-1, 0):
+            with (
+                self.subTest(outcome=outcome), patch(f"{__name__}._native_preflight"),
+                patch(f"{__name__}._fixture_libc") as libc, patch.object(Path, "stat", return_value=Mock()),
+                patch("subprocess.run") as command, patch(f"{__name__}._owned_child") as child,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, "^PROCFS_UNVERIFIED$"),
+            ):
+                libc.return_value.unshare.return_value = outcome
+                _native_mount_boundary()
+            libc.return_value.unshare.assert_called_once_with(_CLONE_NEWNS)
+            command.assert_not_called()
+            child.assert_not_called()
+
+    def test_partial_bind_before_timeout_is_unmounted(self) -> None:
+        """模拟 bind 成功后命令超时，最后按已挂载叶身份解除并验证恢复。"""
+        original = os.stat_result((stat_module.S_IFREG, 51, 8, 1, 0, 0, 0, 0, 0, 0))
+        graft = os.stat_result((stat_module.S_IFIFO, 52, 9, 1, 0, 0, 0, 0, 0, 0))
+        leaf, replacement = Path("/synthetic/proc/status"), Path("/synthetic/graft")
+        timeout = subprocess.TimeoutExpired("synthetic bind", _REAP_SECONDS)
+        for attached in (True, False):
+            stats = (original, graft, graft, original) if attached else (original, graft, original)
+            with (
+                self.subTest(attached=attached), patch.object(Path, "stat", side_effect=stats) as probe,
+                patch("subprocess.run", side_effect=(timeout, None)) as command,
+                patch.object(source, "_read_linux_task_source") as read,
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                _verify_mount_boundary(12, leaf, replacement)
+            read.assert_not_called()
+            self.assertEqual(probe.call_count, len(stats))
+            expected = [["/bin/mount", "--bind", str(replacement), str(leaf)]]
+            if attached:
+                expected.append(["/bin/umount", str(leaf)])
+            self.assertEqual([entry.args[0] for entry in command.call_args_list], expected)
+
+    def test_malformed_input_and_full_self_do_not_open_proc(self) -> None:
+        """核对非法输入无系统调用，自身目标在绑定或打开 proc 前拒绝。"""
+        epoch = _EPOCH
+        for pid, deadline, expected, code, calls in (
+            (True, 10, epoch, "INPUT_INVALID", 0),
+            (0, 10, epoch, "INPUT_INVALID", 0),
+            (12, False, epoch, "INPUT_INVALID", 0),
+            (12, 10, "bad", "INPUT_INVALID", 0),
+            (12, 10, epoch, "SELF_UNPROVEN", 1),
+        ):
+            clock = Mock()
+            clock.monotonic_epoch_identity_sha256.return_value = epoch
+            clock.now_monotonic_ns.return_value = 1
+            controls = source._LinuxTaskControls(deadline, expected, clock, Mock())
+            with (
+                self.subTest(code=code), patch("os.getpid", return_value=12) as getpid,
+                patch.object(source, "_linux_libc") as libc, patch("os.open") as opened,
+                patch.object(source, "_linux_pidfd_open") as pidfd,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"),
+            ):
+                source._read_linux_task_source(pid=pid, controls=controls)
+            self.assertEqual(getpid.call_count, calls)
+            libc.assert_not_called()
+            opened.assert_not_called()
+            pidfd.assert_not_called()
+
+    def test_same_operation_post_cancel_overrides_native_failure(self) -> None:
+        """同时注入底层失败和后置取消，只公开安全取消码。"""
+        cancellation = Mock()
+        cancellation.raise_if_cancelled.side_effect = (None, OfficialLauncherEvidenceError(
+            OfficialLauncherEvidenceErrorCodeV1.CANCELLED, detail_code="synthetic-control",
+        ))
+        controls = source._LinuxTaskControls(monotonic_ns() + _NATIVE_DEADLINE_NS, _EPOCH, _FixtureClock(), cancellation)
+        operation = Mock(side_effect=OSError(errno.ENOENT, "synthetic-native"))
+        with self.assertRaisesRegex(source._LinuxTaskSourceError, "^CANCELLED$") as failure:
+            source._linux_native(controls, operation, code="FD_UNREADABLE", flavor="slot")
+        operation.assert_called_once_with()
+        self.assertIsNone(failure.exception.__context__)
+        self.assertIsNone(failure.exception.__cause__)
+
+    def test_post_control_registers_handle_before_cleanup(self) -> None:
+        """模拟打开 FD 之后正好超时，已登记 FD 仍被关闭一次。"""
+        clock = Mock()
+        clock.monotonic_epoch_identity_sha256.return_value = _EPOCH
+        clock.now_monotonic_ns.side_effect = (99, 100)
+        controls = source._LinuxTaskControls(100, _EPOCH, clock, Mock())
+        with patch("os.close") as close, self.assertRaisesRegex(source._LinuxTaskSourceError, "^DEADLINE_EXCEEDED$"):
+            with source._linux_holding() as handles:
+                source._linux_native(controls, lambda: 19, code="FD_UNREADABLE", register=handles.append)
+        close.assert_called_once_with(19)
+        self.assertEqual(clock.now_monotonic_ns.call_count, 2)
+
+    def test_leaf_type_or_path_boundaries_precede_content_read(self) -> None:
+        """在读取内容前分别拒绝非 ordinary 叶、跨挂载和符号链接。"""
+        for err, expected in ((errno.EXDEV, "PROCFS_UNVERIFIED"), (errno.ELOOP, "PROCFS_UNVERIFIED"),
+                              (errno.ENOSYS, "ABI_UNSUPPORTED"), (None, "PROCFS_UNVERIFIED")):
+            with (
+                self.subTest(err=err), patch.object(source, "_linux_openat2", return_value=12) as opener,
+                patch("os.fstat") as native_stat, patch("os.read") as read, patch("os.close") as close,
+            ):
+                native_stat.return_value.st_mode = stat_module.S_IFIFO
+                if err is not None:
+                    opener.side_effect = OSError(err, "synthetic native source")
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$") as failure:
+                    source._linux_read_at(8, "status", _controls(), code="TASK_ROSTER_UNPROVEN")
+            read.assert_not_called()
+            self.assertIsNone(failure.exception.__context__)
+            if err is None:
+                close.assert_called_once_with(12)
+            else:
+                native_stat.assert_not_called()
+                close.assert_not_called()
+
+    def test_magic_link_rechecks_type_and_identity(self) -> None:
+        """核对目标只在链接验证后访问，链接交换报 FD_DRIFT。"""
+        before, target, changed = (Mock() for _ in range(3))
+        before.st_mode = changed.st_mode = stat_module.S_IFLNK | 0o777
+        before.st_dev = changed.st_dev = 4
+        before.st_ino, changed.st_ino = 10, 11
+        with patch("os.stat", side_effect=(before, target, changed)) as native:
+            with self.assertRaisesRegex(source._LinuxTaskSourceError, "^FD_DRIFT$"):
+                source._linux_slot_stat(8, 3, _controls())
+        self.assertEqual([call.kwargs["follow_symlinks"] for call in native.call_args_list], [False, True, False])
+        before.st_mode = stat_module.S_IFREG
+        with patch("os.stat", return_value=before) as native:
+            with self.assertRaisesRegex(source._LinuxTaskSourceError, "^FD_FORMAT_INVALID$"):
+                source._linux_slot_stat(8, 3, _controls())
+        native.assert_called_once_with("3", dir_fd=8, follow_symlinks=False)
+
+    def test_descriptor_budget_is_reserved_before_each_slot(self) -> None:
+        """在下一槽首次 metadata 访问前拒绝耗尽预算。"""
+        expected = source._linux_parse_task(*_task_fixture(), expected_tid=12, expected_tgid=12)
+        controls = _controls()
+        with (
+            patch.object(source, "_linux_open_proc_slot", return_value=(8, Mock())),
+            patch.object(source, "_linux_task_at", return_value=expected),
+            patch.object(source, "_linux_read_numeric_directory", return_value=(4, 5)),
+            patch.object(source, "_linux_slot_stat", return_value=source._LinuxFdRow(4, (1,))) as entry,
+            self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_LIMIT$"),
+        ):
+            source._linux_scan_table(7, controls, expected, remaining=5)
+        entry.assert_called_once_with(8, 4, controls)
+
+    def test_all_threads_consume_three_slots_of_budget_per_metadata_triplet(self) -> None:
+        """两轮共享表也必须为每线程每个槽分别计费。"""
+        leader = source._linux_parse_task(*_task_fixture(), expected_tid=12, expected_tgid=12)
+        worker = source._linux_parse_task(*_task_fixture(tid=13), expected_tid=13, expected_tgid=12)
+        row = source._LinuxFdRow(4, (1,))
+        scan = Mock(return_value=(row,))
+        sample = source._linux_sample(12, Mock(return_value=(leader, worker)), scan, _controls())
+        self.assertEqual(sample.table, (row,))
+        self.assertEqual([item.args[0].tid for item in scan.call_args_list], [12, 13, 12, 13])
+        self.assertEqual([item.args[1] for item in scan.call_args_list], [131070, 131067, 131064, 131061])
+
+    def test_final_controls_check_runs_after_all_native_resources_close(self) -> None:
+        """完整观测的最后一次超期检查发生在成功关闭全部句柄之后。"""
+        clock = Mock()
+        clock.monotonic_epoch_identity_sha256.return_value = _EPOCH
+        closed: list[int] = []
+        controls = source._LinuxTaskControls(100, _EPOCH, clock, Mock())
+        clock.now_monotonic_ns.side_effect = lambda: 100 if len(closed) == 8 else 99
+
+        def open_root(handles: list[int], _controls: source._LinuxTaskControls) -> tuple[int, tuple[int, int]]:
+            """登记合成根 FD 后返回身份，无异常。"""
+            fd = 3 + len(handles)
+            handles.append(fd)
+            return fd, (51, 52)
+
+        def open_slot(
+            handles: list[int], _parent: int, _name: str, _controls: source._LinuxTaskControls, *,
+            directory: bool, code: source._LinuxTaskCode,
+        ) -> tuple[int, os.stat_result]:
+            """登记合成 proc 目录 FD 并返回不变身份，无异常。"""
+            assert directory and code
+            fd = 3 + len(handles)
+            handles.append(fd)
+            return fd, os.stat_result((stat_module.S_IFDIR, 52, 51, 0, 0, 0, 0, 0, 0, 0))
+
+        with (
+            patch("os.getpid", return_value=11),
+            patch.object(source, "_linux_profile"),
+            patch.object(source, "_linux_proc_root", side_effect=open_root),
+            patch.object(source, "_linux_open_proc_slot", side_effect=open_slot),
+            patch.object(source, "_linux_pidfd_open", return_value=6),
+            patch.object(source, "_linux_verify_pidfd"),
+            patch.object(source, "_linux_sample", return_value=source._LinuxTaskSample((), ())),
+            patch("os.close", side_effect=closed.append),
+            self.assertRaisesRegex(source._LinuxTaskSourceError, "^DEADLINE_EXCEEDED$"),
+        ):
+            source._read_linux_task_source(pid=12, controls=controls)
+        self.assertEqual(closed, [10, 9, 8, 7, 6, 5, 4, 3])
 
     def test_target_stat_errno(self) -> None:
         """核对数字槽 stat 的原生消失和无权读取映射。"""
@@ -1039,10 +1038,10 @@ class TestTaskSourceContracts(unittest.TestCase):
         ):
             with (
                 self.subTest(number=number), patch("os.stat", side_effect=OSError(number, "synthetic")) as native,
-                self.assertRaisesRegex(_TaskReadError, f"^{code}$"),
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{code}$"),
             ):
-                _slot_stat(8, 3)
-            native.assert_called_once_with("3", dir_fd=8, follow_symlinks=True)
+                source._linux_slot_stat(8, 3, _controls())
+            native.assert_called_once_with("3", dir_fd=8, follow_symlinks=False)
 
     def test_cleanup_closes_every_fd_and_preserves_primary_error(self) -> None:
         """中间一个 close 失败时仍关闭其余句柄，并保留原异常。"""
@@ -1050,12 +1049,12 @@ class TestTaskSourceContracts(unittest.TestCase):
             with (
                 self.subTest(original=original),
                 patch("os.close", side_effect=(None, OSError(errno.EIO, "synthetic"), None)) as close,
-                self.assertRaisesRegex(_TaskReadError, f"^{expected}$"),
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"),
             ):
-                with _holding() as handles:
+                with source._linux_holding() as handles:
                     handles.extend((3, 4, 5))
                     if original is not None:
-                        raise _TaskReadError("FD_GONE")
+                        raise source._LinuxTaskSourceError("FD_GONE")
             self.assertEqual([entry.args[0] for entry in close.call_args_list], [5, 4, 3])
 
     def test_bounded_readiness(self) -> None:
@@ -1075,7 +1074,7 @@ class TestTaskSourceContracts(unittest.TestCase):
             ):
                 factory.return_value.__enter__.return_value.select.return_value = readable
                 if expected is None:
-                    with self.assertRaisesRegex(_TaskReadError, "^TASK_ROSTER_UNPROVEN$"):
+                    with self.assertRaisesRegex(source._LinuxTaskSourceError, "^TASK_ROSTER_UNPROVEN$"):
                         _read_ready(stdout, 12)
                 else:
                     self.assertEqual(_read_ready(stdout, 12), expected)
@@ -1140,7 +1139,7 @@ class TestTaskSourceContracts(unittest.TestCase):
                 child = spawn.return_value
                 child.poll.return_value = None
                 streams = child.stdin, child.stdout, child.stderr
-                with self.assertRaisesRegex(_TaskReadError, "^RESOURCE_CLOSE_FAILED$"):
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_CLOSE_FAILED$"):
                     with _owned_child("self", Path("/synthetic")) as running:
                         _wait_output(running, max_stdout=cap)
                 self.assertEqual([item.args for item in read.call_args_list],
@@ -1163,7 +1162,7 @@ class TestTaskSourceContracts(unittest.TestCase):
             selector.select.return_value = [(stdout, selectors.EVENT_READ), (stderr, selectors.EVENT_READ)]
             child = Mock()
             child.wait.side_effect = subprocess.TimeoutExpired("synthetic", 1.0)
-            with self.assertRaisesRegex(_TaskReadError, "^RESOURCE_CLOSE_FAILED$"):
+            with self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_CLOSE_FAILED$"):
                 _wait_output(child)
             selector.select.assert_called_once_with(4.0)
             child.wait.assert_called_once_with(timeout=1.0)
@@ -1177,7 +1176,7 @@ class TestTaskSourceContracts(unittest.TestCase):
             valid.replace(b'"data_batches": 2', b'"data_batches": 2, "data_batches": 2'),
             _self_payload(1), _self_payload(_SELF_MAX_BATCHES + 1), b'{}\n',
         ):
-            with self.subTest(payload=payload), self.assertRaisesRegex(_TaskReadError, "^RESOURCE_CLOSE_FAILED$"):
+            with self.subTest(payload=payload), self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_CLOSE_FAILED$"):
                 _decode_self_output(payload)
 
     def test_owned_process_is_killed_only_if_running_and_always_reaped(self) -> None:
@@ -1186,9 +1185,9 @@ class TestTaskSourceContracts(unittest.TestCase):
             with self.subTest(exit_code=exit_code), patch("subprocess.Popen") as spawn:
                 child = spawn.return_value
                 child.poll.return_value = exit_code
-                with self.assertRaisesRegex(_TaskReadError, "^TASK_ROSTER_UNPROVEN$"):
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, "^TASK_ROSTER_UNPROVEN$"):
                     with _owned_child("shared", Path("/synthetic")):
-                        raise _TaskReadError("TASK_ROSTER_UNPROVEN")
+                        raise source._LinuxTaskSourceError("TASK_ROSTER_UNPROVEN")
                 child.wait.assert_called_once_with(timeout=_REAP_SECONDS)
                 self.assertEqual(child.kill.call_count, int(exit_code is None))
                 self.assertIs(spawn.call_args.kwargs["close_fds"], True)
@@ -1198,10 +1197,15 @@ class TestTaskSourceContracts(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--native"]:
+    if len(sys.argv) == 2 and sys.argv[1] in {"--native", "--native-unprivileged", "--native-mount-boundary"}:
+        native_cases = {
+            "--native": _native,
+            "--native-unprivileged": _native_unprivileged,
+            "--native-mount-boundary": _native_mount_boundary,
+        }
         try:
-            _native()
-        except _TaskReadError as error:
+            native_cases[sys.argv[1]]()
+        except source._LinuxTaskSourceError as error:
             raise SystemExit(error.code) from None
     elif len(sys.argv) == 4 and sys.argv[1] == "--child":
         _, _, mode, path = sys.argv
