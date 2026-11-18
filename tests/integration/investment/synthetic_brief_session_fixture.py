@@ -34,6 +34,7 @@ from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.synthetic_brief_process_recovery import verify_decision_process_recovery
 
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/synthetic-brief-session.sql"
 _PIN = "8f1205ca5b6d94dbe26c92ce1f874f307a3ffa4b513013b1852b5dfe38c388ed"
@@ -362,6 +363,8 @@ def _verify_signed_provider(
             "brief_sha256": successor.brief_key.sha256,
         }
         _verify_decisions(app, issuer, trust, successor, bearer, updated, monkeypatch, alternate=target)
+        assert isinstance(actor := approved["actor"], UUID)
+        verify_decision_process_recovery(admin, app, issuer, trust, successor, bearer, updated, actor)
         app.dispose()
         for previous_operation, (decision, evidence) in previous.items():
             assert briefs.read_decision(target, previous_operation, bearer) is decision
@@ -455,7 +458,7 @@ def verify_synthetic_session_ack(
         }
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.synthetic_brief_decisions_v1 WHERE tenant_id=:tenant
-        """), approved).scalar_one() == len(BriefDecisionAction) * (2 if successor is not None else 1)
+        """), approved).scalar_one() == (2 * len(BriefDecisionAction) + 1 if successor is not None else len(BriefDecisionAction))
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.human_review_actions
             WHERE tenant_id=:tenant AND operation_id=:operation
