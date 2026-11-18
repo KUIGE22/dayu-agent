@@ -29,6 +29,7 @@ import os
 import ctypes
 import errno
 import hashlib
+import math
 import re
 import selectors
 import select
@@ -36,6 +37,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import unicodedata
 
 if os.name == "posix":
@@ -1203,6 +1205,8 @@ _LinuxTaskCode = Literal[
     "FD_UNREADABLE", "FD_GONE", "FD_DRIFT", "RESOURCE_CLOSE_FAILED",
     "INPUT_INVALID", "SELF_UNPROVEN", "CANCELLED", "CONTROL_FAILED", "CLOCK_INVALID",
     "CLOCK_EPOCH_DRIFT", "DEADLINE_EXCEEDED",
+    "PROCFS_DOMAIN_UNPROVEN", "BOOT_UNPROVEN", "BOOT_DRIFT", "PARENT_UNPROVEN",
+    "PROCESS_DRIFT", "CWD_UNPROVEN", "EXE_UNPROVEN", "EXE_SOURCE_MISMATCH",
 ]
 _LinuxTaskIdentity = tuple[int, ...]
 _LinuxTaskIds = tuple[int, int, int, int]
@@ -1260,7 +1264,7 @@ class _LinuxTaskSourceError(RuntimeError):
     def __init__(self, code: _LinuxTaskCode) -> None:
         """存储固定码 code，无返回值，不转换底层错误文本。"""
         super().__init__(code)
-        self.code = code
+        self.code: _LinuxTaskCode = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -1469,6 +1473,14 @@ class _LinuxTaskControls:
             raise _LinuxTaskSourceError("DEADLINE_EXCEEDED")
 
 
+class _LinuxCheckpoint(Protocol):
+    """为原生采样提供调用内控制检查。"""
+
+    def check(self) -> None:
+        """无参数和返回值，失效时抛固定观察错误。"""
+        ...
+
+
 class _LinuxOpenHow(ctypes.Structure):
     """Linux ARM64 openat2 的固定三字段 ABI。"""
 
@@ -1476,7 +1488,7 @@ class _LinuxOpenHow(ctypes.Structure):
 
 
 def _linux_native(
-    controls: _LinuxTaskControls,
+    controls: _LinuxCheckpoint,
     operation: Callable[[], _LinuxNativeValue],
     *,
     code: _LinuxTaskCode,
@@ -1522,7 +1534,7 @@ def _linux_libc() -> ctypes.CDLL:
     return lib
 
 
-def _linux_profile(controls: _LinuxTaskControls) -> None:
+def _linux_profile(controls: _LinuxCheckpoint) -> None:
     """校验受支持 Linux profile 和控制时序，失败时抛 ABI_UNSUPPORTED。"""
     controls.check()
     if sys.platform != "linux":
@@ -1558,7 +1570,7 @@ def _linux_getdents64(held_fd: int, buffer: ctypes.Array[ctypes.c_char]) -> int:
 
 
 def _linux_read_numeric_directory(
-    held_fd: int, *, limit: int, allow_zero: bool, controls: _LinuxTaskControls,
+    held_fd: int, *, limit: int, allow_zero: bool, controls: _LinuxCheckpoint,
 ) -> tuple[int, ...]:
     """复用 held_fd 读至 EOF，返回排序数字槽，超 limit 或源失败时抛固定错误。"""
     code: _LinuxTaskCode = "FD_UNREADABLE" if allow_zero else "TASK_ROSTER_UNPROVEN"
@@ -1588,9 +1600,14 @@ def _linux_read_numeric_directory(
 
 def _linux_openat2(parent: int, name: str, flags: int) -> int:
     """以单组件约束打开同挂载 name，返回 FD，失败且未登记时抛原生错误。"""
+    return _linux_openat2_bytes(parent, name.encode("ascii"), flags)
+
+
+def _linux_openat2_bytes(parent: int, name: bytes, flags: int) -> int:
+    """以原始 name 字节在 parent 下打开已验证分量，返回 FD，失败抛原生错误。"""
     how = _LinuxOpenHow(flags, 0, _LINUX_TASK_RESOLVE)
     fd = int(_linux_libc().syscall(
-        _LINUX_TASK_OPENAT2, ctypes.c_int(parent), ctypes.c_char_p(name.encode("ascii")),
+        _LINUX_TASK_OPENAT2, ctypes.c_int(parent), ctypes.c_char_p(name),
         ctypes.byref(how), ctypes.c_size_t(_LINUX_TASK_OPEN_HOW_BYTES),
     ))
     if fd < 0:
@@ -1600,7 +1617,7 @@ def _linux_openat2(parent: int, name: str, flags: int) -> int:
 
 
 def _linux_require_procfs(
-    fd: int, controls: _LinuxTaskControls, *, directory: bool,
+    fd: int, controls: _LinuxCheckpoint, *, directory: bool,
 ) -> os.stat_result:
     """校验已登记 fd 的 procfs 和期望类型，返回 stat，失配抛固定错误。"""
     code = "PROCFS_UNVERIFIED"
@@ -1608,14 +1625,19 @@ def _linux_require_procfs(
     matches_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     if not matches_type:
         raise _LinuxTaskSourceError(code)
-    buffer = ctypes.create_string_buffer(_LINUX_TASK_STATFS_BYTES)
-    result = _linux_native(controls, partial(_linux_libc().fstatfs, fd, buffer), code=code)
-    if result != 0 or _LINUX_TASK_FS_TYPE.unpack_from(buffer.raw)[0] != _LINUX_TASK_PROC_SUPER_MAGIC:
-        raise _LinuxTaskSourceError(code)
+    _linux_require_fs_type(fd, controls, _LINUX_TASK_PROC_SUPER_MAGIC, code)
     return info
 
 
-def _linux_proc_root(handles: list[int], controls: _LinuxTaskControls) -> tuple[int, tuple[int, int]]:
+def _linux_require_fs_type(fd: int, controls: _LinuxCheckpoint, magic: int, code: _LinuxTaskCode) -> None:
+    """核对 fd 的文件系统 magic，无返回值，无法证明时抛出 code。"""
+    buffer = ctypes.create_string_buffer(_LINUX_TASK_STATFS_BYTES)
+    result = _linux_native(controls, partial(_linux_libc().fstatfs, fd, buffer), code=code)
+    if result != 0 or _LINUX_TASK_FS_TYPE.unpack_from(buffer.raw)[0] != magic:
+        raise _LinuxTaskSourceError(code)
+
+
+def _linux_proc_root(handles: list[int], controls: _LinuxCheckpoint) -> tuple[int, tuple[int, int]]:
     """登记固定根目录，返回 FD 及 dev/inode，无法核验时抛固定错误。"""
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_NONBLOCK
     fd = _linux_native(
@@ -1626,7 +1648,7 @@ def _linux_proc_root(handles: list[int], controls: _LinuxTaskControls) -> tuple[
 
 
 def _linux_open_proc_slot(
-    handles: list[int], parent: int, name: str, controls: _LinuxTaskControls, *,
+    handles: list[int], parent: int, name: str, controls: _LinuxCheckpoint, *,
     directory: bool, code: _LinuxTaskCode,
 ) -> tuple[int, os.stat_result]:
     """在已持 parent 打开并登记指定 procfs 槽，返回 FD 和身份，失配时拒绝。"""
@@ -1634,6 +1656,14 @@ def _linux_open_proc_slot(
         _LINUX_TASK_DIGITS.fullmatch(name) is None or int(name) > _LINUX_TASK_MAX_I31
     ):
         raise _LinuxTaskSourceError("PROCFS_UNVERIFIED")
+    return _linux_open_proc_component(handles, parent, name, controls, directory=directory, code=code)
+
+
+def _linux_open_proc_component(
+    handles: list[int], parent: int, name: str, controls: _LinuxCheckpoint, *,
+    directory: bool, code: _LinuxTaskCode,
+) -> tuple[int, os.stat_result]:
+    """打开已受调用方白名单限制的 procfs 分量，返回 FD 和身份，失配时拒绝。"""
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     if directory:
         flags |= os.O_DIRECTORY
@@ -1644,22 +1674,27 @@ def _linux_open_proc_slot(
     return fd, _linux_require_procfs(fd, controls, directory=directory)
 
 
-def _linux_read_at(parent: int, name: str, controls: _LinuxTaskControls, *, code: _LinuxTaskCode) -> bytes:
+def _linux_read_at(parent: int, name: str, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode) -> bytes:
     """读取 parent 里经验证的常规叶，返回有界内容，失败抛固定错误。"""
     with _linux_holding() as handles:
         fd, _ = _linux_open_proc_slot(handles, parent, name, controls, directory=False, code=code)
-        content = bytearray()
-        while True:
-            length = min(_LINUX_TASK_BATCH_BYTES, _LINUX_TASK_METADATA_LIMIT + 1 - len(content))
-            block = _linux_native(controls, partial(os.read, fd, length), code=code)
-            if not block:
-                return bytes(content)
-            content.extend(block)
-            if len(content) > _LINUX_TASK_METADATA_LIMIT:
-                raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+        return _linux_read_bounded(fd, _LINUX_TASK_METADATA_LIMIT, controls, code)
 
 
-def _linux_task_at(task: int, tid: int, pid: int, controls: _LinuxTaskControls) -> _LinuxTaskRow:
+def _linux_read_bounded(fd: int, limit: int, controls: _LinuxCheckpoint, code: _LinuxTaskCode) -> bytes:
+    """完整读至 EOF 并返回内容，超过 limit 或读取失败时抛固定错误。"""
+    content = bytearray()
+    while True:
+        length = min(_LINUX_TASK_BATCH_BYTES, limit + 1 - len(content))
+        block = _linux_native(controls, partial(os.read, fd, length), code=code)
+        if not block:
+            return bytes(content)
+        content.extend(block)
+        if len(content) > limit:
+            raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+
+
+def _linux_task_at(task: int, tid: int, pid: int, controls: _LinuxCheckpoint) -> _LinuxTaskRow:
     """读取 task 的 TID/TGID 身份，返回匹配记录，源失配时抛固定错误。"""
     code = "TASK_ROSTER_UNPROVEN"
     status = _linux_read_at(task, "status", controls, code=code)
@@ -1667,7 +1702,7 @@ def _linux_task_at(task: int, tid: int, pid: int, controls: _LinuxTaskControls) 
     return _linux_parse_task(status, proc_stat, expected_tid=tid, expected_tgid=pid)
 
 
-def _linux_roster(root: int, pid: int, controls: _LinuxTaskControls) -> tuple[_LinuxTaskRow, ...]:
+def _linux_roster(root: int, pid: int, controls: _LinuxCheckpoint) -> tuple[_LinuxTaskRow, ...]:
     """按 root 中的目录完整采样 pid，返回排序任务，源错误时抛固定错误。"""
     result: list[_LinuxTaskRow] = []
     code = "TASK_ROSTER_UNPROVEN"
@@ -1678,7 +1713,7 @@ def _linux_roster(root: int, pid: int, controls: _LinuxTaskControls) -> tuple[_L
     return tuple(result)
 
 
-def _linux_slot_stat(directory: int, number: int, controls: _LinuxTaskControls) -> _LinuxFdRow:
+def _linux_slot_stat(directory: int, number: int, controls: _LinuxCheckpoint) -> _LinuxFdRow:
     """三次 stat 核对同一目录数字 magic 槽，仅返回目标元数据，漂移时拒绝。"""
     name = str(number)
     code = "FD_UNREADABLE"
@@ -1698,7 +1733,8 @@ def _linux_slot_stat(directory: int, number: int, controls: _LinuxTaskControls) 
 
 
 def _linux_scan_table(
-    root: int, controls: _LinuxTaskControls, expected: _LinuxTaskRow, remaining: int,
+    root: int, controls: _LinuxCheckpoint, expected: _LinuxTaskRow, remaining: int, *,
+    budget: _StrictProcessReadBudgetV1 | None = None,
 ) -> tuple[_LinuxFdRow, ...]:
     """从 root 核对 expected 任务并读取 FD 表，预算或身份失配时抛固定错误。"""
     with _linux_holding() as handles:
@@ -1723,17 +1759,24 @@ def _linux_scan_table(
             if remaining < _LINUX_TASK_SLOT_VISITS:
                 raise _LinuxTaskSourceError("RESOURCE_LIMIT")
             remaining -= _LINUX_TASK_SLOT_VISITS
+            if budget is not None:
+                if budget.remaining_descriptor_visits < _LINUX_TASK_SLOT_VISITS:
+                    raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+                budget.remaining_descriptor_visits -= _LINUX_TASK_SLOT_VISITS
             entries.append(_linux_slot_stat(directory, slot, controls))
         return tuple(entries)
 
 
 def _linux_sample(
     pid: int, read: Callable[[], tuple[_LinuxTaskRow, ...]],
-    scan: Callable[[_LinuxTaskRow, int], tuple[_LinuxFdRow, ...]], controls: _LinuxTaskControls,
+    scan: Callable[[_LinuxTaskRow, int], tuple[_LinuxFdRow, ...]], controls: _LinuxCheckpoint, *,
+    capture_metadata: Callable[[_LinuxTaskRow], None] | None = None,
+    recheck_metadata_view: Callable[[], None] | None = None,
 ) -> _LinuxTaskSample:
     """双轮核对同 pid 的任务与 FD 表，返回单份一致数据，失配时抛固定错误。"""
     initial = read()
-    if not any(row.tid == pid for row in initial) or any(row.dead for row in initial):
+    leader = next((row for row in initial if row.tid == pid), None)
+    if leader is None or any(row.dead for row in initial):
         raise _LinuxTaskSourceError("TASK_ROSTER_UNPROVEN")
     if any((row.uids, row.gids) != (initial[0].uids, initial[0].gids) for row in initial):
         raise _LinuxTaskSourceError("TASK_CREDENTIALS_DIVERGENT")
@@ -1741,6 +1784,8 @@ def _linux_sample(
     first_pass: tuple[_LinuxFdRow, ...] | None = None
     remaining = _LINUX_TASK_STAT_LIMIT
     for _ in range(2):
+        if capture_metadata is not None:
+            capture_metadata(leader)
         table: tuple[_LinuxFdRow, ...] | None = None
         for row in initial:
             controls.check()
@@ -1753,6 +1798,8 @@ def _linux_sample(
             elif table != current:
                 raise _LinuxTaskSourceError("TASK_FD_TABLE_DIVERGENT")
         _linux_check_roster(initial, read)
+        if recheck_metadata_view is not None:
+            recheck_metadata_view()
         if first_pass is None:
             first_pass = table
         elif first_pass != table:
@@ -1770,7 +1817,7 @@ def _linux_pidfd_open(pid: int) -> int:
     return fd
 
 
-def _linux_verify_pidfd(info_dir: int, pidfd: int, pid: int, controls: _LinuxTaskControls) -> None:
+def _linux_verify_pidfd(info_dir: int, pidfd: int, pid: int, controls: _LinuxCheckpoint) -> None:
     """用已持 info_dir 核对 pidfd 的本域 pid 和存活，无返回值，失配时拒绝。"""
     code = "PROCFS_DRIFT"
     fields = _linux_fields(_linux_read_at(info_dir, str(pidfd), controls, code=code), frozenset({b"Pid"}), code)
@@ -1782,8 +1829,30 @@ def _linux_verify_pidfd(info_dir: int, pidfd: int, pid: int, controls: _LinuxTas
         raise _LinuxTaskSourceError(code)
 
 
-def _read_linux_task_source(*, pid: int, controls: _LinuxTaskControls) -> _LinuxTaskSample:
-    """采样外部单目标 pid，返回同构的局部任务和 FD 证据，失败抛固定错误。"""
+@dataclass(frozen=True, slots=True)
+class _LinuxPidHold:
+    """在同一 proc 根中持有的一个 PID 的描述符与目录身份。"""
+
+    pid: int
+    pidfd: int
+    directory: int
+    identity: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxTaskScope:
+    """一个已核验目标与观察者的共同 procfs 持有范围。"""
+
+    root: int
+    root_identity: tuple[int, int]
+    info: int
+    target: _LinuxPidHold
+    tasks: int
+    observer: _LinuxMetadataObserver | None
+
+
+def _linux_validate_task_input(pid: int, controls: _LinuxTaskControls) -> None:
+    """核对 pid 和 controls 的原生范围，无返回值，失配抛固定输入错误。"""
     if (
         type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31
         or type(controls.deadline_monotonic_ns) is not int
@@ -1792,39 +1861,87 @@ def _read_linux_task_source(*, pid: int, controls: _LinuxTaskControls) -> _Linux
         or _LINUX_TASK_EPOCH.fullmatch(controls.expected_monotonic_epoch_identity_sha256) is None
     ):
         raise _LinuxTaskSourceError("INPUT_INVALID")
+
+
+def _linux_observer_pid(pid: int, controls: _LinuxCheckpoint) -> int:
+    """求当前观察者 PID，拒绝 pid 为自身或原生 ABI 无法核验的目标。"""
     observer_pid = _linux_native(controls, os.getpid, code="ABI_UNSUPPORTED")
     if type(observer_pid) is not int or not 1 <= observer_pid <= _LINUX_TASK_MAX_I31:
         raise _LinuxTaskSourceError("ABI_UNSUPPORTED")
     if observer_pid == pid:
         raise _LinuxTaskSourceError("SELF_UNPROVEN")
+    return observer_pid
+
+
+def _linux_hold_pid(
+    handles: list[int], root: int, pid: int, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode,
+) -> _LinuxPidHold:
+    """在 root 打开 pidfd 和数字目录并登记，返回持有身份，失败时抛固定错误。"""
+    pidfd = _linux_native(controls, partial(_linux_pidfd_open, pid), code=code, register=handles.append)
+    directory, info = _linux_open_proc_slot(handles, root, str(pid), controls, directory=True, code=code)
+    return _LinuxPidHold(pid, pidfd, directory, (info.st_dev, info.st_ino))
+
+
+def _linux_observation_scope(
+    handles: list[int], pid: int, observer_pid: int, controls: _LinuxCheckpoint, *, metadata: bool = False,
+) -> _LinuxTaskScope:
+    """在同一 root 持有目标及所需观察源，返回 scope，失配时抛固定错误。"""
+    with _linux_reclassify_proc("PROCFS_DOMAIN_UNPROVEN", enabled=metadata):
+        root, root_identity = _linux_proc_root(handles, controls)
+    if metadata:
+        observer = _linux_open_metadata_observer(handles, root, observer_pid, controls)
+        info = observer.info
+    else:
+        observer = None
+        directory, _ = _linux_open_proc_slot(
+            handles, root, str(observer_pid), controls, directory=True, code="PROCFS_UNVERIFIED",
+        )
+        info, _ = _linux_open_proc_slot(
+            handles, directory, "fdinfo", controls, directory=True, code="PROCFS_UNVERIFIED",
+        )
+    target = _linux_hold_pid(handles, root, pid, controls, code="PROCFS_DRIFT")
+    tasks, _ = _linux_open_proc_slot(
+        handles, target.directory, "task", controls, directory=True, code="TASK_ROSTER_UNPROVEN",
+    )
+    _linux_verify_pidfd(info, target.pidfd, pid, controls)
+    return _LinuxTaskScope(root, root_identity, info, target, tasks, observer)
+
+
+def _linux_reopen_pid(
+    handles: list[int], root: int, hold: _LinuxPidHold, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode,
+) -> None:
+    """独立重开 hold 的数字目录比对身份，无返回值，漂移时抛出 code。"""
+    _, info = _linux_open_proc_slot(handles, root, str(hold.pid), controls, directory=True, code=code)
+    if (info.st_dev, info.st_ino) != hold.identity:
+        raise _LinuxTaskSourceError(code)
+
+
+def _linux_fresh_root(
+    handles: list[int], scope: _LinuxTaskScope, controls: _LinuxCheckpoint,
+) -> int:
+    """结束时检查 pidfd 再重开固定 root，返回同一根 FD，漂移时抛固定错误。"""
+    with _linux_reclassify_proc("PROCFS_DRIFT", enabled=scope.observer is not None):
+        _linux_verify_pidfd(scope.info, scope.target.pidfd, scope.target.pid, controls)
+        fresh, identity = _linux_proc_root(handles, controls)
+    if identity != scope.root_identity:
+        raise _LinuxTaskSourceError("PROCFS_DRIFT")
+    return fresh
+
+
+def _read_linux_task_source(*, pid: int, controls: _LinuxTaskControls) -> _LinuxTaskSample:
+    """采样外部单目标 pid，返回同构的局部任务和 FD 证据，失败抛固定错误。"""
+    _linux_validate_task_input(pid, controls)
+    observer_pid = _linux_observer_pid(pid, controls)
     _linux_profile(controls)
 
     with _linux_holding() as handles:
-        root, root_identity = _linux_proc_root(handles, controls)
-        observer, _ = _linux_open_proc_slot(
-            handles, root, str(observer_pid), controls, directory=True, code="PROCFS_UNVERIFIED",
-        )
-        info, _ = _linux_open_proc_slot(handles, observer, "fdinfo", controls, directory=True, code="PROCFS_UNVERIFIED")
-        pidfd = _linux_native(controls, partial(_linux_pidfd_open, pid), code="PROCFS_DRIFT", register=handles.append)
-        target, target_stat = _linux_open_proc_slot(
-            handles, root, str(pid), controls, directory=True, code="PROCFS_DRIFT",
-        )
-        tasks, _ = _linux_open_proc_slot(
-            handles, target, "task", controls, directory=True, code="TASK_ROSTER_UNPROVEN",
-        )
-        _linux_verify_pidfd(info, pidfd, pid, controls)
+        scope = _linux_observation_scope(handles, pid, observer_pid, controls)
         sample = _linux_sample(
-            pid, partial(_linux_roster, tasks, pid, controls), partial(_linux_scan_table, tasks, controls), controls,
+            pid, partial(_linux_roster, scope.tasks, pid, controls),
+            partial(_linux_scan_table, scope.tasks, controls), controls,
         )
-        _linux_verify_pidfd(info, pidfd, pid, controls)
-        fresh_root, fresh_identity = _linux_proc_root(handles, controls)
-        if fresh_identity != root_identity:
-            raise _LinuxTaskSourceError("PROCFS_DRIFT")
-        _, fresh_target = _linux_open_proc_slot(
-            handles, fresh_root, str(pid), controls, directory=True, code="PROCFS_DRIFT",
-        )
-        if (target_stat.st_dev, target_stat.st_ino) != (fresh_target.st_dev, fresh_target.st_ino):
-            raise _LinuxTaskSourceError("PROCFS_DRIFT")
+        fresh = _linux_fresh_root(handles, scope, controls)
+        _linux_reopen_pid(handles, fresh, scope.target, controls, code="PROCFS_DRIFT")
 
     controls.check()
     return sample
@@ -2176,3 +2293,563 @@ def _take_strict_process_arguments_v1(
                 _strict_erase_arguments(raw)
                 if live_reserved:
                     budget.available_live_argv_bytes += len(raw)
+
+
+# F0 P3 的单目标 Linux 元数据沿用上述逐线程采样和公共持有范围。
+_LINUX_METADATA_HELD_FDS = 32
+_LINUX_METADATA_BOOT_ID_LIMIT = 128
+_LINUX_METADATA_SELF_LINK_LIMIT = 64
+_LINUX_METADATA_PATH_LIMIT = 4096
+_LINUX_METADATA_NSFS_MAGIC = 0x6E736673
+_LINUX_METADATA_O_PATH = 0o10000000
+_LINUX_METADATA_BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
+_LINUX_METADATA_TIME_LINK = re.compile(rb"time:\[([1-9][0-9]{0,19})\]")
+_LINUX_METADATA_VIEW_FIELDS = frozenset({b"Pid", b"Tgid", b"NSpid", b"NStgid"})
+_LinuxMetadataMagic = Literal["cwd", "exe", "time"]
+_LinuxMetadataLink = Literal["self", "thread-self", "cwd", "exe", "time"]
+_LINUX_PROC_FAILURES: tuple[_LinuxTaskCode, ...] = ("PROCFS_UNVERIFIED",)
+_LINUX_PID_FAILURES: tuple[_LinuxTaskCode, ...] = (
+    "PROCFS_UNVERIFIED", "PROCFS_DRIFT", "TASK_ROSTER_UNPROVEN", "CREDENTIALS_UNPROVEN",
+)
+_LINUX_TIME_FAILURES: tuple[_LinuxTaskCode, ...] = ("PROCFS_UNVERIFIED", "PROCFS_DOMAIN_UNPROVEN")
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxMetadataControls:
+    """保留 Linux 采样检查时序并使用已验收的进程错误转换。"""
+
+    controls: _LinuxTaskControls
+    pid: int
+
+    def check(self) -> None:
+        """无参数及返回值，控制状态无效时抛固定进程观察错误。"""
+        _strict_argument_checkpoint(self.controls, self.pid)
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxMetadataView:
+    """原生启动时间投影所依赖的 boot 和观察者时间命名空间。"""
+
+    boot_id: str
+    time_namespace: tuple[int, int]
+    boot_time: int
+    ticks_per_second: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxMetadataRound:
+    """经同一次 held 范围读取的单轮进程元数据。"""
+
+    view: _LinuxMetadataView
+    target: _LinuxTaskRow
+    parent: _LinuxTaskRow
+    target_create_time_ieee754_hex: str
+    parent_create_time_ieee754_hex: str
+    cwd_vnode: _LinuxTaskIdentity
+    cwd_hint_sha256: str = field(repr=False)
+    executable_vnode: _LinuxTaskIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxProcessMetadataSample:
+    """双轮匹配的元数据、可证明的 cwd 路径及共享逐线程证据。"""
+
+    metadata: _LinuxMetadataRound
+    cwd_path: Path | None = field(repr=False)
+    task_source: _LinuxTaskSample
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxMetadataObserver:
+    """依同一原生 PID/TID 视图登记的观察者和时间命名空间。"""
+
+    pid: int
+    tid: int
+    info: int
+    ns: int
+    mount_id: int
+    view: _LinuxMetadataView
+
+
+@contextmanager
+def _linux_reclassify_proc(
+    replacement: _LinuxTaskCode, *, eligible: tuple[_LinuxTaskCode, ...] = _LINUX_PROC_FAILURES,
+    enabled: bool = True,
+) -> Iterator[None]:
+    """仅将 eligible 的 proc 失证转换为 replacement，控制、限额和清理错误原样传播。"""
+    try:
+        yield
+    except _LinuxTaskSourceError as error:
+        if not enabled or error.code not in eligible:
+            raise
+    else:
+        return
+    raise _LinuxTaskSourceError(replacement)
+
+
+@lru_cache(maxsize=1)
+def _linux_metadata_libc() -> ctypes.CDLL:
+    """绑定元数据专用的 readlinkat，返回原生库，缺失符号时抛原错误。"""
+    lib = _linux_libc()
+    lib.readlinkat.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t)
+    lib.readlinkat.restype = ctypes.c_ssize_t
+    return lib
+
+
+def _linux_metadata_profile(controls: _LinuxCheckpoint) -> None:
+    """校验 Linux 资料读取所需 ABI，无返回，失败抛 ABI_UNSUPPORTED。"""
+    _linux_profile(controls)
+    # os 只在 Linux 构建暴露 O_PATH，读取平台属性以核对本原生 ABI。
+    flags = getattr(os, "O_PATH", None)
+    try:
+        _linux_metadata_libc()
+    except (AttributeError, OSError):
+        flags = None
+    controls.check()
+    if type(flags) is not int or flags != _LINUX_METADATA_O_PATH:
+        raise _LinuxTaskSourceError("ABI_UNSUPPORTED")
+
+
+def _linux_metadata_readlink(link_fd: int, buffer: ctypes.Array[ctypes.c_char]) -> int:
+    """读取 link_fd 的空路径链接至 buffer，返回长度，失败抛原生错误。"""
+    size = int(_linux_metadata_libc().readlinkat(link_fd, b"", buffer, len(buffer)))
+    if size < 0:
+        raise OSError(ctypes.get_errno(), "readlinkat")
+    return size
+
+
+def _linux_metadata_hint(
+    link_fd: int, controls: _LinuxCheckpoint, code: _LinuxTaskCode, limit: int,
+) -> bytes:
+    """返回最多 limit 字节的 held link 提示，空结果或超限抛固定错误。"""
+    buffer = ctypes.create_string_buffer(limit + 1)
+    size = _linux_native(controls, partial(_linux_metadata_readlink, link_fd, buffer), code=code)
+    if size > limit:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    if size <= 0:
+        raise _LinuxTaskSourceError(code)
+    return buffer.raw[:size]
+
+
+def _linux_metadata_hold_link(
+    handles: list[int], directory: int, name: _LinuxMetadataLink,
+    controls: _LinuxCheckpoint, code: _LinuxTaskCode,
+) -> tuple[int, tuple[int, int, int]]:
+    """在同挂载内持有 procfs 链接自身，返回 FD 和身份，失证时抛固定错误。"""
+    flags = _LINUX_METADATA_O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = _linux_native(
+        controls, partial(_linux_openat2, directory, name, flags), code=code,
+        register=handles.append, flavor="openat2",
+    )
+    info = _linux_native(controls, partial(os.fstat, fd), code=code)
+    if not stat.S_ISLNK(info.st_mode):
+        raise _LinuxTaskSourceError(code)
+    _linux_require_fs_type(fd, controls, _LINUX_TASK_PROC_SUPER_MAGIC, code)
+    return fd, (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+
+def _linux_hold_magic_target(
+    handles: list[int], directory: int, name: _LinuxMetadataMagic, controls: _LinuxCheckpoint,
+    code: _LinuxTaskCode, *, hint_limit: int | None = None,
+) -> tuple[int, os.stat_result, bytes]:
+    """验证 magic 源并持有 O_PATH 目标，返回身份及可选提示，失证抛固定错误。"""
+    with _linux_reclassify_proc(code), _linux_holding() as links:
+        first, identity = _linux_metadata_hold_link(links, directory, name, controls, code)
+        hint = b"" if hint_limit is None else _linux_metadata_hint(first, controls, code, hint_limit)
+        # 只跟随本模块固定的内核 magic 分量，目标 FD 没有读文件内容的权限。
+        target = _linux_native(
+            controls, partial(os.open, name, _LINUX_METADATA_O_PATH | os.O_CLOEXEC, dir_fd=directory),
+            code=code, register=handles.append,
+        )
+        target_info = _linux_native(controls, partial(os.fstat, target), code=code)
+        _, fresh = _linux_metadata_hold_link(links, directory, name, controls, code)
+        if fresh != identity:
+            raise _LinuxTaskSourceError(code)
+    return target, target_info, hint
+
+
+def _linux_verify_pid_view_status(data: bytes, *, pid: int, tid: int) -> None:
+    """核对 status 的四个单值本域标识，无返回，缺失或跨域时拒绝。"""
+    code = "PROCFS_DOMAIN_UNPROVEN"
+    values = _linux_fields(data, _LINUX_METADATA_VIEW_FIELDS, code)
+    for name, expected in ((b"Pid", tid), (b"Tgid", pid), (b"NSpid", tid), (b"NStgid", pid)):
+        if _linux_one_number(values[name], 1, _LINUX_TASK_MAX_I31, code) != expected:
+            raise _LinuxTaskSourceError(code)
+
+
+def _linux_observer_witness(
+    handles: list[int], root: int, pid: int, tid: int, controls: _LinuxCheckpoint,
+) -> int:
+    """证明 root 对齐真实观察者，返回已登记的 TID 目录，失证时拒绝。"""
+    code = "PROCFS_DOMAIN_UNPROVEN"
+    pid_text = str(pid).encode("ascii")
+    tid_text = str(tid).encode("ascii")
+    with _linux_reclassify_proc(code), _linux_holding() as links:
+        self_link, _ = _linux_metadata_hold_link(links, root, "self", controls, code)
+        thread_link, _ = _linux_metadata_hold_link(links, root, "thread-self", controls, code)
+        if (
+            _linux_metadata_hint(self_link, controls, code, _LINUX_METADATA_SELF_LINK_LIMIT) != pid_text
+            or _linux_metadata_hint(thread_link, controls, code, _LINUX_METADATA_SELF_LINK_LIMIT)
+            != pid_text + b"/task/" + tid_text
+        ):
+            raise _LinuxTaskSourceError(code)
+
+        # 真实目录仍从同一根按数字分量打开，不把见证读出的文字当作路径。
+        leader, _ = _linux_open_proc_slot(links, root, str(pid), controls, directory=True, code=code)
+        _linux_verify_pid_view_status(_linux_read_at(leader, "status", controls, code=code), pid=pid, tid=pid)
+        tasks, _ = _linux_open_proc_slot(links, leader, "task", controls, directory=True, code=code)
+        thread, _ = _linux_open_proc_slot(handles, tasks, str(tid), controls, directory=True, code=code)
+        _linux_verify_pid_view_status(_linux_read_at(thread, "status", controls, code=code), pid=pid, tid=tid)
+    return thread
+
+
+def _linux_parse_boot_id(data: bytes) -> str:
+    """返回 data 中严格原生 UUID，非预期格式或大小时抛固定错误。"""
+    if len(data) > _LINUX_METADATA_BOOT_ID_LIMIT:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    if _LINUX_METADATA_BOOT_ID.fullmatch(data) is None:
+        raise _LinuxTaskSourceError("BOOT_UNPROVEN")
+    return data[:-1].decode("ascii")
+
+
+def _linux_parse_boot_time(data: bytes) -> int:
+    """返回 stat 中唯一规范 btime 值，大小、格式或记录不合时抛固定错误。"""
+    if len(data) > _LINUX_TASK_METADATA_LIMIT:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    clock: int | None = None
+    code = "BOOT_UNPROVEN"
+    if not data.endswith(b"\n"):
+        raise _LinuxTaskSourceError(code)
+    for line in data.split(b"\n"):
+        if line.split(maxsplit=1)[:1] != [b"btime"]:
+            continue
+        if clock is not None or not line.startswith(b"btime "):
+            raise _LinuxTaskSourceError(code)
+        clock = _linux_decimal(line[len(b"btime "):], 1, _LINUX_TASK_MAX_I64, code)
+    if clock is None:
+        raise _LinuxTaskSourceError(code)
+    return clock
+
+
+def _linux_metadata_hz() -> int:
+    """返回原生 SC_CLK_TCK，不能查询时抛原生错误供统一转换。"""
+    try:
+        return os.sysconf("SC_CLK_TCK")
+    except ValueError:
+        pass
+    raise OSError(errno.EINVAL, "sysconf")
+
+
+def _linux_metadata_boot_view(
+    root: int, namespace: tuple[int, int], controls: _LinuxCheckpoint,
+) -> _LinuxMetadataView:
+    """从 root 取得同轮启动和 tick 参数，返回完整视图，失证时抛固定错误。"""
+    code = "BOOT_UNPROVEN"
+    with _linux_reclassify_proc(code), _linux_holding() as fds:
+        directory = root
+        for name in ("sys", "kernel", "random"):
+            directory, _ = _linux_open_proc_component(fds, directory, name, controls, directory=True, code=code)
+        leaf, _ = _linux_open_proc_component(fds, directory, "boot_id", controls, directory=False, code=code)
+        boot_id = _linux_parse_boot_id(_linux_read_bounded(leaf, _LINUX_METADATA_BOOT_ID_LIMIT, controls, code))
+    with _linux_reclassify_proc(code):
+        btime = _linux_parse_boot_time(_linux_read_at(root, "stat", controls, code=code))
+    hz = _linux_native(controls, _linux_metadata_hz, code=code)
+    if type(hz) is not int or not 1 <= hz <= _LINUX_TASK_MAX_I31:
+        raise _LinuxTaskSourceError(code)
+    return _LinuxMetadataView(boot_id, namespace, btime, hz)
+
+
+def _linux_metadata_time_namespace(
+    fds: list[int], ns: int, tid: int, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode,
+) -> tuple[int, int]:
+    """登记当前 TID 的 nsfs 对象，返回 dev/inode 对，失证时抛出 code。"""
+    if _linux_native(controls, threading.get_native_id, code=code) != tid:
+        raise _LinuxTaskSourceError(code)
+    target, info, hint = _linux_hold_magic_target(
+        fds, ns, "time", controls, code, hint_limit=_LINUX_METADATA_SELF_LINK_LIMIT,
+    )
+    _linux_require_fs_type(target, controls, _LINUX_METADATA_NSFS_MAGIC, code)
+    match = _LINUX_METADATA_TIME_LINK.fullmatch(hint)
+    if match is None or _linux_decimal(match[1], 1, _LINUX_TASK_MAX_U64, code) != info.st_ino:
+        raise _LinuxTaskSourceError(code)
+    return info.st_dev, info.st_ino
+
+
+def _linux_compare_metadata_view(before: _LinuxMetadataView, after: _LinuxMetadataView) -> None:
+    """比较两轮时间视图，无返回值，命名空间漂移优先于启动数据漂移。"""
+    if before.time_namespace != after.time_namespace:
+        raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+    if before != after:
+        raise _LinuxTaskSourceError("BOOT_DRIFT")
+
+
+def _linux_open_metadata_observer(
+    handles: list[int], root: int, pid: int, controls: _LinuxCheckpoint, *,
+    before: _LinuxMetadataObserver | None = None,
+) -> _LinuxMetadataObserver:
+    """登记同域观察者及初始或复验时间对象，返回其私有视图，失证时拒绝。"""
+    code = "PROCFS_DOMAIN_UNPROVEN" if before is None else "PROCFS_DRIFT"
+    root_failures: tuple[_LinuxTaskCode, ...] = ("PROCFS_DOMAIN_UNPROVEN", "PROCFS_UNVERIFIED")
+    tid = _linux_native(controls, threading.get_native_id, code=code)
+    if type(tid) is not int or not 1 <= tid <= _LINUX_TASK_MAX_I31:
+        raise _LinuxTaskSourceError(code)
+    if before is not None and tid != before.tid:
+        raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+    with _linux_reclassify_proc(code, eligible=root_failures):
+        thread = _linux_observer_witness(handles, root, pid, tid, controls)
+        info, _ = _linux_open_proc_slot(handles, thread, "fdinfo", controls, directory=True, code=code)
+        data = _linux_read_at(info, str(root), controls, code=code)
+        mnt_id = _linux_one_number(
+            _linux_fields(data, frozenset({b"mnt_id"}), code)[b"mnt_id"], 1, _LINUX_TASK_MAX_U64, code,
+        )
+        if before is not None and mnt_id != before.mount_id:
+            raise _LinuxTaskSourceError("PROCFS_DRIFT")
+    ns_code = "PROCFS_DOMAIN_UNPROVEN" if before is None else "CLOCK_EPOCH_DRIFT"
+    with _linux_reclassify_proc(ns_code, eligible=_LINUX_TIME_FAILURES):
+        ns, _ = _linux_open_proc_component(handles, thread, "ns", controls, directory=True, code=ns_code)
+        ns_identity = _linux_metadata_time_namespace(handles, ns, tid, controls, code=ns_code)
+    if before is not None and ns_identity != before.view.time_namespace:
+        raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+    view = _linux_metadata_boot_view(root, ns_identity, controls)
+    if before is not None:
+        _linux_compare_metadata_view(before.view, view)
+    return _LinuxMetadataObserver(pid, tid, info, ns, mnt_id, view)
+
+
+def _linux_cwd_text(raw: bytes) -> str | None:
+    """仅返回 raw 的规范字面绝对路径，否则返回 None，不抛解码异常。"""
+    if not 1 <= len(raw) <= _LINUX_METADATA_PATH_LIMIT:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if (
+        not text.startswith("/")
+        or not unicodedata.is_normalized("NFC", text)
+        or any(unicodedata.category(char) in ("Cc", "Cf") for char in text)
+        or (text != "/" and any(part in ("", ".", "..") for part in text[1:].split("/")))
+    ):
+        return None
+    return text
+
+
+def _linux_prove_cwd_path(raw: bytes, target: os.stat_result, controls: _LinuxCheckpoint) -> str | None:
+    """从独立根逐字面分量确认 raw 指向 target，不能确认返回 None，控制或清理错误仍抛出。"""
+    if target.st_nlink == 0:
+        return None
+    text = _linux_cwd_text(raw)
+    if text is None:
+        return None
+    code = "CWD_UNPROVEN"
+    flags = _LINUX_METADATA_O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+    with _linux_holding() as fds:
+        try:
+            current = _linux_native(controls, partial(os.open, "/", flags), code=code, register=fds.append)
+            for part in (() if raw == b"/" else raw[1:].split(b"/")):
+                current = _linux_native(
+                    controls, partial(_linux_openat2_bytes, current, part, flags), code=code,
+                    register=fds.append, flavor="openat2",
+                )
+                _linux_close_all([fds.pop(0)], primary_failure=False)
+            found = _linux_native(controls, partial(os.fstat, current), code=code)
+        except _LinuxTaskSourceError as error:
+            # 在持有范围内处理可选路径失证，让关闭错误仍可向上传播。
+            if error.code in ("CWD_UNPROVEN", "PROCFS_UNVERIFIED"):
+                return None
+            raise
+    if stat.S_ISDIR(found.st_mode) and (found.st_dev, found.st_ino) == (target.st_dev, target.st_ino):
+        return text
+    return None
+
+
+def _linux_retain_cwd(text: str | None, budget: _StrictProcessReadBudgetV1) -> Path | None:
+    """扣一次已证明文字的 UTF-8 限额并返回 Path，超额时拒绝且不分配结果。"""
+    if text is None:
+        return None
+    size = len(text.encode("utf-8"))
+    if budget.remaining_retained_metadata_bytes < size:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    budget.remaining_retained_metadata_bytes -= size
+    return Path(text)
+
+
+def _linux_metadata_cwd(
+    target: int, controls: _LinuxCheckpoint,
+) -> tuple[_LinuxTaskIdentity, str, str | None]:
+    """读取内核 cwd vnode 及可独立确认的提示，返回身份、摘要、文字，失证时抛固定错误。"""
+    code = "CWD_UNPROVEN"
+    with _linux_holding() as fds:
+        _, info, raw = _linux_hold_magic_target(
+            fds, target, "cwd", controls, code, hint_limit=_LINUX_METADATA_PATH_LIMIT,
+        )
+        if not stat.S_ISDIR(info.st_mode):
+            raise _LinuxTaskSourceError(code)
+        return _linux_stat_identity(info), hashlib.sha256(raw).hexdigest(), _linux_prove_cwd_path(raw, info, controls)
+
+
+def _linux_metadata_executable(target: int, controls: _LinuxCheckpoint) -> _LinuxTaskIdentity:
+    """只以 O_PATH 确认运行 exe vnode，返回九字段身份，失证时抛固定错误。"""
+    code = "EXE_UNPROVEN"
+    with _linux_holding() as fds:
+        _, info, _ = _linux_hold_magic_target(fds, target, "exe", controls, code)
+        if not stat.S_ISREG(info.st_mode):
+            raise _LinuxTaskSourceError(code)
+        return _linux_stat_identity(info)
+
+
+def _linux_create_time(view: _LinuxMetadataView, row: _LinuxTaskRow) -> str:
+    """返回 view 中 row 的严格 IEEE754 时间投影，非有限正数时拒绝。"""
+    value = view.boot_time + row.start_ticks / view.ticks_per_second
+    if not math.isfinite(value) or value <= 0.0:
+        raise _LinuxTaskSourceError("BOOT_UNPROVEN")
+    return value.hex()
+
+
+class _LinuxMetadataCapture:
+    """绑定一次目标采样中的持有锚和两轮元数据。"""
+
+    def __init__(
+        self, handles: list[int], scope: _LinuxTaskScope, controls: _LinuxCheckpoint,
+    ) -> None:
+        """保存本次 handles、scope 和 controls，无返回，调用方须已验证观察者。"""
+        assert scope.observer is not None
+        self.handles = handles
+        self.scope = scope
+        self.observer = scope.observer
+        self.controls = controls
+        self.parent: _LinuxPidHold | None = None
+        self.snapshot: _LinuxMetadataRound | None = None
+        self.cwd_text: str | None = None
+
+    def _time(self) -> tuple[int, int]:
+        """复验证当前已证明的观测线程时间身份，变化或失证时拒绝。"""
+        code = "CLOCK_EPOCH_DRIFT"
+        with _linux_holding() as fds:
+            identity = _linux_metadata_time_namespace(
+                fds, self.observer.ns, self.observer.tid, self.controls, code=code,
+            )
+        if identity != self.observer.view.time_namespace:
+            raise _LinuxTaskSourceError(code)
+        return identity
+
+    def recheck_view(self) -> None:
+        """在本轮 FD/roster 之后复验观察者时间身份，无返回，失证时拒绝。"""
+        self._time()
+
+    def _view(self) -> _LinuxMetadataView:
+        """由同一持有根获取完整时间视图并和初始锚核对，变化时拒绝。"""
+        view = _linux_metadata_boot_view(self.scope.root, self._time(), self.controls)
+        _linux_compare_metadata_view(self.observer.view, view)
+        return view
+
+    def _target(self, expected: _LinuxTaskRow) -> _LinuxTaskRow:
+        """复核已持目标及其实际 leader，返回 row，变化时拒绝。"""
+        hold = self.scope.target
+        code = "PROCESS_DRIFT"
+        _linux_verify_pidfd(self.scope.info, hold.pidfd, hold.pid, self.controls)
+        with _linux_reclassify_proc(code, eligible=_LINUX_PID_FAILURES):
+            row = _linux_task_at(hold.directory, hold.pid, hold.pid, self.controls)
+        if row != expected or row.dead:
+            raise _LinuxTaskSourceError(code)
+        return row
+
+    def _parent(self, ppid: int) -> _LinuxTaskRow:
+        """持有或复验目标的实际 ppid，返回父 row，失证或漂移时拒绝。"""
+        hold = self.parent
+        code = "PARENT_UNPROVEN" if hold is None else "PROCESS_DRIFT"
+        if ppid == 0 or ppid == self.scope.target.pid or (hold is not None and ppid != hold.pid):
+            raise _LinuxTaskSourceError(code)
+        with _linux_reclassify_proc(code, eligible=_LINUX_PID_FAILURES):
+            if hold is None:
+                hold = _linux_hold_pid(self.handles, self.scope.root, ppid, self.controls, code=code)
+            _linux_verify_pidfd(self.scope.info, hold.pidfd, ppid, self.controls)
+            row = _linux_task_at(hold.directory, ppid, ppid, self.controls)
+        if row.dead or (self.snapshot is not None and row != self.snapshot.parent):
+            raise _LinuxTaskSourceError(code)
+        self.parent = hold
+        return row
+
+    def capture(self, leader: _LinuxTaskRow) -> None:
+        """按本轮 leader 取元数据并核对已有轮，失证不保留部分结果。"""
+        view = self._view()
+        target = self._target(leader)
+        parent = self._parent(target.ppid)
+        directory = self.scope.target.directory
+        cwd, hint, text = _linux_metadata_cwd(directory, self.controls)
+        executable = _linux_metadata_executable(directory, self.controls)
+        current = _LinuxMetadataRound(
+            view, target, parent, _linux_create_time(view, target), _linux_create_time(view, parent),
+            cwd, hint, executable,
+        )
+        previous = self.snapshot
+        if previous is not None:
+            if previous.executable_vnode != current.executable_vnode:
+                raise _LinuxTaskSourceError("EXE_SOURCE_MISMATCH")
+            if previous != current or self.cwd_text != text:
+                raise _LinuxTaskSourceError("PROCESS_DRIFT")
+        self.snapshot = current
+        self.cwd_text = text
+
+    def finish(self, tasks: _LinuxTaskSample, budget: _StrictProcessReadBudgetV1) -> _LinuxProcessMetadataSample:
+        """完成根、观察者和双方身份验证，扣最终路径预算并返回一份全部验收的结果。"""
+        snapshot = self.snapshot
+        parent = self.parent
+        assert snapshot is not None and parent is not None
+        fresh_root = _linux_fresh_root(self.handles, self.scope, self.controls)
+        fresh = _linux_open_metadata_observer(
+            self.handles, fresh_root, self.observer.pid, self.controls, before=self.observer,
+        )
+        target = self.scope.target
+        with _linux_reclassify_proc("PROCFS_DRIFT"):
+            _linux_verify_pidfd(fresh.info, target.pidfd, target.pid, self.controls)
+            _linux_reopen_pid(self.handles, fresh_root, target, self.controls, code="PROCFS_DRIFT")
+        row = self._target(snapshot.target)
+        with _linux_reclassify_proc("PROCESS_DRIFT", eligible=_LINUX_PID_FAILURES):
+            _linux_verify_pidfd(fresh.info, parent.pidfd, parent.pid, self.controls)
+            _linux_reopen_pid(self.handles, fresh_root, parent, self.controls, code="PROCESS_DRIFT")
+        self._parent(row.ppid)
+        _linux_check_roster(tasks.tasks, partial(_linux_roster, self.scope.tasks, target.pid, self.controls))
+        return _LinuxProcessMetadataSample(snapshot, _linux_retain_cwd(self.cwd_text, budget), tasks)
+
+
+def _linux_collect_metadata(
+    pid: int, controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+) -> _LinuxProcessMetadataSample:
+    """执行一次外部单目标元数据采样，成功返回完整结果，失证时抛固定错误。"""
+    if budget.available_held_fds < _LINUX_METADATA_HELD_FDS:
+        raise _LinuxTaskSourceError("RESOURCE_LIMIT")
+    budget.available_held_fds -= _LINUX_METADATA_HELD_FDS
+    try:
+        observer_pid = _linux_observer_pid(pid, controls)
+        _linux_metadata_profile(controls)
+        # 固定锚上限为 20 个（原根和新根各 8，外加目标与父重开）。临时
+        # 打开链最多 6 个，路径每步只保留两层，始终低于预留容量。
+        with _linux_holding() as handles:
+            scope = _linux_observation_scope(handles, pid, observer_pid, controls, metadata=True)
+            capture = _LinuxMetadataCapture(handles, scope, controls)
+            tasks = _linux_sample(
+                pid, partial(_linux_roster, scope.tasks, pid, controls),
+                partial(_linux_scan_table, scope.tasks, controls, budget=budget), controls,
+                capture_metadata=capture.capture, recheck_metadata_view=capture.recheck_view,
+            )
+            result = capture.finish(tasks, budget)
+    finally:
+        budget.available_held_fds += _LINUX_METADATA_HELD_FDS
+    controls.check()
+    return result
+
+
+def _read_linux_metadata_source(
+    *, pid: int, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1,
+) -> _LinuxProcessMetadataSample:
+    """私有单目标元数据入口，使用调用内预算，失败只抛固定进程观察错误。"""
+    known_pid = pid if type(pid) is int and 1 <= pid <= _LINUX_TASK_MAX_I31 else None
+    try:
+        _linux_validate_task_input(pid, controls)
+        checkpoint = _LinuxMetadataControls(controls, pid)
+        checkpoint.check()
+        return _linux_collect_metadata(pid, checkpoint, budget)
+    except _LinuxTaskSourceError as error:
+        code = error.code
+    raise StrictProcessObservationErrorV1(detail_code=code, pid=known_pid, tid=None, fd=None)

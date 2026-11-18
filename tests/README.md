@@ -1141,6 +1141,25 @@ sudo /usr/bin/unshare --mount --propagation private -- /usr/bin/python3 -I -B -c
 切断传播，核对常规 procfs 叶路径成功及 procfs 文件和 FIFO 的跨挂载拒绝。完整自身观测请求返回
 `SELF_UNPROVEN`，对应的已持目录原语由第一组独立覆盖。
 
+### F0_CORE P3 Linux 单目标元数据
+
+同一包装文件的主机用例覆盖有界读取与 EOF、观察者 PID 视图在目标查找前拒绝、时间代
+优先级、UTF-8 原字节逐段核对、共享 FD 访问预算、一次路径留存计费及关闭后的拒绝。
+
+沿用上节的隔离客体和候选复制方式，在客体中确认 `/opt` 与根目录属于同一挂载。
+本命令内含通过 `setpriv` 启动的无特权迁父用例，`candidate` 的目录须为 0555，文件
+须为 0444，测量数据写入独立目录。
+
+```bash
+sudo /usr/bin/python3 -I -B -c "$bootstrap" "$candidate" "$candidate/$fixture" --native-metadata
+```
+
+连续运行三次。这个入口通过同一生产双轮采样核对父子进程、时间视图、实际运行对象与 FD。
+合成夹具覆盖 NFC 路径和字面删除后缀、cwd 删除后路径复用、运行 exe 的同名替换、独立
+time namespace 的时钟投影和 PID 命名空间的 procfs 挂载视图。cwd 与迁父负例在 A 轮
+元数据、FD、roster、时间视图全部通过后触发，B 轮须拒绝。标准输出仅记录固定结果、
+合成范围和资源回收，进程身份、路径及原生 UUID 留在测试内部。
+
 ### F0_CORE P3 参数缓冲交接
 
 `tests/test_process_liveness.py` 的 S3a 用例向生产接管函数交付固定合成缓冲。

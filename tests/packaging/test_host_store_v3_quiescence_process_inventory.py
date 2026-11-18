@@ -1,8 +1,8 @@
-"""核对受控 Linux 进程的任务目录、逐线程凭据和文件描述符元数据。"""
+"""核对受控 Linux 进程的时间视图、原生对象、逐线程凭据和文件描述符。"""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import ctypes
 import errno
@@ -11,13 +11,15 @@ import json
 import os
 from pathlib import Path
 import selectors
+from shutil import copyfile
+import signal
 import stat as stat_module
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, get_native_id
 from time import monotonic, monotonic_ns, sleep
-from typing import IO, Literal
+from typing import IO, Literal, ParamSpec, TypedDict
 import unittest
 from unittest.mock import Mock, patch
 
@@ -76,6 +78,64 @@ _SOURCE_ROOT = _FIXTURE.parents[2]
 _EPOCH = "a" * 64
 _NATIVE_DEADLINE_NS = 8_000_000_000
 _UNPRIVILEGED_ID = 65534
+_META_TIME_OFFSET = 120
+_META_CHILD_READY = b"CWD_CHANGED\n"
+_META_CHDIR = b"change-cwd\n"
+_META_ECHO = b"SYNTHETIC_READY\n"
+_META_NAMESPACE_TIMEOUT = 12.0
+_META_NAMESPACE_WIRE_LIMIT = 640
+_META_OWNED_ROOT = "/opt"
+_META_UNSHARE = "/usr/bin/unshare"
+_META_PR_SET_SUBREAPER = 36
+_META_HELD_ALLOWANCE = 32
+_OpenArguments = ParamSpec("_OpenArguments")
+_META_NS_CASES = {
+    "clock": b"CLOCK_VIEW_VERIFIED\n",
+    "pid-inherited": b"PROCFS_DOMAIN_UNPROVEN\n",
+    "pid-private": b"PRIVATE_PID_VIEW_VERIFIED\n",
+    "reparent": b"PROCESS_DRIFT\n",
+}
+
+
+class _ClockViewWitness(TypedDict):
+    """自有进程间通过受控管道传递的时间视图比较输入。"""
+
+    boot_id: str
+    btime: int
+    time_namespace: tuple[int, int]
+    ticks_per_second: int
+    ticks: int
+    target_create: str
+    parent_create: str
+    parent_pid: int
+
+
+class _MetadataFdTracker:
+    """在原生测试中记录真实持有数量，交还后确认没有遗留。"""
+
+    def __init__(self) -> None:
+        """初始化独立计数和真实 close，无返回和异常。"""
+        self.live: set[int] = set()
+        self.peak = 0
+        self._close = os.close
+
+    def opening(self, opener: Callable[_OpenArguments, int]) -> Callable[_OpenArguments, int]:
+        """为 opener 记录实际返回的 FD，保持参数和错误不变。"""
+        def observed(*args: _OpenArguments.args, **kwargs: _OpenArguments.kwargs) -> int:
+            """调用真正 opener 并记录活跃 FD，打开失误原样抛出。"""
+            fd = opener(*args, **kwargs)
+            assert fd not in self.live
+            self.live.add(fd)
+            self.peak = max(self.peak, len(self.live))
+            return fd
+
+        return observed
+
+    def closing(self, fd: int) -> None:
+        """关闭真实 fd 并从追踪表移除，重复关闭或原生错误时拒绝。"""
+        assert fd in self.live
+        self._close(fd)
+        self.live.remove(fd)
 
 
 class _FixtureClock:
@@ -166,7 +226,7 @@ def _fixture_task(path: Path, tid: int, pid: int) -> source._LinuxTaskRow:
 
 
 
-def _parse_ready(line: bytes, expected_pid: int) -> tuple[int, int]:
+def _parse_ready(line: bytes, expected_pid: int | None) -> tuple[int, int]:
     """核对受控完整就绪行与 PID，返回 pid/tid，语法失配时抛固定错误。"""
     code = "TASK_ROSTER_UNPROVEN"
     if not line.endswith(b"\n") or len(line) > _READY_BYTES:
@@ -176,29 +236,36 @@ def _parse_ready(line: bytes, expected_pid: int) -> tuple[int, int]:
         raise source._LinuxTaskSourceError(code)
     pid = source._linux_decimal(parts[1], 1, _MAX_I31, code)
     tid = source._linux_decimal(parts[2], 1, _MAX_I31, code)
-    if pid != expected_pid:
+    if expected_pid is not None and pid != expected_pid:
         raise source._LinuxTaskSourceError(code)
     return pid, tid
 
 
-def _read_ready(stdout: IO[bytes], expected_pid: int) -> tuple[int, int]:
-    """在一次截止内读取 stdout 的有界握手，协议或时限失配时拒绝。"""
+def _read_fixture_line(stdout: IO[bytes], limit: int) -> bytes:
+    """在共同截止内读取单行有界握手，时限、截断或多行失配时拒绝。"""
     code = "TASK_ROSTER_UNPROVEN"
     deadline = monotonic() + _READY_SECONDS
     message = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(stdout, selectors.EVENT_READ)
-        while len(message) < _READY_BYTES:
+        while len(message) < limit:
             remaining = deadline - monotonic()
             if remaining <= 0 or not selector.select(remaining):
                 raise source._LinuxTaskSourceError(code)
-            block = os.read(stdout.fileno(), _READY_BYTES - len(message))
+            block = os.read(stdout.fileno(), limit - len(message))
             if not block or monotonic() > deadline:
                 raise source._LinuxTaskSourceError(code)
             message.extend(block)
             if b"\n" in message:
-                return _parse_ready(bytes(message), expected_pid)
+                if message.endswith(b"\n") and message.count(b"\n") == 1:
+                    return bytes(message)
+                break
     raise source._LinuxTaskSourceError(code)
+
+
+def _read_ready(stdout: IO[bytes], expected_pid: int | None) -> tuple[int, int]:
+    """读取并核对有界进程就绪行，有预期 PID 时要求精确相同。"""
+    return _parse_ready(_read_fixture_line(stdout, _READY_BYTES), expected_pid)
 
 
 def _reap_child(child: subprocess.Popen[bytes], *, primary_failure: bool) -> None:
@@ -313,11 +380,13 @@ def _shutdown_remaining(deadline: float) -> float:
     return remaining
 
 
-def _wait_output(child: subprocess.Popen[bytes], *, max_stdout: int = 0) -> bytes:
+def _wait_output(
+    child: subprocess.Popen[bytes], *, max_stdout: int = 0, timeout: float = _REAP_SECONDS,
+) -> bytes:
     """在共同截止内收取最多 max_stdout 字节并回收 child，协议失配时拒绝。"""
     assert child.stdin is not None and child.stdout is not None and child.stderr is not None
     code = "RESOURCE_CLOSE_FAILED"
-    deadline = monotonic() + _REAP_SECONDS
+    deadline = monotonic() + timeout
     output = bytearray()
     try:
         stdin = child.stdin
@@ -594,6 +663,446 @@ def _native_mount_boundary() -> None:
     print(json.dumps({
         "ordinary_proc_leaf_opened": True, "same_proc_filesystem_bind_rejected": True,
         "synthetic_fifo_bind_rejected": True, "processes_reaped": True, "temporary_root_removed": True,
+    }, sort_keys=True), flush=True)
+
+
+def _metadata_command(*arguments: str) -> tuple[str, ...]:
+    """为固定合成模式构造无站点配置的 Python 命令，无外部 I/O。"""
+    return (sys.executable, "-I", "-B", "-c", _BOOTSTRAP, str(_SOURCE_ROOT), str(_FIXTURE), *arguments)
+
+
+@contextmanager
+def _metadata_process(
+    command: tuple[str, ...], *, cwd: Path = Path("/"), pass_fds: tuple[int, ...] = (),
+) -> Iterator[subprocess.Popen[bytes]]:
+    """从空环境启动合成命令，结束时有界回收，保留主异常。"""
+    child = subprocess.Popen(
+        command, cwd=cwd, env={}, close_fds=True, pass_fds=pass_fds, bufsize=0,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    failed = False
+    try:
+        yield child
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        _reap_child(child, primary_failure=failed)
+
+
+def _metadata_target(workspace: Path, alternate: Path) -> None:
+    """在合成目录持有文件和两线程，按固定管道协议允许 cwd 变更。"""
+    with source._linux_holding() as handles:
+        input_fd = os.open(workspace / _ORIGINAL, _FILE_FLAGS)
+        handles.append(input_fd)
+        os.dup2(input_fd, _SLOT, inheritable=False)
+        handles.append(_SLOT)
+        ready, finished = Event(), Event()
+        tids: list[int] = []
+        thread = Thread(target=_profile_worker, args=("shared", input_fd, finished, ready, tids), daemon=True)
+        thread.start()
+        try:
+            assert ready.wait(_READY_SECONDS) and len(tids) == 1
+            print(f"READY {os.getpid()} {tids[0]}", flush=True)
+            control = sys.stdin.buffer.readline(_READY_BYTES)
+            if control == _META_CHDIR:
+                os.chdir(alternate)
+                sys.stdout.buffer.write(_META_CHILD_READY)
+                sys.stdout.buffer.flush()
+                control = sys.stdin.buffer.readline(_READY_BYTES)
+            assert control == _RELEASE
+        finally:
+            finished.set()
+            thread.join(_READY_SECONDS)
+        assert not thread.is_alive()
+
+
+def _read_metadata(
+    pid: int, budget: source._StrictProcessReadBudgetV1 | None = None,
+) -> source._LinuxProcessMetadataSample:
+    """从真实局部元数据入口读取自有 PID，失败时传播固定观察错误。"""
+    if budget is None:
+        budget = source._StrictProcessReadBudgetV1()
+    return source._read_linux_metadata_source(pid=pid, controls=_controls(), budget=budget)
+
+
+def _read_metadata_with_fd_peak(
+    pid: int, budget: source._StrictProcessReadBudgetV1,
+) -> source._LinuxProcessMetadataSample:
+    """原样执行实际元数据采集并核对同一次观察的真实持有容量。"""
+    tracker = _MetadataFdTracker()
+    with (
+        patch("os.open", tracker.opening(os.open)),
+        patch.object(source, "_linux_openat2_bytes", tracker.opening(source._linux_openat2_bytes)),
+        patch.object(source, "_linux_pidfd_open", tracker.opening(source._linux_pidfd_open)),
+        patch("os.close", tracker.closing),
+    ):
+        sample = _read_metadata(pid, budget)
+    assert 0 < tracker.peak <= _META_HELD_ALLOWANCE and not tracker.live
+    return sample
+
+
+def _verify_metadata_target(
+    child: subprocess.Popen[bytes], tid: int, observed: source._LinuxProcessMetadataSample, workspace: Path,
+) -> None:
+    """将返回的父子、时钟投影及双线程文件表与合成夹具的真值对齐。"""
+    pid, ppid = child.pid, os.getpid()
+    metadata = observed.metadata
+    assert metadata.target == _fixture_task(Path(_PROC) / str(pid), pid, pid)
+    assert metadata.parent == _fixture_task(Path(_PROC) / str(ppid), ppid, ppid)
+    assert metadata.target.ppid == ppid and not metadata.target.dead and not metadata.parent.dead
+    assert metadata.view.ticks_per_second == os.sysconf("SC_CLK_TCK")
+    assert metadata.target_create_time_ieee754_hex == (
+        metadata.view.boot_time + metadata.target.start_ticks / metadata.view.ticks_per_second
+    ).hex()
+    assert metadata.parent_create_time_ieee754_hex == (
+        metadata.view.boot_time + metadata.parent.start_ticks / metadata.view.ticks_per_second
+    ).hex()
+    assert tuple(row.tid for row in observed.task_source.tasks) == tuple(sorted((pid, tid)))
+    assert source._LinuxFdRow(_SLOT, source._linux_stat_identity((workspace / _ORIGINAL).stat())) in (
+        observed.task_source.table
+    )
+
+
+def _native_metadata_normal_and_deleted(workspace: Path) -> None:
+    """用真实观测读 NFC cwd，并验证删除后两个候选路径都无法替代旧 inode。"""
+    literal = workspace / "合成目录 (deleted)"
+    literal.mkdir()
+    budget = source._StrictProcessReadBudgetV1()
+    descriptor_limit = budget.remaining_descriptor_visits
+    held_limit = budget.available_held_fds
+    retained_limit = budget.remaining_retained_metadata_bytes
+    command = _metadata_command("--metadata-target", str(workspace), str(literal))
+    with _metadata_process(command, cwd=literal) as child:
+        assert child.stdout is not None
+        _, tid = _read_ready(child.stdout, child.pid)
+        assert tid != child.pid
+        pre = _read_metadata_with_fd_peak(child.pid, budget)
+        _verify_metadata_target(child, tid, pre, workspace)
+        assert pre.cwd_path == literal
+        assert pre.metadata.cwd_vnode == source._linux_stat_identity(literal.stat())
+        assert pre.metadata.executable_vnode == source._linux_stat_identity(Path(sys.executable).stat())
+        assert budget.available_held_fds == held_limit
+        assert budget.remaining_retained_metadata_bytes == retained_limit - len(os.fsencode(literal))
+        slots = len(pre.task_source.table)
+        assert budget.remaining_descriptor_visits == descriptor_limit - 2 * 2 * slots * 3
+        old_device, old_ino, *_ = pre.metadata.cwd_vnode
+
+        literal.rmdir()
+        literal.mkdir()
+        full_hint_collision = literal.with_name(literal.name + " (deleted)")
+        full_hint_collision.mkdir()
+        assert all(
+            (candidate.stat().st_dev, candidate.stat().st_ino) != (old_device, old_ino)
+            for candidate in (literal, full_hint_collision)
+        )
+        post = _read_metadata(child.pid, budget)
+        anchored = (Path(_PROC) / str(child.pid) / "cwd").stat()
+        assert anchored.st_nlink == 0
+        assert (anchored.st_dev, anchored.st_ino) == (old_device, old_ino)
+        assert post.cwd_path is None and post.metadata.cwd_vnode == source._linux_stat_identity(anchored)
+        assert budget.remaining_retained_metadata_bytes == retained_limit - len(os.fsencode(literal))
+        _write_control(child, _RELEASE)
+        assert _wait_output(child) == b""
+
+
+def _native_metadata_exe_replaced(workspace: Path) -> None:
+    """替换运行文件的字面路径，仍以 O_PATH 核对运行进程的旧对象。"""
+    executable, alternate = workspace / "owned-echo", workspace / "owned-replacement"
+    copyfile("/usr/bin/cat", executable)
+    copyfile("/usr/bin/false", alternate)
+    executable.chmod(0o700)
+    alternate.chmod(0o700)
+    original = executable.stat()
+    with _metadata_process((str(executable),), cwd=workspace) as child:
+        assert child.stdout is not None
+        _write_control(child, _META_ECHO)
+        assert _read_fixture_line(child.stdout, len(_META_ECHO)) == _META_ECHO
+        os.replace(alternate, executable)
+        replacement = executable.stat()
+        assert (original.st_dev, original.st_ino) != (replacement.st_dev, replacement.st_ino)
+        observed = _read_metadata(child.pid)
+        live_exe = (Path(_PROC) / str(child.pid) / "exe").stat()
+        assert live_exe.st_nlink == 0 and (live_exe.st_dev, live_exe.st_ino) == (original.st_dev, original.st_ino)
+        assert observed.metadata.executable_vnode == source._linux_stat_identity(live_exe)
+        assert _wait_output(child) == b""
+
+
+def _after_metadata_round_a(operation: Callable[[], None]) -> Callable[[source._LinuxMetadataCapture], None]:
+    """包裹生产 post-A 视图复验，只在真实检查成功后扰动自有目标一次。"""
+    recheck = source._LinuxMetadataCapture.recheck_view
+    triggered = False
+
+    def apply_once(capture: source._LinuxMetadataCapture) -> None:
+        """先调用 capture 的原生复验，再注入第一次成功后的受控动作。"""
+        nonlocal triggered
+        recheck(capture)
+        if not triggered:
+            triggered = True
+            operation()
+
+    return apply_once
+
+
+def _change_owned_cwd(child: subprocess.Popen[bytes], expected: Path) -> None:
+    """由合成管道令 child 切换 cwd 后独立验证 inode，未确认时拒绝返回。"""
+    assert child.stdout is not None
+    _write_control(child, _META_CHDIR)
+    assert _read_fixture_line(child.stdout, len(_META_CHILD_READY)) == _META_CHILD_READY
+    new_cwd = (Path(_PROC) / str(child.pid) / "cwd").stat()
+    target = expected.stat()
+    assert (new_cwd.st_dev, new_cwd.st_ino) == (target.st_dev, target.st_ino)
+
+
+def _native_metadata_cwd_drift(workspace: Path) -> None:
+    """真实 A 通过后才改变 cwd，核对 B 拒绝并回收各受控引用。"""
+    before, after = workspace / "before-cwd", workspace / "after-cwd"
+    before.mkdir()
+    after.mkdir()
+    command = _metadata_command("--metadata-target", str(workspace), str(after))
+    with _metadata_process(command, cwd=before) as child:
+        assert child.stdout is not None
+        _read_ready(child.stdout, child.pid)
+        with (
+            patch.object(
+                source._LinuxMetadataCapture, "recheck_view",
+                _after_metadata_round_a(lambda: _change_owned_cwd(child, after)),
+            ),
+            unittest.TestCase().assertRaisesRegex(source.StrictProcessObservationErrorV1, "^PROCESS_DRIFT$"),
+        ):
+            _read_metadata(child.pid)
+        _write_control(child, _RELEASE)
+        assert _wait_output(child) == b""
+
+
+def _run_metadata_namespace(
+    case: str, *, arguments: tuple[str, ...] = (), prefix: tuple[str, ...] = (), payload: bytes = b"",
+) -> None:
+    """运行子观察者并验证仅有预期的固定回执，超界或退出错误时拒绝。"""
+    expected = _META_NS_CASES[case]
+    command = (*prefix, *_metadata_command("--metadata-observer", case, *arguments))
+    with _metadata_process(command) as observer:
+        if payload:
+            _write_control(observer, payload)
+        assert _wait_output(observer, max_stdout=len(expected), timeout=_META_NAMESPACE_TIMEOUT) == expected
+
+
+def _native_metadata_clock_view(workspace: Path) -> None:
+    """在另一个测试 time namespace 观察同一自有目标，核对偏移与绝对时间。"""
+    command = _metadata_command("--metadata-target", str(workspace), str(workspace))
+    with _metadata_process(command, cwd=workspace) as target:
+        assert target.stdout is not None
+        _read_ready(target.stdout, target.pid)
+        baseline = _read_metadata(target.pid).metadata
+        witness: _ClockViewWitness = {
+            "boot_id": baseline.view.boot_id, "btime": baseline.view.boot_time,
+            "time_namespace": baseline.view.time_namespace, "ticks_per_second": baseline.view.ticks_per_second,
+            "ticks": baseline.target.start_ticks, "target_create": baseline.target_create_time_ieee754_hex,
+            "parent_create": baseline.parent_create_time_ieee754_hex, "parent_pid": os.getpid(),
+        }
+        payload = json.dumps(witness, sort_keys=True).encode("ascii") + b"\n"
+        assert len(payload) <= _META_NAMESPACE_WIRE_LIMIT
+        offset = str(_META_TIME_OFFSET)
+        _run_metadata_namespace(
+            "clock", arguments=(str(target.pid),), payload=payload,
+            prefix=(_META_UNSHARE, "--time", "--fork", "--kill-child", "--monotonic", offset, "--boottime", offset),
+        )
+        _write_control(target, _RELEASE)
+        assert _wait_output(target) == b""
+
+
+def _metadata_nested_clock(pid: int) -> None:
+    """用真实 metadata 在当前新 time namespace 验证固定协议内的合成见证。"""
+    # 只接受所属父通过受控 stdin 发送的一行，回执不输出这些原生元数据。
+    line = sys.stdin.buffer.readline(_META_NAMESPACE_WIRE_LIMIT + 1)
+    assert len(line) <= _META_NAMESPACE_WIRE_LIMIT and line.endswith(b"\n")
+    witness: _ClockViewWitness = json.loads(line)
+    observed = _read_metadata(pid).metadata
+    assert observed.view.boot_id == witness["boot_id"]
+    assert observed.view.time_namespace != tuple(witness["time_namespace"])
+    assert observed.view.ticks_per_second == witness["ticks_per_second"]
+    assert observed.view.boot_time - witness["btime"] == -_META_TIME_OFFSET
+    assert observed.target.start_ticks - witness["ticks"] == _META_TIME_OFFSET * witness["ticks_per_second"]
+    assert observed.target_create_time_ieee754_hex == witness["target_create"]
+    assert observed.parent_create_time_ieee754_hex == witness["parent_create"]
+    assert observed.parent.tid == observed.target.ppid == witness["parent_pid"]
+
+
+def _metadata_nested_pid_view(private: bool) -> None:
+    """检查隔离 PID 视图下的真实路径，错挂载必须先于目标查找拒绝。"""
+    assert os.getpid() == 1
+    if not private:
+        # 最大有符号值远高于该客体 pid_max，证明拒绝在任何目标查找前发生。
+        with (
+            patch.object(source, "_linux_pidfd_open", wraps=source._linux_pidfd_open) as opened,
+            patch.object(source, "_linux_open_proc_slot", wraps=source._linux_open_proc_slot) as proc,
+            unittest.TestCase().assertRaisesRegex(source.StrictProcessObservationErrorV1, "^PROCFS_DOMAIN_UNPROVEN$"),
+        ):
+            _read_metadata(_MAX_I31)
+        opened.assert_not_called()
+        assert all(entry.args[2] != str(_MAX_I31) for entry in proc.call_args_list)
+        return
+    with TemporaryDirectory(prefix="dayu-p3-private-pid-", dir=_META_OWNED_ROOT) as tmp:
+        workspace = Path(tmp)
+        (workspace / _ORIGINAL).write_bytes(b"synthetic metadata fixture")
+        with _metadata_process(_metadata_command("--metadata-target", tmp, tmp), cwd=workspace) as child:
+            assert child.stdout is not None
+            _, tid = _read_ready(child.stdout, child.pid)
+            observed = _read_metadata(child.pid)
+            _verify_metadata_target(child, tid, observed, workspace)
+            assert observed.metadata.parent.tid == 1
+            _write_control(child, _RELEASE)
+            assert _wait_output(child) == b""
+    assert not workspace.exists()
+
+
+def _metadata_adopted(read_fd: int) -> None:
+    """通知已就绪并等待自有 subreaper 关闭管道，EOF 后正常退出。"""
+    try:
+        print(f"READY {os.getpid()} {get_native_id()}", flush=True)
+        assert os.read(read_fd, 1) == b""
+    finally:
+        os.close(read_fd)
+
+
+def _metadata_intermediate_parent(read_fd: int) -> None:
+    """启动自有目标并将生命周期交给主观察者，以 EOF 触发确定的 reparent。"""
+    target = subprocess.Popen(
+        _metadata_command("--metadata-adopted", str(read_fd)),
+        env={}, cwd="/", close_fds=True, pass_fds=(read_fd,),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+    )
+    os.close(read_fd)
+    handed_off = False
+    try:
+        assert target.stdout is not None
+        pid, tid = _read_ready(target.stdout, target.pid)
+        print(f"READY {pid} {tid}", flush=True)
+        handed_off = True
+        assert sys.stdin.buffer.read(1) == b""
+    finally:
+        if handed_off:
+            assert target.stdout is not None
+            target.stdout.close()
+        else:
+            _reap_child(target, primary_failure=True)
+
+
+def _reap_adopted_target(pid: int, pidfd: int, *, primary_failure: bool) -> None:
+    """在 pidfd 可读后回收确切自有目标，必要时只经 pidfd 终止。"""
+    with selectors.DefaultSelector() as selector:
+        selector.register(pidfd, selectors.EVENT_READ)
+        if not selector.select(_REAP_SECONDS):
+            send_signal = _fixture_libc().pidfd_send_signal
+            send_signal.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+            send_signal.restype = ctypes.c_int
+            assert send_signal(pidfd, signal.SIGKILL, None, 0) == 0
+            assert selector.select(_REAP_SECONDS)
+        waited, status = os.waitpid(pid, 0)
+    assert waited == pid
+    if not primary_failure:
+        assert os.waitstatus_to_exitcode(status) == 0
+
+
+def _adopt_metadata_target(
+    parent: subprocess.Popen[bytes], proc: Path, pid: int, original: source._LinuxTaskRow,
+) -> None:
+    """在 A 轮核对全部通过后回收中间父并复核同一目标已迁父。"""
+    assert _wait_output(parent) == b""
+    current = _fixture_task(proc, pid, pid)
+    assert original.ppid == parent.pid and current.ppid == os.getpid() != original.ppid
+    assert current.start_ticks == original.start_ticks and not current.dead
+
+
+def _metadata_nested_reparent() -> None:
+    """以无特权 subreaper 在真实 A/B 边界触发迁父和固定拒绝。"""
+    _native_preflight(unprivileged=True)
+    prctl = _fixture_libc().prctl
+    prctl.argtypes = (ctypes.c_int,) + (ctypes.c_ulong,) * 4
+    prctl.restype = ctypes.c_int
+    assert prctl(_META_PR_SET_SUBREAPER, 1, 0, 0, 0) == 0
+    read_fd, write_fd = os.pipe()
+    pidfd: int | None = None
+    adopted_pid: int | None = None
+    failed = False
+    try:
+        with _metadata_process(_metadata_command("--metadata-parent", str(read_fd)), pass_fds=(read_fd,)) as parent:
+            assert parent.stdout is not None
+            pid, tid = _read_ready(parent.stdout, None)
+            assert pid == tid and pid > 1 and pid not in (os.getpid(), parent.pid)
+            adopted_pid, pidfd = pid, source._linux_pidfd_open(pid)
+            target = Path(_PROC) / str(pid)
+            original = _fixture_task(target, pid, pid)
+            with (
+                patch.object(
+                    source._LinuxMetadataCapture, "recheck_view",
+                    _after_metadata_round_a(lambda: _adopt_metadata_target(parent, target, pid, original)),
+                ),
+                unittest.TestCase().assertRaisesRegex(source.StrictProcessObservationErrorV1, "^PROCESS_DRIFT$"),
+            ):
+                _read_metadata(pid)
+            assert parent.returncode == 0
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        if pidfd is not None and adopted_pid is not None:
+            try:
+                _reap_adopted_target(adopted_pid, pidfd, primary_failure=failed)
+            finally:
+                os.close(pidfd)
+
+
+def _metadata_observer(case: str, arguments: tuple[str, ...]) -> None:
+    """执行固定子观察模式并只传递无身份的固定回执。"""
+    if case == "clock":
+        (pid,) = arguments
+        _metadata_nested_clock(int(pid))
+    else:
+        assert not arguments
+        if case in ("pid-inherited", "pid-private"):
+            _metadata_nested_pid_view(private=case == "pid-private")
+        elif case == "reparent":
+            _metadata_nested_reparent()
+        else:
+            raise AssertionError("unsupported metadata observer case")
+    sys.stdout.buffer.write(_META_NS_CASES[case])
+    sys.stdout.buffer.flush()
+
+
+def _native_metadata() -> None:
+    """运行同一原生元数据入口的隔离合成场景，所有合成资源回收后输出。"""
+    _native_preflight()
+    with TemporaryDirectory(prefix="dayu-p3-metadata-", dir=_META_OWNED_ROOT) as temp:
+        workspace = Path(temp)
+        (workspace / _ORIGINAL).write_bytes(b"synthetic metadata fixture")
+        _native_metadata_normal_and_deleted(workspace)
+        _native_metadata_exe_replaced(workspace)
+        _native_metadata_clock_view(workspace)
+        _native_metadata_cwd_drift(workspace)
+    assert not workspace.exists()
+    common = (_META_UNSHARE, "--pid", "--fork", "--kill-child")
+    _run_metadata_namespace("pid-inherited", prefix=common)
+    _run_metadata_namespace("pid-private", prefix=(*common, "--mount", "--propagation", "private", "--mount-proc"))
+    _run_metadata_namespace(
+        "reparent",
+        prefix=("/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"),
+    )
+    cases = {
+        "native_view_and_nfc_cwd": "SAMPLE_ACCEPTED",
+        "deleted_cwd_keeps_original_vnode": "SAMPLE_ACCEPTED",
+        "replaced_exe_keeps_running_vnode": "SAMPLE_ACCEPTED",
+        "stable_alternate_clock_view": "SAMPLE_ACCEPTED",
+        "inherited_proc_view": "PROCFS_DOMAIN_UNPROVEN",
+        "private_proc_view": "SAMPLE_ACCEPTED",
+        "cwd_changes_between_rounds": "PROCESS_DRIFT",
+        "parent_changes_between_rounds": "PROCESS_DRIFT",
+    }
+    print(json.dumps({
+        "cases": cases, "case_count": len(cases), "synthetic_only": True,
+        "processes_reaped": True, "temporary_root_removed": True,
     }, sort_keys=True), flush=True)
 
 
@@ -1196,17 +1705,411 @@ class TestTaskSourceContracts(unittest.TestCase):
                     stream.close.assert_called_once_with()
 
 
+class TestMetadataSourceContracts(unittest.TestCase):
+    """以纯合成输入验证相同进程元数据实现的边界。"""
+
+    def test_boot_projection_requires_canonical_bytes(self) -> None:
+        """保留完整 UUID 与唯一 btime，畸形大小写、行数和数值拒绝。"""
+        boot = b"12345678-a19c-4321-a321-ffeeaabbcc00\n"
+        self.assertEqual(source._linux_parse_boot_id(boot), boot[:-1].decode("ascii"))
+        self.assertEqual(source._linux_parse_boot_time(b"cpu 1 2 3\nbtime 1700000000\nprocesses 19\n"), 1700000000)
+        for bad in (boot[:-1], boot.upper(), b" " + boot, boot + b"\n", b"\0" + boot):
+            with self.subTest(rule="boot_id"), self.assertRaisesRegex(source._LinuxTaskSourceError, "^BOOT_UNPROVEN$"):
+                source._linux_parse_boot_id(bad)
+        for bad in (
+            b"", b"btime 1\nbtime 2\n", b"btime 0001\n", b"btime +1\n", b"btime 0\n",
+            b"btime 1 2\n", b"btime 1700000000", b"btime 17x\n",
+        ):
+            with self.subTest(rule="btime"), self.assertRaisesRegex(source._LinuxTaskSourceError, "^BOOT_UNPROVEN$"):
+                source._linux_parse_boot_time(bad)
+
+    def test_namespace_status_requires_singleton_native_projection(self) -> None:
+        """同名数字也须证明只有当前 PID 层，缺失、重名和错身份拒绝。"""
+        leader = b"Pid:\t12\nTgid:\t12\nNSpid:\t12\nNStgid:\t12\n"
+        worker = b"Pid:\t13\nTgid:\t12\nNSpid:\t13\nNStgid:\t12\n"
+        source._linux_verify_pid_view_status(leader, pid=12, tid=12)
+        source._linux_verify_pid_view_status(worker, pid=12, tid=13)
+        for bad in (
+            worker.replace(b"NSpid:\t13", b"NSpid:\t13\t13"),
+            worker.replace(b"NStgid:\t12", b"NStgid:\t12\t12"),
+            worker.removesuffix(b"NStgid:\t12\n"),
+            worker + b"NSpid:\t13\n",
+            worker.replace(b"NSpid:\t13", b"NSpid:\t013"),
+            worker.replace(b"Pid:\t13", b"Pid:\t12", 1),
+            worker.replace(b"Tgid:\t12", b"Tgid:\t99", 1),
+        ):
+            with self.subTest(rule="pid_view"), self.assertRaisesRegex(
+                source._LinuxTaskSourceError, "^PROCFS_DOMAIN_UNPROVEN$",
+            ):
+                source._linux_verify_pid_view_status(bad, pid=12, tid=13)
+
+    def test_mismatched_namespace_is_rejected_before_target_lookup(self) -> None:
+        """用真实观察者验证拒绝多层向量，所有先前登记的 FD 均关闭。"""
+        leader = b"Pid:\t12\nTgid:\t12\nNSpid:\t12\nNStgid:\t12\n"
+        worker = b"Pid:\t13\nTgid:\t12\nNSpid:\t13\t13\nNStgid:\t12\n"
+
+        def root(handles: list[int], controls: source._LinuxCheckpoint) -> tuple[int, tuple[int, int]]:
+            """登记合成 root 后返回固定身份，无原生打开。"""
+            handles.append(40)
+            return 40, (4, 5)
+
+        def link(
+            handles: list[int], directory: int, name: str, controls: source._LinuxCheckpoint,
+            code: source._LinuxTaskCode,
+        ) -> tuple[int, tuple[int, int, int]]:
+            """登记固定合成链接，无原生打开，未知链接断言失败。"""
+            assert directory == 40 and name in ("self", "thread-self") and code == "PROCFS_DOMAIN_UNPROVEN"
+            handle = 41 if name == "self" else 42
+            handles.append(handle)
+            return handle, (4, handle, stat_module.S_IFLNK)
+
+        def slot(
+            handles: list[int], parent: int, name: str, controls: source._LinuxCheckpoint, *,
+            directory: bool, code: source._LinuxTaskCode,
+        ) -> tuple[int, os.stat_result]:
+            """登记合成数字目录链，只接受真实步骤所预期的输入。"""
+            assert directory is True and code == "PROCFS_DOMAIN_UNPROVEN"
+            handle = {(40, "12"): 43, (43, "task"): 44, (44, "13"): 45}[parent, name]
+            handles.append(handle)
+            return handle, os.stat_result((stat_module.S_IFDIR, handle, 4, 1, 0, 0, 0, 0, 0, 0))
+
+        budget = source._StrictProcessReadBudgetV1()
+        held_limit = budget.available_held_fds
+        with (
+            patch.object(source, "_linux_observer_pid", return_value=12),
+            patch.object(source, "_linux_metadata_profile"),
+            patch.object(source.threading, "get_native_id", return_value=13),
+            patch.object(source, "_linux_proc_root", side_effect=root),
+            patch.object(source, "_linux_metadata_hold_link", side_effect=link),
+            patch.object(source, "_linux_metadata_hint", side_effect=(b"12", b"12/task/13")),
+            patch.object(source, "_linux_open_proc_slot", side_effect=slot),
+            patch.object(source, "_linux_read_at", side_effect=(leader, worker)),
+            patch.object(source, "_linux_hold_pid") as hold,
+            patch("os.close") as close,
+            self.assertRaisesRegex(source.StrictProcessObservationErrorV1, "^PROCFS_DOMAIN_UNPROVEN$"),
+        ):
+            _read_metadata(45, budget)
+        hold.assert_not_called()
+        self.assertEqual([entry.args for entry in close.call_args_list], [(44,), (43,), (42,), (41,), (45,), (40,)])
+        self.assertEqual(budget.available_held_fds, held_limit)
+
+    def test_fresh_root_does_not_reclassify_a_clock_error(self) -> None:
+        """复验根时仅重映射来源失证，取消和时间代仍保持原固定码。"""
+        view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
+        before = source._LinuxMetadataObserver(12, 13, 9, 10, 11, view)
+        codes: tuple[tuple[source._LinuxTaskCode, source._LinuxTaskCode], ...] = (
+            ("PROCFS_DOMAIN_UNPROVEN", "PROCFS_DRIFT"), ("PROCFS_UNVERIFIED", "PROCFS_DRIFT"),
+            ("CLOCK_EPOCH_DRIFT", "CLOCK_EPOCH_DRIFT"), ("CANCELLED", "CANCELLED"),
+        )
+        for initial, final in codes:
+            with (
+                self.subTest(code=initial),
+                patch.object(source.threading, "get_native_id", return_value=13),
+                patch.object(source, "_linux_observer_witness", side_effect=source._LinuxTaskSourceError(initial)),
+                patch.object(source, "_linux_metadata_boot_view") as boot,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{final}$"),
+            ):
+                source._linux_open_metadata_observer([], 40, 12, _controls(), before=before)
+            boot.assert_not_called()
+
+    def test_cwd_hint_keeps_literal_nfc_utf8_and_rejects_noncanonical_paths(self) -> None:
+        """接受根和字面目录，拒绝无效 UTF-8、分量及归一化别名。"""
+        for valid in ("/", "/合成/é (deleted)", "/single space ", "/a/.../b"):
+            with self.subTest(valid=valid):
+                self.assertEqual(source._linux_cwd_text(valid.encode("utf-8")), valid)
+        for raw in (
+            b"", b"relative", b"//absolute", b"/one//two", b"/one/", b"/one/./two", b"/one/../two",
+            b"/bad\xff", b"/bad\0", b"/line\nbreak", "/e\u0301".encode(), "/zero\u200b".encode(),
+        ):
+            with self.subTest(rule="cwd_hint"):
+                self.assertIsNone(source._linux_cwd_text(raw))
+
+    def test_optional_cwd_refusal_keeps_cleanup_errors_visible(self) -> None:
+        """越挂载可降级，关闭失败须传播，已有取消时仍保留取消。"""
+        descriptor = 42
+        vnode = os.stat_result((stat_module.S_IFDIR, 81, 4, 2, 0, 0, 0, 0, 0, 0))
+        cases = (
+            (False, None, None),
+            (True, None, "RESOURCE_CLOSE_FAILED"),
+            (True, source._LinuxTaskSourceError("CANCELLED"), "CANCELLED"),
+        )
+        for close_fails, checkpoint_error, expected in cases:
+            checkpoint = Mock(spec=source._LinuxCheckpoint)
+            checkpoint.check.side_effect = (None, None, None, checkpoint_error)
+            with (
+                self.subTest(close_fails=close_fails, expected=expected),
+                patch("os.open", return_value=descriptor),
+                patch.object(source, "_linux_openat2_bytes", side_effect=OSError(errno.EXDEV, "synthetic mount")),
+                patch("os.fstat") as identity,
+                patch("os.close", side_effect=OSError(errno.EIO, "synthetic close") if close_fails else None) as close,
+            ):
+                if expected is None:
+                    self.assertIsNone(source._linux_prove_cwd_path(b"/mountpoint", vnode, checkpoint))
+                else:
+                    with self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"):
+                        source._linux_prove_cwd_path(b"/mountpoint", vnode, checkpoint)
+            identity.assert_not_called()
+            close.assert_called_once_with(descriptor)
+
+    def test_retained_path_is_charged_as_utf8_before_construction(self) -> None:
+        """最终路径按 UTF-8 原字节一次计费，额度不足时不构造 Path。"""
+        candidate = "/合成/é"
+        byte_count = len(candidate.encode("utf-8"))
+        budget = source._StrictProcessReadBudgetV1(remaining_retained_metadata_bytes=byte_count)
+        with patch.object(source, "Path", wraps=Path) as path_factory:
+            self.assertIsNone(source._linux_retain_cwd(None, budget))
+            path_factory.assert_not_called()
+            self.assertEqual(source._linux_retain_cwd(candidate, budget), Path(candidate))
+            path_factory.assert_called_once_with(candidate)
+        self.assertEqual(budget.remaining_retained_metadata_bytes, 0)
+        budget = source._StrictProcessReadBudgetV1(remaining_retained_metadata_bytes=byte_count - 1)
+        with (
+            patch.object(source, "Path", wraps=Path) as path_factory,
+            self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_LIMIT$"),
+        ):
+            source._linux_retain_cwd(candidate, budget)
+        path_factory.assert_not_called()
+        self.assertEqual(budget.remaining_retained_metadata_bytes, byte_count - 1)
+
+    def test_raw_utf8_segments_reach_openat2_and_match_final_vnode(self) -> None:
+        """逐分量验证字面 UTF-8，遇 symlink、跨挂载和 inode 不同均不认路径。"""
+        raw = "/合成/é (deleted)".encode("utf-8")
+        expected_flags = os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC | 0x200000
+        vnode = os.stat_result((stat_module.S_IFDIR, 81, 4, 2, 0, 0, 0, 0, 0, 0))
+        other = os.stat_result((stat_module.S_IFDIR, 82, 4, 2, 0, 0, 0, 0, 0, 0))
+        for opened, found, expected in (
+            ((41, 42), vnode, raw.decode("utf-8")), ((41, 42), other, None),
+            ((41, OSError(errno.ELOOP, "synthetic symlink")), vnode, None),
+            ((41, OSError(errno.EXDEV, "synthetic mount")), vnode, None),
+        ):
+            with (
+                self.subTest(expected=expected), patch.object(os, "O_PATH", 0x200000, create=True),
+                patch("os.open", return_value=40) as root,
+                patch.object(source, "_linux_openat2_bytes", side_effect=opened) as components,
+                patch("os.fstat", return_value=found) as identity, patch("os.close") as close,
+            ):
+                self.assertEqual(source._linux_prove_cwd_path(raw, vnode, _controls()), expected)
+            root.assert_called_once_with("/", expected_flags)
+            self.assertEqual([entry.args for entry in components.call_args_list], [
+                (40, "合成".encode("utf-8"), expected_flags), (41, "é (deleted)".encode("utf-8"), expected_flags),
+            ])
+            opened_leaf = type(opened[-1]) is int
+            self.assertEqual([entry.args for entry in close.call_args_list], [(40,), (41,), (42,)] if opened_leaf else [(40,), (41,)])
+            self.assertEqual(identity.call_count, int(opened_leaf))
+
+    def test_native_read_limits_require_eof_and_one_rejection_byte(self) -> None:
+        """64 KiB 与 128 字节正文到上限后仍核 EOF，额外一个字节即拒绝。"""
+        for limit in (_METADATA_LIMIT, 128):
+            chunks = tuple(b"x" * min(_BATCH_BYTES, limit - index) for index in range(0, limit, _BATCH_BYTES))
+            with patch("os.read", side_effect=(*chunks, b"")) as read:
+                self.assertEqual(source._linux_read_bounded(17, limit, _controls(), "BOOT_UNPROVEN"), b"x" * limit)
+            self.assertEqual(read.call_args.args, (17, 1))
+            with (
+                patch("os.read", side_effect=(*chunks, b"x")) as read,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_LIMIT$"),
+            ):
+                source._linux_read_bounded(17, limit, _controls(), "BOOT_UNPROVEN")
+            self.assertEqual(read.call_args.args, (17, 1))
+
+    def test_held_link_limit_does_not_truncate(self) -> None:
+        """原生 readlinkat 边界等值接受，超过 4096 字节拒绝。"""
+        limit = 4096
+
+        def fill(fd: int, buffer: ctypes.Array[ctypes.c_char]) -> int:
+            """在合成原生缓冲装入精确上限并返回长度。"""
+            assert fd == 19 and len(buffer) == limit + 1
+            buffer.value = b"x" * limit
+            return limit
+
+        with patch.object(source, "_linux_metadata_readlink", side_effect=fill):
+            self.assertEqual(source._linux_metadata_hint(19, _controls(), "CWD_UNPROVEN", limit), b"x" * limit)
+        with (
+            patch.object(source, "_linux_metadata_readlink", return_value=limit + 1),
+            self.assertRaisesRegex(source._LinuxTaskSourceError, "^RESOURCE_LIMIT$"),
+        ):
+            source._linux_metadata_hint(19, _controls(), "CWD_UNPROVEN", limit)
+
+    def test_held_capacity_is_reserved_before_any_proc_access(self) -> None:
+        """不足预留容量时不触发任何进程读取，预算仍为调用前状态。"""
+        budget = source._StrictProcessReadBudgetV1(available_held_fds=_META_HELD_ALLOWANCE - 1)
+        with (
+            patch.object(source, "_linux_observer_pid") as observer,
+            patch.object(source, "_linux_proc_root") as root,
+            self.assertRaisesRegex(source.StrictProcessObservationErrorV1, "^RESOURCE_LIMIT$"),
+        ):
+            _read_metadata(_MAX_I31, budget)
+        observer.assert_not_called()
+        root.assert_not_called()
+        self.assertEqual(budget.available_held_fds, _META_HELD_ALLOWANCE - 1)
+
+    def test_parent_zero_and_self_never_open_parent_handles(self) -> None:
+        """目标没有可信父身份时拒绝，在父来源失证前不打开任何句柄。"""
+        view = source._LinuxMetadataView("12345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100)
+        observer = source._LinuxMetadataObserver(11, 11, 41, 42, 43, view)
+        scope = source._LinuxTaskScope(
+            40, (4, 5), 41, source._LinuxPidHold(12, 44, 45, (4, 6)), 46, observer,
+        )
+        capture = source._LinuxMetadataCapture([], scope, _controls())
+        for ppid in (0, 12):
+            with (
+                self.subTest(ppid=ppid), patch.object(source, "_linux_hold_pid") as hold,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, "^PARENT_UNPROVEN$"),
+            ):
+                capture._parent(ppid)
+            hold.assert_not_called()
+            self.assertIsNone(capture.parent)
+
+    def test_shared_fd_visit_budget_is_charged_before_the_first_stat(self) -> None:
+        """真实槽访问失败仍保留首次 3 项费用，额度不足的槽绝不访问。"""
+        zeros: source._LinuxTaskIds = (0, 0, 0, 0)
+        row = source._LinuxTaskRow(12, 12, 5, 8, zeros, zeros, False)
+        for available in (2, 3):
+            budget = source._StrictProcessReadBudgetV1(remaining_descriptor_visits=available)
+            expected = "RESOURCE_LIMIT" if available == 2 else "FD_GONE"
+            with (
+                self.subTest(available=available),
+                patch.object(source, "_linux_open_proc_slot", side_effect=((40, None), (41, None))),
+                patch.object(source, "_linux_task_at", return_value=row),
+                patch.object(source, "_linux_read_numeric_directory", return_value=(3,)),
+                patch.object(source, "_linux_slot_stat", side_effect=source._LinuxTaskSourceError("FD_GONE")) as stat_slot,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"),
+            ):
+                source._linux_scan_table(39, _controls(), row, 3, budget=budget)
+            self.assertEqual(stat_slot.call_count, int(available == 3))
+            self.assertEqual(budget.remaining_descriptor_visits, 0 if available == 3 else 2)
+
+    def test_mixed_scan_interleaves_metadata_with_original_roster_and_fd(self) -> None:
+        """验证 A/B 元数据均走原有 FD 和 roster，底层失败终止后续全部步骤。"""
+        zeros: source._LinuxTaskIds = (0, 0, 0, 0)
+        leader = source._LinuxTaskRow(12, 12, 5, 8, zeros, zeros, False)
+        worker = source._LinuxTaskRow(13, 12, 5, 9, zeros, zeros, False)
+        rows = leader, worker
+        table = (source._LinuxFdRow(4, (1,)),)
+        expected = ["roster", leader, 12, 13, "roster", "view", leader, 12, 13, "roster", "view"]
+        for fail in (False, True):
+            trace: list[str | int | source._LinuxTaskRow] = []
+
+            def roster() -> tuple[source._LinuxTaskRow, ...]:
+                """记录一次真正注入的 roster 读取并返回固定合成任务。"""
+                trace.append("roster")
+                return rows
+
+            def scan(row: source._LinuxTaskRow, remaining: int) -> tuple[source._LinuxFdRow, ...]:
+                """记录逐线程 FD 扫描，并可在第一个真实扫描点拒绝。"""
+                assert remaining >= 3
+                trace.append(row.tid)
+                if fail:
+                    raise source._LinuxTaskSourceError("FD_GONE")
+                return table
+
+            def read() -> source._LinuxTaskSample:
+                """从生产共享入口执行注入的两轮，原固定错误原样传播。"""
+                return source._linux_sample(
+                    12, roster, scan, _controls(),
+                    capture_metadata=trace.append, recheck_metadata_view=lambda: trace.append("view"),
+                )
+            if fail:
+                with self.assertRaisesRegex(source._LinuxTaskSourceError, "^FD_GONE$"):
+                    read()
+                self.assertEqual(trace, expected[:3])
+            else:
+                self.assertEqual(read(), source._LinuxTaskSample(rows, table))
+                self.assertEqual(trace, expected)
+
+    def test_retention_is_not_refunded_on_close_or_final_control_failure(self) -> None:
+        """已计最终文字后失败不退款，所有持有额度只归还一次。"""
+        name = "/合成"
+        encoded = len(name.encode("utf-8"))
+        for trigger in ("RESOURCE_CLOSE_FAILED", "DEADLINE_EXCEEDED"):
+            budget = source._StrictProcessReadBudgetV1(
+                available_held_fds=_META_HELD_ALLOWANCE, remaining_retained_metadata_bytes=encoded,
+            )
+            controls = Mock()
+            controls.check.side_effect = source._LinuxTaskSourceError("DEADLINE_EXCEEDED")
+            capture = Mock()
+
+            def finish(tasks: source._LinuxTaskSample, actual_budget: source._StrictProcessReadBudgetV1) -> Path | None:
+                """沿用真实留存函数模拟已验证轮次的最终 Path 计费。"""
+                assert actual_budget is budget and actual_budget.available_held_fds == 0
+                return source._linux_retain_cwd(name, actual_budget)
+
+            def hold(
+                handles: list[int], pid: int, observer: int, checkpoint: source._LinuxCheckpoint, *, metadata: bool,
+            ) -> Mock:
+                """单独登记一个合成 FD，拒绝绕过元数据预留。"""
+                assert metadata is True and budget.available_held_fds == 0
+                handles.append(40)
+                return Mock(spec=source._LinuxTaskScope)
+
+            capture.finish.side_effect = finish
+            with (
+                self.subTest(trigger=trigger), patch.object(source, "_linux_observer_pid", return_value=11),
+                patch.object(source, "_linux_metadata_profile"),
+                patch.object(source, "_linux_observation_scope", side_effect=hold),
+                patch.object(source, "_linux_sample"),
+                patch.object(source, "_LinuxMetadataCapture", return_value=capture),
+                patch("os.close", side_effect=OSError("synthetic close") if trigger == "RESOURCE_CLOSE_FAILED" else None) as close,
+                self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{trigger}$"),
+            ):
+                source._linux_collect_metadata(12, controls, budget)
+            close.assert_called_once_with(40)
+            self.assertEqual(budget.available_held_fds, _META_HELD_ALLOWANCE)
+            self.assertEqual(budget.remaining_retained_metadata_bytes, 0)
+            self.assertEqual(controls.check.call_count, int(trigger == "DEADLINE_EXCEEDED"))
+
+    def test_time_namespace_drift_precedes_btime_change(self) -> None:
+        """跨时间视图同时变化时优先报告时钟代，单独的 boot 漂移另拒绝。"""
+        boot = "12345678-a19c-4321-a321-ffeeaabbcc00"
+        before = source._LinuxMetadataView(boot, (4, 10), 200, 100)
+        source._linux_compare_metadata_view(before, before)
+        for after, expected in (
+            (source._LinuxMetadataView(boot, (4, 11), 80, 100), "CLOCK_EPOCH_DRIFT"),
+            (source._LinuxMetadataView(boot, (4, 10), 80, 100), "BOOT_DRIFT"),
+            (source._LinuxMetadataView("02345678-a19c-4321-a321-ffeeaabbcc00", (4, 10), 200, 100), "BOOT_DRIFT"),
+        ):
+            with self.subTest(code=expected), self.assertRaisesRegex(source._LinuxTaskSourceError, f"^{expected}$"):
+                source._linux_compare_metadata_view(before, after)
+
+    def test_native_profile_failure_has_no_partial_metadata(self) -> None:
+        """在不支持的 profile 上拒绝启动源读取，只返回固定观察错误。"""
+        with (
+            patch.object(source, "_linux_profile", side_effect=source._LinuxTaskSourceError("ABI_UNSUPPORTED")),
+            patch.object(source, "_linux_proc_root") as opened,
+            patch.object(source, "_linux_pidfd_open") as pidfd,
+            self.assertRaisesRegex(source.StrictProcessObservationErrorV1, "^ABI_UNSUPPORTED$") as failure,
+        ):
+            _read_metadata(_MAX_I31)
+        self.assertEqual(failure.exception.pid, _MAX_I31)
+        self.assertIsNone(failure.exception.tid)
+        self.assertIsNone(failure.exception.fd)
+        self.assertIsNone(failure.exception.__context__)
+        self.assertIsNone(failure.exception.__cause__)
+        opened.assert_not_called()
+        pidfd.assert_not_called()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] in {"--native", "--native-unprivileged", "--native-mount-boundary"}:
-        native_cases = {
-            "--native": _native,
-            "--native-unprivileged": _native_unprivileged,
-            "--native-mount-boundary": _native_mount_boundary,
-        }
+    native_cases = {
+        "--native": _native,
+        "--native-unprivileged": _native_unprivileged,
+        "--native-mount-boundary": _native_mount_boundary,
+        "--native-metadata": _native_metadata,
+    }
+    if len(sys.argv) == 2 and sys.argv[1] in native_cases:
         try:
             native_cases[sys.argv[1]]()
         except source._LinuxTaskSourceError as error:
             raise SystemExit(error.code) from None
+        except source.StrictProcessObservationErrorV1 as error:
+            raise SystemExit(error.detail_code) from None
+    elif len(sys.argv) == 4 and sys.argv[1] == "--metadata-target":
+        _metadata_target(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-parent":
+        _metadata_intermediate_parent(int(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--metadata-adopted":
+        _metadata_adopted(int(sys.argv[2]))
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--metadata-observer":
+        _metadata_observer(sys.argv[2], tuple(sys.argv[3:]))
     elif len(sys.argv) == 4 and sys.argv[1] == "--child":
         _, _, mode, path = sys.argv
         if mode == "self":
