@@ -57,6 +57,7 @@ _V6_PINS = {
 _CANDIDATE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/job-owner-access.sql"
 _CANDIDATE_SHA = "bece54368c933f5a45e44006da18b03427466834a43ae845b8a5478e17809f65"
 _PURPOSE = "investment.shadow.simulation.execute"
+_DEFAULT_GRANT_BASE = 5200
 _DESCRIPTOR = JobHandlerDescriptor(
     job_type=f"{_PURPOSE}.v1",
     payload_schema_name="shadow_execution_request.v1",
@@ -181,9 +182,23 @@ def _seed_request(
     admin: Engine, *, request_proposal_sha: str | None = None,
     seal_fixture: Callable[[Connection, dict[str, SqlScalar]], str] | None = None,
     retained_proposal: dict[str, SqlScalar] | None = None,
-    enqueue_job: bool = True,
+    enqueue_job: bool = True, grant_base: int = _DEFAULT_GRANT_BASE,
 ) -> tuple[dict[str, SqlScalar], UUID]:
-    """准备合成提案、授权和定义，可选择先建 Job；返回调用参数及授权 ID。"""
+    """准备合成提案、授权和定义。
+
+    Args:
+        admin: 隔离管理引擎。
+        request_proposal_sha: 可选的请求提案摘要。
+        seal_fixture: 可选的合成提案封存函数。
+        retained_proposal: 已封存的现有提案键。
+        enqueue_job: 是否同时建立作业。
+        grant_base: 全库唯一的合成授权身份基数。
+    Returns:
+        调用参数及授权 ID。
+    Raises:
+        AssertionError: 合成提案范围或返回值失配。
+        DBAPIError: 隔离库拒绝合成父链。
+    """
     if retained_proposal is None:
         portfolio, receipt = genesis._parents_and_genesis(admin)
         tenant = portfolio["tenant_id"]
@@ -223,7 +238,7 @@ def _seed_request(
             INSERT INTO dayu_platform.api_tokens (id, tenant_id, user_id, name, token_hash, status, expires_at)
             VALUES (:token, :tenant, :actor, 'Synthetic bearer', :bearer_sha, 'active', clock_timestamp() + interval '1 hour')
         """), {**params, "bearer_sha": sha256(raw_bearer).hexdigest()})
-        grant = _add_grant(conn, tenant, actor, _PURPOSE, 5200)
+        grant = _add_grant(conn, tenant, actor, _PURPOSE, grant_base)
         conn.execute(text("""
             INSERT INTO dayu_platform.job_definitions (
                 id, tenant_id, job_type, payload_schema_name, payload_schema_version,

@@ -1101,18 +1101,49 @@ def test_o16_binds_every_c13_member_to_ordered_w01_and_qp(
         assert _read_economic_rows(observer, tenant, relations) == before
 
 
+_MixedCohortMode = Literal[
+    "plan", "publish", "treatment", "eligible-treatment", "proposal",
+    "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request",
+    "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell",
+    "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch",
+    "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap",
+    "member-sell", "authorized-sell", "fallback-sell",
+]
+
+
 @pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    mode: Literal["plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
+    mode: _MixedCohortMode,
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
-    independent_install = mode == "citation-rejected-buy-outcome"
-    baseline = "installed_research_pg" if independent_install else "shadow_v6_candidate_pg"
+    baseline = "installed_research_pg" if mode == "citation-rejected-buy-outcome" else "shadow_v6_candidate_pg"
     engines = request.getfixturevalue(baseline)
     assert type(engines) is tuple and len(engines) == 2
     admin, app = engines
     assert isinstance(admin, Engine) and isinstance(app, Engine)
+    verify_mixed_cohort_in_database(admin, app, monkeypatch, tmp_path, mode)
+
+
+def verify_mixed_cohort_in_database(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    mode: _MixedCohortMode,
+) -> None:
+    """在指定隔离库核对真实混排经济与产物。
+
+    Args:
+        admin: 专用隔离库的管理引擎。
+        app: 同库的受限应用引擎。
+        monkeypatch: 控制合成市场输入、故障点与 CLI 环境。
+        tmp_path: 隔离 worker 临时工作根。
+        mode: 原混合批路径；citation 模式使用真实 CLI 已装库。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 合成父链、覆盖或顺序失配。
+        DBAPIError: 原生装配或业务入口拒绝。
+    """
+    independent_install = mode == "citation-rejected-buy-outcome"
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
     if mode == "citation-rejected-buy-outcome":
         rejected_payload = "citation-digest"

@@ -42,6 +42,25 @@ _DEPTH_CODEC = "staged-c9-depth-validator.sql"
 _DEPTH_PIN = "efcccf7c8fdfdd1f10122a81c83e12be47328965ffa95528a2d92590509fd10e"
 _Q02_GUARD = witness._STAGED.parents[2] / "tests/integration/investment/fixtures/q02_q08_chain/q02.sql"
 _Q02_PIN = "88542995393b01315581fa4c4456cd9576c2ac507825c46913c6635718a49734"
+_Q02_COLUMN_SCOPE = "原 Q02 守卫必须覆盖所有 UPDATE 列"
+_Q02_CATALOGUE = text("""
+    SELECT t.oid::bigint,p.oid::bigint,pg_get_triggerdef(t.oid),p.prosrc,
+           c.relrowsecurity AND c.relforcerowsecurity
+           AND t.tgenabled='A' AND t.tgtype=27 AND NOT t.tgisinternal
+           AND t.tgconstraint=0 AND t.tgnargs=0 AND t.tgqual IS NULL
+           AND p.proowner='dayu_platform_function_owner'::regrole AND p.prosecdef AND NOT p.proleakproof
+           AND p.prorettype='trigger'::regtype AND p.provolatile='v' AND NOT p.proisstrict AND p.proparallel='u'
+           AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='plpgsql')
+           AND p.proconfig=ARRAY['search_path=pg_catalog, dayu_platform','row_security=on']
+           AND (SELECT count(*)=1 AND bool_and(a.grantee=p.proowner AND a.grantor=p.proowner
+                       AND NOT a.is_grantable AND a.privilege_type='EXECUTE')
+                FROM aclexplode(p.proacl) AS a),
+           t.tgattr=''::pg_catalog.int2vector
+    FROM pg_class AS c JOIN pg_trigger AS t ON t.tgrelid=c.oid
+    JOIN pg_proc AS p ON p.oid=t.tgfoid
+    WHERE c.oid='dayu_platform.quant_artifacts'::regclass AND t.tgname='tr_q002_storage_v1'
+      AND p.oid='dayu_platform.guard_q002_storage_v1()'::regprocedure
+""")
 _KNOWLEDGE_ROOT = "full88-knowledge-real-SQL-concentrated-fix-20261024/"
 _KNOWLEDGE_GUARD_PIN = "c3e91b9a58f0d696b180adcbe2cd69ca3f503e209db2ff26564c489f222a83b6"
 _KNOWLEDGE_TRIGGER_PIN = "ecc74874428b0a49ebcc84532579d6ef6f210157175be08ae17396735a622f10"
@@ -102,10 +121,23 @@ def _install_fast_base64(conn: Connection) -> None:
     assert _base64_observation(conn, canonical) == ("accepted", canonical)
 
 
-def _install_original_storage_guards(conn: Connection) -> None:
-    """装配原 Q02 状态推进和 Q75/Q78 一对一延迟约束。"""
-    conn.exec_driver_sql(codec._pinned(_Q02_GUARD, _Q02_PIN).decode(), execution_options=archive._NO_PARAMETERS)
-    conn.exec_driver_sql("ALTER TABLE dayu_platform.quant_artifacts ENABLE ALWAYS TRIGGER tr_q002_storage_v1")
+def assert_original_q02_storage_guard(conn: Connection, q02_sql: str) -> tuple[int, int, str]:
+    """参数为隔离事务及已核验 Q02 SQL。返回原触发器、函数 OID 和定义，目录或正文漂移时抛异常。"""
+    _, original_body, _ = q02_sql.split("$q002$")
+    trigger_oid, routine_oid, definition, installed_body, guarded, covers_every_column = conn.execute(_Q02_CATALOGUE).one()
+    assert isinstance(trigger_oid, int) and isinstance(routine_oid, int) and isinstance(definition, str)
+    assert installed_body == original_body and guarded is True
+    assert covers_every_column is True, _Q02_COLUMN_SCOPE
+    return trigger_oid, routine_oid, definition
+
+
+def _install_original_storage_guards(conn: Connection, *, q02_installed: bool) -> None:
+    """参数为同库隔离事务及已装标记。核对原 Q02，再装 Q75/Q78，来源漂移或数据库冲突时抛异常。"""
+    q02_sql = codec._pinned(_Q02_GUARD, _Q02_PIN).decode()
+    if not q02_installed:
+        conn.exec_driver_sql(q02_sql, execution_options=archive._NO_PARAMETERS)
+        conn.exec_driver_sql("ALTER TABLE dayu_platform.quant_artifacts ENABLE ALWAYS TRIGGER tr_q002_storage_v1")
+    assert_original_q02_storage_guard(conn, q02_sql)
     guard = archive._archived_sql(
         _KNOWLEDGE_ROOT + "guard_settlement_knowledge_exact_one_v1.sql", _KNOWLEDGE_GUARD_PIN,
     ).decode()
@@ -131,15 +163,15 @@ def _install_original_storage_guards(conn: Connection) -> None:
     conn.exec_driver_sql(first_family, execution_options=archive._NO_PARAMETERS)
 
 
-def install_staged_settlement_deadline_commit_fixture(conn: Connection) -> None:
-    """在现有原生装配上安装独立审核与失败原子事务，固定来源不匹配时拒绝。"""
+def install_staged_settlement_deadline_commit_fixture(conn: Connection, *, q02_installed: bool = False) -> None:
+    """参数为隔离事务和同源 Q02 是否已安装。补齐独立审核与失败事务，无返回值；来源漂移时拒绝。"""
     witness.install_settlement_deadline_witness_fixture(conn)
     witness._install_codecs(conn, (*witness._ROOTS, *_TRACE_ROOTS))
     _install_fast_base64(conn)
     conn.exec_driver_sql(codec._pinned(witness._STAGED / _DEPTH_CODEC, _DEPTH_PIN).decode(),
                          execution_options=archive._NO_PARAMETERS)
     _install_receipts(conn)
-    _install_original_storage_guards(conn)
+    _install_original_storage_guards(conn, q02_installed=q02_installed)
     for name, digest in _SOURCES:
         conn.exec_driver_sql(codec._pinned(witness._STAGED / name, digest).decode(),
                              execution_options=archive._NO_PARAMETERS)

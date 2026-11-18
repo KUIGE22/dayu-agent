@@ -28,6 +28,10 @@ from tests.integration.investment.o15_deadline_commit_install import (
     approve_staged_settlement_deadline_fixture,
     install_staged_settlement_deadline_commit_fixture,
 )
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import shadow_v6_candidate_pg as shadow_v6_candidate_pg
 
 pytestmark = pytest.mark.integration
@@ -52,20 +56,37 @@ _READ = text("""
 def test_deadline_failure_enters_exact_pair_population_at_later_cut(
     shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """参数为原独占夹具和合成故障注入。核对失败分母与原简报，失配时抛异常。"""
+    _verify_deadline_failure(*shadow_v6_candidate_pg, monkeypatch, research_installed=False)
+
+
+def test_deadline_failure_enters_exact_pair_population_after_research_cli(
+    installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """参数为实际 CLI 安装的独占库及合成故障注入。同库完成失败分母、简报和应用确认，失配时抛异常。"""
+    _verify_deadline_failure(*installed_research_pg, monkeypatch, research_installed=True)
+
+
+def _verify_deadline_failure(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, research_installed: bool,
+) -> None:
     """用合成 BUY、原委托和 C9 失败验证配对分母与同一人工决策简报。
 
     Args:
-        shadow_v6_candidate_pg: 隔离库管理和应用连接。
+        admin: 隔离库管理引擎。
+        app: 同库受限应用引擎。
         monkeypatch: 合成时间窗口及提交后丢失响应注入。
+        research_installed: 研究 CLI 已安装原研究与 Job 授权。
     Returns:
         无。
     Raises:
         AssertionError: 原生身份、时间、回放或分母和预期失配。
     """
-    admin, app = shadow_v6_candidate_pg
     monkeypatch.setattr(settlement, "_DUE_LEAD", timedelta(seconds=18))
     monkeypatch.setattr(settlement, "_DEADLINE_SPAN", timedelta(seconds=35))
-    unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(admin, app, monkeypatch)
+    unit, claim, assessment, sources = eligible.peer.prepare_peer_no_effect(
+        admin, app, monkeypatch, research_installed=research_installed,
+    )
     delegation.recovery.install_staged_o15_recovery_fixture(admin)
     tenant, obligation, identity, due_at, deadline_at = (
         unit[k] for k in ("tenant_id", "obligation_id", "continuation_request_identity_sha256", "original_available_at", "deadline_at")

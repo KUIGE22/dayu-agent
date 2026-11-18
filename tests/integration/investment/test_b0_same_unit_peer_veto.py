@@ -371,9 +371,23 @@ def prepare_peer_no_effect(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch,
     *,
     prepare_assessment: Callable[[Engine, Engine, Row, Row], RetainedPeerAssessment] = seed_retained_peer_reject,
+    research_installed: bool = False,
 ) -> tuple[Row, Row, RetainedPeerAssessment, tuple[RetainedPeerProposal, ...]]:
-    """准备已完成公开 BUY 的同一 Q12 和两条跨臂验证的 C0 零增量来源，异常向上传递。"""
-    same_cut._install_lanes(admin)
+    """准备公开 BUY 的同一 Q12 和两条跨臂 C0 零增量来源。
+
+    Args:
+        admin: 隔离管理引擎。
+        app: 同库的受限应用引擎。
+        monkeypatch: 固定合成成交配置。
+        prepare_assessment: 写入实际研究回执及成本的夹具。
+        research_installed: 研究 CLI 已安装原研究与 Job 授权。
+    Returns:
+        原义务、实际领取键、研究回执及两臂提案。
+    Raises:
+        AssertionError: 合成父链或跨臂核验失配。
+        DBAPIError: PostgreSQL 拒绝装配或业务调用。
+    """
+    same_cut._install_lanes(admin, research_installed=research_installed)
     q0, claim = same_cut._fill_buy(admin, app, monkeypatch)
     three._seed_peer_portfolios(admin, q0)
     prepared = prepare_assessment(admin, app, q0, q0)

@@ -46,6 +46,7 @@ pytestmark = pytest.mark.integration
 _SOURCE = dispatch._SOURCE.with_name("staged-o15-research-owner-coinstall.sql")
 _SHA = "6e2a5da13455df47dee673ecd6bda57ab24be653acfd6dff9fbc7055f732abaa"
 _WORKER = "synthetic-coinstalled-job"
+_F0_WRITE_GUARD = "f0_parent_owner_lock_only_v1"
 _NO_WRITE = {
     "job_runs": ("id", "staged_o15_owner_job_no_write_v1"),
     "job_attempts": ("job_run_id", "staged_o15_attempt_scope_v1"),
@@ -57,6 +58,16 @@ _ACL = text("""
     WHERE c.relnamespace='dayu_platform'::regnamespace AND a.attnum>0
       AND c.relname IN ('job_definitions','job_runs','job_attempts','job_leases')
     ORDER BY c.relname,a.attnum
+""")
+_COINSTALL_POLICIES = text("""
+    SELECT c.relname, p.polname, p.oid, p.polcmd::text, NOT p.polpermissive,
+           p.polroles=ARRAY['dayu_platform_function_owner'::regrole::oid],
+           pg_catalog.pg_get_expr(p.polqual,p.polrelid),
+           pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid)
+    FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid
+    WHERE c.relnamespace='dayu_platform'::regnamespace
+      AND p.polname IN ('staged_o15_owner_job_no_write_v1','staged_o15_attempt_scope_v1','staged_o15_lease_scope_v1')
+    ORDER BY c.relname
 """)
 
 
@@ -167,6 +178,8 @@ def test_shared_owner_preserves_original_research_and_settlement_boundaries(
     runtime._assert_rejection(hidden.value, "P0001", "JOB_LEASE_LOST")
     with admin.begin() as conn:
         acl = conn.execute(_ACL).all()
+        source_oids = {table: oid for table, _, oid, *_ in conn.execute(_COINSTALL_POLICIES)}
+        assert set(source_oids) == {"job_attempts", "job_leases"}
         with conn.begin_nested() as drift:
             conn.exec_driver_sql("ALTER POLICY staged_o15_lease_scope_v1 ON dayu_platform.job_leases USING (true)")
             with pytest.raises(DBAPIError) as invalid, conn.begin_nested():
@@ -175,17 +188,27 @@ def test_shared_owner_preserves_original_research_and_settlement_boundaries(
             drift.rollback()
         install_research_owner_coinstall_fixture(conn)
         assert conn.execute(_ACL).all() == acl
+        policies = conn.execute(_COINSTALL_POLICIES).all()
+        assert [row[0] for row in policies] == sorted(_NO_WRITE)
+        for table, name, oid, command, restrictive, direct_owner, predicate, check in policies:
+            assert name == _NO_WRITE[table][1]
+            assert (restrictive, direct_owner, check) == (True, True, "false")
+            if table == "job_runs":
+                assert (command, predicate) == ("w", "true")
+            else:
+                # 冻结安装器核对原谓词后在原 OID 上扩展可见范围。
+                assert oid == source_oids[table] and command == "*" and predicate
     assert _visible(admin, tenant, research.job_id) == (True, True, True)
     assert _visible(admin, tenant, unrelated.job_id) == (True, False, False)
     assert _visible(admin, tenant, foreign.job_id) == (False, False, False)
     assert _visible(admin, tenant, simulation.job_id) == (True, True, True)
-    for table, (key, policy) in _NO_WRITE.items():
+    for table, (key, _) in _NO_WRITE.items():
         with pytest.raises(DBAPIError) as denied, admin.begin() as conn:
             v6._tenant(conn, params)
             conn.exec_driver_sql(f"SET LOCAL ROLE {v6._OWNER}")
             conn.execute(text(f"UPDATE dayu_platform.{table} SET version=version WHERE {key}=:job"), params)
         runtime._assert_rejection(
-            denied.value, "42501", f'new row violates row-level security policy "{policy}" for table "{table}"'
+            denied.value, "42501", f'new row violates row-level security policy "{_F0_WRITE_GUARD}" for table "{table}"'
         )
 
     with pytest.raises(DBAPIError) as wrong_token, app.begin() as conn:

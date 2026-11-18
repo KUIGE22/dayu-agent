@@ -115,6 +115,7 @@ def _issued_locked_capture(
     admin: Engine, app: Engine, *, next_open: datetime = sources._NEXT_OPEN,
     issue_only: bool = False,
     source_callback: Callable[[Connection, Row, dict[str, JsonValue | bytes]], None] | None = None,
+    grant_base: int = v6._DEFAULT_GRANT_BASE,
 ) -> tuple[Row, dict[str, JsonValue | bytes], str]:
     """发布合成配置和来源，通过原入口领取对应 BUY。
 
@@ -124,6 +125,7 @@ def _issued_locked_capture(
         next_open: 合成日历的下一市场开盘时间。
         issue_only: 在真实签发后把领取交给调用方。
         source_callback: 领取前在隔离库补足合成已批准来源。
+        grant_base: 全库唯一的合成授权身份基数。
     Returns:
         实际领取绑定、合成来源和配置摘要。
     Raises:
@@ -138,7 +140,7 @@ def _issued_locked_capture(
             source_callback(conn, proposal, captures)
         return digest
 
-    params, _ = v6._seed_request(admin, seal_fixture=seed)
+    params, _ = v6._seed_request(admin, seal_fixture=seed, grant_base=grant_base)
     tenant = params["tenant"]
     assert isinstance(tenant, UUID)
     document, identities = captures["document"], captures["identities"]
