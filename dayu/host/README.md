@@ -66,6 +66,10 @@ POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_conne
 
 首样本及第二样本 continuation 带完整 snapshot、文件摘要、请求与前驱指针以及 Host inventory 根。持久所有者可以编码保存首样本，重开后只调用 `resume_host_store_legacy_writer_quiescence_sample2_v1`，第二样本保存后只调用纯 `finalize_host_store_legacy_writer_quiescence_v1`。公开步骤验证这些关系并返回完整证据，持久保存与现场进程观察由调用者所有者负责。最终回执保留规定的 roots、counts、时钟和请求绑定字段。
 
+`host_store_v3_quiescence_evidence.py` 是 F0_CORE V2 记录的唯一纯字节 owner。它公开八个冻结 DTO、七种持久记录的 typed union、只读闭集错误，以及 `build_quiescence_attempt_key_v2` 和单条记录的 encode/decode。codec 核对规范 JSON、域分离自摘要、记录本地前驱相等关系和嵌套 P0 public codec 的完整字节。`HostStoreQuiescenceEvidenceStateV2` 仅为只读聚合，不具有 wire codec。
+
+attempt builder 只消费调用方明确提供的 scope 摘要和原始十六字节 outer ID。该纯接口不分配 epoch、不创建 outer request，也不证明 ID 已持久化。它不查询真实前驱、执行 CAS 或恢复 ACK 丢失；存储所有者和现场 provider 仍需独立验收，不能用 codec 往返代替持久化与停写证明。
+
 ---
 
 ## 3. 公共入口与装配

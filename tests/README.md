@@ -1060,3 +1060,14 @@ fixture_count=4
 - `tests/validation/test_p0_host_store_v3_coverage_inputs.py` 用合成输入覆盖准入、维护协议和固定入口。
 - `tests/packaging/test_host_store_v3_package_distribution.py` 用临时工具环境验证 wheel 构建、安装、导入与命令行回执。
 - 固定样本位于 `tests/fixtures/host_store_v3/p0_admission_quiescence_v1.json`、`tests/fixtures/host_store_v3/p0_admission_readback_cartesian_v1.jsonl`、`tests/fixtures/host_store_v3/official_launcher_registry_v1.json` 和 `tests/fixtures/host_store_v3/p0_runtime_stub_v1.json`。
+
+
+### F0_CORE V2 纯证据字节验证
+
+`tests/application/test_host_store_v3_quiescence_evidence_recovery.py` 当前验证纯 V2 DTO 和 codec：独立提取的八个原始 golden、域分离自摘要、嵌套 P0 原字节、字段闭集、重新计算摘要后的语义 hostile，以及公开面和类型 AST 的定向 poison。运行：
+
+```bash
+PYTHONPATH=. python -m pytest tests/application/test_host_store_v3_quiescence_evidence_recovery.py --no-cov
+```
+
+`f0_core_cutover_protocol_v1.json` 保存唯一冻结 V2 block 的原字节载体和八向量元数据；同名 `.bin` 按 attempt/allocation/binding/begin/sample1/sample2/final/terminal 顺序保存 `u32be(length)||record`，仅为本地测试容器。它们没有定义 outer cutover 生产请求或旧 R6 framing。本测试尚不证明持久分配、真实前驱查询、进程重启、fsync 或 ACK 丢失恢复；P0 专属清单与本片独立覆盖率分别验收。
