@@ -5,22 +5,51 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import cast
 
 from dayu.host.host_store_legacy_backup import (
     LegacyHostStoreBackup,
+    LegacyHostStoreBackupError,
     _LegacySnapshot,
     _load_verified_preimage,
     write_or_verify_legacy_host_store_backup,
 )
-from dayu.host.host_store_legacy_content import _Column, _quote, _table_columns, _table_content_root, _TABLES
-from dayu.host.host_store_legacy_normalization_receipt import LegacyMigrationReceiptScope
+from dayu.host.host_store_legacy_content import (
+    LegacyHostStoreContentError,
+    LegacyHostStoreContentRoots,
+    _Column,
+    _quote,
+    _table_columns,
+    _table_content_root,
+    _TABLES,
+)
+from dayu.host.host_store_legacy_normalization_receipt import (
+    LegacyMigrationReceiptScope,
+    LegacyNormalizationReceiptError,
+    _legacy_database_path,
+)
+from dayu.host.host_store_legacy_preflight import LegacyHostStoreSemanticError, preflight_legacy_host_store
 from dayu.host.host_store_schema import (
     HOST_STORE_USER_VERSION,
+    HostStoreSchemaError,
+    LegacyHostStoreCatalog,
+    verify_host_store_v3_catalog,
     _execute_schema_ddl,
     _HOST_STORE_V3_FINAL_DDL,
     _HOST_STORE_V3_LEGACY_TABLES_DDL,
+    _MIGRATION_CONFLICT,
     _tuple_cursor,
     _verify_host_store_v3_seed_integrity,
+)
+from dayu.host.host_store_v3_operation_contracts import (
+    HOST_STORE_WRITER_STATE_COLUMNS_V1,
+    HostStoreOperationReadError,
+    HostStoreReadScalarV1,
+    _FIRST_ADMIN_LEGACY_CATALOG,
+    _FIRST_ADMIN_OPERATION,
+    _FIRST_ADMIN_RESULT,
+    _writer_record_from_sqlite,
+    _ZERO_HASH,
 )
 
 _REBUILD_SAVEPOINT = "dayu_host_store_v3_rebuild"
@@ -28,6 +57,22 @@ _REBUILD_TEMP_PREFIX = "__v3_"
 _REBUILD_TRANSACTION_REQUIRED = "HOST_STORE_LEGACY_REBUILD_TRANSACTION_REQUIRED"
 _COPY_MISMATCH = "HOST_STORE_LEGACY_REBUILD_COPY_MISMATCH"
 _CANCEL_LINEAGE_EXPRESSION = "CASE WHEN cancel_requested_at IS NULL THEN 'NONE' ELSE 'LEGACY_TERMINAL' END"
+_FIRST_ADMIN_PREDECESSOR_INVALID = "HOST_STORE_FIRST_ADMIN_PREDECESSOR_INVALID"
+_FIRST_ADMIN_TARGET_INVALID = "HOST_STORE_FIRST_ADMIN_TARGET_INVALID"
+_FIRST_ADMIN_WRITER_SQL = (
+    "SELECT " + ", ".join(HOST_STORE_WRITER_STATE_COLUMNS_V1) + " FROM main.host_store_writer_state LIMIT 2"
+)
+_FIRST_ADMIN_RECEIPT_SQL = """
+SELECT receipt_ordinal, segment_id, segment_receipt_ordinal, operation_id, operation_version, operation_class,
+       result_code, pre_writer_epoch, post_writer_epoch, receipt_sha256,
+       canonical_receipt_byte_count, canonical_archive_index_byte_count
+FROM main.host_store_operation_receipts LIMIT 2
+"""
+_FIRST_ADMIN_NONEMPTY_SQL = """
+SELECT 1 WHERE EXISTS (SELECT 1 FROM main.run_outcome_escrows)
+            OR EXISTS (SELECT 1 FROM main.run_provider_receipts)
+            OR EXISTS (SELECT 1 FROM main.host_store_receipt_segments)
+"""
 
 # F0 §6.4 的固定复制和交换顺序。每个旧列都保持原值。
 _COPY_DDL = """
@@ -179,6 +224,132 @@ def verify_legacy_host_store_v3_upgrade(
     backup, legacy = _load_verified_preimage(connection, directory, scope)
     _verify_legacy_projection(_tuple_cursor(connection), backup, legacy, temporary=False)
     return backup
+
+def _first_admin_read_cursor(connection: sqlite3.Connection) -> sqlite3.Cursor:
+    """取得调用方已固定的只读 SQLite 快照游标。
+
+    Args:
+        connection: 同一代 owner 持有的现存连接。
+    Returns:
+        主库原生元组游标。
+    Raises:
+        HostStoreLegacyRebuildError: 没有只读事务或连接无法读取。
+    """
+    try:
+        if connection.in_transaction:
+            cursor = _tuple_cursor(connection)
+            if cursor.execute("PRAGMA query_only").fetchone() == (1,):
+                return cursor
+    except sqlite3.Error:
+        raise HostStoreLegacyRebuildError(_REBUILD_TRANSACTION_REQUIRED) from None
+    raise HostStoreLegacyRebuildError(_REBUILD_TRANSACTION_REQUIRED)
+
+
+def _observe_first_admin_legacy_predecessor_v1(connection: sqlite3.Connection) -> LegacyHostStoreContentRoots:
+    """读回首个 ADMIN 支持的原始 CURRENT_FIVE 五表前像。
+
+    Args:
+        connection: 已在同一代 owner 边界取得的 query_only 读事务。
+    Returns:
+        原语义预检核验的未补列目录和原五表完整内容根。
+    Raises:
+        HostStoreLegacyRebuildError: 不是支持的原始前驱或没有只读事务。
+    """
+    _first_admin_read_cursor(connection)
+    try:
+        _legacy_database_path(connection)
+        roots = preflight_legacy_host_store(connection)
+    except (HostStoreSchemaError, LegacyHostStoreSemanticError, LegacyNormalizationReceiptError, OSError, sqlite3.Error):
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_PREDECESSOR_INVALID) from None
+    if roots.catalog != LegacyHostStoreCatalog.CURRENT_FIVE or roots.catalog_sha256 != _FIRST_ADMIN_LEGACY_CATALOG:
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_PREDECESSOR_INVALID)
+    return roots
+
+
+def _verify_first_admin_epoch_one(cursor: sqlite3.Cursor) -> None:
+    """只验证第一笔提交的 writer/receipt 几何及其封闭关系范围。
+
+    Args:
+        cursor: 已核目标目录和物理完整性的同一主库游标。
+    Returns:
+        无。当前形状属于首办后的 epoch 1。
+    Raises:
+        HostStoreLegacyRebuildError: writer、回执或关系形状不成立。
+        sqlite3.Error: 原生读取失败。
+    """
+    rows = cast(list[tuple[HostStoreReadScalarV1, ...]], cursor.execute(_FIRST_ADMIN_WRITER_SQL).fetchall())
+    if len(rows) != 1:
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_TARGET_INVALID)
+    try:
+        writer = _writer_record_from_sqlite(rows[0])
+    except HostStoreOperationReadError:
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_TARGET_INVALID) from None
+    defining_sha256 = writer.defining_receipt_sha256
+    if (
+        writer.writer_epoch != 1 or writer.transform_bitmap != 0
+        or (writer.defining_receipt_segment_id, writer.defining_receipt_ordinal) != (1, 1)
+        or defining_sha256 is None or defining_sha256 == _ZERO_HASH
+        or (writer.active_segment_id, writer.active_segment_first_receipt_ordinal, writer.active_segment_receipt_count) != (1, 1, 1)
+        or writer.receipt_rotation_state != "OPEN" or writer.receipt_archive_root_sha256 != _ZERO_HASH
+        or writer.receipt_chain_head_sha256 != defining_sha256
+    ):
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_TARGET_INVALID)
+
+    # 这里只核物理几何。完整 A0 解码与预期授权身份核对归独占 owner。
+    receipts = cursor.execute(_FIRST_ADMIN_RECEIPT_SQL).fetchall()
+    if receipts != [(
+        1, 1, 1, _FIRST_ADMIN_OPERATION, 1, "ADMIN", _FIRST_ADMIN_RESULT, 0, 1, defining_sha256.hex(),
+        writer.active_segment_canonical_byte_count, writer.active_segment_archive_index_byte_count,
+    )] or cursor.execute(_FIRST_ADMIN_NONEMPTY_SQL).fetchone() is not None:
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_TARGET_INVALID)
+
+
+def _observe_first_admin_legacy_projection_v1(
+    connection: sqlite3.Connection, directory: Path, scope: LegacyMigrationReceiptScope,
+) -> tuple[LegacyHostStoreBackup, LegacyHostStoreContentRoots]:
+    """冷读首办 epoch 1 后仍精确匹配原 CURRENT_FIVE 的目标投影。
+
+    Args:
+        connection: 已打开 query_only 读事务的目标主库连接。
+        directory: 原迁移的持久备份证据目录。
+        scope: 从独立可信原始起源取得的原迁移作用域。
+    Returns:
+        原已核 C 的备份身份和原五表完整根。
+    Raises:
+        HostStoreSchemaError: 目标目录或目标物理完整性失败。
+        HostStoreLegacyRebuildError: 未持只读快照，目标几何、原 C 或投影失效。
+    """
+    cursor = _first_admin_read_cursor(connection)
+    try:
+        verify_host_store_v3_catalog(connection)
+        if (
+            cursor.execute("PRAGMA main.foreign_key_check").fetchone() is not None
+            or cursor.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]
+        ):
+            raise HostStoreSchemaError(_MIGRATION_CONFLICT)
+    except sqlite3.Error:
+        raise HostStoreSchemaError(_MIGRATION_CONFLICT) from None
+    try:
+        _verify_first_admin_epoch_one(cursor)
+    except sqlite3.Error:
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_TARGET_INVALID) from None
+
+    try:
+        backup, legacy = _load_verified_preimage(connection, directory, scope)
+    except (
+        HostStoreSchemaError, LegacyHostStoreBackupError, LegacyHostStoreContentError,
+        LegacyHostStoreSemanticError, LegacyNormalizationReceiptError, OSError, sqlite3.Error,
+    ):
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_PREDECESSOR_INVALID) from None
+    if legacy.catalog_sha256 != _FIRST_ADMIN_LEGACY_CATALOG.hex():
+        raise HostStoreLegacyRebuildError(_FIRST_ADMIN_PREDECESSOR_INVALID)
+    try:
+        _verify_legacy_projection(cursor, backup, legacy, temporary=False)
+    except (HostStoreLegacyRebuildError, LegacyHostStoreContentError, OSError, sqlite3.Error):
+        raise HostStoreLegacyRebuildError(_COPY_MISMATCH) from None
+    return backup, LegacyHostStoreContentRoots(
+        LegacyHostStoreCatalog.CURRENT_FIVE, _FIRST_ADMIN_LEGACY_CATALOG, legacy.table_roots,
+    )
 
 
 def prepare_legacy_host_store_v3_upgrade(

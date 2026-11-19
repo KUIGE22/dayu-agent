@@ -2888,3 +2888,387 @@ def _plan_run_cancel_first_v1(
         result, request_bytes, sha256(request_bytes).digest(), _run_cancel_semantic_key(request), result_bytes,
         sha256(result_bytes).digest(), _run_cancel_physical_root(before), _run_cancel_physical_root(after), utc_us,
     )
+
+# 首次 ADMIN 编码保留旧五表的原内容根，不编码 SQLite 权限或运行状态。
+_FIRST_ADMIN_VERSION = 1
+_FIRST_ADMIN_ORDINAL = 1
+_FIRST_ADMIN_LEGACY_NAME = "L0-CURRENT-FIVE"
+_FIRST_ADMIN_LEGACY_CATALOG = bytes.fromhex("05a61872ef3d388d6a769807460587d504ada1b5062cab5e8326b56b5da4b652")
+_FIRST_ADMIN_V3_CATALOG = bytes.fromhex("b7f5cb376bf3a3aab0b6395fbfeeed85437c79a95254ca7c46ff7364060ca626")
+_FIRST_ADMIN_TABLES = ("pending_conversation_turns", "permits", "reply_outbox", "runs", "sessions")
+_FIRST_ADMIN_PRE_DOMAIN = b"DAYU_HOST_STORE_ADMIN_INIT_PREDECESSOR_V1"
+_FIRST_ADMIN_POST_DOMAIN = b"DAYU_HOST_STORE_ADMIN_INIT_POST_BUSINESS_V1"
+_FIRST_ADMIN_SEMANTIC_DOMAIN = b"HOST_STORE_ADMIN_ONE_SHOT_V2"
+_FIRST_ADMIN_OPERATION = "ADMIN_INITIALIZE_OR_VERIFY_V3"
+_FIRST_ADMIN_RESULT = "INITIALIZED"
+_FIRST_ADMIN_REQUEST_WIDTH = 130
+_FIRST_ADMIN_RESULT_WIDTH = 320
+# 表名固定，五个计数至多 9B，取小于业务 payload 的审计上界。
+_FIRST_ADMIN_FACTS_CAP = 512
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreFirstAdminTableFactV1:
+    """原单张旧表的核对事实。"""
+
+    table_name: str
+    row_count: int
+    content_sha256: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreFirstAdminSourceFactsV1:
+    """首办时的 CURRENT_FIVE 旧目录和完整五表事实。"""
+
+    legacy_catalog_sha256: bytes
+    tables: tuple[HostStoreFirstAdminTableFactV1, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreFirstAdminPostBusinessFactsV1:
+    """首办重建后的目标目录和原五表逻辑投影。"""
+
+    target_catalog_sha256: bytes
+    tables: tuple[HostStoreFirstAdminTableFactV1, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreAdminInitializeRequestV1:
+    """父进程所构造、子进程回显的 ordinal 1 业务请求。"""
+
+    cutover_execution_id: bytes
+    action: Literal[1, 2]
+    established_scope_sha256: bytes
+    accepted_prepared_record_sha256: bytes
+    original_predecessor_root: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreAdminInitializedResultV1:
+    """只携带首办 INITIALIZED 持久业务事实与原身份摘要。"""
+
+    cutover_execution_id: bytes
+    original_predecessor_root: bytes
+    post_business_root: bytes
+    post_activation_manifest_sha256: bytes
+    backup_database_sha256: bytes
+    backup_manifest_sha256: bytes
+    original_capability_record_sha256: bytes
+    original_nonce_sha256: bytes
+    prepared_record_sha256: bytes
+
+
+def _first_admin_encode_tables(tables: tuple[HostStoreFirstAdminTableFactV1, ...]) -> bytes:
+    """按原五表顺序编码精确的名称、行数和原内容摘要。
+
+    Args:
+        tables: 五张旧表的不可变事实。
+    Returns:
+        有界的规范 array。
+    Raises:
+        HostStoreOperationReadError: 事实类型、范围或顺序不符。
+    """
+    _schema_require(type(tables) is tuple and len(tables) == len(_FIRST_ADMIN_TABLES))
+    for fact, expected in zip(tables, _FIRST_ADMIN_TABLES, strict=True):
+        _schema_require(
+            type(fact) is HostStoreFirstAdminTableFactV1
+            and type(fact.table_name) is str and fact.table_name == expected
+            and _in_range(fact.row_count, 0, _I64_MAX)
+            and _is_bytes(fact.content_sha256, 32)
+        )
+    return _header(4, len(tables)) + b"".join(
+        _run_map((fact.table_name, fact.row_count, fact.content_sha256)) for fact in tables
+    )
+
+
+def _first_admin_decode_tables(reader: _RunReader, key: int) -> tuple[HostStoreFirstAdminTableFactV1, ...]:
+    """读出闭合的五表 array，由原规范编码器复核语义。
+
+    Args:
+        reader: 有界 ADMIN 规范读取器。
+        key: 期望的数组键。
+    Returns:
+        五个不可变表事实，待检查名称和计数范围。
+    Raises:
+        HostStoreOperationReadError: 非规范数组、固定宽度或键错误。
+    """
+    reader.key(key)
+    total = len(_FIRST_ADMIN_TABLES)
+    reader.require(reader.count(4, total) == total)
+    tables: list[HostStoreFirstAdminTableFactV1] = []
+    for _ in _FIRST_ADMIN_TABLES:
+        reader.require(reader.count(5, 3) == 3)
+        tables.append(HostStoreFirstAdminTableFactV1(
+            cast(str, reader.scalar(0)), cast(int, reader.scalar(1)), cast(bytes, reader.fixed_bytes(2, 32)),
+        ))
+    return tuple(tables)
+
+
+def encode_host_store_first_admin_source_facts_v1(facts: HostStoreFirstAdminSourceFactsV1) -> bytes:
+    """构造 CURRENT_FIVE 原库聚合根的规范前像。
+
+    Args:
+        facts: 冻结的旧目录及其五表事实。
+    Returns:
+        含固定缺席位图 0 的 CBOR。
+    Raises:
+        HostStoreOperationReadError: 原定义身份、表顺序或成员非法。
+    """
+    _schema_require(
+        type(facts) is HostStoreFirstAdminSourceFactsV1
+        and _is_bytes(facts.legacy_catalog_sha256, 32)
+        and facts.legacy_catalog_sha256 == _FIRST_ADMIN_LEGACY_CATALOG
+    )
+    return _header(5, 5) + _run_map(
+        (_FIRST_ADMIN_VERSION, _FIRST_ADMIN_LEGACY_NAME, facts.legacy_catalog_sha256),
+    )[1:] + b"\x03" + _first_admin_encode_tables(facts.tables) + b"\x04\x00"
+
+
+def decode_host_store_first_admin_source_facts_v1(raw: bytes) -> HostStoreFirstAdminSourceFactsV1:
+    """从完整而有界的 P 文档读取前像事实。
+
+    Args:
+        raw: 规范 P 文档。
+    Returns:
+        通过目录、五表及位图校验的事实。
+    Raises:
+        HostStoreOperationReadError: 非规范文法或前像语义错误。
+    """
+    _schema_require(type(raw) is bytes and len(raw) <= _FIRST_ADMIN_FACTS_CAP)
+    reader = _RunReader(raw)
+    reader.require(reader.envelope(5) == (5, _FIRST_ADMIN_LEGACY_NAME))
+    catalog = cast(bytes, reader.fixed_bytes(2, 32))
+    facts = HostStoreFirstAdminSourceFactsV1(catalog, _first_admin_decode_tables(reader, 3))
+    reader.require(type(mask := reader.scalar(4)) is int and mask == 0)
+    reader.finish()
+    encode_host_store_first_admin_source_facts_v1(facts)
+    return facts
+
+
+def encode_host_store_first_admin_post_business_facts_v1(facts: HostStoreFirstAdminPostBusinessFactsV1) -> bytes:
+    """构造首次重建后业务聚合根的规范前像。
+
+    Args:
+        facts: 精确目标目录和已匹配的原五表。
+    Returns:
+        escrow 和 provider 行数固定为 0 的规范 CBOR。
+    Raises:
+        HostStoreOperationReadError: 目标目录或表定义非法。
+    """
+    _schema_require(
+        type(facts) is HostStoreFirstAdminPostBusinessFactsV1
+        and _is_bytes(facts.target_catalog_sha256, 32)
+        and facts.target_catalog_sha256 == _FIRST_ADMIN_V3_CATALOG
+    )
+    return _header(5, 5) + _run_map(
+        (_FIRST_ADMIN_VERSION, facts.target_catalog_sha256),
+    )[1:] + b"\x02" + _first_admin_encode_tables(facts.tables) + b"\x03\x00\x04\x00"
+
+
+def decode_host_store_first_admin_post_business_facts_v1(raw: bytes) -> HostStoreFirstAdminPostBusinessFactsV1:
+    """从完整而有界的 Q 文档读取后置业务事实。
+
+    Args:
+        raw: 规范 Q 文档。
+    Returns:
+        精确目标目录与原五表投影。
+    Raises:
+        HostStoreOperationReadError: 键、版本、目录、表或计数非法。
+    """
+    _schema_require(type(raw) is bytes and len(raw) <= _FIRST_ADMIN_FACTS_CAP)
+    reader = _RunReader(raw)
+    reader.require(reader.count(5, 5) == 5 and type(version := reader.scalar(0)) is int and version == _FIRST_ADMIN_VERSION)
+    catalog = cast(bytes, reader.fixed_bytes(1, 32))
+    facts = HostStoreFirstAdminPostBusinessFactsV1(catalog, _first_admin_decode_tables(reader, 2))
+    for key in (3, 4):
+        reader.require(type(count := reader.scalar(key)) is int and count == 0)
+    reader.finish()
+    encode_host_store_first_admin_post_business_facts_v1(facts)
+    return facts
+
+
+def _first_admin_digest(domain: bytes, raw: bytes) -> bytes:
+    """通过固定 ASCII 域和 u64be 长度对规范前像取摘要。
+
+    Args:
+        domain: 本合同定义的固定 ASCII 域。
+        raw: 已验活动或前像的精确字节。
+    Returns:
+        原二进制 SHA-256。
+    Raises:
+        无。输入已限制在合同上界内。
+    """
+    return sha256(domain + b"\0" + len(raw).to_bytes(8, "big") + raw).digest()
+
+
+def host_store_first_admin_source_root_v1(facts: HostStoreFirstAdminSourceFactsV1) -> bytes:
+    """计算首次 ADMIN 的 P 根。
+
+    Args:
+        facts: 旧目录和五表前像事实。
+    Returns:
+        独立 P 域摘要。
+    Raises:
+        HostStoreOperationReadError: 事实不可编码。
+    """
+    return _first_admin_digest(_FIRST_ADMIN_PRE_DOMAIN, encode_host_store_first_admin_source_facts_v1(facts))
+
+
+def host_store_first_admin_post_business_root_v1(facts: HostStoreFirstAdminPostBusinessFactsV1) -> bytes:
+    """计算首次 ADMIN 的 Q 根。
+
+    Args:
+        facts: 继任目录和重建后原五表事实。
+    Returns:
+        独立 Q 域摘要。
+    Raises:
+        HostStoreOperationReadError: 事实不可编码。
+    """
+    return _first_admin_digest(_FIRST_ADMIN_POST_DOMAIN, encode_host_store_first_admin_post_business_facts_v1(facts))
+
+
+def encode_host_store_admin_initialize_request_v1(request: HostStoreAdminInitializeRequestV1) -> bytes:
+    """编码 ordinal 1 INITIALIZE 或 VERIFY 的精确业务请求。
+
+    Args:
+        request: 父进程与子进程使用同一合同的请求值。
+    Returns:
+        完整 130 B 规范请求。
+    Raises:
+        HostStoreOperationReadError: 名义类型、执行标识、action 或摘要非法。
+    """
+    _request_require(
+        type(request) is HostStoreAdminInitializeRequestV1
+        and _is_bytes(request.cutover_execution_id, 16) and request.cutover_execution_id != _ZERO_BOOT
+        and type(request.action) is int and request.action in (1, 2)
+        and all(_is_bytes(value, 32) for value in (
+            request.established_scope_sha256, request.accepted_prepared_record_sha256, request.original_predecessor_root,
+        ))
+    )
+    return _run_map((
+        _FIRST_ADMIN_VERSION, request.cutover_execution_id, _FIRST_ADMIN_ORDINAL, request.action,
+        request.established_scope_sha256, request.accepted_prepared_record_sha256, request.original_predecessor_root,
+    ))
+
+
+def decode_host_store_admin_initialize_request_v1(raw: bytes) -> HostStoreAdminInitializeRequestV1:
+    """严格读取 ordinal 1 的完整独立请求。
+
+    Args:
+        raw: 精确 130 B 的规范业务包。
+    Returns:
+        已核对标识、action 及三个摘要的请求。
+    Raises:
+        HostStoreOperationReadError: 缺失、非规范、错序或坏值。
+    """
+    _request_require(type(raw) is bytes and len(raw) == _FIRST_ADMIN_REQUEST_WIDTH)
+    reader = _RunReader(raw, error_code="INVALID_REQUEST")
+    reader.require(reader.count(5, 7) == 7 and type(version := reader.scalar(0)) is int and version == _FIRST_ADMIN_VERSION)
+    execution_id = cast(bytes, reader.fixed_bytes(1, 16))
+    reader.require(type(ordinal := reader.scalar(2)) is int and ordinal == _FIRST_ADMIN_ORDINAL)
+    request = HostStoreAdminInitializeRequestV1(
+        execution_id, cast(Literal[1, 2], reader.scalar(3)), cast(bytes, reader.fixed_bytes(4, 32)),
+        cast(bytes, reader.fixed_bytes(5, 32)), cast(bytes, reader.fixed_bytes(6, 32)),
+    )
+    reader.finish()
+    encode_host_store_admin_initialize_request_v1(request)
+    return request
+
+
+def encode_host_store_admin_initialized_result_v1(result: HostStoreAdminInitializedResultV1) -> bytes:
+    """编码唯一可持久的 ordinal 1 INITIALIZED 业务结果。
+
+    Args:
+        result: 原初次提交的独立摘要和前后根。
+    Returns:
+        完整 320 B 规范结果。
+    Raises:
+        HostStoreOperationReadError: 名义结果、标识或摘要非法。
+    """
+    _schema_require(type(result) is HostStoreAdminInitializedResultV1)
+    roots = (result.original_predecessor_root, result.post_business_root)
+    retained = (
+        result.post_activation_manifest_sha256, result.backup_database_sha256, result.backup_manifest_sha256,
+        result.original_capability_record_sha256, result.original_nonce_sha256, result.prepared_record_sha256,
+    )
+    _schema_require(
+        _is_bytes(result.cutover_execution_id, 16) and result.cutover_execution_id != _ZERO_BOOT
+        and all(_is_bytes(value, 32) for value in (*roots, *retained))
+    )
+    return _run_map((
+        _FIRST_ADMIN_VERSION, _FIRST_ADMIN_RESULT, result.cutover_execution_id, _FIRST_ADMIN_ORDINAL,
+        *roots, 0, 0, *retained,
+    ))
+
+
+def decode_host_store_admin_initialized_result_v1(raw: bytes) -> HostStoreAdminInitializedResultV1:
+    """严格读取首办完整 INITIALIZED 业务结果。
+
+    Args:
+        raw: 精确 320 B 的规范业务包。
+    Returns:
+        已核对标识、位图和摘要宽度的结果。
+    Raises:
+        HostStoreOperationReadError: 非规范文法、差异版本、错序或坏值。
+    """
+    _schema_require(type(raw) is bytes and len(raw) == _FIRST_ADMIN_RESULT_WIDTH)
+    reader = _RunReader(raw)
+    reader.require(reader.envelope(14) == (14, _FIRST_ADMIN_RESULT))
+    execution_id = cast(bytes, reader.fixed_bytes(2, 16))
+    reader.require(type(ordinal := reader.scalar(3)) is int and ordinal == _FIRST_ADMIN_ORDINAL)
+    pre = cast(bytes, reader.fixed_bytes(4, 32))
+    post = cast(bytes, reader.fixed_bytes(5, 32))
+    for key in (6, 7):
+        reader.require(type(bitmap := reader.scalar(key)) is int and bitmap == 0)
+    retained = tuple(cast(bytes, reader.fixed_bytes(key, 32)) for key in range(8, 14))
+    reader.finish()
+    result = HostStoreAdminInitializedResultV1(execution_id, pre, post, *retained)
+    encode_host_store_admin_initialized_result_v1(result)
+    return result
+
+
+def _match_host_store_admin_preparation_v1(
+    request: HostStoreAdminInitializeRequestV1, expected_prepared_sha256: bytes,
+    *, result: HostStoreAdminInitializedResultV1 | None = None,
+) -> None:
+    """将业务包与原外层 PREPARED 对象的独立期望字段核对。
+
+    Args:
+        request: 当前验证的原请求或重新发出的 VERIFY 请求。
+        expected_prepared_sha256: 从已验外层原记录提取的 preparation_sha256 解码值。
+        result: 可选的已读回原 INITIALIZED 结果。
+    Returns:
+        无。完成本项纯绑定校验。
+    Raises:
+        HostStoreOperationReadError: 包形状或任一 PREPARED 摘要不符。
+    """
+    encode_host_store_admin_initialize_request_v1(request)
+    _request_require(
+        _is_bytes(expected_prepared_sha256, 32)
+        and request.accepted_prepared_record_sha256 == expected_prepared_sha256
+    )
+    if result is not None:
+        encode_host_store_admin_initialized_result_v1(result)
+        _schema_require(result.prepared_record_sha256 == expected_prepared_sha256)
+
+
+def _host_store_admin_initialize_semantic_key_v1(
+    request: HostStoreAdminInitializeRequestV1, capability_record_sha256: bytes, nonce_sha256: bytes,
+) -> bytes:
+    """派生 ordinal 1 one-shot 的纯摘要材料。
+
+    Args:
+        request: 已有的规范业务请求。
+        capability_record_sha256: 调用者已独立证实的能力记录摘要。
+        nonce_sha256: 调用者已独立证实的原 nonce 摘要。
+    Returns:
+        原固定 operation id 和完整请求摘要绑定的语义键。
+    Raises:
+        HostStoreOperationReadError: 请求或摘要材料不符合精确形状。
+    """
+    request_bytes = encode_host_store_admin_initialize_request_v1(request)
+    _request_require(_is_bytes(capability_record_sha256, 32) and _is_bytes(nonce_sha256, 32))
+    return _first_admin_digest(_FIRST_ADMIN_SEMANTIC_DOMAIN, _run_map((
+        _FIRST_ADMIN_VERSION, request.cutover_execution_id, _FIRST_ADMIN_ORDINAL, capability_record_sha256,
+        nonce_sha256, _FIRST_ADMIN_OPERATION, sha256(request_bytes).digest(),
+    )))

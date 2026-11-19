@@ -45,6 +45,7 @@
 - `tests/application/test_host_store_legacy_normalization.py` 覆盖补列前后内容证明、SQLite 在线备份独立读回、第二条 DDL 失败回滚和提交前子进程退出的读回。
 - `tests/application/test_host_store_legacy_normalization_receipt.py` 和 `tests/application/test_host_store_legacy_backup.py` 覆盖补列回执先于 SQLite 提交持久化、真实子进程退出后的精确读回、备份清单丢失时停止、A/B/C 快照一致、暂存清理和清单变更拒绝。
 - `tests/application/test_host_store_legacy_rebuild.py` 对照两种旧库升级、新建目录和原五表逐列值及存储类，验证普通行默认可见、首次换表前拒绝复制及可见性种子漂移、交换后故障回滚，以及实际提交前后子进程退出的独立读回。
+- `tests/application/test_host_store_v3_first_admin_preimage.py` 用独立 CBOR 字节验证首个 ADMIN 请求、结果与原五表的前后根。在真实合成 WAL 库上验证原备份、单条定义回执、原目录及迁移身份，分别检测目标 FK 和索引一致性故障。运行 `python -m pytest --no-cov tests/application/test_host_store_v3_first_admin_preimage.py`。
 - `tests/application/test_host_store_v3_legacy_admission.py` 用真实 SQLite 验证旧入口拒绝 v3、拒绝仍持有的旧写句柄，并读取尚未 checkpoint 的 WAL 版本。共享启动和工作区 init 的入口测试核对拒绝发生在旧 Host 构造、恢复或配置改写前。
 - `tests/application/test_host_store_v3_maintenance_scope.py` 用冻结向量验证槽位帧和 889 字节维护标记，以真实 POSIX 目录覆盖多字节限额、别名和权限拒绝、跨槽位标记及父目录替换。
 - `tests/application/test_host_store_v3_receipt_archive.py` 用独立 JSON/CBOR 向量核对操作回执的 103 个 Body 键、wrapper 与三类索引，并在临时 SQLite 文件验证原 V3 DDL 物理读回。归档段测试逐字核验四种数组根、索引顺序、完整 SEALED 投影及同段和跨段的 BEGIN 来源，覆盖实际候选与 PREPARE 的 1 GiB 容量边界和计数接缝。运行 `python -m pytest --no-cov tests/application/test_host_store_v3_receipt_archive.py`。
