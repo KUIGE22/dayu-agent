@@ -3,7 +3,7 @@
 from ast import Call, Name, literal_eval, parse, walk
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from json import loads
@@ -154,8 +154,9 @@ def install_no_send_writers(conn: Connection) -> None:
 def _prepare(
     admin: Engine, app: Engine, *, o01_outcome: Literal["NO_SEND_PROVEN", "RESULT_COMMITTED"] | None,
     intent_digest: Callable[[Connection, Row], str] | None = None,
+    budget_period_end_after: timedelta | None = None,
 ) -> tuple[Row, Row]:
-    """在旧知识截点保存真实已领取 Job 和未发行调用。"""
+    """在隔离引擎按指定结果和可选账期保存已领取 Job 和原截点，写入失败时传播异常。"""
     system_login.install_staged_o15_confirmation_fixture(admin)
     install_staged_o15_dispatch_fixture(admin)
     install_staged_o15_claim_fixture(admin)
@@ -172,7 +173,9 @@ def _prepare(
         phase._set_batch_phase(conn, unit, "FROZEN")
     arc = enqueue_and_reserve(admin, app, unit)
     with admin.begin() as conn:
-        invocation = seed_bound_research_invocation(conn, unit, arc, intent_digest=intent_digest)
+        invocation = seed_bound_research_invocation(
+            conn, unit, arc, intent_digest=intent_digest, budget_period_end_after=budget_period_end_after,
+        )
         writers._seed_budget_hold(conn, invocation)
     if o01_outcome == "NO_SEND_PROVEN":
         committed = commit_generic_fixture(app, arc)

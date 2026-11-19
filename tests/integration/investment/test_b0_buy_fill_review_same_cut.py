@@ -174,13 +174,16 @@ def _seed_cut_source(conn: Connection, proposal: Row, captures: dict[str, JsonVa
     )
 
 
-def _fill_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch) -> tuple[Row, Row]:
+def _fill_buy(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, grant_base: int = v6._DEFAULT_GRANT_BASE,
+) -> tuple[Row, Row]:
     """通过原公开入口一次提交 ADMISSION/FILL，完成执行 Job 并读取原义务。
 
     Args:
         admin: 隔离库管理引擎。
         app: 真实受限应用引擎。
         monkeypatch: 固定合成配置发布的部署摘要。
+        grant_base: 全库唯一的合成授权身份基数。
     Returns:
         原 FILL 创建的持久 Q21 键与应用执行领取键。
     Raises:
@@ -194,6 +197,7 @@ def _fill_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch) -> tu
         app,
         next_open=due,
         source_callback=partial(_seed_cut_source, due=due),
+        grant_base=grant_base,
     )
     with app.begin() as conn:
         v6._tenant(conn, claim)
@@ -222,12 +226,13 @@ def _fill_buy(admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch) -> tu
     return obligation, claim
 
 
-def _install_lanes(admin: Engine) -> None:
-    """在任何请求或研究领取前安装同库模拟、研究及结算权限。"""
+def _install_lanes(admin: Engine, *, research_installed: bool = False) -> None:
+    """参数为隔离引擎与研究 CLI 已装标记。补齐原模拟和结算，目录或数据库不符时抛异常。"""
     deployment._install(admin)
-    confirmation.install_staged_o15_confirmation_fixture(admin)
-    install_staged_o15_dispatch_fixture(admin)
-    install_staged_o15_claim_fixture(admin)
+    if not research_installed:
+        confirmation.install_staged_o15_confirmation_fixture(admin)
+        install_staged_o15_dispatch_fixture(admin)
+        install_staged_o15_claim_fixture(admin)
     with admin.begin() as conn:
         conn.exec_driver_sql(f"""
             GRANT UPDATE (enqueue_state,continuation_job_run_id,job_request_receipt_id,job_request_receipt_version,
@@ -238,8 +243,9 @@ def _install_lanes(admin: Engine) -> None:
             GRANT UPDATE (closed_at) ON dayu_platform.unit_arm_continuation_checkpoints TO {v6._OWNER};
         """)
         settlement._install_adaptation(conn)
-        install_fixture_research_routines(conn)
-        install_research_owner_coinstall_fixture(conn)
+        if not research_installed:
+            install_fixture_research_routines(conn)
+            install_research_owner_coinstall_fixture(conn)
         native_cut.install_common_outcome_cut_fixture(conn)
         billing.install_sent_cost_fixture(conn)
         human._install_review(conn)

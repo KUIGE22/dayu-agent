@@ -14,8 +14,10 @@ from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATI
 from dayu.investment.storage.migrations._f0_outcome_catalog import read_f0_outcome_role_dependencies
 from dayu.investment.storage.migrations._f0_parent_security import (
     _ARC_COLUMNS,
+    _LOCK_ONLY_POLICY,
     _assert_security_catalog,
     finalize_f0_parent_owner_grants,
+    read_f0_parent_lock_only_identities,
 )
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
 from dayu.investment.storage.migrations._migration_authority_history import _role_bytes
@@ -162,6 +164,7 @@ class F0CorrelationV2PrivateWitness:
     runtime_roles: tuple[int, int]
     guard: tuple[int, int, int]
     parent_identities: tuple[tuple[str, int, int], ...]
+    parent_lock_policies: tuple[tuple[str, int, int], ...]
     routines: tuple[tuple[str, int], ...]
     outcome_dependencies: frozenset[_DependencyKey]
     outcome_installed: bool
@@ -181,6 +184,7 @@ class F0CorrelationV2InstalledWitness:
     runtime_roles: tuple[int, int]
     guard: tuple[int, int, int]
     parent_identities: tuple[tuple[str, int, int], ...]
+    parent_lock_policies: tuple[tuple[str, int, int], ...]
     routines: tuple[tuple[str, int], ...]
     outcome_dependencies: tuple[_DependencyKey, ...]
     function_owner_catalog_bytes: bytes
@@ -200,6 +204,10 @@ class F0CorrelationV2InstalledWitness:
                 {"name": name, "relation_oid": relation, "policy_oid": policy}
                 for name, relation, policy in self.parent_identities
             ],
+            "parent_lock_policies": [
+                {"name": name, "relation_oid": relation, "policy_oid": policy}
+                for name, relation, policy in self.parent_lock_policies
+            ],
             "routines": [{"name": name, "oid": oid} for name, oid in self.routines],
             "outcome_dependencies": [
                 {"class_oid": cls, "object_oid": obj, "object_subid": subid, "dependency_type": kind}
@@ -210,13 +218,14 @@ class F0CorrelationV2InstalledWitness:
 
 def _check_role_dependencies(
     owner: RoleCatalog, executor: RoleCatalog, database_oid: int, routines: frozenset[int],
-    outcome_dependencies: frozenset[_DependencyKey],
+    outcome_dependencies: frozenset[_DependencyKey], parent_lock_policies: tuple[tuple[str, int, int], ...],
 ) -> None:
     """核对两个新角色的已知目录依赖。未知依赖或外库引用时拒绝。"""
     if executor["shared_dependencies"]:
         raise PlatformMigrationAdmissionError(_CONFLICT)
     actual_routines: set[int] = set()
     unmatched_outcome = set(outcome_dependencies)
+    unmatched_lock_policies = {policy: (table, relation) for table, relation, policy in parent_lock_policies}
     for dep in owner["shared_dependencies"]:
         identity = dep["local_identity"]
         if dep["database_oid"] != database_oid or identity is None or identity["schema_name"] != "dayu_platform":
@@ -226,6 +235,15 @@ def _check_role_dependencies(
             unmatched_outcome.remove(key)
             continue
         kind = identity["kind"]
+        # 角色目录仅在 pg_policy、子槽为 0 时解析成 policy；再与已核父表 OID 逐项绑定。
+        if kind == "policy" and identity["object_name"] == _LOCK_ONLY_POLICY:
+            if (
+                dep["dependency_type"] != "r"
+                or unmatched_lock_policies.pop(dep["object_oid"], None)
+                != (identity["parent_relation_name"], identity["parent_relation_oid"])
+            ):
+                raise PlatformMigrationAdmissionError(_CONFLICT)
+            continue
         if kind == "routine" and dep["dependency_type"] == "o" and dep["object_oid"] in routines:
             actual_routines.add(dep["object_oid"])
         elif (
@@ -238,7 +256,7 @@ def _check_role_dependencies(
             continue
         else:
             raise PlatformMigrationAdmissionError(_CONFLICT)
-    if actual_routines != routines or unmatched_outcome:
+    if actual_routines != routines or unmatched_outcome or unmatched_lock_policies:
         raise PlatformMigrationAdmissionError(_CONFLICT)
 
 
@@ -313,6 +331,10 @@ def _stage_catalog(
         owner_grants_applied=runtime_grants_applied or not parent_grants_deferred,
     )
     parent_identities = _read_parent_identities(connection)
+    parent_lock_policies = read_f0_parent_lock_only_identities(connection)
+    parent_oids = {table: relation for table, relation, _ in parent_identities}
+    if any(parent_oids.get(table) != relation for table, relation, _ in parent_lock_policies):
+        raise PlatformMigrationAdmissionError(_CONFLICT)
     _check_table_owner_privileges(connection)
     owner, executor = read_migration_authority_roles(connection)
     if (owner["role_oid"], executor["role_oid"]) != (function_owner_oid, executor_oid):
@@ -326,9 +348,13 @@ def _stage_catalog(
     routines = _read_routines(
         connection, function_owner_oid, installed=routines_installed, runtime_grants_applied=runtime_grants_applied,
     )
-    _check_role_dependencies(owner, executor, lock.database_oid, frozenset(oid for _, oid in routines), outcome_dependencies)
+    _check_role_dependencies(
+        owner, executor, lock.database_oid, frozenset(oid for _, oid in routines),
+        outcome_dependencies, parent_lock_policies,
+    )
     return F0CorrelationV2PrivateWitness(
-        function_owner_oid, executor_oid, runtime_roles, guard, parent_identities, routines, outcome_dependencies,
+        function_owner_oid, executor_oid, runtime_roles, guard, parent_identities, parent_lock_policies,
+        routines, outcome_dependencies,
         outcome_installed, parent_grants_deferred, _role_bytes(owner), _role_bytes(executor), lock,
     )
 
@@ -475,7 +501,8 @@ def _installed_witness(
     """从已核原生目录保留最终身份与有序依赖。"""
     return F0CorrelationV2InstalledWitness(
         lock.database_oid, actual.function_owner_oid, actual.executor_oid, actual.runtime_roles,
-        actual.guard, actual.parent_identities, actual.routines, tuple(sorted(actual.outcome_dependencies)),
+        actual.guard, actual.parent_identities, actual.parent_lock_policies,
+        actual.routines, tuple(sorted(actual.outcome_dependencies)),
         actual._function_owner_catalog_bytes, actual._executor_catalog_bytes, lock,
     )
 

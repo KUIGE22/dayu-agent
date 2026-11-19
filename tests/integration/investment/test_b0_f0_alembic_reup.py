@@ -5,7 +5,7 @@ from pathlib import Path
 from subprocess import run
 import sys
 from tempfile import TemporaryFile
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -18,7 +18,11 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_alembic_admission import _OPERATION, _RECONCILE, _RESULT
 from dayu.investment.storage.migrations._f0_arc_slots import read_f0_retired_arc
 from dayu.investment.storage.migrations._f0_baseline_relations import _PREDECESSOR
-from dayu.investment.storage.migrations._f0_migration_attempt import _PREVIOUS_ALEMBIC_SOURCES
+from dayu.investment.storage.migrations._f0_migration_attempt import (
+    _PRE_LOCK_ONLY_ALEMBIC_SOURCES,
+    _PREVIOUS_ALEMBIC_SOURCES,
+    F0MigrationAttemptSources,
+)
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
 from dayu.investment.storage.migrations._migration_authority_history import read_locked_migration_authority_history
 from dayu.investment.storage.migrations._migration_authority_provision import (
@@ -52,63 +56,106 @@ WHERE conrelid = 'dayu_platform.agent_run_outcome_commits'::regclass AND conname
 """
 
 
-def _retire_using_previous_release(tmp_path: Path, v2_cluster: PlatformCluster, anchor: Path) -> None:
-    """在同一隔离数据库用真实 f9658b9 进程生成旧版 R。"""
+def _archive_previous_release(tmp_path: Path, revision: str) -> Path:
+    """在临时目录提取指定 Git 冻结源码。返回进程工作目录，归档失败时传播错误。"""
     root = _ALEMBIC_INI.parent
-    previous = tmp_path / "f9658b9"
+    previous = tmp_path / revision
     previous.mkdir()
     with TemporaryFile() as archive:
         run(
-            ["git", "archive", "f9658b9", "dayu", "alembic.ini"], cwd=root, stdout=archive, check=True,
+            ["git", "archive", revision, "dayu", "alembic.ini"], cwd=root, stdout=archive, check=True,
         )
         archive.seek(0)
         run(["tar", "-xf", "-"], cwd=previous, stdin=archive, check=True)
+    return previous
+
+
+def _run_previous_migration(
+    release: Path, cluster: PlatformCluster, anchor: Path, operation: UUID, *, retire: bool,
+) -> None:
+    """用归档中的实际 Alembic 进程迁移同一合成库。旧工件执行不成功时抛断言。"""
     script = """
 import sys
-from uuid import uuid4
+from uuid import UUID
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine
 from dayu.investment.storage.migrations._migration_authority_provision import provision_migration_authority
 from pathlib import Path
 
-anchor, dsn = sys.stdin.read().splitlines()
+anchor, dsn, operation, action = sys.stdin.read().splitlines()
 engine = create_engine(dsn, hide_parameters=True)
-with engine.connect() as connection:
-    provision_migration_authority(connection, Path(anchor))
-    config = Config('alembic.ini', ini_section='shadow_f0', attributes={'connection': connection})
-    config.attributes['dayu_migration_operation'] = uuid4()
-    command.upgrade(config, '0010_agent_run_outcomes')
-    config.attributes['dayu_migration_operation'] = uuid4()
-    command.downgrade(config, '0008_candidate_intake')
-engine.dispose()
+try:
+    with engine.connect() as connection:
+        config = Config('alembic.ini', ini_section='shadow_f0', attributes={'connection': connection})
+        config.attributes['dayu_migration_operation'] = UUID(operation)
+        if action == 'retire':
+            command.downgrade(config, '0008_candidate_intake')
+        else:
+            provision_migration_authority(connection, Path(anchor))
+            command.upgrade(config, '0010_agent_run_outcomes')
+finally:
+    engine.dispose()
 """
     result = run(
-        [sys.executable, "-B", "-c", script], input=f"{anchor}\n{v2_cluster.bootstrap_dsn}\n",
-        cwd=previous, text=True, capture_output=True, check=False,
+        [sys.executable, "-B", "-c", script], cwd=release, text=True, capture_output=True, check=False,
+        input=f"{anchor}\n{cluster.bootstrap_dsn}\n{operation}\n{'retire' if retire else 'install'}\n",
     )
     assert result.returncode == 0, "frozen predecessor migration failed"
 
 
+@pytest.mark.parametrize(("release_ref", "previous_sources"), (
+    pytest.param("f9658b9", _PREVIOUS_ALEMBIC_SOURCES, id="first-release"),
+    pytest.param("ad901dc748667cd8c47017d0dc83181b834ab3bf", _PRE_LOCK_ONLY_ALEMBIC_SOURCES, id="pre-lock-only"),
+))
 def test_alembic_reup_admits_frozen_previous_release(
     v2_cluster: PlatformCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    release_ref: str, previous_sources: F0MigrationAttemptSources,
 ) -> None:
-    """用真实前代 R 验证源升级，先读原 DOWN 回执再从它写入新 I。"""
+    """真实前代 I 必须拒绝新端点恢复；经原工件退休后，可从原 R 重新安装。"""
     directory = tmp_path.resolve() / "authority"
     directory.mkdir(mode=0o700)
     anchor = directory / "anchor.json"
     monkeypatch.setenv(DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV, str(anchor))
-    _retire_using_previous_release(tmp_path, v2_cluster, anchor)
+    release = _archive_previous_release(tmp_path, release_ref)
+    install_op, retire_op = uuid4(), uuid4()
+    _run_previous_migration(release, v2_cluster, anchor, install_op, retire=False)
+    original_anchor = anchor.read_bytes()
+    old_attempt = directory / "attempts" / f"{install_op}.json"
+    original_attempt = old_attempt.read_bytes()
     engine = create_engine(v2_cluster.bootstrap_dsn, hide_parameters=True, poolclass=NullPool)
     try:
         with engine.connect() as connection:
+            carrier = _read_anchor_identity(anchor)
+            with connection.begin():
+                installed = read_locked_migration_authority_history(
+                    connection, acquire_migration_lock(connection), carrier,
+                )
+                assert tuple(row.node for row in installed) == tuple("PBFEI")
+                assert installed[-1].operation_id == install_op
+                assert loads(installed[-1].after_catalog)["sources"] == previous_sources.receipt_fields()
+            read_old_install = Config(str(_ALEMBIC_INI), ini_section="shadow_f0", attributes={
+                "connection": connection, _RECONCILE: install_op,
+            })
+            with pytest.raises(
+                PlatformMigrationAdmissionError, match="^MIGRATION_AUTHORITY_RECONCILIATION_CONFLICT$",
+            ) as rejected:
+                command.upgrade(read_old_install, _F0_REVISION)
+            assert str(rejected.value.__cause__) == "F0 parent security catalog drift"
+            assert _RESULT not in read_old_install.attributes
+            assert (anchor.read_bytes(), old_attempt.read_bytes()) == (original_anchor, original_attempt)
+
+            _run_previous_migration(release, v2_cluster, anchor, retire_op, retire=True)
+            retired_attempt = directory / "attempts" / f"{retire_op}.json"
+            original_retired_attempt = retired_attempt.read_bytes()
             with connection.begin():
                 retired = read_locked_migration_authority_history(
                     connection, acquire_migration_lock(connection), _read_anchor_identity(anchor),
                 )
                 assert tuple(row.node for row in retired) == tuple("PBFEIR")
+                assert retired[:-1] == installed and retired[-1].operation_id == retire_op
                 catalog = loads(retired[-1].after_catalog)
-                assert catalog["sources_at_retirement"] == _PREVIOUS_ALEMBIC_SOURCES.receipt_fields()
+                assert catalog["sources_at_retirement"] == previous_sources.receipt_fields()
             config = Config(str(_ALEMBIC_INI), ini_section="shadow_f0", attributes={
                 "connection": connection, _RECONCILE: retired[-1].operation_id,
             })
@@ -124,6 +171,11 @@ def test_alembic_reup_admits_frozen_previous_release(
                 assert history[:-4] == retired
                 assert history[-4].prior_receipt_id == retired[-1].receipt_id
                 assert tuple(connection.exec_driver_sql(_ADDED_SLOTS).scalars()) == tuple(range(27, 41))
+                guards = loads(history[-1].after_catalog)["b1"]["parent_lock_policies"]
+                assert [guard["name"] for guard in guards] == ["organizations", "job_runs", "job_attempts", "job_leases"]
+            assert (anchor.read_bytes(), old_attempt.read_bytes(), retired_attempt.read_bytes()) == (
+                original_anchor, original_attempt, original_retired_attempt,
+            )
             config.attributes[_OPERATION] = uuid4()
             command.downgrade(config, _PREDECESSOR)
             with connection.begin():

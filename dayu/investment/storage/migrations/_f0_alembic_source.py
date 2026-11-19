@@ -9,7 +9,15 @@ from types import CodeType, FunctionType
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 
-from dayu.investment.storage.migrations import _f0_alembic_operation
+from dayu.investment.storage.migrations import (
+    _f0_alembic_operation,
+    _f0_correlation_v2,
+    _f0_install_authority,
+    _f0_installed_receipt,
+    _f0_parent_security,
+    _f0_reconcile_install,
+    _f0_upgrade_ddl,
+)
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_baseline import (
     _DIRECTORY_FLAGS,
@@ -48,7 +56,7 @@ _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("_f0_alembic_operation.py", 13447, "2807e09593d12818474a99cd1ddf207e432cc314d70a6ac9c06b7b9e9cf26fd5"),
     ("_f0_install_authority.py", 12586, "58095cfe2c31279218c58a30c9753787cbb36d80cdf899f05830618a97fdae3b"),
     ("_f0_prepare_migration_attempt.py", 9372, "8f0b8e11710796c067fa647a9b18aacd9abeee34bc9dac3f9320f34d0ac3043b"),
-    ("_f0_migration_attempt.py", 26168, "fd594195948f9d29c069697e35d0718cf4ea64f4f5fdfbdef86b1f70f8001785"),
+    ("_f0_migration_attempt.py", 26637, "594e131bef6a73e585bb396152dabec56b928ec34b9986c1da8dfaa842763d9d"),
     ("_f0_migration_preimage.py", 8041, "23148f8c11f84e22080c71de56b16327d89bfaf2a9ece05871fbd545fc6824f5"),
     ("_f0_reconcile_install.py", 5964, "51a59720a567deee913575c6f3226c53afcdca3ff2c4e287118224041a58fa88"),
     ("_f0_retire_authority.py", 15968, "c88be7c9c86f927d2d6e8faf3626a00c7ba0748086e7efdef313bd466cde68b4"),
@@ -81,21 +89,21 @@ _ORACLE: tuple[tuple[str, int, str], ...] = (
     ("_f0_baseline_routines.py", 8227, "26bc6a132e10d46fd4877024c2efe2d3795fa2ef8c0c9b8af91657c2d94b6343"),
     ("_f0_arc_slots.py", 18277, "f95ec6ee5ea495efccfc3f33c94d5c24cad92b7bc1a553007b0bab961f8cbd86"),
     ("_f0_installed_arc.py", 19484, "d4a480264aa900e5d265cd89b5bdd216ad668875d1c00703d941f5829ffabc65"),
-    ("_f0_installed_receipt.py", 18820, "17e4041fbb60c7568995c63c820f3b39df66f9bcec4dd9c267225ef3dab5f3b0"),
+    ("_f0_installed_receipt.py", 19180, "3bb62b3501be2ec3efd034eead610a351cbc1780be242909ff30d091c7e0a367"),
     ("_f0_outcome_catalog.py", 31034, "a97bd762cd3db12f21ef6e2681376a8e79c2978340f4855c37bd66b65b1c5f20"),
     ("_f0_retired_endpoint.py", 6925, "196a98a6aadebd6c144b51ca864eb6a5ef57c791c1297b97037fc8375a78da2b"),
 )
 _BODY: tuple[tuple[str, int, str], ...] = (
-    ("_f0_upgrade_ddl.py", 5458, "3af9d6dc4924f478292272dc4402ba00af4ff4cf6c8a7f55dc4c67f26fdb9634"),
-    ("_f0_inverse_ddl.py", 13959, "bd65a956f647383f125e70f3648ef28dcad7552accca9c06a726ddf90d03f7ea"),
+    ("_f0_upgrade_ddl.py", 5589, "6773bcfeb626503839e384c14042156eee19fe2b03420d825a73536afcc3fc1f"),
+    ("_f0_inverse_ddl.py", 14146, "e3c6b67bdc3394b09aad2b5dc9d1f4d1e8d2a2941f308d71865ccdb2f03316d5"),
     ("_f0_inverse_preflight.py", 2302, "461cf109dcce704ca2100704ed0a3debc4a8d935a4af6b95da66a4c246476c66"),
     ("_f0_outcome_v1_sql.py", 54262, "1e5e69361492e2f4ef2b492c37f9bcf235a3366a1bbf738750c3fc267ecc2cbf"),
     ("_f0_outcome_schema.py", 12453, "3064c5d55a26b2e5e6e624fd9fba0fbbcf0831d966d70bc33bdc9860bc07d204"),
     ("_f0_correlation_guard.py", 6511, "ddcbc504b78db1515a611929550bd0e3cc0e26748f5f08bc1e6fde69a16202ad"),
     ("_f0_correlation_schema.py", 15285, "9192a223f52775b7033cae39dc62da7596ae47304c0eab95dcfebfc84080a5aa"),
-    ("_f0_correlation_v2.py", 26341, "ea8d7ec7a027af66361a72da45f147bcb5a16e9891429ad5497084193cd780b9"),
+    ("_f0_correlation_v2.py", 27854, "5f6d416c88f834359071b2fa7baa0b65da888f8b0a92fe90ce0da3e585c13a35"),
     ("_f0_correlation_v2_sql.py", 141326, "316537fd61d07230b96acc479e5ac7fdd4104a14c7ffeab913679781e7ee1bbf"),
-    ("_f0_parent_security.py", 13938, "0ac583d4adff909806537a199ca8cdc42aec7e8bcf807eec09262e393100d681"),
+    ("_f0_parent_security.py", 17617, "95f386fe903048c56b4487da5b47620d4547a7057e5000137bce573897326204"),
     ("_f0_lease_release_guard.py", 5820, "ddaf477064286e18b4e58e9d28d4e2c07ab855b0e47cb8b44876bacc3d8eb640"),
     ("_f0_predecessor.py", 4747, "46959022fea5a9690e5a8060f96866adc4053bd854c266bb6106f1b1052c5ccc"),
     ("_f0_backfill.py", 6885, "8e6b0bbc156d79f0cd5eac40993c8c31724f008a129b8667ef6b381a27e6c1db"),
@@ -160,6 +168,53 @@ def _assert_operation_methods() -> None:
                 raise PlatformMigrationAdmissionError(_DRIFT)
 
 
+def _assert_parent_lock_only_bindings() -> None:
+    """无参数。绑定实际 DDL、策略读取及 I 证据投影入口；失配时拒绝。"""
+    if (
+        _f0_alembic_operation.apply_f0_upgrade_ddl is not _f0_upgrade_ddl.apply_f0_upgrade_ddl
+        or _f0_upgrade_ddl.read_f0_parent_lock_only_ddl is not _f0_parent_security.read_f0_parent_lock_only_ddl
+        or _f0_upgrade_ddl.install_f0_parent_security is not _f0_parent_security.install_f0_parent_security
+        or _f0_correlation_v2.read_f0_parent_lock_only_identities
+           is not _f0_parent_security.read_f0_parent_lock_only_identities
+        or _f0_upgrade_ddl.capture_f0_installed_receipt_evidence
+           is not _f0_installed_receipt.capture_f0_installed_receipt_evidence
+        or _f0_install_authority.capture_f0_installed_receipt_evidence
+           is not _f0_installed_receipt.capture_f0_installed_receipt_evidence
+        or _f0_reconcile_install.reread_f0_installed_receipt_evidence
+           is not _f0_installed_receipt.reread_f0_installed_receipt_evidence
+        or _f0_installed_receipt.read_f0_correlation_v2_installed
+           is not _f0_correlation_v2.read_f0_correlation_v2_installed
+        or _f0_installed_receipt.reread_f0_correlation_v2_installed
+           is not _f0_correlation_v2.reread_f0_correlation_v2_installed
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    _f0_parent_security.read_f0_parent_lock_only_ddl()
+
+    relative, size, digest = next(entry for entry in _BODY if entry[0] == "_f0_correlation_v2.py")
+    compiled = compile(
+        _frozen(relative, size, digest), str(_DIRECTORY / relative), "exec", dont_inherit=True,
+        optimize=sys.flags.optimize,
+    )
+    witness = _f0_correlation_v2.F0CorrelationV2InstalledWitness
+    name = "F0CorrelationV2InstalledWitness"
+    classes = [code for code in compiled.co_consts if isinstance(code, CodeType) and code.co_name == name]
+    if (
+        len(classes) != 1 or witness.__name__ != name or witness.__module__ != _f0_correlation_v2.__name__
+        or _f0_installed_receipt.F0CorrelationV2InstalledWitness is not witness
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+    methods = [
+        code for code in classes[0].co_consts if isinstance(code, CodeType) and code.co_name == "receipt_fields"
+    ]
+    loaded = vars(witness).get("receipt_fields")
+    if (
+        len(methods) != 1 or not isinstance(loaded, FunctionType)
+        or loaded.__globals__ is not vars(_f0_correlation_v2)
+        or not _same_function_code(loaded.__code__, methods[0])
+    ):
+        raise PlatformMigrationAdmissionError(_DRIFT)
+
+
 def assert_f0_alembic_sources(script: ScriptDirectory | None) -> F0MigrationAttemptSources:
     """校验真实 Alembic 的唯一候选后继及原八份迁移，返回持久操作所需源码身份。"""
     if script is None or Path(script.dir).absolute() != _DIRECTORY:
@@ -171,6 +226,7 @@ def assert_f0_alembic_sources(script: ScriptDirectory | None) -> F0MigrationAtte
             raise PlatformMigrationAdmissionError(_DRIFT)
         sources = F0MigrationAttemptSources(*(_bundle(group) for group in (_ENVIRONMENT, _CALLBACK, _ORACLE, _BODY)))
         _assert_operation_methods()
+        _assert_parent_lock_only_bindings()
         assert_historical_migration_scripts(script, extension_path=_REVISION_FILE)
         revision = script.get_revision(_F0_REVISION)
         if (

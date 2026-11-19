@@ -17,6 +17,7 @@ from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue, canonical_json_bytes
+from tests.integration.investment import test_b0_buy_fill_review_same_cut as buy_cut
 from tests.integration.investment import test_b0_nonempty_cost_knowledge as native_cost
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
@@ -38,8 +39,8 @@ _IMPORT_FILE = "staged-o30-provider-bill-import.sql"
 _MATCH_FILE = "staged-o31-provider-billing-actual.sql"
 _ACTUAL_FILE = "staged-o32-billing-actual.sql"
 _IMPORT_PIN = "899d8a6abaf1f7c6385b133fca98a341df81064cce2dcdb3a349427328608403"
-_MATCH_PIN = "e8cde58c5b7df29594f08cf157b2e5d279f58bd6e3d5d5af21b97cf587a6b016"
-_ACTUAL_PIN = "d8f9658e95cf28d67d00c2a90d2f4b3538b560019b2700034528b401baa9df3e"
+_MATCH_PIN = "f3a8bad68a5215d1956ab0b77e64d99caad4042d791d0d67e98b5175ac1f27e8"
+_ACTUAL_PIN = "13a767a820c1fe83e7f2748b1f44e8be655bb07096132bc8a12e9ffc772e9832"
 _EXPORT_POLICY = "1be4d86fc171d3fc12d99b1a99ea88eb294cb14fc93d4280c0ef8feb3579ca60"
 _REVIEW_ROLE = "dayu_staged_bill_export_reviewer"
 _Q49 = "provider_bill_import_batches"
@@ -208,8 +209,9 @@ def _check_adjustment(before: writers._SourceSnapshot, after: writers._SourceSna
     prior_account = writers._only_row(before, writers._Q26)
     assert prior_account["terminal_charged_minor"] == prior_account["effective_committed_minor"] == 4
     assert prior_account["applied_adjustment_minor"] == prior_account["open_hold_minor"] == 0
+    assert isinstance(prior_version := prior_account["row_version"], int)
     expected = {**prior_account, "applied_adjustment_minor": delta, "effective_committed_minor": net,
-                "row_version": 2 if delta != 0 else 1}
+                "row_version": prior_version + int(delta != 0)}
     if net > 1_000_000:
         expected.update(state="FROZEN", freeze_reason="BUDGET_LIMIT_EXCEEDED")
     assert writers._only_row(after, writers._Q26) == expected
@@ -424,3 +426,294 @@ def test_staged_actual_match_rechecks_bill_lines_after_concurrent_import(
         _check_import(admin, keys, source, imported, observed, 3)
         _check_import(admin, keys, correction, second, observed, 4)
         assert writers._snapshot(admin, keys) == before
+        conflict_request = writers._bill_request(matcher, keys, observed, pending=pending)
+        conflict = writers._call(matcher, writers._O31, conflict_request)
+        assert (conflict["bill_match_generation"], conflict["billing_status"]) == (2, "CONFLICT")
+        terminal = writers._snapshot(admin, keys)
+        v6._assert_rejected(matcher, _MATCH, params, "23514", "BILLING_STATUS_TERMINAL_REOPEN")
+        assert writers._snapshot(admin, keys) == terminal
+
+
+_ACTUAL_MUTATION_XIDS = text("""
+    SELECT xmin::text FROM dayu_platform.model_budget_accounts WHERE tenant_id=:tenant_id
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.model_budget_effects WHERE tenant_id=:tenant_id AND effect_ordinal=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.model_invocation_cost_resolutions
+    WHERE tenant_id=:tenant_id AND cost_resolution_version=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.cost_resolution_knowledge_commits
+    WHERE tenant_id=:tenant_id AND cost_knowledge_commit_ordinal=2
+    UNION ALL
+    SELECT xmin::text FROM dayu_platform.cost_resolution_knowledge_heads WHERE tenant_id=:tenant_id
+""")
+
+
+
+def _read_actual_write_xid(admin: Engine, keys: Row) -> str:
+    """按合成租户从独立只读连接返回五类行共同的 xmin，身份分裂或缺行时抛断言。"""
+    admin.dispose()
+    with admin.begin() as reader:
+        reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+        v6._tenant(reader, keys)
+        xids = reader.execute(_ACTUAL_MUTATION_XIDS, keys).scalars().all()
+    assert len(xids) == 5
+    xid, = set(xids)
+    assert isinstance(xid, str)
+    return xid
+
+
+@pytest.mark.parametrize("first_commits", [
+    pytest.param(True, id="first-commits"),
+    pytest.param(False, id="first-rolls-back"),
+])
+def test_staged_actual_settlement_has_one_writer_under_contention(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], first_commits: bool,
+) -> None:
+    """两条独立 O32 登录竞争同一实际费用，回读原生行及物理写事务。
+
+    Args:
+        shadow_v6_candidate_pg: 全新隔离库的管理和原应用引擎。
+        first_commits: 首次尝试保留提交或在并发连接等待时回滚。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 物理锁等待、持久写入、重放或费用历史不一致。
+    """
+    admin, app = shadow_v6_candidate_pg
+    keys, observed, _ = complete._prepare_complete(admin, app, complete._P09_COMPLETE_COUNTS)
+    with admin.begin() as conn:
+        _install_actual_lane(conn)
+    with (
+        _reviewer_engine(admin) as reviewer,
+        system_login.staged_system_engine(admin) as first,
+        system_login.staged_system_engine(admin) as second,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        assert len({reviewer.url.username, first.url.username, second.url.username}) == 3
+        pending = writers._call(first, writers._O31, writers._bill_request(first, keys, observed))
+        initial = {**keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"]}
+        estimate = writers._call(first, complete._ESTIMATE, initial)
+        assert (estimate["effective_cost_basis"], estimate["effective_charge_minor"]) == ("ESTIMATE", 4)
+        source = _export_request(keys, observed, 3, "o32-contested")
+        _approve_export(reviewer, source)
+        imported = writers._call(first, _IMPORT, source)
+        _check_import(admin, keys, source, imported, observed, 3)
+        matched = writers._call(first, _MATCH, {**source, **imported, "prior_match_sha256": pending["match_sha256"]})
+        _check_match(admin, keys, pending, imported, matched, observed)
+        params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
+        before = writers._snapshot(admin, keys)
+        pids: Queue[int] = Queue()
+        with first.connect() as active, active.begin() as transaction, admin.connect() as observer:
+            v6._tenant(active, params)
+            provisional = dict(active.execute(_ACTUAL, params).mappings().one())
+            locker = active.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert isinstance(locker, int)
+            waiting = pool.submit(no_send._call_waiting, second, _ACTUAL, params, pids)
+            waiting_pid = pids.get(timeout=no_send._LOCK_WAIT_SECONDS)
+            assert waiting_pid != locker
+            no_send._assert_waiting_on(observer, waiting, locker=locker, waiting=waiting_pid)
+            assert writers._snapshot(admin, keys) == before
+            if first_commits:
+                transaction.commit()
+            else:
+                transaction.rollback()
+
+        settled = waiting.result(timeout=no_send._LOCK_WAIT_SECONDS)
+        assert (settled["cost_resolution_version"], settled["cost_knowledge_commit_ordinal"], settled["effective_cost_basis"],
+                settled["effective_charge_minor"], settled["adjustment_minor"]) == (2, 2, "ACTUAL", 3, -1)
+        if first_commits:
+            assert settled == provisional
+        else:
+            assert settled["cost_resolution_sha256"] != provisional["cost_resolution_sha256"]
+        # 行 xmin 可来自 PL/pgSQL 写子事务，按同一批持久行核对。
+        writer_xid = _read_actual_write_xid(admin, keys)
+
+        after = writers._snapshot(admin, keys)
+        _check_adjustment(before, after, settled, 3)
+        writers._verify_cost_authority(admin, keys, settled, estimate, settled)
+        assert len(after[writers._Q52]) == 2 and len(after[writers._Q86]) == 3
+        assert all(after[table] == before[table] for table in (writers._Q27, writers._Q32, writers._Q51))
+        first.dispose()
+        assert writers._call(first, _ACTUAL, initial) == estimate
+        assert writers._call(first, _ACTUAL, params) == settled
+        assert writers._snapshot(admin, keys) == after
+        assert _read_actual_write_xid(admin, keys) == writer_xid
+
+
+def _open_next_budget_period(
+    admin: Engine, keys: Row, original_account: dict[str, JsonValue], period_end: datetime,
+) -> tuple[str, datetime]:
+    """在隔离库跨过原期末，按原账户系列写入空的新期，返回新行和期末，写入失败时传播异常。"""
+    next_end = period_end + timedelta(days=1)
+    with admin.begin() as conn:
+        v6._tenant(conn, keys)
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '25s'")
+        conn.execute(text("""
+            SELECT pg_catalog.pg_sleep(GREATEST(0,
+                EXTRACT(EPOCH FROM CAST(:period_end AS timestamptz) - pg_catalog.clock_timestamp())))
+        """), {"period_end": period_end})
+        opened_at = writers._clock(conn)
+        assert period_end <= opened_at < next_end
+        new_account = {
+            **original_account, "budget_account_version": 2, "period_start": period_end, "period_end": next_end,
+            "terminal_charged_minor": 0, "applied_adjustment_minor": 0, "effective_committed_minor": 0,
+            "open_hold_minor": 0, "row_version": 0, "created_at": opened_at,
+        }
+        retained = conn.execute(text("""
+            INSERT INTO dayu_platform.model_budget_accounts AS b
+            SELECT r.* FROM pg_catalog.json_populate_record(
+                NULL::dayu_platform.model_budget_accounts, CAST(:row AS json)) AS r
+            RETURNING row_to_json(b)::text
+        """), {"row": dumps(new_account, default=str)}).scalar_one()
+    assert isinstance(retained, str)
+    return retained, next_end
+
+
+@pytest.mark.parametrize(
+    ("close_original_period", "net"),
+    [
+        pytest.param(False, 3, id="elapsed-active"),
+        pytest.param(True, 3, id="closed-signed-decrease"),
+        pytest.param(True, 4, id="closed-no-adjustment"),
+        pytest.param(True, 1_000_001, id="closed-over-limit-freeze"),
+    ],
+)
+def test_late_actual_settlement_keeps_the_original_budget_period(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+    close_original_period: bool, net: int,
+) -> None:
+    """按给定账户状态及净额验收跨期归属，持久结算或重放不一致时抛断言。"""
+    admin, app = shadow_v6_candidate_pg
+    counts = complete._P09_COMPLETE_COUNTS
+    keys, observed, result = complete._prepare_complete(admin, app, counts, budget_period_end_after=timedelta(seconds=20))
+    assert isinstance(period_start := keys["period_start"], datetime)
+    assert isinstance(period_end := keys["period_end"], datetime)
+    assert isinstance(observed_at := observed["occurred_at"], datetime)
+    assert period_start <= observed_at < period_end
+    with admin.begin() as conn:
+        _install_actual_lane(conn)
+
+    with (
+        _reviewer_engine(admin) as reviewer,
+        system_login.staged_system_engine(admin) as bill_writer,
+        system_login.staged_system_engine(admin) as cost_writer,
+    ):
+        pending = writers._call(bill_writer, writers._O31, writers._bill_request(bill_writer, keys, observed))
+        initial = {**keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"]}
+        estimate = writers._call(cost_writer, complete._ESTIMATE, initial)
+        complete._check_estimate(admin, keys, result, estimate, counts, Decimal(4))
+        assert isinstance(estimated_at := estimate["created_at"], datetime)
+        assert observed_at <= estimated_at < period_end
+        assert all(estimate[key] == keys[key] for key in native_cost._BUDGET)
+
+        original = writers._snapshot(admin, keys)
+        original_account = writers._only_row(original, writers._Q26)
+        assert (original_account["budget_account_version"], original_account["state"]) == (1, "ACTIVE")
+        next_account, next_end = _open_next_budget_period(admin, keys, original_account, period_end)
+        if close_original_period:
+            # 由合成期末夹具改变旧账户状态，仍通过真实 Q26 双守卫和 O32 的物理权限。
+            with admin.begin() as conn:
+                v6._tenant(conn, keys)
+                conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                assert conn.execute(text("""
+                    UPDATE dayu_platform.model_budget_accounts
+                    SET state='CLOSED', row_version=row_version+1
+                    WHERE (tenant_id,budget_account_id,budget_account_version,period_start,period_end,currency,budget_policy_sha256)
+                        =(:tenant_id,:budget_account_id,:budget_account_version,:period_start,:period_end,:currency,:budget_policy_sha256)
+                      AND state='ACTIVE' AND open_hold_minor=0 AND pg_catalog.clock_timestamp()>=period_end
+                """), keys).rowcount == 1
+
+        source = _export_request(keys, observed, net, "cross-budget-period")
+        _approve_export(reviewer, source)
+        imported = writers._commit_and_replay(bill_writer, _IMPORT, source, monkeypatch)
+        _check_import(admin, keys, source, imported, observed, net)
+        assert isinstance(batch_json := imported["batch_json"], str)
+        batch: dict[str, JsonValue] = loads(batch_json)
+        assert isinstance(imported_stamp := batch["created_at"], str)
+        imported_at = datetime.fromisoformat(imported_stamp)
+        assert period_end <= imported_at < next_end
+
+        match_params = {**keys, **imported, "prior_match_sha256": pending["match_sha256"]}
+        matched = writers._commit_and_replay(bill_writer, _MATCH, match_params, monkeypatch)
+        _check_match(admin, keys, pending, imported, matched, observed)
+        assert all(matched[key] == keys[key] for key in (
+            *native_cost._EXPERIMENT, "invocation_id", "invocation_version", "intent_sha256",
+            "pricing_snapshot_id", "pricing_snapshot_version", "pricing_snapshot_sha256",
+        ))
+        before_actual = writers._snapshot(admin, keys)
+        assert len(before_actual[writers._Q26]) == 2 and next_account in before_actual[writers._Q26]
+        original_before = tuple(raw for raw in before_actual[writers._Q26] if raw != next_account)
+        previous_account = writers._only_row({writers._Q26: original_before}, writers._Q26)
+        expected_account = {**original_account, "state": "CLOSED", "row_version": 2} if close_original_period else original_account
+        assert previous_account == expected_account
+
+        actual_params = {**keys, "bill_match_generation": 2, "match_sha256": matched["match_sha256"]}
+        actual = writers._commit_and_replay(cost_writer, _ACTUAL, actual_params, monkeypatch)
+        assert (actual["cost_resolution_version"], actual["effective_cost_basis"], actual["billing_status"],
+                actual["effective_charge_minor"], actual["adjustment_minor"]) == (2, "ACTUAL", "MATCHED", net, net - 4)
+        assert all(actual[key] == estimate[key] for key in native_cost._BUDGET)
+        assert isinstance(settled_at := actual["created_at"], datetime)
+        assert imported_at <= settled_at < next_end
+        after_actual = writers._snapshot(admin, keys)
+        # 单独比较新期完整行，再复用原预约及有符号预算流水的核对。
+        assert len(after_actual[writers._Q26]) == 2 and next_account in after_actual[writers._Q26]
+        original_after = tuple(raw for raw in after_actual[writers._Q26] if raw != next_account)
+        _check_adjustment(
+            {**before_actual, writers._Q26: original_before},
+            {**after_actual, writers._Q26: original_after},
+            actual, net,
+        )
+        writers._verify_cost_authority(admin, keys, actual, estimate, actual)
+        assert writers._call(cost_writer, _ACTUAL, initial) == estimate
+        assert writers._call(cost_writer, _ACTUAL, actual_params) == actual
+        assert writers._snapshot(admin, keys) == after_actual
+
+
+def test_late_invoice_does_not_reopen_initial_unavailable_billing(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """从真实 C1 不可用父链留存晚到发票，匹配入口须保留原终态。
+
+    Args:
+        shadow_v6_candidate_pg: 合成 PostgreSQL 的管理与受限应用引擎。
+        monkeypatch: 隔离模拟成交配置及提交响应故障。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 终态、外部证据、拒绝原因或成本历史失配。
+    """
+    admin, app = shadow_v6_candidate_pg
+    buy_cut._install_lanes(admin)
+    unit, _ = buy_cut._fill_buy(admin, app, monkeypatch)
+    unit = {**unit, "tenant": unit["tenant_id"]}
+    terminal_cost = buy_cut._prepare_sent_cost(admin, app, unit)
+    with admin.begin() as conn:
+        v6._tenant(conn, unit)
+        invocation: Row = dict(conn.execute(billing._DURABLE_SOURCE, unit).mappings().one())
+        raw = invocation.pop("envelope_bytes")
+        assert isinstance(raw, bytes)
+        unavailable = billing._q32_from_envelope(invocation, raw)
+        assert (unavailable["state"], unavailable["operation"]) == ("UNAVAILABLE", None)
+        late._install_original_storage_guard(conn, "051")
+        conn.exec_driver_sql("ALTER TABLE dayu_platform.provider_bill_matches ENABLE ALWAYS TRIGGER tr_q051_storage_v1")
+        late._install_candidate(conn, "staged-o31-provider-billing-conflict.sql", writers._O31_PIN)
+        _install_actual_lane(conn)
+    assert (terminal_cost["cost_resolution_version"], terminal_cost["billing_status"],
+            terminal_cost["effective_charge_minor"], terminal_cost["adjustment_minor"]) == (1, "UNAVAILABLE", 100, 0)
+    keys = {**unit, **invocation}
+    # 发票提供自己的操作 ID，Q32 从 C1 持久保留为空。
+    export_operation = {**unavailable, "operation": f"synthetic:late-unattributed:{invocation['invocation_id']}"}
+    source = _export_request(keys, export_operation, 3, "unavailable-terminal")
+    before = writers._snapshot(admin, keys)
+    assert len(before[writers._Q51]) == len(before[writers._Q52]) == 1
+    with _reviewer_engine(admin) as reviewer, system_login.staged_system_engine(admin) as system:
+        _approve_export(reviewer, source)
+        imported = writers._commit_and_replay(system, _IMPORT, source, monkeypatch)
+        _check_import(admin, keys, source, imported, export_operation, 3)
+        params = {**source, **imported, "prior_match_sha256": terminal_cost["billing_source_sha256"]}
+        with pytest.raises(DBAPIError) as denied:
+            writers._call(system, _MATCH, params)
+        assert writers._call(system, _IMPORT, source) == imported
+    assert writers._snapshot(admin, keys) == before
+    runtime._assert_rejection(denied.value, "23514", "BILLING_STATUS_TERMINAL_REOPEN")

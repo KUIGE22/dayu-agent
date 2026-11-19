@@ -15,7 +15,11 @@ from dayu.investment.domain.jobs import JobClaim, JobEnqueueRequest, JobHandlerD
 from dayu.investment.storage import postgres_agent_outcomes
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.migrations._f0_correlation_v2_sql import _CORRELATION_ACL, _CREATE, _FUNCTION_ACL
-from dayu.investment.storage.migrations._f0_parent_security import _OWNER_GRANTS, _POLICY_DDL
+from dayu.investment.storage.migrations._f0_parent_security import (
+    _OWNER_GRANTS,
+    _POLICY_DDL,
+    read_f0_parent_lock_only_ddl,
+)
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_f0_correlation_v2 as b1
@@ -50,8 +54,10 @@ def install_fixture_research_routines(conn: Connection) -> None:
     candidate = o01._SUCCESSOR.read_bytes()
     assert sha256(candidate).hexdigest() == o01._SUCCESSOR_SHA
     # 原 P1 已有 Q01、26 列 ARC 和原生父键。只安装供本隔离测试组合的例程与权限。
-    for sql in (*_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL, *_OWNER_GRANTS,
-                candidate.decode(), o01._literal("acl", o01._ACL_SHA)):
+    for sql in (
+        *_CREATE, *_FUNCTION_ACL, *_CORRELATION_ACL, _POLICY_DDL,
+        *read_f0_parent_lock_only_ddl(), *_OWNER_GRANTS, candidate.decode(), o01._literal("acl", o01._ACL_SHA),
+    ):
         conn.exec_driver_sql(sql, execution_options=archive._NO_PARAMETERS)
 
 
@@ -170,8 +176,9 @@ def commit_generic_fixture(app: Engine, arc: Row, *, envelope: RunOutcomeEnvelop
 
 def _seed_pricing_budget(
     conn: Connection, tenant: SqlScalar, now: datetime, currency: str, *, guarded_hold: bool,
+    period_end: datetime,
 ) -> Row:
-    """参数为隔离连接、租户、数据库时钟及币种。写入归档的四组合成父行并返回 Q29 投影。"""
+    """参数为隔离连接、租户、数据库时钟及币种。按指定期末写入归档的四组合成父行并返回 Q29 投影，写入失败时传播异常。"""
     account = uuid4()
     billing: Row = {
         "tenant_id": tenant, "provider_billing_account_id": account, "provider_account_version": 1,
@@ -181,7 +188,7 @@ def _seed_pricing_budget(
     pricing: Row = {"pricing_snapshot_id": uuid4(), "pricing_snapshot_version": 1, "pricing_snapshot_sha256": _hash("pricing")}
     budget: Row = {
         "budget_account_id": uuid4(), "budget_account_version": 1, "period_start": now - timedelta(days=1),
-        "period_end": now + timedelta(days=1), "currency": currency, "budget_policy_sha256": _hash("budget"),
+        "period_end": period_end, "currency": currency, "budget_policy_sha256": _hash("budget"),
     }
     hold: Row = {
         "reservation_id": uuid4(), "reservation_fingerprint": _hash("hold"), "budget_subject_id": uuid4(),
@@ -212,8 +219,9 @@ def _seed_pricing_budget(
 def seed_bound_research_invocation(
     conn: Connection, unit: Row, arc: Row, *,
     intent_digest: Callable[[Connection, Row], str] | None = None, guarded_hold: bool = False,
+    budget_period_end_after: timedelta | None = None,
 ) -> Row:
-    """参数为真实 Q12/ARC 键。按归档形状持久化 BOUND Q29，数据库失败时传播异常。"""
+    """用真实 Q12/ARC 键及可选的预算期末间隔持久化 BOUND Q29，数据库失败时传播异常。"""
     parent = dict(conn.execute(text(f"""
         SELECT {', '.join((*phase._UNIT_KEY, *_EVIDENCE))}, e.cost_base_currency
         FROM dayu_platform.quant_experiment_units u JOIN dayu_platform.quant_experiments e
@@ -223,7 +231,10 @@ def seed_bound_research_invocation(
     now = conn.exec_driver_sql("SELECT pg_catalog.clock_timestamp()").scalar_one()
     assert isinstance(now, datetime) and isinstance(currency, str)
     assert parent["tenant_id"] == arc["tenant_id"] and arc["send_authority_state"] == "UNISSUED"
-    budgets = _seed_pricing_budget(conn, parent["tenant_id"], now, currency, guarded_hold=guarded_hold)
+    budget_duration = timedelta(days=1) if budget_period_end_after is None else budget_period_end_after
+    budgets = _seed_pricing_budget(
+        conn, parent["tenant_id"], now, currency, guarded_hold=guarded_hold, period_end=now + budget_duration,
+    )
     row: Row = {
         **parent, **budgets, "invocation_id": uuid4(), "invocation_version": 1, "intent_sha256": _hash("intent"),
         "role": "PRIMARY", "job_run_id": arc["job_run_id"], "correlation_id": arc["id"],

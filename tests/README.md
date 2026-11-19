@@ -185,7 +185,7 @@
   - `test_b0_staged_buy_combined_legacy_after_sell_t0.py` 核对共装前签发的旧组合 BUY 经专用 Worker 完成原 ADMISSION、FILL、账本和待结算 Q21，普通作业仍由普通队列领取。
   - `test_b0_buy_fill_review_same_cut.py` 在同一库预装模拟、研究和结算权限，以公开 v6 的同一笔 Q0 合成 BUY 和原 O15 结算为输入。原生 O33 与合成成本父链在同一 RR 事务记录截点。按实际账本时间和封存报价计算收益、回撤、换手、敞口及费用。真实提交后丢失人工确认 ACK，独立只读事务核对原账本、指标、账单和人工确认。对照臂、前向结果和最终派生封存使用显式夹具。
   - `test_b0_common_outcome_cut.py` 验证 SYSTEM 在原 P1 上写入不可变三臂截点，覆盖 O15 并发提交导致 RR 重试、ACK 丢失后按历史前缀恢复、Q74 前像及缺分录拒绝，以及零交易经济头保留上次账本尾项。
-  - `test_b0_o10_buy_veto_population.py` 以同批受保护 BUY、P09 时钟见证下的原 O15、原 O11 和两条 VETO 驱动 O10 与 O09。将同一 REJECT 调用的合成实付经原 O43 绑定到三臂 Q85、Q54/Q55 和 Q76，再核对原生 Q53 的七个封存根。SYSTEM 以封存 Q53 和三臂 Q56 的清单在同一事务推进 Q12/Q10 至 `EVALUATED`，覆盖未封存拒绝、Q48 锁竞争、提交确认丢失及封存 Q53 的完整键只读恢复。原应用封存视图仍可读取已发布结果。隔离夹具短暂注入并恢复一条合成分录差额，经 O47/O45 留存事故。随后从同批 Q53 封存 O42 Q68/Q72，发布 Q69/Q60 并经受限应用写入持久人工确认。验证真实提交后丢失 ACK、独立回读及精确重放。
+  - `test_b0_o10_buy_veto_population.py` 以同批受保护 BUY、P09 时钟见证下的原 O15、原 O11 和两条 VETO 驱动 O10 与 O09。将同一 REJECT 调用的合成实付经原 O43 绑定到三臂 Q85、Q54/Q55 和 Q76，再核对原生 Q53 的七个封存根。SYSTEM 以封存 Q53 和三臂 Q56 的清单在同一事务推进 Q12/Q10 至 `EVALUATED`，覆盖未封存拒绝、Q48 锁竞争、提交确认丢失及封存 Q53 的完整键只读恢复。原应用封存视图仍可读取已发布结果。隔离夹具短暂注入并恢复一条合成分录差额，经 O47/O45 留存事故。随后从同批 Q53 封存 O42 Q68/Q72，发布 Q69/Q60 并经受限应用写入持久人工确认。验证真实提交后丢失 ACK、独立回读及精确重放。在同一份包含原 O15 成功结算和实付证据的简报上，再验证合成签名的独立签发与应用动作各自在真实提交丢失 ACK 后恢复。
   - `test_b0_held_inception_mark.py` 验证同期收盘保留原行为、缺同期收盘时使用期初前已发布的最近批准收盘，以及迟发报价触发整个共同截点事务回滚。
   - `test_b0_o11_buy_veto_batch.py` 以受保护 BUY、原 O15 和两条 VETO 的实际终态调用 SYSTEM O11。缺槽拒绝并全笔回滚，齐全时追加九条 Q61、三个 Q62，再分两步关闭和冻结 Q13。检查终态时钟、旧 C9 共装拒绝、提交确认丢失后独立重放。
   - `test_b0_protected_shared_outcome_cut.py` 用合成 BUY 前史、原 O15 结算和受保护 SELL Job 冻结两个 Q12，对照臂仅开仓。两条 NO_SEND 经原 O43 封存成本。零交易费和费用余款两组从真实 SYSTEM 入口同事务写入三臂 Q85/Q54/Q55 及 BUY 头 4、SELL T0 头 6 的 Q76。独立连接复算账本、批准收盘点、指标和回执摘要，核对 Q48 锁冲突回滚、历史重放及拒绝跨事务补写。
@@ -221,17 +221,19 @@
   - `test_b0_brief_precedence_evidence.py` 在 PostgreSQL 逐个对照 64 组 E02 输入，核对缺项和应用角色拒绝。原生 Q68 的组合收益阈值分别验证第 2、3 级选择及精确 Q72 来源，缺少读取器的选择器触发拒绝。
   - `test_b0_brief_precedence_publication.py` 使用原生 Q68 验证 Q60/Q69 四级首匹配、孤立追踪和不完整前缀回滚，以及发布和应用确认在真实提交响应丢失后的精确恢复。组合门槛分别覆盖校准缺失触发暂停和晋级条件不满足，并核对匹配追踪引用的 Q72 项目。混合批回归在同一隔离库装配 V9 与原账单暂停发布路径。
   - `test_b0_brief_precedence_publication.py -k promotion-met` 还使用独立合成登录签发绑定 Q60 的会话，验证应用确认与会话关联同事务、提交响应丢失后的重放、跨租户及错目标拒绝、已提交动作拒绝补挂，以及等待会话锁时的撤销。 同一用例也经合成签名验证服务和应用适配器复验签发与确认的 ACK 丢失，并核对精确声明摘要及变更声明的冲突拒绝。 同一用例验证撤销后通过应用只读核验原回执，并检查跨用户和普通应用确认隔离。默认混合买卖路径也使用同一验收入口。 签名动作覆盖接受影子建议、拒绝、暂缓、动作错配拒绝，以及普通确认试图占用已签发动作键时的提交回滚。
-  - `test_b0_unit_outcome_deadline_failure.py` 用原 O15 到期事件及 C9 证据生成截点内的 Q76/Q56，核对失败臂保留在三组 Q58 配对内，并验证 Q56、Q53 的真实提交响应丢失恢复。Q68/Q72 绑定截点内的失败 Q76 与原 Q75/Q77，复算恢复指标，并通过 V5 验证 Q69/Q60 发布、应用确认恢复及三种合成人工签名决定。
+  - `test_b0_unit_outcome_deadline_failure.py` 用原 O15 到期事件及 C9 证据生成截点内的 Q76/Q56，核对失败臂保留在三组 Q58 配对内，并验证 Q56、Q53 的真实提交响应丢失恢复。Q68/Q72 绑定截点内的失败 Q76 与原 Q75/Q77，复算恢复指标，并通过 V5 验证 Q69/Q60 发布、应用确认恢复及三种合成人工签名决定。研究 CLI 变体从该命令安装的同一隔离库走完整链。
   - `test_b0_brief_aggregate_thresholds.py` 从封存的 Q09 与同一 Q68/Q72 读取 cohort、配对和校准门槛，验证完整总体、确定性来源摘要、显式缺失、停止或继续的原规则判定，以及应用角色权限。
   - `test_b0_p09_o15_terminal_integration.py` 验证同库旧终态重放、新 BUY 与终态时钟、实际提交 ACK 恢复、原账本和结算后的原生恢复指标。
   - `test_b0_o15_deadline_proof.py` 用真实模拟 BUY 和原 Q77 验证初代未领取结算。数据库行锁跨过原截止时间后才取样，并核对原队列到期记录、分派策略漂移拒绝和观测前后持久行一致。
   - `test_b0_o15_deadline_witness.py` 从同一持锁事务的原生到期源生成 Q21 后像、Q75 普通字段与 O02 失败见证预览。独立复算规范字节、摘要和 UUID，覆盖队列记录到期前后及 Q02、账本、知识链和 Job 未写入。
   - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
+  - `test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5.py` 从真实研究安装 CLI 启动独占 PG16.14，核对四项 F0 策略和原 O44/O15 正文。同库组合用例走原研究、模拟执行和结算 worker 的混排路径，使用原 SELL 留存字节从后继头重放经济、LOT、CASH 和 QUANTITY 四类回执，并装配截止入口、核对混排守卫继续生效。另一起库的短用例以两个合成租户验证旧目录签发拒绝和新签发首次提交。用新的物理连接恢复到期写入 ACK，复算 Q02 见证及 Q75/Q78 前后像，并核对原 Job 行原样。
+  - 同文件的有费混排用例在真实研究 CLI 创建的独占库走原模拟执行和结算 worker，对同批六个槽使用共同账本截面核对收益、风险和成本。账单缺失时保留原成本口径并发布暂停决策，应用人工确认丢失后通过独立连接读回。原 SELL 留存字节需能从后继头重放四类 O44 回执。
   - `test_b0_staged_billing_cost_writers.py` 从合成 C1 的已提交用量调用 O31/O32，覆盖四次提交 ACK 丢失后的同键读回、单次 MAX 预算扣费、账单冲突零调整，以及 `COMPLETE` 用量进入 MAX 路径时的拒绝和状态不变。
   - `test_b0_staged_complete_estimate.py` 从已提交的合成 C1 和封存 Q25 核验五类费率，用独立 Decimal 计算检验 HALF_EVEN 的两个半值及超 HOLD 回退。覆盖 Q33 与 O32 预算、费用知识链同事务提交和回滚、ACK 丢失恢复、先到的 Q51 冲突按代补齐，以及 `UNAVAILABLE` 沿原 MAX 路径重放。
-  - `test_b0_staged_billing_actual.py` 使用独立审核的合成账单和原生账本守卫，覆盖 O30 导入、O31 精确匹配 OBSERVED 操作、O32 有符号差额及三步 ACK 丢失恢复。核对原估算和预约终态、零差额、超预算冻结、并发导入的歧义拒绝及晚到更正账单留存。
+  - `test_b0_staged_billing_actual.py` 使用独立审核的合成账单和原生账本守卫，覆盖 O30 导入、O31 精确匹配 OBSERVED 操作、O32 有符号差额及三步 ACK 丢失恢复。核对原估算和预约终态、零差额、超预算冻结、并发导入的歧义拒绝及晚到更正账单留存。遇到首代 UNAVAILABLE 或后继 CONFLICT 时，O31 返回 BILLING_STATUS_TERMINAL_REOPEN。独立导入的迟到发票可重放读回，原账单匹配、成本知识和预算历史不新增。 两条独立 O32 登录争用同一笔实付调整时，观察真实数据库锁等待，并分别验证首个事务提交与回滚。最终只保留一笔有符号差额，五类写入共享同一行级事务身份，随后同键重放不改行。 跨账期用例按 PostgreSQL 时钟在原期确认估算，在新期导入晚到发票，核对实付差额只记入调用绑定的原期，原预约、新期预算和估算历史保持原值。 原期关账后的减额保持 CLOSED，零差额不新增预算流水，超限实付使原期转 FROZEN。三种情况均覆盖 ACK 丢失恢复。
   - `test_b0_staged_cost_cuts.py` 以原生守卫验收 O23 分摊和 O43 两代封存。验证原估算与晚到实付各自的 Q88、Q70/Q71、正权重分摊和签名差额，覆盖提交 ACK 丢失、旧截点重放、Q87 锁占用重试和封存后子行拒绝。
-  - `test_b0_p09_successive_cost_evaluations.py` 将独立提交的估算和实际费用截点接入同一市场窗口和三臂经济账本，核对 Q53/Q55 收益风险、Q72 费用来源和两份审核简报。覆盖合成到期失败、发布与应用 ACK 丢失恢复及跨评估键拒绝。
+  - `test_b0_p09_successive_cost_evaluations.py` 在原隔离夹具和真实研究 CLI 起库两条路径中，将独立提交的估算和实际费用截点接入同一市场窗口和三臂经济账本，核对 Q53/Q55 收益风险、Q72 费用来源和两份审核简报。覆盖合成到期失败、发布与应用 ACK 丢失恢复，以及同一主体在两个成本截面的独立签名动作、跨截面拒绝和旧动作冷读。 后继简报分别在签发和决定的原生 COMMIT 后强制退出测试进程，并用新进程按同一操作键重放。独立应用进程以只读入口核对原决定、时间、声明摘要和简报字节，确认每类持久记录只生成一次。
   - `test_b0_staged_no_send_cost.py` 通过应用角色取消已领取的合成 Job，再由两个独立 SYSTEM 登录执行 O20 未签发关闭和 O32 零费用释放。验证同一事务提前释放回滚、两次提交 ACK 丢失恢复、O01 单独不能证明关闭及已提交发送结果的拒绝。持锁测试观察 O32 等待 Q87 时 O01 仍被同一 Job 阻塞。旧 Q88 截点和后续 Q70/Q71 零费用人口均可独立核对。
   - `test_b0_staged_late_no_send.py` 在隔离库并装 O01 迟到入库保护，按已提交的 Q30 重建 C1 无发送证据及空收据集。原 O01 拒绝矛盾结果和证明偏离，接受正确回调。SYSTEM 写入 Q31 审计并独立复算零计数摘要，O01、Q31 与原 O32 回执均可重放。安装前已有迟到结果时，候选 DDL 整体回滚。
   - `test_b0_staged_late_no_send.py[native-o01-and-cancel-binding]` 从原 O01 无发送回执、O32 零费用和 Q31 取消记录生成 Q34、Q39。重验真实 Q29 绑定的合成调用意图原字节与各父键，独立复算摘要，确认 A1/A2 共享 `NO_USABLE_RESULT/AUDIT_ONLY_CANCELLED` 且 Q37 为空。覆盖缺少 Q31、意图摘要错误、跨租户和应用角色拒绝、整笔回滚、实际提交确认丢失、新连接重放及原 O29 父链读取。
@@ -348,7 +350,7 @@
   - **不得用 SQLite / fake 替代**：真实 PostgreSQL 语义（`FORCE RLS`、`SET LOCAL app.tenant_id`、`pg_auth_members` / `pg_stat_activity` / `pg_shdepend` downgrade admission、`DROP SCHEMA RESTRICT`）只能在真实 PG16 上验证
   - extended CI 的 final ledger 精确为九个独立 pytest 进程，顺序为 0005 migration、0006 migration、identity、jobs、schedules、sources、source-sync job、MinIO、Redis；两份 workflow 显式 pull 同源 pinned PostgreSQL 16、Redis 与 MinIO digest，remaining `integration and not e2e` aggregate 以同序九个 `--ignore` 防止重复 collect。fixture 不自动设置 tenant，每个 application transaction 必须显式 `SET LOCAL app.tenant_id`
   - 局部就绪的真实 PG 回归覆盖 Claim head 前进后左右两侧历史版本端点、同公司无关与 nonmaterial 冲突不阻断、resolved 后恢复状态筛选，以及资格读取不改写历史快照；expiry 保持优先于冲突的原有边界。
-  - Docker fixture（`tests/integration/investment/conftest.py`）启动随机 container/network/database/users 并绑定 `127.0.0.1` 随机端口；cleanup **只能按 owner label**（`dayu-slice11.owner`）删除本 slice 创建的资源，绝不连接/停止/修改既有 PostgreSQL/pgvector 容器，也不用 broad glob / prune / compose down；测试结束后必须零残留
+  - Docker fixture（`tests/integration/investment/conftest.py`）启动随机 container/network/database/users 并绑定 `127.0.0.1` 随机端口；cleanup **只能按 owner label**（`dayu-slice11.owner`）删除本 slice 创建的容器及其匿名数据卷和网络，绝不连接/停止/修改既有 PostgreSQL/pgvector 容器，也不用 broad glob / prune / compose down；测试结束后必须零残留
 
 另外：
 - `tests/fixtures/` 放测试数据

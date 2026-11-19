@@ -277,13 +277,16 @@ BEGIN
     PERFORM b.tenant_id FROM dayu_platform.provider_bill_matches b WHERE false;
     PERFORM q.tenant_id FROM dayu_platform.model_provider_request_receipts q WHERE false;
     PERFORM dayu_platform._assert_staged_o31_actual_sources_v1();
+    -- 在读取换账来源之前检查原调用已提交的账单状态，含首代不可用。
     SELECT b.* INTO kept FROM dayu_platform.provider_bill_matches b
     WHERE (b.tenant_id,b.experiment_id,b.experiment_version,b.experiment_config_sha256,
-           b.invocation_id,b.invocation_version,b.intent_sha256,b.bill_match_generation)
+           b.invocation_id,b.invocation_version,b.intent_sha256)
         =(p_tenant,invocation.experiment_id,invocation.experiment_version,invocation.experiment_config_sha256,
-          p_invocation,p_invocation_version,p_intent_sha,2);
+          p_invocation,p_invocation_version,p_intent_sha)
+      AND b.bill_match_generation IN (1,2)
+    ORDER BY b.bill_match_generation DESC LIMIT 1;
     IF kept.match_id IS NOT NULL THEN
-        IF kept.billing_status='MATCHED' THEN
+        IF (kept.bill_match_generation,kept.billing_status)=(2,'MATCHED') THEN
             IF (kept.prior_match_sha256,kept.bill_batch_id,kept.bill_batch_version,kept.provider_bill_line_id,kept.bill_line_sha256)
                 IS DISTINCT FROM (p_pending_match_sha,p_batch,p_batch_version,p_line_id,p_line_sha) THEN
                 RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='BILLING_MATCHED_TERMINAL_CORRECTION_INVALID';
@@ -292,8 +295,9 @@ BEGIN
             RETURN kept;
         ELSIF kept.billing_status IN ('CONFLICT','UNAVAILABLE') THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='BILLING_STATUS_TERMINAL_REOPEN';
+        ELSIF (kept.bill_match_generation,kept.billing_status) IS DISTINCT FROM (1,'PENDING') THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
         END IF;
-        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
 
     -- 与 O30 导入互锁，等待后按同一账户重读候选账单范围。

@@ -1,5 +1,7 @@
 """F0 五张前驱表的受限 owner 权限和租户策略。"""
 
+from hashlib import sha256
+
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
@@ -11,6 +13,14 @@ _APP = "dayu_platform_app"
 _AUDIT = "dayu_platform_audit"
 _ADMISSION_ERROR = "F0 parent security admission failed"
 _CATALOG_DRIFT = "F0 parent security catalog drift"
+_LOCK_ONLY_SQL_MISMATCH = "MIGRATION_DAG_ORACLE_MISMATCH"
+_LOCK_ONLY_TABLES = _TABLES[:-1]
+_LOCK_ONLY_POLICY = "f0_parent_owner_lock_only_v1"
+_LOCK_ONLY_DDL = tuple(
+    f"CREATE POLICY {_LOCK_ONLY_POLICY} ON dayu_platform.{table} AS RESTRICTIVE "
+    f"FOR UPDATE TO {_OWNER} USING (true) WITH CHECK (false);"
+    for table in _LOCK_ONLY_TABLES
+)
 
 # 冻结 B1 ACL 第 18–21 行、第 30–68 行。ARC 原始写权限切换与四个 v2 入口同批安装。
 _OWNER_GRANTS = (
@@ -90,19 +100,27 @@ SELECT session_user = current_user
    ) = 4
 """
 
-_POLICY_CATALOG = f"""
-SELECT t.relname::text, t.relkind::text, t.relrowsecurity, t.relforcerowsecurity,
+_POLICY_COLUMNS = """
+t.relname::text, t.relkind::text, t.relrowsecurity, t.relforcerowsecurity,
        t.relowner = n.nspowner AND pg_catalog.pg_get_userbyid(t.relowner) = current_user,
        p.polname::text, p.polcmd::text, p.polpermissive,
        ARRAY(SELECT pg_catalog.pg_get_userbyid(r) FROM unnest(p.polroles) AS r
              ORDER BY pg_catalog.pg_get_userbyid(r)),
        pg_catalog.pg_get_expr(p.polqual, p.polrelid),
        pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid)
+"""
+_POLICY_RELATIONS = f"""
 FROM pg_catalog.pg_class AS t
 JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
 LEFT JOIN pg_catalog.pg_policy AS p ON p.polrelid = t.oid
 WHERE n.nspname = 'dayu_platform' AND t.relname IN ({_TABLE_NAMES})
-ORDER BY t.relname, p.polname
+"""
+_POLICY_ORDER = 'ORDER BY t.relname COLLATE pg_catalog."C", p.polname COLLATE pg_catalog."C"'
+_POLICY_CATALOG = f"SELECT {_POLICY_COLUMNS} {_POLICY_RELATIONS} {_POLICY_ORDER}"
+_LOCK_ONLY_CATALOG = f"""
+SELECT {_POLICY_COLUMNS}, t.oid, p.oid
+{_POLICY_RELATIONS} AND p.polname = '{_LOCK_ONLY_POLICY}'
+{_POLICY_ORDER}
 """
 
 _ACL_CATALOG = f"""
@@ -175,6 +193,56 @@ _ARC_COLUMNS = (
 )
 
 
+def _checked_lock_only_ddl(statements: tuple[str, ...]) -> tuple[str, ...]:
+    """校验待执行的四条 SQL 的实际顺序和 UTF-8 摘要，失配时拒绝。"""
+    if (
+        type(statements) is not tuple
+        or len(statements) != len(_LOCK_ONLY_TABLES)
+        or any(type(statement) is not str or "\0" in statement for statement in statements)
+        or sha256(b"\0".join(statement.encode("utf-8") for statement in statements)).hexdigest()
+        != "4f9db647d486497efc446470c2c0d8b3ab66296da40af3ed9887318bc933a9c4"
+    ):
+        raise PlatformMigrationAdmissionError(_LOCK_ONLY_SQL_MISMATCH)
+    return statements
+
+
+def read_f0_parent_lock_only_ddl() -> tuple[str, ...]:
+    """无参数。返回实际加载且已核验的父表锁策略 SQL 快照，源字节失配时拒绝。"""
+    return _checked_lock_only_ddl(_LOCK_ONLY_DDL)
+
+
+def _lock_only_policy(table: str) -> tuple[str, str, bool, bool, bool, str, str, bool, list[str], str, str]:
+    """按表名构造锁策略的预期目录行，固定规则无额外异常。"""
+    return (table, "r", True, True, True, _LOCK_ONLY_POLICY, "w", False, [_OWNER], "true", "false")
+
+
+def read_f0_parent_lock_only_identities(connection: Connection) -> tuple[tuple[str, int, int], ...]:
+    """在已持父表 DDL 防护锁的事务读取四个锁策略身份。
+
+    Args:
+        connection: 安装或回读事务连接，持有相关表上的 DDL 防护锁。
+
+    Returns:
+        按组织、Job、attempt、lease 顺序排列的表名、关系 OID 和策略 OID。
+
+    Raises:
+        PlatformMigrationAdmissionError: 策略定义、归属或身份集合漂移。
+        DBAPIError: 实库目录读取失败。
+    """
+    rows = [tuple(row) for row in connection.exec_driver_sql(_LOCK_ONLY_CATALOG)]
+    if [row[:-2] for row in rows] != [_lock_only_policy(table) for table in sorted(_LOCK_ONLY_TABLES)]:
+        raise PlatformMigrationAdmissionError(_CATALOG_DRIFT)
+    identities: dict[str, tuple[int, int]] = {}
+    for row in rows:
+        table, relation_oid, policy_oid = row[0], row[-2], row[-1]
+        if type(relation_oid) is not int or relation_oid <= 0 or type(policy_oid) is not int or policy_oid <= 0:
+            raise PlatformMigrationAdmissionError(_CATALOG_DRIFT)
+        identities[table] = (relation_oid, policy_oid)
+    if any(len({identity[index] for identity in identities.values()}) != len(rows) for index in (0, 1)):
+        raise PlatformMigrationAdmissionError(_CATALOG_DRIFT)
+    return tuple((table, *identities[table]) for table in _LOCK_ONLY_TABLES)
+
+
 def _assert_security_catalog(
     connection: Connection, *, installed: bool, arc_cutover: bool = False, owner_grants_applied: bool = True,
 ) -> None:
@@ -196,6 +264,8 @@ def _assert_security_catalog(
     roles = [_APP, _OWNER] if installed else [_APP]
     expected_policies = []
     for table in sorted(_TABLES):
+        if installed and table in _LOCK_ONLY_TABLES:
+            expected_policies.append(_lock_only_policy(table))
         key = "id" if table == "organizations" else "tenant_id"
         expression = _POLICY_TEMPLATE.format(key)
         expected_policies.append(
@@ -222,12 +292,15 @@ def _assert_security_catalog(
         raise PlatformMigrationAdmissionError(_CATALOG_DRIFT)
 
 
-def install_f0_parent_security(connection: Connection, *, defer_owner_grants: bool = False) -> None:
+def install_f0_parent_security(
+    connection: Connection, *, defer_owner_grants: bool = False, lock_only_ddl: tuple[str, ...] | None = None,
+) -> None:
     """安装 B1 五表租户策略，并按当前迁移阶段安排受限 owner 授权。
 
     Args:
         connection: 已验证角色来源并持有全局迁移锁和 F0 四表前驱锁的迁移根事务。
         defer_owner_grants: 分阶段安装时保留四张父表的原 ACL，最终授权由 U7 应用。
+        lock_only_ddl: Alembic 首条 DDL 前取得的已核快照。独立调用时读取同一来源。
 
     Returns:
         无。原应用 ARC ACL 切换由四个 v2 入口的安装步骤承担。
@@ -242,15 +315,18 @@ def install_f0_parent_security(connection: Connection, *, defer_owner_grants: bo
     if connection.exec_driver_sql(_ADMISSION).scalar_one() is not True:
         raise PlatformMigrationAdmissionError(_ADMISSION_ERROR)
 
+    lock_statements = read_f0_parent_lock_only_ddl() if lock_only_ddl is None else _checked_lock_only_ddl(lock_only_ddl)
     _assert_security_catalog(connection, installed=False)
-    if not defer_owner_grants:
-        for statement in _OWNER_GRANTS:
-            connection.exec_driver_sql(statement)
     # 由原策略 DDL 获取强锁，保留已裁决的锁来源和顺序。
     for statement in _POLICY_DDL.split(";"):
         if statement.strip():
             connection.exec_driver_sql(statement)
-    _assert_security_catalog(connection, installed=True, owner_grants_applied=not defer_owner_grants)
+    for statement in lock_statements:
+        connection.exec_driver_sql(statement)
+    if defer_owner_grants:
+        _assert_security_catalog(connection, installed=True, owner_grants_applied=False)
+    else:
+        finalize_f0_parent_owner_grants(connection)
 
 
 def finalize_f0_parent_owner_grants(connection: Connection) -> None:

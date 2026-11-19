@@ -23,6 +23,7 @@ from dayu.investment.storage.postgres_published_briefs import (
     PostgresSyntheticBriefSessionIssuer,
     PublishedBrief,
     PublishedBriefError,
+    SyntheticBriefSessionEvidence,
 )
 from dayu.services.investment_brief_review import SyntheticBriefProviderTrust, SyntheticBriefReviewService, _verify_claim
 from tests.integration.investment import test_b0_f0_predecessor_lineage as locks
@@ -33,6 +34,7 @@ from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.synthetic_brief_process_recovery import verify_decision_process_recovery
 
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/synthetic-brief-session.sql"
 _PIN = "8f1205ca5b6d94dbe26c92ce1f874f307a3ffa4b513013b1852b5dfe38c388ed"
@@ -190,7 +192,8 @@ def _other_actor_bearer(admin: Engine, approved: Row) -> bytes:
 def _verify_decisions(
     app: Engine, issuer: Engine, trust: SyntheticBriefProviderTrust,
     target: PublishedBrief, bearer: bytes, claims: dict[str, JsonValue], monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *, alternate: PublishedBrief | None = None,
+) -> dict[UUID, tuple[BriefDecisionAction, SyntheticBriefSessionEvidence]]:
     """验证三种签名动作从原应用授权落盘并支持只读核验。
 
     Args:
@@ -201,8 +204,9 @@ def _verify_decisions(
         bearer: 原应用主体凭据。
         claims: 用于衍生每个合成动作的完整签名声明模板。
         monkeypatch: 对实际提交丢弃各自的回执。
+        alternate: 同一主体有权读取的另一成本截面简报。
     Returns:
-        无。
+        按操作键索引的原人工动作与已持久化的会话证据。
     Raises:
         AssertionError: 动作、权限、回滚或重放与预期失配。
     """
@@ -210,6 +214,7 @@ def _verify_decisions(
     signer = PostgresSyntheticBriefSessionIssuer(issuer)
     service = SyntheticBriefReviewService(trust, signer, briefs)
     prefix = b"dayu.synthetic-brief-provider.v1\0"
+    decisions: dict[UUID, tuple[BriefDecisionAction, SyntheticBriefSessionEvidence]] = {}
     for decision in BriefDecisionAction:
         session, operation = uuid4(), uuid4()
         raw = canonical_json_bytes({**claims, "session": str(session), "operation": str(operation), "action": decision.value})
@@ -219,6 +224,9 @@ def _verify_decisions(
             service.record_decision(target, operation, bearer, wrong, raw, signature)
         with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_PROVIDER_DENIED"):
             service.acknowledge(target, operation, bearer, raw, signature)
+        if alternate is not None:
+            with pytest.raises(PublishedBriefError, match="^SYNTHETIC_BRIEF_PROVIDER_DENIED$"):
+                service.record_decision(alternate, operation, bearer, decision, raw, signature)
 
         if decision is BriefDecisionAction.ACCEPT_SHADOW_RECOMMENDATION:
             signer.issue(_verify_claim(trust, raw, signature, target, operation, decision=decision))
@@ -243,11 +251,19 @@ def _verify_decisions(
         assert (retained.receipt, retained.session_id, retained.claim_sha256) == (
             receipt, session, sha256(prefix + raw + signature).hexdigest(),
         )
+        if alternate is not None:
+            with pytest.raises(PublishedBriefError, match="^SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND$"):
+                briefs.read_decision(alternate, operation, bearer)
+            with pytest.raises(PublishedBriefError, match="^SYNTHETIC_BRIEF_SESSION_EVIDENCE_NOT_FOUND$"):
+                briefs.read_session_evidence(alternate, operation, bearer)
+        decisions[operation] = (decision, retained)
     assert briefs.read(target.tenant_id, target.input_key, bearer) == target
+    return decisions
 
 
 def _verify_signed_provider(
     admin: Engine, app: Engine, issuer: Engine, approved: Row, monkeypatch: pytest.MonkeyPatch,
+    *, successor: PublishedBrief | None,
 ) -> tuple[UUID, UUID, str]:
     """验证合成提供者声明经服务端验签并通过原应用入口恢复。
 
@@ -257,6 +273,7 @@ def _verify_signed_provider(
         issuer: 实际独立签发登录。
         approved: 已审批映射和原精确 Q60。
         monkeypatch: 注入指定应用 COMMIT 的响应故障。
+        successor: 可选的同一实验后继成本截面简报。
     Returns:
         已持久化的会话、操作和证据摘要。
     Raises:
@@ -337,12 +354,27 @@ def _verify_signed_provider(
     assert briefs.read_session_evidence(target, operation, bearer) == replace(history, revoked_at=revoked)
     with pytest.raises(PublishedBriefError, match="SYNTHETIC_BRIEF_DECISION_NOT_FOUND"):
         briefs.read_decision(target, operation, bearer)
-    _verify_decisions(app, issuer, trust, target, bearer, claims, monkeypatch)
+    previous = _verify_decisions(app, issuer, trust, target, bearer, claims, monkeypatch, alternate=successor)
+    if successor is not None:
+        assert successor.tenant_id == tenant and successor.input_key != target.input_key
+        assert briefs.read(tenant, successor.input_key, bearer) == successor
+        updated: dict[str, JsonValue] = {
+            **claims, "brief": str(successor.brief_key.id), "brief_version": successor.brief_key.version,
+            "brief_sha256": successor.brief_key.sha256,
+        }
+        _verify_decisions(app, issuer, trust, successor, bearer, updated, monkeypatch, alternate=target)
+        assert isinstance(actor := approved["actor"], UUID)
+        verify_decision_process_recovery(admin, app, issuer, trust, successor, bearer, updated, actor)
+        app.dispose()
+        for previous_operation, (decision, evidence) in previous.items():
+            assert briefs.read_decision(target, previous_operation, bearer) is decision
+            assert briefs.read_session_evidence(target, previous_operation, bearer) == evidence
     return session_id, operation, claim_hash
 
 
 def verify_synthetic_session_ack(
     admin: Engine, app: Engine, published: Row, actor: Row, monkeypatch: pytest.MonkeyPatch,
+    *, successor: PublishedBrief | None = None,
 ) -> None:
     """在同一个原生 Q60 上确认合成签发、真实响应丢失后的重放和拒绝语义。
 
@@ -352,6 +384,7 @@ def verify_synthetic_session_ack(
         published: 已真实提交的 Q60。
         actor: 预先完成原确认的合成主体。
         monkeypatch: 注入真实提交后的连接响应故障。
+        successor: 同一实验已发布的下一成本截面。提供时验证双方签名与历史。
     Returns:
         无。
     Raises:
@@ -412,7 +445,9 @@ def verify_synthetic_session_ack(
             _issue(issuer, revoked)
             v6._assert_rejected(other, _REVOKE, revoked, "42501", "SYNTHETIC_BRIEF_ISSUER_DENIED")
             _revoke_while_ack_waits(admin, issuer, app, revoked)
-            signed_id, signed_operation, signed_hash = _verify_signed_provider(admin, app, issuer, approved, monkeypatch)
+            signed_id, signed_operation, signed_hash = _verify_signed_provider(
+                admin, app, issuer, approved, monkeypatch, successor=successor,
+            )
     with admin.begin() as conn:
         v6._tenant(conn, approved)
         assert set(conn.execute(_READ, {**approved, "signed_session": signed_id}).all()) == {
@@ -423,7 +458,7 @@ def verify_synthetic_session_ack(
         }
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.synthetic_brief_decisions_v1 WHERE tenant_id=:tenant
-        """), approved).scalar_one() == 3
+        """), approved).scalar_one() == (2 * len(BriefDecisionAction) + 1 if successor is not None else len(BriefDecisionAction))
         assert conn.execute(text("""
             SELECT count(*) FROM dayu_shadow_execution.human_review_actions
             WHERE tenant_id=:tenant AND operation_id=:operation
