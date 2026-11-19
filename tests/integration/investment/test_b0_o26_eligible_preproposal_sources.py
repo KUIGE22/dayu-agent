@@ -1,7 +1,7 @@
 """在 Q40/Q42 与请求尚未建立时核对合格 BUY 的输入、开仓和行情。"""
 
 from base64 import b64decode, b64encode
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from decimal import Decimal
@@ -67,7 +67,9 @@ from tests.integration.investment.test_b0_shadow_research_continuation_worker im
 )
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
+from tests.integration.investment import test_b0_o15_replay_runtime as o15
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay as o44
 from tests.integration.investment import test_b0_o44_replay_runtime as economic
 from tests.integration.investment import test_b0_o44_reservation_runtime as original_scope
 from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09_terminal
@@ -76,14 +78,23 @@ from tests.integration.investment import test_b0_provider_operation_c1_compat as
 from tests.integration.investment import test_b0_shadow_fill_source_selection as approvals
 from tests.integration.investment import test_b0_shadow_buy_digests as c0
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
+from tests.integration.investment import test_b0_staged_billing_actual as actual
 from tests.integration.investment import test_b0_staged_billing_cost_writers as cost_writers
+from tests.integration.investment import test_b0_staged_complete_estimate as complete
+from tests.integration.investment import test_b0_human_brief_policy as brief_policy
+from tests.integration.investment.o10_buy_veto_assessed_cost_fixture import _complete_reject_outcome
 from tests.integration.investment import test_b0_staged_cost_cuts as cost_cuts
 from tests.integration.investment import test_b0_staged_o02_o08_publication as o02
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_staged_sell_admission_job as sell_admission
 from tests.integration.investment import test_b0_staged_sell_fill_plan as sell_fill
 from tests.integration.investment.cancelled_checkpoint_fixture import verify_cancelled_checkpoints
-from tests.integration.investment.mixed_billing_brief_fixture import LEDGER_GATE, publish_and_acknowledge_mixed_billing_brief
+from tests.integration.investment.mixed_billing_brief_fixture import (
+    LEDGER_GATE,
+    assert_mixed_v9_cold_read,
+    publish_and_acknowledge_mixed_billing_brief,
+    publish_and_acknowledge_mixed_v9_brief,
+)
 from tests.integration.investment.mixed_brief_inputs_fixture import seal_mixed_brief_inputs
 from tests.integration.investment.mixed_common_outcome_fixture import (
     verify_mixed_common_outcome,
@@ -471,6 +482,7 @@ def _stage_preproposal(
     reference_absent: bool = False, incomplete_reference_coverage: bool = False, misproject_reference: bool = False,
     protected_execution_inputs: bool = False, next_open_lead: timedelta | None = None,
     mixed_templates: list[tuple[Row, Row, dict[str, Row]]] | None = None, system_auth_installed: bool = False,
+    brief_threshold_rules: tuple[JsonValue, ...] | None = None,
 ) -> tuple[Row, NativeBuyMarket, NativeBuyPopulationPlan, R21MarkFixture, R21ReferenceFixture | None]:
     """准备尚未完成 C13 转移的合格 BUY 输入。
 
@@ -492,6 +504,7 @@ def _stage_preproposal(
         next_open_lead: 从隔离数据库时钟到合成下一开盘的间隔。
         mixed_templates: 提供时只记录 Q13/Q12/Q14 模板，由调用方直接写入本实验完整人口。
         system_auth_installed: 独立安装已建立原 O15 SYSTEM 授权。
+        brief_threshold_rules: 出版前同时封存于 THRESHOLD 和 BRIEF 的原规则。
     Returns:
         Q0 及直接父键、原行情、Q13 清单和独立 Q06 审核摘要。
     Raises:
@@ -531,6 +544,7 @@ def _stage_preproposal(
         admin, tenant, cutoff, due, patch, forward_reference=forward_reference, sell_fees=sell_fees, lot_size=lot_size,
         security_weights=security_weights, execution_at_cutoff=protected_execution_inputs,
         required_external_gate_codes=(LEDGER_GATE,) if mixed_templates is not None else (),
+        brief_threshold_rules=brief_threshold_rules,
         return_window_seconds=int(timedelta(days=2).total_seconds()) if mixed_templates is not None else 1,
     )
     market = prepare_native_buy_market(admin, policy)
@@ -1105,19 +1119,19 @@ _MixedCohortMode = Literal[
     "plan", "publish", "treatment", "eligible-treatment", "proposal",
     "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request",
     "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell",
-    "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch",
+    "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9", "cancelled-buy-batch",
     "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap",
     "member-sell", "authorized-sell", "fallback-sell",
 ]
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     mode: _MixedCohortMode,
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
-    baseline = "installed_research_pg" if mode == "citation-rejected-buy-outcome" else "shadow_v6_candidate_pg"
+    baseline = "installed_research_pg" if mode in ("citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9") else "shadow_v6_candidate_pg"
     engines = request.getfixturevalue(baseline)
     assert type(engines) is tuple and len(engines) == 2
     admin, app = engines
@@ -1144,9 +1158,12 @@ def verify_mixed_cohort_in_database(
         AssertionError: 合成父链、覆盖或顺序失配。
         DBAPIError: 原生装配或业务入口拒绝。
     """
-    independent_install = research_cli_installed or mode == "citation-rejected-buy-outcome"
+    actual_v9 = mode == "citation-rejected-buy-outcome-actual-v9"
+    citation_case = actual_v9 or mode == "citation-rejected-buy-outcome"
+    independent_install = research_cli_installed or citation_case
+    native_proof = _read_mixed_native_baseline(admin, app) if actual_v9 else None
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
-    if mode == "citation-rejected-buy-outcome":
+    if citation_case:
         rejected_payload = "citation-digest"
         mode = "rejected-buy-outcome"
     all_portfolios = mode != "plan"
@@ -1167,6 +1184,7 @@ def verify_mixed_cohort_in_database(
         opening_lots=(held_sell, held_ineligible), observe_opening_lot=True, sell_fees=fees,
         prior_close_minor=137 if protected_mode else 100,
         protected_execution_inputs=protected_mode, mixed_templates=mixed_templates, system_auth_installed=independent_install,
+        brief_threshold_rules=(brief_policy._RULES[0],) if actual_v9 else None,
         next_open_lead=timedelta(minutes=7) if mode in ("settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy") else None,
     )
     assert first_ref is not None
@@ -1349,7 +1367,7 @@ def verify_mixed_cohort_in_database(
                     ),
                     rejected_payload=rejected_payload if mode == "rejected-buy-outcome" and decision is None else None,
                     native_accepted=mode == "rejected-buy-outcome" and decision is not None,
-                    research_cli_workspace=tmp_path / str(security),
+                    research_cli_workspace=tmp_path / str(security), native_proof=native_proof,
                 )
                 for security, decision in zip(semantic_order[:2], (first_decision, second_decision),
                                               strict=True)
@@ -1363,6 +1381,7 @@ def verify_mixed_cohort_in_database(
                     ),
                     sibling_sell_market=first_market if mode in ("costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch") else None,
                     settlement_cli_workspace=tmp_path / "settlement" if independent_install else None,
+                    native_proof=native_proof, treatments=treatments, original_policy=policy,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1454,15 +1473,231 @@ def verify_mixed_cohort_in_database(
         _verify_o16_mixed_cohort_publication(rr, app, monkeypatch, tenant, scope, portfolios)
 
 
-def _verify_mixed_research_cost(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row, *, cancelled_side: Literal["BUY", "SELL"] | None = None, native_sent: bool = False,
+@dataclass
+class _MixedNativeProof:
+    """在真实 CLI 安装后记录原数据库、权限及两个 Worker 的证据。"""
+
+    database: tuple[int, str, str]
+    admin_pid: int
+    app_pid: int
+    admin_role: int
+    routine_definitions: tuple[str, ...]
+    research: list[tuple[Row, Row, bytes, str, str]]
+
+
+def _mixed_routine_definitions(conn: Connection, *, installed: bool) -> tuple[str, ...]:
+    """核查原 O15 例程和计划批准的 O44 版本，保留原定义外壳。"""
+    from tests.integration.investment import test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5 as coinstall
+
+    assert conn.execute(coinstall._GUARDS).all() == [
+        (name, "w", False, True, "true", "false", True) for name in coinstall._GUARD_TABLES
+    ]
+    rows = tuple(conn.execute(settlement._READ_ORIGINAL).scalars())
+    assert len(rows) == 5
+    definitions = tuple(str(definition) for definition in rows)
+    first, *rest = definitions
+    assert first.startswith(f"CREATE OR REPLACE FUNCTION dayu_platform.{o44._APPEND}(")
+    archived = o44._archived_sql(o15._NATIVE, o15._NATIVE_SHA).decode()
+    source = codec._pinned(codec._SUCCESSOR, codec._SUCCESSOR_SHA).decode() if installed else archived
+    body, *access = conn.execute(coinstall._ROUTINE, {"signature": o44._APPEND_SIGNATURE}).one()
+    assert body == coinstall._frozen_body(source, o44._APPEND) and first.count(body) == 1
+    assert access == [True, o44._OWNER, False, False, False, False]
+    if installed:
+        planner, *access = conn.execute(coinstall._ROUTINE, {"signature": coinstall._O44_PLANNER}).one()
+        assert planner == coinstall._frozen_body(source, codec._PLANNER)
+        assert access == [True, o44._OWNER, False, False, False, False]
+        writer, *_ = conn.execute(coinstall._ROUTINE, {"signature": f"dayu_platform.{o15._O15}(uuid,uuid)"}).one()
+        assert writer == coinstall._frozen_body(archived, o15._O15)
+        assert writer.index("lr:=dayu_platform._append_shadow_projection_receipt_v1_internal(") < writer.index(
+            "UPDATE dayu_platform.shadow_portfolios",
+        )
+    prefix, _, suffix = first.partition(body)
+    return prefix, suffix, *rest
+
+
+def _read_mixed_native_baseline(admin: Engine, app: Engine) -> _MixedNativeProof:
+    """在 fixture lanes 前用两个物理登录验证原 CLI 安装属同一真实数据库。"""
+    from tests.integration.investment import test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5 as coinstall
+
+    with admin.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        oid, name, version, pid, role = conn.execute(coinstall._IDENTITY).one()
+        assert isinstance(oid, int) and isinstance(name, str) and isinstance(version, str)
+        assert isinstance(pid, int) and isinstance(role, int)
+        assert name == admin.url.database == app.url.database and version == "160014"
+        routines = _mixed_routine_definitions(conn, installed=False)
+    with app.begin() as conn:
+        app_oid, app_name, app_version, app_pid, app_role = conn.execute(coinstall._IDENTITY).one()
+        assert (app_oid, app_name, app_version) == (oid, name, version)
+        assert isinstance(app_pid, int) and app_pid != pid and app_role != role
+        assert conn.exec_driver_sql("SELECT current_user").scalar_one() == "dayu_platform_app"
+    return _MixedNativeProof((oid, name, version), pid, app_pid, role, routines, [])
+
+
+def _assert_mixed_native_baseline(conn: Connection, proof: _MixedNativeProof) -> None:
+    """在新的只读物理连接对回同库身份、原守卫及经济写入者。"""
+    from tests.integration.investment import test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5 as coinstall
+
+    oid, name, version, pid, role = conn.execute(coinstall._IDENTITY).one()
+    assert (oid, name, version) == proof.database and role == proof.admin_role
+    assert pid not in (proof.admin_pid, proof.app_pid)
+    assert _mixed_routine_definitions(conn, installed=True) == proof.routine_definitions
+
+
+def _assert_mixed_worker_effects(
+    conn: Connection, proof: _MixedNativeProof, treatments: list[tuple[Row, list[Row]]], costs: tuple[Row, ...],
 ) -> None:
+    """用两条 Worker 持久回执绑定原评估、各臂 Q65 与实际成交。"""
+    assert len(proof.research) == len(treatments) == 2
+    source_identity = ("invocation_id", "invocation_version", "intent_sha256")
+    assert [tuple(keys[field] for field in source_identity) for keys, *_ in proof.research] == [
+        tuple(paid[field] for field in source_identity) for paid in costs[1::2]
+    ]
+    for ordinal, ((keys, receipt, raw, envelope_sha, usage_sha), (unit, arms)) in enumerate(
+        zip(proof.research, treatments, strict=True),
+    ):
+        v6._tenant(conn, keys)
+        is_sell = ordinal == 1
+        stored = conn.execute(text("""
+            SELECT r.*,b.binding_id,b.binding_sha256,b.assessment_present,b.failure_code,
+                   e.assessment_execution_evidence_id,e.evidence_sha256,e.evidence_state,
+                   e.consumption_disposition AS evidence_disposition,e.raw_result_sha256,a.decision
+            FROM dayu_platform.agent_research_invocations i
+            JOIN dayu_platform.agent_research_invocation_results r
+                USING (tenant_id,invocation_id,invocation_version,intent_sha256)
+            JOIN dayu_platform.unit_primary_treatment_bindings b
+                USING (tenant_id,invocation_id,invocation_version,intent_sha256)
+            JOIN dayu_platform.agent_assessment_execution_evidence e
+              ON (e.tenant_id,e.invocation_id,e.invocation_version,e.intent_sha256,
+                  e.assessment_execution_evidence_id,e.evidence_version,e.evidence_sha256,e.evidence_state,e.consumption_disposition)
+               = (b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,
+                  b.assessment_execution_evidence_id,b.evidence_version,b.evidence_sha256,b.evidence_state,b.consumption_disposition)
+            LEFT JOIN dayu_platform.agent_assessments a
+              ON (a.tenant_id,a.invocation_id,a.invocation_version,a.intent_sha256,a.assessment_execution_evidence_id,
+                  a.evidence_version,a.evidence_sha256,a.assessment_id,a.assessment_version,a.assessment_sha256)
+               = (b.tenant_id,b.invocation_id,b.invocation_version,b.intent_sha256,b.assessment_execution_evidence_id,
+                  b.evidence_version,b.evidence_sha256,b.assessment_id,b.assessment_version,b.assessment_sha256)
+            WHERE (i.tenant_id,i.job_run_id,i.unit_id,i.unit_version,i.unit_sha256)
+                =(:tenant_id,:job_run_id,:unit_id,:unit_version,:unit_sha256)
+              AND i.role='PRIMARY'
+              AND (r.result_id,r.result_version,r.result_sha256)=(e.result_id,e.result_version,e.result_sha256)
+        """), {**unit, **keys}).mappings().one()
+        assert tuple(stored[field] for field in source_identity) == tuple(keys[field] for field in source_identity)
+        assert (stored["generic_envelope_sha256"], stored["usage_observation_sha256"]) == (envelope_sha, usage_sha)
+        assert research._durable_raw(conn, dict(stored)) == raw
+        assert stored["raw_result_sha256"] == sha256(raw).hexdigest()
+        assert (stored["evidence_state"], stored["evidence_disposition"], stored["assessment_present"],
+                stored["decision"]) == (("VALIDATED", "USABLE", True, "REJECT") if is_sell else (
+            "OUTPUT_REJECTED", "USABLE", False, None,
+        ))
+        assert receipt == {
+            "source_job_id": str(keys["job_run_id"]), "result_id": str(stored["result_id"]),
+            "result_version": stored["result_version"], "result_sha256": stored["result_sha256"],
+            "binding_id": str(stored["binding_id"]), "binding_sha256": stored["binding_sha256"],
+            "assessment_execution_evidence_id": str(stored["assessment_execution_evidence_id"]),
+            "evidence_sha256": stored["evidence_sha256"], "rejection_code": stored["failure_code"],
+        }
+        saved, = conn.execute(text("""
+            SELECT r.outcome,r.result_bytes
+            FROM dayu_platform.job_attempt_receipts r
+            JOIN dayu_platform.job_runs j ON (j.tenant_id,j.id)=(r.tenant_id,r.job_run_id)
+            JOIN dayu_platform.job_definitions d ON (d.tenant_id,d.id)=(j.tenant_id,j.definition_id)
+            WHERE (j.tenant_id,d.job_type,j.idempotency_key)
+                =(:tenant_id,'investment.shadow.research.continue.v1',:continuation_key)
+        """), {**keys, "continuation_key": f"shadow-research-continuation:{keys['job_run_id']}"}).all()
+        assert saved.outcome == "succeeded" and isinstance(saved.result_bytes, bytes)
+        assert loads(saved.result_bytes) == receipt
+        _assert_mixed_worker_fill_lines(conn, unit, arms, stored, sell=is_sell)
+
+
+def _assert_mixed_worker_fill_lines(
+    conn: Connection, unit: Row, expected_lines: list[Row], evidence: RowMapping, *, sell: bool,
+) -> None:
+    """核对 Q65、提案成员、风险裁决和实际成交的完整有序键。"""
+    retained = conn.execute(text("""
+        SELECT * FROM dayu_platform.treatment_lines
+        WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+               decision_batch_id,decision_batch_version,decision_batch_sha256,unit_id,unit_version,unit_sha256)
+            =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+               :decision_batch_id,:decision_batch_version,:decision_batch_sha256,:unit_id,:unit_version,:unit_sha256)
+        ORDER BY array_position(ARRAY['Q0','A1','A2'],arm_code::text)
+    """), unit).mappings()
+    assert [dict(row) for row in retained] == expected_lines
+    for index, line in enumerate(expected_lines):
+        if index == 0:
+            assert line["primary_invocation_id"] is None and line["assessment_execution_evidence_id"] is None
+        else:
+            assert line["primary_invocation_id"] == evidence["invocation_id"]
+            assert line["assessment_execution_evidence_id"] == evidence["assessment_execution_evidence_id"]
+            assert line["treatment_reason"] == ("RISK_REDUCING" if sell else "FALLBACK")
+        effect = conn.execute(text("""
+            SELECT f.fill_side,e.risk_verdict_id,e.verdict_sha256
+            FROM dayu_platform.trade_proposal_lines l
+            JOIN dayu_platform.risk_verdicts r
+              ON (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_sha256,
+                  r.proposal_line_ordinal,r.proposal_line_sha256)
+               = (l.tenant_id,l.proposal_id,l.proposal_version,l.proposal_sha256,l.line_ordinal,l.line_sha256)
+            JOIN dayu_platform.execution_effect_bundles e
+              ON (e.tenant_id,e.proposal_id,e.proposal_version,e.proposal_sha256,e.risk_verdict_id,e.verdict_sha256)
+               = (r.tenant_id,r.proposal_id,r.proposal_version,r.proposal_sha256,r.risk_verdict_id,r.verdict_sha256)
+            JOIN dayu_platform.shadow_fills f
+              ON (f.tenant_id,f.execution_effect_bundle_id,f.effect_bundle_version,f.effect_bundle_sha256)
+               = (e.tenant_id,e.execution_effect_bundle_id,e.effect_bundle_version,e.effect_bundle_sha256)
+            WHERE (l.tenant_id,l.treatment_line_id,l.treatment_line_version,l.treatment_line_sha256)
+                =(:tenant_id,:treatment_line_id,:treatment_line_version,:treatment_line_sha256)
+              AND e.effect_kind='FILL'
+        """), line).one()
+        assert effect.fill_side == ("SELL" if sell else "BUY")
+
+
+def _assert_mixed_cost_history(conn: Connection, scope: Row, committed: list[Row] | tuple[Row, ...]) -> None:
+    """从完整实验范围核对 Q52 两对版本、Q86 连续父链和 Q87 当前头。"""
+    fields = cost_writers.native_cost._COMMIT
+    reader_scope = """(tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+                     =(:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)"""
+    commits = conn.execute(text(f"""
+        SELECT * FROM dayu_platform.cost_resolution_knowledge_commits
+        WHERE {reader_scope} ORDER BY cost_knowledge_commit_ordinal
+    """), scope).mappings().all()
+    retained = conn.execute(text(f"""
+        SELECT * FROM dayu_platform.model_invocation_cost_resolutions
+        WHERE {reader_scope} ORDER BY cost_knowledge_commit_ordinal
+    """), scope).mappings().all()
+    assert len(committed) == len(retained) == 4
+    assert [row[fields[0]] for row in commits] == list(range(5))
+    assert [dict(row) for row in retained] == list(committed)
+    assert len({row["invocation_id"] for row in retained}) == 2
+    for ordinal, (entry, source) in enumerate(zip(commits[1:], retained, strict=True), 1):
+        assert tuple(entry[f"prior_{key}"] for key in fields) == tuple(commits[ordinal - 1][key] for key in fields)
+        assert tuple(entry[key] for key in fields) == tuple(source[key] for key in fields)
+        keys = ("invocation_id", "invocation_version", "cost_resolution_id", "cost_resolution_version",
+                "cost_resolution_sha256")
+        assert tuple(entry[key] for key in keys) == tuple(source[key] for key in keys)
+        assert entry["invocation_intent_sha256"] == source["intent_sha256"]
+        assert conn.execute(cost_writers._COST_PROOF, {**scope, **source}).one() == (
+            True, True, True, True, *(commits[ordinal - 1][key] for key in fields),
+            *(commits[-1][key] for key in fields), 4,
+        )
+    for estimate, paid in zip(retained[::2], retained[1::2], strict=True):
+        invocation = ("invocation_id", "invocation_version", "intent_sha256")
+        assert tuple(estimate[key] for key in invocation) == tuple(paid[key] for key in invocation)
+        assert (estimate["cost_resolution_version"], paid["cost_resolution_version"]) == (1, 2)
+        resolution_key = cost_writers.native_cost._RESOLUTION
+        assert tuple(paid[f"prior_{field}"] for field in resolution_key) == tuple(estimate[field] for field in resolution_key)
+        assert (estimate["effective_charge_minor"], paid["effective_charge_minor"], paid["adjustment_minor"]) == (4, 3, -1)
+
+
+def _verify_mixed_research_cost(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, tenant: UUID, scope: Row, *, cancelled_side: Literal["BUY", "SELL"] | None = None,
+    native_sent: bool = False, actual_v9: bool = False,
+) -> tuple[Row, ...]:
     """对同一混合批的真实 O01/Q31 落下费用知识和原生 O23 分摊。
 
     参数为隔离双引擎、ACK 夹具、合成租户及实验批次。父链失配、分摊改写账本或读回不符时抛异常。
     """
     has_cancellation = cancelled_side is not None
     sent_sources: list[tuple[Row, Row]] = []
+    committed_costs: list[Row] = []
     with admin.begin() as installer:
         v6._tenant(installer, scope)
         units = [dict(row) for row in installer.execute(text("""
@@ -1479,6 +1714,9 @@ def _verify_mixed_research_cost(
             if native_sent:
                 cost_writers._install_original_budget_guards(installer)
                 cost_writers._install_writers(installer)
+                if actual_v9:
+                    complete._install_estimate_lane(installer)
+                    actual._install_actual_lane(installer)
             else:
                 for ordinal in ("052", "086"):
                     cost_cuts.late._install_original_storage_guard(installer, ordinal)
@@ -1519,18 +1757,64 @@ def _verify_mixed_research_cost(
             assert receipt["state"] == "OBSERVED"
             cost_writers._record_initial_hold(installer, sent)
             assert installer.execute(billing._INSERT_Q32, receipt).rowcount == 1
+            if actual_v9:
+                assert installer.execute(cost_writers._Q32_READ, sent).one() == (
+                    "OBSERVED", receipt["operation"], receipt["operation_digest"], receipt["receipt_sha256"],
+                    receipt["raw_receipt_bytes"], receipt["occurred_at"],
+                )
             sent_sources.append((sent, receipt))
+        if actual_v9:
+            first, second = sent_sources
+            account = ("tenant_id", "provider_billing_account_id", "provider_account_version",
+                       "provider_account_digest", "route_digest")
+            assert tuple(first[0][key] for key in account) != tuple(second[0][key] for key in account)
+            assert first[0]["provider_billing_account_id"] != second[0]["provider_billing_account_id"]
+            for field in ("operation", "operation_digest"):
+                assert first[1][field] and second[1][field] and first[1][field] != second[1][field]
 
     with system.staged_system_engine(admin) as executor:
         for sent, receipt in sent_sources:
             sent_keys = {**sent, "tenant": tenant}
-            pending = cost_writers._commit_and_replay(
-                executor, cost_writers._O31, cost_writers._bill_request(executor, sent_keys, receipt), monkeypatch,
-            )
-            resolutions.append(cost_writers._commit_and_replay(executor, cost_writers._O32, {
-                **sent_keys, "bill_match_generation": pending["bill_match_generation"],
-                "match_sha256": pending["match_sha256"],
-            }, monkeypatch))
+            bill_request = cost_writers._bill_request(executor, sent_keys, receipt)
+            if actual_v9:
+                v6._assert_rejected(app, cost_writers._O31, bill_request, "42501",
+                                    f"permission denied for function {cost_writers._O31_ENTRY}")
+            pending = cost_writers._commit_and_replay(executor, cost_writers._O31, bill_request, monkeypatch)
+            request = {**sent_keys, "bill_match_generation": pending["bill_match_generation"],
+                       "match_sha256": pending["match_sha256"]}
+            if actual_v9:
+                v6._assert_rejected(app, complete._ESTIMATE, request, "42501",
+                                    f"permission denied for function {complete._ESTIMATE_ENTRY}")
+                cost_writers._check_bill(admin, pending, bill_request, receipt)
+                estimate = cost_writers._commit_and_replay(executor, complete._ESTIMATE, request, monkeypatch)
+                amount = complete._decimal_estimate(admin, sent_keys, complete._P09_COMPLETE_COUNTS)
+                with admin.begin() as reader:
+                    v6._tenant(reader, sent_keys)
+                    result = dict(reader.execute(text("""
+                        SELECT * FROM dayu_platform.agent_research_invocation_results
+                        WHERE (tenant_id,invocation_id,invocation_version,intent_sha256)
+                            =(:tenant_id,:invocation_id,:invocation_version,:intent_sha256)
+                    """), sent_keys).mappings().one())
+                complete._check_estimate(admin, sent_keys, result, estimate, complete._P09_COMPLETE_COUNTS, amount)
+                assert amount == 4
+                assert tuple(estimate[field] for field in (
+                    "cost_resolution_version", "effective_cost_basis", "billing_status", "effective_charge_minor",
+                    "adjustment_minor",
+                )) == (1, "ESTIMATE", "PENDING", 4, 0)
+                matched, paid = actual._advance_actual(
+                    admin, sent_keys, receipt, monkeypatch=monkeypatch, scope_budget_snapshot=True,
+                )
+                assert matched["bill_match_generation"] == paid["billing_source_generation"] == 2
+                assert matched["match_sha256"] == paid["billing_source_sha256"]
+                v6._assert_rejected(
+                    app, actual._ACTUAL,
+                    {**sent_keys, "bill_match_generation": matched["bill_match_generation"], "match_sha256": matched["match_sha256"]},
+                    "42501", f"permission denied for function {actual._ACTUAL_ENTRY}",
+                )
+                committed_costs.extend((estimate, paid))
+                resolutions.append(paid)
+            else:
+                resolutions.append(cost_writers._commit_and_replay(executor, cost_writers._O32, request, monkeypatch))
         allocations = []
         for resolution in resolutions:
             keys = {**resolution, "tenant": tenant}
@@ -1547,12 +1831,17 @@ def _verify_mixed_research_cost(
             WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
                 = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256)
         """), scope).one()
-        assert head == (2, resolutions[1]["cost_knowledge_commit_sha256"])
+        assert head == (4 if actual_v9 else 2, resolutions[1]["cost_knowledge_commit_sha256"])
+        if actual_v9:
+            _assert_mixed_cost_history(reader, scope, committed_costs)
         for ordinal, (resolution, allocation) in enumerate(zip(resolutions, allocations, strict=True), 1):
-            assert resolution["cost_knowledge_commit_ordinal"]==ordinal
-            expected = ("NO_SEND", "MATCHED", 0) if has_cancellation and ordinal == 1 else (
-                "MAX", "PENDING" if sent_sources else "UNAVAILABLE", 100,
-            )
+            assert resolution["cost_knowledge_commit_ordinal"] == (ordinal * 2 if actual_v9 else ordinal)
+            if actual_v9:
+                expected = ("ACTUAL", "MATCHED", 3)
+            elif has_cancellation and ordinal == 1:
+                expected = ("NO_SEND", "MATCHED", 0)
+            else:
+                expected = ("MAX", "PENDING" if sent_sources else "UNAVAILABLE", 100)
             assert (resolution["effective_cost_basis"], resolution["billing_status"], resolution["effective_charge_minor"]) == expected
             assert (allocation["state"], allocation["expected_entry_count"], allocation["source_effective_charge_minor"])==(
                 "SEALED", 1, resolution["effective_charge_minor"],
@@ -1560,6 +1849,7 @@ def _verify_mixed_research_cost(
             assert all(allocation[key]==resolution[key] for key in ("invocation_id","intent_sha256","cost_resolution_sha256"))
             entry = reader.execute(cost_cuts._Q36_ROWS, allocation).mappings().one()
             assert (entry["recipient_kind"], entry["arm_recipient_arm_code"], entry["arm_allocated_minor"])==("ARM","Q0",expected[2])
+    return tuple(committed_costs)
 
 
 
@@ -1568,9 +1858,11 @@ def _verify_mixed_o26_o27(
     baselines: list[RowMapping], ineligible: Row, *, mode: Literal["proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"],
     execution_config: tuple[NativeBuyMarket, int] | None,
     sibling_sell_market: NativeBuyMarket | None = None,
-    settlement_cli_workspace: Path | None = None,
+    settlement_cli_workspace: Path | None = None, native_proof: _MixedNativeProof | None = None,
+    treatments: list[tuple[Row, list[Row]]] | None = None, original_policy: Row | None = None,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
+    actual_v9 = native_proof is not None
     cancelled_ordinal = None
     if mode in ("cancelled-buy-proposal", "cancelled-buy-batch"):
         cancelled_ordinal = 0
@@ -1738,8 +2030,12 @@ def _verify_mixed_o26_o27(
             "BUY" if mode == "cancelled-buy-batch" else "SELL" if mode == "cancelled-sell-batch" else None
         )
         rejected_buy = mode == "rejected-buy-outcome"
+        committed_costs: tuple[Row, ...] = ()
         if rejected_buy or cancelled_side is not None or mode in ("costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome"):
-            _verify_mixed_research_cost(admin, app, monkeypatch, tenant, drafts[0], cancelled_side=cancelled_side, native_sent=rejected_buy)
+            committed_costs = _verify_mixed_research_cost(
+                admin, app, monkeypatch, tenant, drafts[0], cancelled_side=cancelled_side, native_sent=rejected_buy,
+                actual_v9=actual_v9,
+            )
         cancelled_lines = tuple(lines[cancelled_ordinal] for lines in ranges[1:]) if cancelled_ordinal is not None else ()
         proposal = drafts[{"assessed-buy": 1, "fallback-buy": 1, "fallback-a2-buy": 2}.get(mode, 0)]
         _verify_mixed_buy(
@@ -1766,9 +2062,11 @@ def _verify_mixed_o26_o27(
                 fallback_marker="OUTPUT_REJECTED" if rejected_buy else "ABSTAINED",
             )
             frozen = _freeze_mixed_experiment_population(admin, app, monkeypatch, proposal)
-            cost = _seal_mixed_cost_cut(admin, app, monkeypatch, frozen, cancelled_side=cancelled_side, native_sent=rejected_buy)
+            cost = _seal_mixed_cost_cut(admin, app, monkeypatch, frozen, cancelled_side=cancelled_side,
+                                       native_sent=rejected_buy, committed_costs=committed_costs)
             snapshot, brief_approval = verify_mixed_common_outcome(
-                admin, app, monkeypatch, frozen, cost, a2_bought=fallback_side == "BUY", cancelled_side=cancelled_side, rejected_buy=rejected_buy,
+                admin, app, monkeypatch, frozen, cost, a2_bought=fallback_side == "BUY", cancelled_side=cancelled_side,
+                rejected_buy=rejected_buy, actual_v9=actual_v9,
             )
             verify_mixed_ineligible_outcomes(admin, app, monkeypatch, snapshot)
             verify_mixed_eligible_outcomes(
@@ -1784,15 +2082,39 @@ def _verify_mixed_o26_o27(
                 economics = _read_economic_rows(reader, tenant, _ECONOMIC)
             brief_input = seal_mixed_brief_inputs(
                 admin, app, snapshot, sealed, monkeypatch,
-                a2_bought=fallback_side == "BUY", cancelled_side=cancelled_side, rejected_buy=rejected_buy,
+                a2_bought=fallback_side == "BUY", cancelled_side=cancelled_side, rejected_buy=rejected_buy, actual_v9=actual_v9,
             )
-            publish_and_acknowledge_mixed_billing_brief(
-                admin, app, brief_input, brief_approval, monkeypatch,
-                fallback_side=fallback_side, cancelled_side=cancelled_side, rejected_buy=rejected_buy,
-            )
-            with admin.begin() as reader:
-                reader.exec_driver_sql("SET TRANSACTION READ ONLY")
-                assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
+            if native_proof is not None:
+                assert treatments is not None and original_policy is not None
+                written = publish_and_acknowledge_mixed_v9_brief(
+                    admin, app, brief_input, brief_approval, monkeypatch, policy=original_policy,
+                )
+                admin.dispose()
+                app.dispose()
+                with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
+                    reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+                    assert reader.exec_driver_sql(
+                        "SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')",
+                    ).one() == ("repeatable read", "on")
+                    assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
+                    _assert_mixed_native_baseline(reader, native_proof)
+                    _assert_mixed_worker_effects(reader, native_proof, treatments, committed_costs)
+                    _assert_mixed_cost_history(reader, brief_input, committed_costs)
+                    cut = cost_cuts._read_verified_native_cost_cut(
+                        reader, {**brief_input, "tenant": tenant,
+                                 "idempotency_request_id": cost["idempotency_request_id"]}, cost,
+                    )
+                    assert cut["cost_knowledge_commit_ordinal"] == 4
+                    assert_mixed_v9_cold_read(reader, {**brief_input, "tenant": tenant}, written,
+                                             committed_costs[1::2], original_policy)
+            else:
+                publish_and_acknowledge_mixed_billing_brief(
+                    admin, app, brief_input, brief_approval, monkeypatch,
+                    fallback_side=fallback_side, cancelled_side=cancelled_side, rejected_buy=rejected_buy,
+                )
+                with admin.begin() as reader:
+                    reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+                    assert _read_economic_rows(reader, tenant, _ECONOMIC) == economics
     elif mode in ("member-sell", "authorized-sell"):
         assert execution_config is not None
         _verify_mixed_sell(admin, app, monkeypatch, tenant, drafts[0], execution_config, authorized=mode=="authorized-sell")
@@ -1964,7 +2286,8 @@ def _freeze_mixed_experiment_population(
 
 
 def _seal_mixed_cost_cut(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, *, cancelled_side: Literal["BUY", "SELL"] | None = None, native_sent: bool = False,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, *, cancelled_side: Literal["BUY", "SELL"] | None = None,
+    native_sent: bool = False, committed_costs: tuple[Row, ...] = (),
 ) -> Row:
     """从同批已分摊 Q35/Q36 封存原 O43 成本截点，返回 Q70；来源或回执失配时抛异常。"""
     tenant = frozen["tenant_id"]
@@ -1983,17 +2306,25 @@ def _seal_mixed_cost_cut(
     with system.staged_system_engine(admin) as executor:
         cost, xid = cost_cuts._seal_with_ack(executor, request, monkeypatch)
     assert (cost["state"], cost["expected_invocation_count"], cost["expected_entry_count"],
-            cost["total_effective_cost_minor"]) == ("SEALED", 2, 2, 100 if cancelled_side is not None else 200)
+            cost["total_effective_cost_minor"]) == ("SEALED", 2, 2, 6 if committed_costs else 100 if cancelled_side is not None else 200)
     with admin.execution_options(isolation_level="REPEATABLE READ").begin() as reader:
         reader.exec_driver_sql("SET TRANSACTION READ ONLY")
         v6._tenant(reader, request)
         cut = cost_cuts._read_verified_native_cost_cut(reader, request, cost)
-        assert (cut["cut_transaction_snapshot_xid"], cut["cost_knowledge_commit_ordinal"]) == (xid, 2)
+        assert (cut["cut_transaction_snapshot_xid"], cut["cost_knowledge_commit_ordinal"]) == (xid, 4 if committed_costs else 2)
         rows = reader.execute(cost_cuts._Q71_ROWS, cost).mappings().all()
         assert len(rows) == 2 and {row["invocation_id"] for row in rows} == set(allocations)
         billing_status = "PENDING" if native_sent or cancelled_side is not None else "UNAVAILABLE"
         sources = {(100, "MAX", billing_status)}
-        if cancelled_side is not None:
+        if committed_costs:
+            sources = {(3, "ACTUAL", "MATCHED")}
+            _assert_mixed_cost_history(reader, request, committed_costs)
+            exact = ("invocation_id", "invocation_version", "intent_sha256", "cost_resolution_id",
+                     "cost_resolution_version", "cost_resolution_sha256", *cost_writers.native_cost._COMMIT)
+            assert {tuple(row[field] for field in exact) for row in rows} == {
+                tuple(row[field] for field in exact) for row in committed_costs[1::2]
+            }
+        elif cancelled_side is not None:
             sources.add((0, "NO_SEND", "MATCHED"))
         assert {(row["arm_allocated_minor"], row["effective_cost_basis"], row["billing_status"]) for row in rows} == sources
         for row in rows:
@@ -3288,7 +3619,7 @@ def _verify_o29_on_published_o16(
     decision: AssessmentDecisionV1 | None, *, shared_opening: bool = False, cancelled_binding: Row | None = None,
     native_billing: bool = False, rejected_payload: rejected_assessment.RejectedPayload | None = None,
     native_accepted: bool = False,
-    research_cli_workspace: Path,
+    research_cli_workspace: Path, native_proof: _MixedNativeProof | None = None,
 ) -> tuple[Row, list[Row]]:
     """从 Q23 和原 O01/Q39 执行首次提交及重放。返回原生键和行，父链失配时抛异常。"""
     with admin.begin() as reader:
@@ -3313,15 +3644,19 @@ def _verify_o29_on_published_o16(
                 partial(cost_writers._provider_outcome, usage_kind=cost_writers.UsageKindV1.UNAVAILABLE)
                 if native_billing else research._typed_outcome
             )
+            if native_proof is not None:
+                build_outcome = _complete_reject_outcome
             if rejected_payload is not None or native_accepted:
                 case = rejected_payload if rejected_payload is not None else decision
                 assert case is not None
-                keys, raw, _, _, _ = rejected_assessment.commit_research_source(
+                keys, raw, _, envelope_sha, usage_sha = rejected_assessment.commit_research_source(
                     admin, app, executor, unit, payload_case=case, expected_market=expected_market,
                     guarded_hold=native_billing, build_outcome=build_outcome,
                 )
                 completed = run_research_cli_continuation_job(admin, app, executor, keys, research_cli_workspace)
                 retained = rejected_assessment.read_assessment(executor, keys)
+                if native_proof is not None:
+                    native_proof.research.append((keys, completed, raw, envelope_sha, usage_sha))
                 assert retained.raw_result_sha256 == sha256(raw).hexdigest()
                 assert completed["result_sha256"] == retained.result_sha256
                 if rejected_payload is not None:

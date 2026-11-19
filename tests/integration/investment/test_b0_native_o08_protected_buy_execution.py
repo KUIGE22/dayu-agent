@@ -1,6 +1,7 @@
 """验证原生策略驱动的合成 BUY 经原保护入口进入 Q22 和独立账本。"""
 
 from datetime import datetime, timedelta, timezone
+from json import loads
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -68,8 +69,9 @@ def _commit_policy(
     sell_fees: tuple[JsonValue, ...] = (), lot_size: int = 1,
     security_weights: tuple[tuple[UUID, int], ...] | None = None,
     execution_at_cutoff: bool = False,
+    brief_threshold_rules: tuple[JsonValue, ...] | None = None,
 ) -> tuple[Row, UUID, Row]:
-    """参数为隔离库、合成租户、截点和角色夹具。提交 O02/O08，来源或封存不一致时报错。"""
+    """用隔离库、合成租户、截点、角色和可选镜像规则提交 O02/O08，返回策略、标的和定位键，封存不一致时失败。"""
     window_start = cutoff if execution_at_cutoff else due if forward_reference else cutoff - timedelta(seconds=1)
     genesis = publish_buy_genesis_profile(
         admin,
@@ -82,6 +84,7 @@ def _commit_policy(
         return_window_seconds=return_window_seconds,
         required_external_gate_codes=required_external_gate_codes, sell_fees=sell_fees,
         settlement_deadline_after_due_us=_SETTLEMENT_WINDOW // timedelta(microseconds=1),
+        brief_threshold_rules=brief_threshold_rules,
     )
     policy_id = uuid4()
     scope: Row = {**genesis.scope, "policy_snapshot_id": policy_id, "policy_snapshot_version": 1}
@@ -127,6 +130,14 @@ def _commit_policy(
     assert o08._read_committed(admin, locator)[:2] == (policy, origin_sha)
     assert (policy["state"], policy["row_version"], policy["currency"]) == ("SEALED", 1, "USD")
     assert policy["policy_bytes"] == plan.policy_bytes
+    if brief_threshold_rules is not None:
+        retained: JsonValue = loads(plan.policy_bytes)
+        initial: JsonValue = loads(genesis.policy_bytes)
+        assert isinstance(retained, dict) and isinstance(initial, dict)
+        for key in ("threshold_policy", "brief_policy"):
+            assert retained[key] == initial[key]
+            digest_key = f"{key}_sha256"
+            assert policy[digest_key] == retained[digest_key] == initial[digest_key]
     return policy, plan.security_id, locator
 
 

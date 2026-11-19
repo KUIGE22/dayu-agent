@@ -247,10 +247,67 @@ def _check_adjustment(before: writers._SourceSnapshot, after: writers._SourceSna
     assert effect["effect_fingerprint"] == codec._domain_hash("DAYU_STAGED_O32_ACTUAL_EFFECT_V1", canonical_json_bytes(identity))
 
 
+def _partition_budget_snapshot(
+    snapshot: writers._SourceSnapshot, resolution: Row,
+) -> tuple[writers._SourceSnapshot, writers._SourceSnapshot]:
+    """按结算身份分割完整租户预算快照，返回命中和余集。遇到不完整行或无时区时间时失败。"""
+    account_identity = ("tenant_id", "budget_account_id", "budget_account_version", "currency", "budget_policy_sha256")
+    reservation_identity = (
+        *account_identity, "reservation_id", "reservation_fingerprint",
+        "budget_subject_id", "budget_subject_version", "budget_subject_sha256",
+    )
+    period = (resolution["period_start"], resolution["period_end"])
+    assert all(isinstance(stamp, datetime) and stamp.utcoffset() is not None for stamp in period)
+    selected: writers._SourceSnapshot = {}
+    complement: writers._SourceSnapshot = {}
+    for table, identity in (
+        (writers._Q26, account_identity), (writers._Q27, reservation_identity), (writers._Q28, reservation_identity),
+    ):
+        expected = tuple(late._json_scalar(resolution[field]) for field in identity)
+        matching: list[str] = []
+        remaining: list[str] = []
+        for raw in snapshot[table]:
+            row: JsonValue = loads(raw)
+            assert isinstance(row, dict)
+            start, end = row["period_start"], row["period_end"]
+            assert isinstance(start, str) and isinstance(end, str)
+            row_period = (datetime.fromisoformat(start), datetime.fromisoformat(end))
+            assert all(stamp.utcoffset() is not None for stamp in row_period)
+            destination = matching if row_period == period and tuple(row[field] for field in identity) == expected else remaining
+            destination.append(raw)
+        selected[table] = tuple(matching)
+        complement[table] = tuple(remaining)
+    return selected, complement
+
+
+def _check_scoped_adjustment(
+    before: writers._SourceSnapshot, after: writers._SourceSnapshot, prior: Row, cost: Row, net: int,
+) -> None:
+    """用原估算与签名实付核对目标预算分区和原始余集。身份、旧后缀或余集变动时失败。"""
+    assert all(cost[field] == prior[field] for field in ("tenant_id", *native_cost._BUDGET))
+    before_scoped, before_complement = _partition_budget_snapshot(before, prior)
+    after_scoped, after_complement = _partition_budget_snapshot(after, prior)
+    assert len(before_complement[writers._Q26]) == len(before_complement[writers._Q27]) == 1
+    assert before_complement[writers._Q28]
+    assert after_complement == before_complement
+    effects = before_scoped[writers._Q28]
+    assert len(effects) == 2
+    history: set[tuple[int, str, int]] = set()
+    for raw in effects:
+        row: JsonValue = loads(raw)
+        assert isinstance(row, dict)
+        ordinal, kind, amount = row["effect_ordinal"], row["effect_kind"], row["amount_minor"]
+        assert isinstance(ordinal, int) and isinstance(kind, str) and isinstance(amount, int)
+        history.add((ordinal, kind, amount))
+    assert history == {(0, "HOLD_COMMITTED", 100), (1, "ESTIMATE_CHARGED", 4)}
+    _check_adjustment(before_scoped, after_scoped, cost, net)
+
+
 def _advance_actual(
     admin: Engine, keys: Row, receipt: Row, net: int = 3, *, monkeypatch: pytest.MonkeyPatch | None = None,
+    scope_budget_snapshot: bool = False,
 ) -> tuple[Row, Row]:
-    """在首份估算提交后，独立批准、导入和匹配合成实付账单。"""
+    """用隔离库、调用键、回执、实付金额及可选分区核验结算，返回匹配和实付行，回读或重放失配时失败。"""
     with admin.begin() as conn:
         v6._tenant(conn, keys)
         prior = dict(conn.execute(_PENDING_ESTIMATE, keys).mappings().one())
@@ -275,15 +332,25 @@ def _advance_actual(
         after = writers._snapshot(admin, keys)
         assert (actual["cost_resolution_version"], actual["effective_cost_basis"], actual["billing_status"],
                 actual["effective_charge_minor"], actual["adjustment_minor"]) == (2, "ACTUAL", "MATCHED", net, net - 4)
-        _check_adjustment(before, after, actual, net)
+        if scope_budget_snapshot:
+            _check_scoped_adjustment(before, after, prior, actual, net)
+        else:
+            _check_adjustment(before, after, actual, net)
         writers._verify_cost_authority(admin, keys, actual, prior, actual)
-        assert writers._call(cost_writer, _ACTUAL, {
+        prior_params = {
             **keys, "bill_match_generation": 1, "match_sha256": pending["match_sha256"],
-        }) == prior
-        assert writers._call(bill_writer, _IMPORT, source) == imported
-        assert writers._call(bill_writer, _MATCH, match_params) == matched
-        assert writers._call(cost_writer, _ACTUAL, actual_params) == actual
-        assert writers._snapshot(admin, keys) == after
+        }
+        for engine, entry, params, committed in (
+            (cost_writer, _ACTUAL, prior_params, prior),
+            (bill_writer, _IMPORT, source, imported),
+            (bill_writer, _MATCH, match_params, matched),
+            (cost_writer, _ACTUAL, actual_params, actual),
+        ):
+            assert writers._call(engine, entry, params) == committed
+            if scope_budget_snapshot:
+                assert writers._snapshot(admin, keys) == after
+        if not scope_budget_snapshot:
+            assert writers._snapshot(admin, keys) == after
     return matched, actual
 
 

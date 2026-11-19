@@ -54,8 +54,9 @@ _CALIBRATION = text("""
         =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
 """)
 _BILLING_SOURCES = text("""
-    SELECT r.invocation_id,r.cost_resolution_sha256,r.effective_cost_basis,r.billing_status,
-           r.effective_charge_minor,b.bill_match_generation,b.match_sha256,b.source_kind
+    SELECT r.invocation_id,r.invocation_version,r.intent_sha256,r.cost_resolution_id,r.cost_resolution_version,
+           r.cost_resolution_sha256,r.effective_cost_basis,r.billing_status,r.effective_charge_minor,r.adjustment_minor,
+           b.bill_match_generation,b.match_id,b.match_version,b.match_sha256,b.source_kind,b.bill_line_sha256
     FROM dayu_platform.model_cost_set_entries x
     JOIN dayu_platform.model_invocation_cost_resolutions r USING
         (tenant_id,invocation_id,invocation_version,intent_sha256,cost_resolution_id,
@@ -105,6 +106,7 @@ def _prepare_knowledge(admin: Engine, keys: Row, *, settled_arms: tuple[str, ...
 
 def _verify_sources(
     admin: Engine, sealed: Row, retained: Row, *, settled_count: int, cancelled_side: Literal["BUY", "SELL"] | None, rejected_buy: bool,
+    actual_v9: bool = False,
 ) -> tuple[str, ...]:
     """独立核对 Q72 原生人口和封存摘要，返回 Q68/Q72 的物理版本供重放比较。"""
     scopes = (
@@ -149,11 +151,17 @@ def _verify_sources(
         )
         bills = [dict(row) for row in conn.execute(_BILLING_SOURCES, retained).mappings()]
         billing_status, billing_source = ("PENDING", "PENDING_RECEIPT") if rejected_buy or cancelled_side is not None else ("UNAVAILABLE", "NO_BILL_CAPABILITY")
+        expected_bill = ("ACTUAL", "MATCHED", 3, 2, "BILL_LINE") if actual_v9 else (
+            "MAX", billing_status, 100, 1, billing_source,
+        )
         assert len(bills) == bill_count and all(
             (bill["effective_cost_basis"], bill["billing_status"], bill["effective_charge_minor"],
-             bill["bill_match_generation"], bill["source_kind"]) == ("MAX", billing_status, 100, 1, billing_source)
+             bill["bill_match_generation"], bill["source_kind"]) == expected_bill
             for bill in bills
         )
+        if actual_v9:
+            assert all((bill["cost_resolution_version"], bill["adjustment_minor"]) == (2, -1)
+                       and bill["bill_line_sha256"] for bill in bills)
         bill_keys = ("invocation_id", "cost_resolution_sha256", "match_sha256", "billing_status", "effective_cost_basis")
         assert {tuple(row[f"bs_{key}"] for key in bill_keys) for row in items if row["source_kind"] == "BILLING_STATUS"} == {
             tuple(bill[key] for key in bill_keys) for bill in bills
@@ -211,6 +219,7 @@ def _verify_recovery(admin: Engine, app: Engine, input_row: Row, *, settled_coun
 def seal_mixed_brief_inputs(
     admin: Engine, app: Engine, keys: Row, sealed: Row, monkeypatch: pytest.MonkeyPatch, *,
     a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None, rejected_buy: bool = False,
+    actual_v9: bool = False,
 ) -> Row:
     """以原 SYSTEM O42 生成同批 Q68/Q72，验证真实提交确认丢失及精确重放。"""
     settled_arms = ("Q0",) if cancelled_side == "BUY" else ("Q0", "A1", "A2") if a2_bought else ("Q0", "A1")
@@ -240,11 +249,11 @@ def seal_mixed_brief_inputs(
                     assert _observe_brief(admin, keys, writer_pid) == []
             writer.invalidate()
         assert written
-        physical = _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side, rejected_buy=rejected_buy)
+        physical = _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side, rejected_buy=rejected_buy, actual_v9=actual_v9)
         with rr.begin() as replay:
             v6._tenant(replay, keys)
             assert replay.connection.driver_connection is not backend
             assert dict(replay.execute(p09._SEAL, keys).mappings().one()) == written
-    assert _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side, rejected_buy=rejected_buy) == physical
+    assert _verify_sources(admin, sealed, written, settled_count=settled_count, cancelled_side=cancelled_side, rejected_buy=rejected_buy, actual_v9=actual_v9) == physical
     _verify_recovery(admin, app, written, settled_count=settled_count)
     return written

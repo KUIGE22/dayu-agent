@@ -36,7 +36,11 @@ from tests.integration.investment import test_b0_shadow_execution_v6_boundary as
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as system
 from tests.integration.investment import test_b0_three_arm_outcome_persistence as three
 from tests.integration.investment import test_b0_unit_outcome_ineligible as ineligible
-from tests.integration.investment.mixed_billing_brief_fixture import approve_mixed_billing_brief, install_mixed_billing_brief
+from tests.integration.investment.mixed_billing_brief_fixture import (
+    approve_mixed_billing_brief,
+    approve_mixed_v9_brief,
+    install_mixed_billing_brief,
+)
 from tests.integration.investment.mixed_unit_outcome_fixture import (
     approve_mixed_forward_sources,
     approve_mixed_research_policy,
@@ -168,6 +172,7 @@ def _bind_marks(conn: Connection, keys: Row, monkeypatch: pytest.MonkeyPatch) ->
 
 def _assert_mixed_metrics(
     conn: Connection, keys: Row, cuts: list[Row], *, a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None,
+    actual_v9: bool = False,
 ) -> None:
     """用同一 Q20、批准标记与 Q71 独立核算 Q54/Q55，任一臂不一致时抛异常。"""
     valued, outcomes = shared._read_valuations_and_outcomes(conn, keys)
@@ -207,7 +212,7 @@ def _assert_mixed_metrics(
             expected.return_ppm, expected.drawdown_ppm, expected.turnover_ppm, expected.exposure_ppm,
             expected.fee_minor, expected.model_cost_minor,
         )
-        model_cost = 100 if cancelled_side is not None else 200
+        model_cost = 6 if actual_v9 else 100 if cancelled_side is not None else 200
         assert expected.model_cost_minor == (model_cost if arm.arm_code is ArmCode.Q0 else 0)
 
 
@@ -328,6 +333,7 @@ def verify_mixed_ineligible_outcomes(admin: Engine, app: Engine, monkeypatch: py
 def verify_mixed_common_outcome(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, frozen: Row, cost: Row, *,
     a2_bought: bool, cancelled_side: Literal["BUY", "SELL"] | None = None, rejected_buy: bool = False,
+    actual_v9: bool = False,
 ) -> tuple[Row, Row]:
     """提交 Q85/Q54/Q55/Q76 并恢复确认丢失，返回 Q53 键及预先批准的简报身份。"""
     population = {
@@ -348,7 +354,11 @@ def verify_mixed_common_outcome(
                              execution_options=archive._NO_PARAMETERS)
         install_mixed_billing_brief(conn)
     experiment = {name: frozen[name] for name in three._EXPERIMENT}
-    approval = approve_mixed_billing_brief(admin, {**experiment, "tenant": experiment["tenant_id"]}, monkeypatch)
+    approval_scope = {**experiment, "tenant": experiment["tenant_id"]}
+    if actual_v9:
+        approval = approve_mixed_v9_brief(admin, app, approval_scope, monkeypatch)
+    else:
+        approval = approve_mixed_billing_brief(admin, approval_scope, monkeypatch)
     with admin.begin() as conn:
         approve_mixed_research_policy(conn, {**experiment, "tenant": experiment["tenant_id"]})
         keys = shared._make_draft(
@@ -411,7 +421,7 @@ def verify_mixed_common_outcome(
         assert root == codec._domain_hash("DAYU_OUTCOME_ORDERED_LEDGER_CUTS_V1", codec._canonical([
             [str(row["arm_code"]), str(row["ledger_cut_sha256"])] for row in before
         ]))
-        _assert_mixed_metrics(reader, keys, before, a2_bought=a2_bought, cancelled_side=cancelled_side)
+        _assert_mixed_metrics(reader, keys, before, a2_bought=a2_bought, cancelled_side=cancelled_side, actual_v9=actual_v9)
         terminal = [dict(row) for row in reader.execute(shared._TERMINAL_RECEIPTS, keys).mappings()]
         assert terminal == committed
         assert len(terminal) == 6 and len({row["observation_receipt_id"] for row in terminal}) == 6

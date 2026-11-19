@@ -21,6 +21,10 @@ from tests.integration.investment.o28_research_parent import Row
 _CONFIG_PIN = "507cdac368f8e20dc92d57980a5c398e76d274154236c4973fe18dde55bf6162"
 _GENESIS_SCHEMA = "investment.shadow-policy-component"
 _PROFILE = "SHADOW_SOURCE_BOOTSTRAP_V1"
+_MIRRORED_POLICY_RULES = (
+    ("THRESHOLD", "threshold_policy", "rules"),
+    ("BRIEF", "brief_policy", "threshold_rules"),
+)
 _REGISTER = text("""
     SELECT to_jsonb(r)
     FROM dayu_shadow_bootstrap.register_shadow_source_bootstrap_v1(
@@ -65,8 +69,9 @@ class BuyGenesisProfile:
 def _configuration(tenant: UUID, currency: str, return_window_seconds: int,
                    reference_max_age_microseconds: int, mark_max_age_microseconds: int,
                    settlement_deadline_after_due_us: int, external_gate_codes: tuple[str, ...],
-                   sell_fees: tuple[JsonValue, ...]) -> dict[str, JsonValue]:
-    """在固定合成八源形状中明确绑定租户、币种及绝对年龄限制。"""
+                   sell_fees: tuple[JsonValue, ...], *,
+                   brief_threshold_rules: tuple[JsonValue, ...] | None = None) -> dict[str, JsonValue]:
+    """绑定合成租户、币种、时钟限制、费用和可选镜像规则。返回八源配置，输入或原形状不合约时失败。"""
     assert len(currency) == 3 and currency.isascii() and currency.isalpha() and currency.isupper()
     assert 0 < return_window_seconds <= 2**63 - 1
     assert 0 < settlement_deadline_after_due_us <= 2**63 - 1
@@ -92,6 +97,11 @@ def _configuration(tenant: UUID, currency: str, return_window_seconds: int,
     brief["required_external_gate_codes"] = list(external_gate_codes)
     assert (values["FEE"]["buy_fees"], values["FEE"]["sell_fees"], values["FEE"]["slippage_ppm"]) == ([], [], 0)
     values["FEE"]["sell_fees"] = list(sell_fees)
+    if brief_threshold_rules is not None:
+        for kind, key, rules_key in _MIRRORED_POLICY_RULES:
+            body = values[kind][f"{key}_body"]
+            assert isinstance(body, dict) and body[rules_key] == []
+            body[rules_key] = list(brief_threshold_rules)
     return document
 
 
@@ -180,16 +190,40 @@ def buy_policy_bytes(
     return codec._canonical(document)
 
 
+def _check_mirrored_threshold_policy(
+    retained_components: dict[str, bytes], policy_bytes: bytes, rules: tuple[JsonValue, ...],
+) -> None:
+    """以独立读取的 Q02 组件、策略骨架和预期规则复算两种摘要，任何字节或绑定不一致时失败。"""
+    policy: JsonValue = loads(policy_bytes)
+    assert isinstance(policy, dict)
+    expected_rules = codec._canonical(list(rules))
+    for kind, key, rules_key in _MIRRORED_POLICY_RULES:
+        stored = retained_components[kind]
+        component: JsonValue = loads(stored)
+        assert isinstance(component, dict) and component["kind"] == kind and codec._canonical(component) == stored
+        assert isinstance(values := component["values"], dict) and isinstance(body := values[f"{key}_body"], dict)
+        assert codec._canonical(body[rules_key]) == expected_rules
+        raw = codec._canonical(body)
+        raw_sha = sha256(raw).hexdigest()
+        envelope = policy[key]
+        assert isinstance(envelope, dict) and isinstance(encoded := envelope["canonical_bytes_base64"], str)
+        assert (b64decode(encoded, validate=True), envelope["byte_length"], envelope["raw_sha256"]) == (raw, len(raw), raw_sha)
+        expected_sha = sha256(b"DAYU_SHADOW_THRESHOLD_POLICY_SEMANTIC_V1\x00" + raw).hexdigest() if kind == "THRESHOLD" else raw_sha
+        assert policy[f"{key}_sha256"] == expected_sha
+
+
 def publish_buy_genesis_profile(
     admin: Engine, tenant: UUID, *, as_of_at: datetime, execution_window_id: UUID,
     window_start: datetime, window_end: datetime, return_window_seconds: int = 1,
     cutoff_at: datetime | None = None, reference_max_age_microseconds: int = 0,
     mark_max_age_microseconds: int = 0, currency: str = "USD", settlement_deadline_after_due_us: int = 120_000_000,
     required_external_gate_codes: tuple[str, ...] = (), sell_fees: tuple[JsonValue, ...] = (),
+    brief_threshold_rules: tuple[JsonValue, ...] | None = None,
 ) -> BuyGenesisProfile:
-    """经真实管理员注册和发布八项 Q02，提交后在另一物理连接验证零写入重放。"""
+    """将管理员、租户、时钟及策略参数发布为八项 Q02。返回来源及策略骨架，独立回读或重放不一致时失败。"""
     config = _configuration(tenant, currency, return_window_seconds, reference_max_age_microseconds,
-                            mark_max_age_microseconds, settlement_deadline_after_due_us, required_external_gate_codes, sell_fees)
+                            mark_max_age_microseconds, settlement_deadline_after_due_us, required_external_gate_codes,
+                            sell_fees, brief_threshold_rules=brief_threshold_rules)
     policy_bytes = buy_policy_bytes(config, as_of_at=as_of_at, execution_window_id=execution_window_id,
                                    window_start=window_start, window_end=window_end, cutoff_at=cutoff_at)
     config_bytes = codec._canonical(config)
@@ -224,6 +258,7 @@ def publish_buy_genesis_profile(
             components = config["components"]
             assert isinstance(components, list) and len(refs) == len(components) == 8
             assert len({str(ref["artifact_id"]) for ref in refs}) == len(refs)
+            retained: dict[str, bytes] = {}
             for ordinal, (kind, ref, component) in enumerate(zip(genesis._KINDS, refs, components, strict=True)):
                 assert (ref["ordinal"], ref["kind"], ref["tenant_id"]) == (ordinal, kind, str(tenant))
                 row = reader.execute(_Q02_SOURCE, {
@@ -233,4 +268,9 @@ def publish_buy_genesis_profile(
                 assert (row.inline_bytes, row.artifact_content_sha256, sha256(row.producer_receipt_bytes).hexdigest()) == (
                     codec._canonical(component), ref["artifact_content_sha256"], ref["producer_receipt_sha256"],
                 )
+                if brief_threshold_rules is not None and kind in ("THRESHOLD", "BRIEF"):
+                    assert isinstance(row.inline_bytes, bytes)
+                    retained[kind] = row.inline_bytes
+            if brief_threshold_rules is not None:
+                _check_mirrored_threshold_policy(retained, policy_bytes, brief_threshold_rules)
     return BuyGenesisProfile(scope, policy_bytes, refs, manifest_sha)
