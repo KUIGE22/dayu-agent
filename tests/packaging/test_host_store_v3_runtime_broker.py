@@ -383,7 +383,7 @@ def _forbidden_runtime_access() -> NoReturn:
 
 
 def test_static_stub_graph_and_empty_package_files() -> None:
-    """实际源码满足固定调用图和零额外包资源。
+    """实际入口保持固定调用图，包内只增加独立的纯回执模块。
 
     Returns:
         无。
@@ -395,13 +395,32 @@ def test_static_stub_graph_and_empty_package_files() -> None:
     assert (source.parent / "__init__.py").read_bytes() == b""
     assert (source.parent.parent / "__init__.py").read_bytes() == b""
     assert {path.name for path in source.parent.iterdir() if path.name != "__pycache__"} == {
-        "__init__.py", "runtime_broker.py",
+        "__init__.py", "runtime_broker.py", "receipt_archive.py",
     }
+    codec = ast.parse((source.parent / "receipt_archive.py").read_text())
+    assert tuple(
+        ast.unparse(node) for node in ast.walk(codec) if isinstance(node, (ast.Import, ast.ImportFrom))
+    ) == (
+        "from collections.abc import Mapping", "from dataclasses import dataclass, field",
+        "from enum import Enum, IntEnum", "from hashlib import sha256", "from re import compile as compile_pattern",
+    )
+    forbidden = {
+        "__import__", "open", "exec", "eval", "connect", "socket", "read_bytes", "read_text",
+        "write_bytes", "write_text", "import_module",
+    }
+    assert not any(
+        isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Name) and node.func.id in forbidden
+            or isinstance(node.func, ast.Attribute) and node.func.attr in forbidden
+        )
+        for node in ast.walk(codec)
+    )
 
 
 @pytest.mark.parametrize("mutation", (
     "import sqlite3\n",
     "from dayu.packaging.host_store_v3.runtime_broker_handlers import run_host_store_v3_runtime_broker_v1\n",
+    "from dayu.packaging.host_store_v3 import receipt_archive\n",
     "import os\nos.umask(63)\n",
     "sys.stdout.write('unexpected import output')\n",
     "import_output = sys.stdout.write('unexpected import output')\n",

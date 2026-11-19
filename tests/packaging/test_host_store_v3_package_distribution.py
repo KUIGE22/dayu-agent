@@ -41,6 +41,17 @@ _ROOT_ENTRIES = ("LICENSE", "NOTICE", "README.md", "dayu", "pyproject.toml")
 _TOOL = Path("/Users/wsk/workspace/dayu-agent/.venv/bin/python")
 _FORBIDDEN = (Path("/Users/wsk/workspace/dayu-agent"), Path("/Users/wsk/Documents/ChatGPT/投资agent"))
 _FIXTURE = Path(__file__).parents[1] / "fixtures/host_store_v3/p0_runtime_stub_v1.json"
+_HOST_PACKAGE = "dayu/packaging"
+_LEGACY_HOST_MODULES = (
+    "dayu/packaging/__init__.py",
+    "dayu/packaging/host_store_v3/__init__.py",
+    "dayu/packaging/host_store_v3/runtime_broker.py",
+)
+_RECEIPT_MODULE = "dayu/packaging/host_store_v3/receipt_archive.py"
+_AUTHORIZED_WORKTREES = {
+    _FORBIDDEN[1] / "workspace/tmp/B0-F0-Predecessor-worktree-20261114": False,
+    _FORBIDDEN[1] / "workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119": True,
+}
 _OUTPUT_CAP = 1048576
 _STAGE_NS = 120000000000
 _CLEANUP_NS = 2000000000
@@ -613,6 +624,23 @@ def _project_inputs(source: Path, rows: tuple[_FileRow, ...]) -> tuple[str, tupl
     return _text(project["version"]), _source_dependencies(project)
 
 
+def _packaged_host_modules(source: Path) -> tuple[str, ...]:
+    """列出原 P0 模块和经冻结源批准的纯回执模块。
+
+    Args:
+        source: 此步骤已固定的可信源码树。
+    Returns:
+        原三条或加规范回执模块后的四条相对路径。
+    Raises:
+        AssertionError: 单独的回执路径出现不合法文件类型。
+    """
+    receipt = source / _RECEIPT_MODULE
+    if receipt.is_symlink() or receipt.exists():
+        assert stat.S_ISREG(receipt.lstat().st_mode)
+        return (*_LEGACY_HOST_MODULES, _RECEIPT_MODULE)
+    return _LEGACY_HOST_MODULES
+
+
 def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source: Path) -> _Record:
     """只读ZIP核唯一规范wheel、literal metadata和完整runtime资源。
 
@@ -645,12 +673,37 @@ def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source:
         parser.read_string(archive.read(entry_names[0]).decode())
         assert parser["console_scripts"]["dayu-host-store-v3"] == "dayu.packaging.host_store_v3.runtime_broker:main"
         runtime_prefix = "dayu/packaging/host_store_v3/"
-        expected = {"dayu/packaging/__init__.py", runtime_prefix + "__init__.py", runtime_prefix + "runtime_broker.py"}
-        assert {name for name in names if name.startswith("dayu/packaging/")} == expected
+        expected = _packaged_host_modules(source)
+        assert {name for name in names if name.startswith(_HOST_PACKAGE + "/")} == set(expected)
         for name in expected:
             assert archive.read(name) == source.joinpath(*name.split("/")).read_bytes()
         assert archive.read("dayu/packaging/__init__.py") == archive.read(runtime_prefix + "__init__.py") == b""
         return {"wheel_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "runtime_sha256": hashlib.sha256(archive.read(runtime_prefix + "runtime_broker.py")).hexdigest()}
+
+
+def _check_installed_host_modules(virtualenv: Path, source: Path) -> None:
+    """独立核对该临时 venv 中 Host 包的精确成员和原源码字节。
+
+    Args:
+        virtualenv: 此五阶段 smoke 自己持有的隔离安装目录。
+        source: 同一 smoke 的冻结源码副本。
+    Returns:
+        无。
+    Raises:
+        AssertionError 或 OSError: 目录缺失、成员类型、集合或内容漂移。
+    """
+    roots = tuple(virtualenv.glob("lib/python*/site-packages"))
+    assert len(roots) == 1
+    installed = roots[0]
+    package = installed / _HOST_PACKAGE
+    runtime = package / "host_store_v3"
+    assert stat.S_ISDIR(package.lstat().st_mode) and stat.S_ISDIR(runtime.lstat().st_mode)
+    assert {item.name for item in package.iterdir()} == {"__init__.py", "host_store_v3"}
+    expected = _packaged_host_modules(source)
+    assert {item.name for item in runtime.iterdir()} == {Path(name).name for name in expected[1:]}
+    for name in expected:
+        member = installed / name
+        assert stat.S_ISREG(member.lstat().st_mode) and member.read_bytes() == (source / name).read_bytes()
 
 
 def _environment(root: Path) -> dict[str, str]:
@@ -976,8 +1029,8 @@ def _source_root() -> Path:
     info = path.lstat()
     assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     root = path.parents[2]
-    assert root != Path("/Users/wsk/workspace/dayu-agent")
-    assert root.name == "B0-F0-Predecessor-worktree-20261114"
+    assert root in _AUTHORIZED_WORKTREES
+    assert (_RECEIPT_MODULE in _packaged_host_modules(root)) is _AUTHORIZED_WORKTREES[root]
     return root
 
 
@@ -1074,6 +1127,7 @@ def _smoke(tmp_path: Path) -> _Record:
                     stages.append(_run_stage((python, "-I", "-B", "-c", _p3a_successor_import_code(recipe).decode(), str(root / "venv"), str(copied / "pyproject.toml")), environment))
                     assert _record(stages[3])["stdout"] == recipe["import_success_stdout"].replace("\\n", "\n")
                     assert _record(stages[3])["stderr"] == ""
+                    _check_installed_host_modules(root / "venv", copied)
                     stages.append(_run_stage((str(root / "venv/bin/dayu-host-store-v3"),), environment))
                     assert _record(stages[4])["stdout"] == recipe["runtime_success_stdout"].replace("\\n", "\n")
                     assert _record(stages[4])["stderr"] == "" and len(stages) == 5
@@ -1750,6 +1804,7 @@ def _complete_tiny_project(root: Path) -> _Record:
     (package.parent / "__init__.py").write_bytes(b"")
     (package / "__init__.py").write_bytes(b"")
     (package / "runtime_broker.py").write_bytes(b'"""synthetic runtime fixture, never executed."""\n')
+    (package / "receipt_archive.py").write_bytes(b'"""synthetic pure receipt module, never executed."""\n')
     return project
 
 
@@ -1773,7 +1828,7 @@ def _make_wheel(wheel: Path, source: Path, project: _Record, *, name: str = "day
     with zipfile.ZipFile(wheel, "x") as archive:
         archive.writestr("dayu_agent-1.2.3.dist-info/METADATA", metadata)
         archive.writestr("dayu_agent-1.2.3.dist-info/entry_points.txt", "[console_scripts]\ndayu-host-store-v3 = dayu.packaging.host_store_v3.runtime_broker:main\n")
-        for member in ("dayu/packaging/__init__.py", "dayu/packaging/host_store_v3/__init__.py", "dayu/packaging/host_store_v3/runtime_broker.py"):
+        for member in _packaged_host_modules(source):
             archive.writestr(member, (source / member).read_bytes())
         if resource:
             archive.writestr("dayu/packaging/host_store_v3/forbidden.json", "{}")
@@ -1820,6 +1875,12 @@ class _FiveStageFake:
         stdout = ""
         if index == 2:
             _make_wheel(self.root / "wheel/dayu_agent-1.2.3-py3-none-any.whl", self.root / "source", self.project)
+        if index == 3:
+            installed = self.root / "venv/lib/python3.11/site-packages"
+            for name in _packaged_host_modules(self.root / "source"):
+                member = installed / name
+                member.parent.mkdir(parents=True, exist_ok=True)
+                member.write_bytes((self.root / "source" / name).read_bytes())
         if index == 4:
             stdout = _recipe()["import_success_stdout"].replace("\\n", "\n")
         if index == 5:
