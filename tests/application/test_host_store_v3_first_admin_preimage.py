@@ -1860,3 +1860,697 @@ def test_admin_append_rejects_wrong_before_type_before_sql_or_comparison(
         assert writer.in_transaction and _writer(writer) == before
         assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
         writer.rollback()
+
+
+_ROTATION_T_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_TRANSACTION_V1"
+_ROTATION_RECEIPT_COLUMN_SQL = ", ".join(archive.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1)
+
+
+def _native_rotation_init(
+    source: Path, directory: Path, scope: LegacyMigrationReceiptScope, golden_doc: archive_fixture._Fixture,
+) -> tuple[LegacyHostStoreContentRoots, archive.HostStoreOperationReceiptV1, contract.WriterRecordV1]:
+    """在真实当前五表上提交原 INIT，返回独立原证据和实际 prior W19。
+
+    Args:
+        source: 当前测试独占的真实 SQLite 文件。
+        directory: 原 C 所属证据目录。
+        scope: 已绑定的原测试文件锁。
+        golden_doc: 原 A0 模板。
+    Returns:
+        真五表根、原 A0、提交后的完整十九列。
+    Raises:
+        sqlite3.Error: 原迁移或实际提交失败。
+    """
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        roots, _, initialization = _cached_native_source(writer, directory, scope, golden_doc)
+        projection = _physical_append_projection(_writer(writer), initialization)
+        broker._persist_host_store_open_append_v1(writer, projection)
+        assert _writer(writer) == projection.after
+        writer.commit()
+    return roots, initialization, projection.after
+
+
+def _independent_rotation_t(receipt_sha256: bytes, monotonic_us: int) -> bytes:
+    """从独立 CBOR 计算 PREPARE 的物理 writer T。
+
+    Args:
+        receipt_sha256: 原 PREPARE sealed Body SHA。
+        monotonic_us: 原同次单调微秒。
+    Returns:
+        独立域分隔摘要。
+    Raises:
+        AssertionError: 合成输入超原 CBOR 整数范围。
+    """
+    return _golden_digest(_ROTATION_T_DOMAIN, _prepare_wire_map((1, receipt_sha256, monotonic_us)))
+
+
+def _expected_rotation_after(
+    before: contract.WriterRecordV1, prepared: archive.HostStoreOperationReceiptV1, sample: broker.HostStoreClockSampleV1,
+) -> contract.WriterRecordV1:
+    """根据合成前驱和原实际回执独立重建转换后的完整 W19。
+
+    Args:
+        before: 原真实物理已提交 OPEN。
+        prepared: 原确定性 PREPARE。
+        sample: 本次模拟的同一实际业务时间坐标。
+    Returns:
+        由 before 保留不涉及字段后的 exact ROTATING 投影。
+    Raises:
+        HostStoreOperationReadError: 测试原 after 超 schema。
+    """
+    digest = bytes.fromhex(prepared.receipt_sha256)
+    return replace(
+        before, writer_epoch=before.writer_epoch + 1, boot_id=sample.boot_id, last_committed_utc_us=sample.utc_us,
+        last_clock_monotonic_us=sample.monotonic_us, last_transaction_sha256=_independent_rotation_t(digest, sample.monotonic_us),
+        active_segment_receipt_count=before.active_segment_receipt_count + 1,
+        active_segment_canonical_byte_count=before.active_segment_canonical_byte_count + len(_CODEC.encode_receipt(prepared)),
+        active_segment_archive_index_byte_count=before.active_segment_archive_index_byte_count + _CODEC.measure_index_bytes(prepared),
+        receipt_chain_head_sha256=digest, receipt_rotation_state="ROTATING",
+    )
+
+
+def _rotation_sample(before: contract.WriterRecordV1, *, reboot: bool = False) -> broker.HostStoreClockSampleV1:
+    """构造严格 typed 的同 boot／真实新 boot 合成测试坐标。
+
+    Args:
+        before: 持久原前驱。
+        reboot: 是否模拟新 boot 且允许更低 mono。
+    Returns:
+        宿主原 guard 使用的结构样本。
+    Raises:
+        HostStoreWriterClockError: 测试原时钟非法。
+    """
+    return broker.HostStoreClockSampleV1(
+        b"r" * 16 if reboot else before.boot_id, before.last_committed_utc_us + 1,
+        0 if reboot else before.last_clock_monotonic_us + 1,
+    )
+
+
+def _load_rotation_rows(
+    connection: sqlite3.Connection, expected_m: bytes,
+) -> tuple[archive.HostStoreOperationReceiptV1, ...]:
+    """在新真实读连接独立还原当前窗口的所有短物理回执。
+
+    Args:
+        connection: 真实冷读连接。
+        expected_m: 独立合成 M。
+    Returns:
+        排序后的完整原 106 映射。
+    Raises:
+        sqlite3.Error 或 HostStoreOperationReceiptSchemaError: 原物理目录或值失配。
+    """
+    columns = archive.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
+    return tuple(
+        _CODEC.read_physical_row(dict(zip(columns, row, strict=True)), expected_post_activation_sha256=expected_m.hex())
+        for row in connection.execute(
+            "SELECT " + _ROTATION_RECEIPT_COLUMN_SQL + " FROM main.host_store_operation_receipts ORDER BY receipt_ordinal",
+        )
+    )
+
+
+def _first_rotation_cut_child() -> None:
+    """从真实新进程在 REPOSITORY 物理切点断开，不产生业务 ACK。
+
+    Args:
+        无。argv 持有独立合成文件目录、scope 和切点。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 没有实际达到切点，必须以错误终止。
+    """
+    import fcntl
+
+    source, evidence, lock_path, migration, nonce, cut = sys.argv[1:]
+    lock = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(lock)
+        scope = LegacyMigrationReceiptScope(UUID(migration), info.st_dev, info.st_ino, bytes.fromhex(nonce))
+        with closing(sqlite3.connect(source, isolation_level=None, cached_statements=0)) as writer:
+            _begin_admin_fixture(writer)
+            backup, prior = _load_verified_preimage(writer, Path(evidence), scope)
+            assert prior.catalog_sha256 == _CATALOG.hex()
+            roots = LegacyHostStoreContentRoots(LegacyHostStoreCatalog.CURRENT_FIVE, _CATALOG, prior.table_roots)
+            golden_doc = cast(archive_fixture._Fixture, loads(archive_fixture._FIXTURE.with_suffix(".json").read_bytes()))
+            original = _make_admin_receipt(golden_doc, roots=roots, backup=backup)
+            sample = _rotation_sample(_writer(writer))
+            writes: list[str] = []
+
+            def trace(statement: str) -> None:
+                """在后继语句到达后确认实际前条写入，再执行子进程切点。
+
+                Args:
+                    statement: 实际 SQLite trace。
+                Returns:
+                    无。
+                Raises:
+                    无。
+                """
+                if _is_receipt_insert(statement):
+                    writes.append("insert")
+                if _is_writer_update(statement) and writes == ["insert"]:
+                    if cut == "insert":
+                        os._exit(92)
+                    writes.append("cas")
+                if cut == "cas" and writes == ["insert", "cas"] and (
+                    _normalized_sql(statement).startswith("select ") and " from main.host_store_" in _normalized_sql(statement)
+                ):
+                    os._exit(93)
+
+            writer.set_trace_callback(trace)
+            prepared = broker._persist_host_store_first_segment_rotation_prepare_v1(
+                writer, sample, expected_initialization=original,
+            )
+            writer.set_trace_callback(None)
+            assert cut == "commit" and writes == ["insert", "cas"] and writer.in_transaction
+            assert prepared.body.fields[3] == _ROTATION_ID and _writer(writer).receipt_rotation_state == "ROTATING"
+            writer.commit()
+            os._exit(94)
+    finally:
+        os.close(lock)
+
+
+@pytest.mark.parametrize(("cut", "exit_code"), (("insert", 92), ("cas", 93), ("commit", 94)))
+@pytest.mark.skipif(os.name != "posix", reason="独立进程切点复用真实本地文件锁")
+def test_rotation_prepare_native_cut_and_no_ack_cold_readback(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, cut: str, exit_code: int,
+) -> None:
+    """真实断连切点只留下原 OPEN 或已提交的唯一 ROTATING。
+
+    Args:
+        legacy: 独占真实合成旧五表及迁移 scope。
+        golden: 原 A0 fixture。
+        tmp_path: 当前真实 SQLite 和原锁父目录。
+        cut: 实际进程退出点。
+        exit_code: 只有到达指定实际阶段才记录的原状态码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原子断连、回放或物理冷读失配。
+    """
+    _, directory, scope = legacy
+    source, lock = tmp_path / "legacy.sqlite", tmp_path / "maintenance.lock"
+    ro = source.as_uri() + "?mode=ro"
+    roots, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    sample = _rotation_sample(before)
+    expected = _CODEC.decode_receipt(_independent_prepare_wire(before, sample)[2])
+    child = subprocess.run(
+        (
+            sys.executable, "-B", "-c",
+            "from tests.application.test_host_store_v3_first_admin_preimage import _first_rotation_cut_child;"
+            "_first_rotation_cut_child()",
+            str(source), str(directory), str(lock), str(scope.migration_id), scope.fence_nonce.hex(), cut,
+        ),
+        check=False, capture_output=True, timeout=15,
+    )
+    assert child.returncode == exit_code, child.stderr.decode()
+    assert child.stdout == child.stderr == b""
+
+    if cut != "commit":
+        with closing(sqlite3.connect(ro, uri=True)) as cold:
+            _start_read(cold)
+            assert broker._read_host_store_first_segment_rotation_prepare_v1(cold, expected_initialization=initialization) is None
+            assert (_writer(cold), _load_rotation_rows(cold, before.activation_manifest_sha256)) == (before, (initialization,))
+        with closing(sqlite3.connect(source, isolation_level=None)) as retry:
+            _begin_admin_fixture(retry)
+            assert broker._persist_host_store_first_segment_rotation_prepare_v1(
+                retry, sample, expected_initialization=initialization,
+            ) == expected
+            retry.commit()
+
+    for _ in range(2):
+        with closing(sqlite3.connect(ro, uri=True)) as cold:
+            _start_read(cold)
+            recovered = broker._read_host_store_first_segment_rotation_prepare_v1(cold, expected_initialization=initialization)
+            assert recovered == expected
+            assert _load_rotation_rows(cold, before.activation_manifest_sha256) == (initialization, expected)
+            assert _writer(cold) == _expected_rotation_after(before, expected, sample)
+            _, durable = _load_verified_preimage(cold, directory, scope)
+            assert durable.catalog_sha256 == roots.catalog_sha256.hex() and durable.table_roots == roots.tables
+            assert cold.execute("SELECT segment_id FROM main.host_store_receipt_segments").fetchall() == []
+            assert cold.total_changes == 0
+    with closing(sqlite3.connect(source, isolation_level=None)) as duplicate:
+        _begin_admin_fixture(duplicate)
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+            broker._persist_host_store_first_segment_rotation_prepare_v1(
+                duplicate, _rotation_sample(before, reboot=True), expected_initialization=initialization,
+            )
+        assert duplicate.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (2,)
+        duplicate.rollback()
+
+
+def _stage_rotation_history_row(
+    writer: sqlite3.Connection, before: contract.WriterRecordV1, receipt: archive.HostStoreOperationReceiptV1,
+) -> contract.WriterRecordV1:
+    """只用于前缀拒绝的合成原生数据植入，保留其确实满足实际 DDL 的形状。
+
+    Args:
+        writer: 当前测试独占的真实写连接。
+        before: 植入前的实际原 OPEN。
+        receipt: 本次实际 BLOB 的 independently sealed A0。
+    Returns:
+        满足目录与通用几何的植入后 W19。
+    Raises:
+        sqlite3.Error: 物理测试行不满足真实表。
+    """
+    physical = _CODEC.project_physical_row(receipt)
+    writer.execute(
+        f"INSERT INTO main.host_store_operation_receipts ({_ROTATION_RECEIPT_COLUMN_SQL}) VALUES ("
+        + ",".join("?" for _ in physical) + ")",
+        physical,
+    )
+    observed_sample = _rotation_sample(before)
+    mutated = replace(_expected_rotation_after(before, receipt, observed_sample), receipt_rotation_state="OPEN")
+    writer.execute(
+        """UPDATE main.host_store_writer_state SET writer_epoch=?,last_committed_utc_us=?,last_clock_monotonic_us=?,
+                last_transaction_sha256=?,active_segment_receipt_count=?,active_segment_canonical_byte_count=?,
+                active_segment_archive_index_byte_count=?,receipt_chain_head_sha256=? WHERE singleton_id=1""",
+        (
+            mutated.writer_epoch, mutated.last_committed_utc_us, mutated.last_clock_monotonic_us,
+            mutated.last_transaction_sha256.hex(), mutated.active_segment_receipt_count,
+            mutated.active_segment_canonical_byte_count, mutated.active_segment_archive_index_byte_count,
+            mutated.receipt_chain_head_sha256.hex(),
+        ),
+    )
+    assert _writer(writer) == mutated
+    return mutated
+
+
+@pytest.mark.parametrize(
+    ("operation", "version"), (
+        ("RUN_CREATE_V1", 1), ("UNKNOWN_MUTATION_ID", 1), ("SCHEMA_VERIFY_V3", 1),
+        ("ADMIN_INITIALIZE_OR_VERIFY_V3", 1), (_ROTATION_ID, 1), ("RUN_CREATE_V1", 2),
+        ("RUN_CANCEL_REQUEST_V1", 1), ("SESSION_CLEAR_INTENT_BEGIN_V1", 1),
+    ),
+)
+def test_rotation_prepare_reads_actual_mutation_roles_in_prefix(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, operation: str, version: int,
+) -> None:
+    """精确的原 ID/版本/成员类型验证在实际全物理前缀先于任何写。
+
+    Args:
+        legacy: 独占的真实旧库和迁移证据目录。
+        golden: 原 A0 fixture。
+        tmp_path: 当前实际文件。
+        operation: 植入的完整 B0 语义 ID。
+        version: 植入的该 op 版本。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 实际历史根、拒绝时序或前缀资格漂移。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    _, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        _begin_admin_fixture(writer)
+        previous = _rotation_sample(before)
+        if operation == _ROTATION_ID:
+            fake = _CODEC.decode_receipt(_independent_prepare_wire(before, previous)[2])
+            _code_fields = list(fake.body.fields)
+            _code_fields[8] = b"q" * 32
+        else:
+            template_id = {
+                "RUN_CANCEL_REQUEST_V1": "run-cancel-applied", "SESSION_CLEAR_INTENT_BEGIN_V1": "clear-begin-history",
+            }.get(operation, "run-create")
+            template = archive_fixture._decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == template_id))
+            _code_fields = list(template.body.fields)
+            _code_fields[:10] = (
+                2, 1, 2, operation, version, "MUTATION", sha256(b"Q").digest(), b"Q", b"q" * 32, 1,
+            )
+            _code_fields[10] = 2
+            _code_fields[14:17] = (sha256(b"Z").digest(), b"Z", before.activation_manifest_sha256)
+            _code_fields[99:103] = (before.boot_id, previous.boot_id, previous.utc_us, before.receipt_chain_head_sha256)
+        intermediate = _CODEC.seal(archive.HostStoreOperationReceiptBodyV1(tuple(_code_fields)))
+        inserted = _stage_rotation_history_row(writer, before, intermediate)
+        verify_host_store_v3_catalog(writer)
+        identity = _CODEC.index_members(intermediate)
+        assert (identity.operation is not None) == (operation in ("RUN_CANCEL_REQUEST_V1", "SESSION_CLEAR_INTENT_BEGIN_V1"))
+        assert (identity.status is not None) == (operation == "SESSION_CLEAR_INTENT_BEGIN_V1")
+        assert _load_rotation_rows(writer, before.activation_manifest_sha256) == (initialization, intermediate)
+        if operation == "RUN_CREATE_V1" and version == 1:
+            sample = _rotation_sample(inserted, reboot=True)
+            prepared = broker._persist_host_store_first_segment_rotation_prepare_v1(
+                writer, sample, expected_initialization=initialization,
+            )
+            assert _CODEC.encode_receipt(prepared) == _independent_prepare_wire(inserted, sample)[2]
+            assert _writer(writer) == _expected_rotation_after(inserted, prepared, sample)
+            writer.rollback()
+            return
+
+        trace: list[str] = []
+        writer.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_first_segment_rotation_prepare_v1(
+                    writer, _rotation_sample(inserted), expected_initialization=initialization,
+                )
+        finally:
+            writer.set_trace_callback(None)
+        assert any("order by receipt_ordinal" in _normalized_sql(sql) for sql in trace)
+        assert not any(_is_receipt_insert(sql) or _is_writer_update(sql) or
+                       _normalized_sql(sql).startswith("savepoint ") for sql in trace)
+        assert _writer(writer) == inserted and writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (2,)
+        writer.rollback()
+
+
+@pytest.mark.parametrize("read_only", (True, False), ids=("cold", "writer"))
+def test_rotation_prepare_native_overlimit_restores_prior_sqlite_limit(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, read_only: bool,
+) -> None:
+    """以实际 b7f5 超长坏行检验读取前 native 上限、封闭错误和原参数恢复。
+
+    Args:
+        legacy: 本测试的真实合成旧库和明确 scope。
+        golden: 原合法 INIT 模板。
+        tmp_path: 测试独占真实数据库。
+        monkeypatch: 只记录哪条实际物理投影跨过 SQLite。
+        read_only: 冷读或持有写事务。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 大值进入 Python 或连接限制、读时间和保护状态漂移。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    _, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    with closing(sqlite3.connect(source, isolation_level=None)) as corruptor:
+        _begin_admin_fixture(corruptor)
+        corruptor.execute("PRAGMA ignore_check_constraints=ON")
+        corruptor.execute("UPDATE main.host_store_operation_receipts SET canonical_request_bytes=zeroblob(1048576)")
+        corruptor.execute("PRAGMA ignore_check_constraints=OFF")
+        verify_host_store_v3_catalog(corruptor)
+        assert corruptor.execute("SELECT length(canonical_request_bytes) FROM main.host_store_operation_receipts").fetchone() == (1048576,)
+        corruptor.commit()
+
+    for_path = source.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
+    with closing(sqlite3.connect(for_path, uri=True, isolation_level=None)) as current:
+        if read_only:
+            _start_read(current)
+        else:
+            _begin_admin_fixture(current)
+        assert _writer(current) == before
+        key = sqlite3.SQLITE_LIMIT_LENGTH
+        original_limit = current.getlimit(key)
+        trace: list[str] = []
+        cap_at_select: list[int] = []
+        decoded_count: list[int] = []
+
+        def observe_sql(statement: str) -> None:
+            """在真实 native SELECT 时记录连接原生限值。
+
+            Args:
+                statement: SQLite 真 trace。
+            Returns:
+                无。
+            Raises:
+                无。
+            """
+            normalized = _normalized_sql(statement)
+            trace.append(normalized)
+            if "from main.host_store_operation_receipts" in normalized and "order by receipt_ordinal" in normalized:
+                cap_at_select.append(current.getlimit(key))
+
+        original_decode = _CODEC.read_physical_row
+
+        def observe_decode(
+            row: dict[str, archive.HostStoreReceiptScalarV1], *,
+            begin: archive.HostStoreOperationReceiptV1 | None = None, expected_post_activation_sha256: str | None = None,
+        ) -> archive.HostStoreOperationReceiptV1:
+            """见证坏行是否已离开 native engine。
+
+            Args:
+                row: 真 native 物理映射。
+                begin: 原可选关联。
+                expected_post_activation_sha256: 确切期望 M。
+            Returns:
+                原归档 decoder 的实际值。
+            Raises:
+                HostStoreOperationReceiptSchemaError: 原物理列不一致。
+            """
+            decoded_count.append(1)
+            return original_decode(row, begin=begin, expected_post_activation_sha256=expected_post_activation_sha256)
+
+        monkeypatch.setattr(_CODEC, "read_physical_row", staticmethod(observe_decode))
+        current.set_trace_callback(observe_sql)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                if read_only:
+                    broker._read_host_store_first_segment_rotation_prepare_v1(current, expected_initialization=initialization)
+                else:
+                    broker._persist_host_store_first_segment_rotation_prepare_v1(
+                        current, _rotation_sample(before), expected_initialization=initialization,
+                    )
+        finally:
+            current.set_trace_callback(None)
+        assert cap_at_select == [min(original_limit, 266240)]
+        assert decoded_count == []
+        assert current.getlimit(key) == original_limit and current.in_transaction
+        assert _writer(current) == before and current.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (1,)
+        assert not any(_is_receipt_insert(sql) or _is_writer_update(sql) or sql.startswith("savepoint ") for sql in trace)
+        current.setlimit(key, min(original_limit, 266240))
+        try:
+            with pytest.raises(sqlite3.DataError) as caught:
+                current.execute("SELECT canonical_request_bytes FROM main.host_store_operation_receipts").fetchone()
+            assert caught.value.sqlite_errorcode == sqlite3.SQLITE_TOOBIG
+        finally:
+            current.setlimit(key, original_limit)
+        assert current.getlimit(key) == original_limit
+
+
+@pytest.mark.parametrize("stage", ("measured", "cap", "cas", "readback"))
+def test_rotation_prepare_native_strict_gate_before_shared_savepoint(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    """以实际联合容量和 authorizer 检查真实 PREPARE 使用原保存点。
+
+    Args:
+        legacy: 当前合成原五表及独立迁移 scope。
+        golden: 旧 A0 fixture。
+        tmp_path: 实际 SQLite 父目录。
+        monkeypatch: 观察真实容量并注入单一 no-fit 回复。
+        stage: 正常或指定故障点。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 严格容量、事务排序或保存点回滚失败。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    _, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    sample = _rotation_sample(before)
+    expected = _CODEC.decode_receipt(_independent_prepare_wire(before, sample)[2])
+    events: list[str] = []
+    reached: list[str] = []
+    original = _CODEC.project_verified_writer_open_capacity
+
+    def measure(
+        state: archive.HostStoreReceiptArchiveOpenStateV1,
+        candidates: tuple[archive.HostStoreReceiptArchiveCandidateV1, ...],
+        prepare_after_prefix: tuple[archive.HostStoreOperationReceiptV1, ...], *,
+        prior: tuple[archive.HostStoreReceiptArchiveSegmentV1, ...],
+        open_receipts: Iterable[archive.HostStoreOperationReceiptV1], writer_last_committed_utc_us: int,
+    ) -> archive.HostStoreReceiptArchiveVerifiedWriterOpenV1:
+        """记录实际容量 oracle 完成和唯一记账的真正 PREPARE。
+
+        Args:
+            state: 当前 SQLite 的原 OPEN 起点。
+            candidates: 必须无额外业务候选。
+            prepare_after_prefix: 唯一 exact PREPARE。
+            prior: 原真实 empty SEALED。
+            open_receipts: 当前一个真实 INIT 源。
+            writer_last_committed_utc_us: 写前实际 UTC。
+        Returns:
+            原量测，或在测试故障点模拟无可用空间。
+        Raises:
+            AssertionError: 原实际容量计算或原前缀不符。
+        """
+        assert candidates == prior == () and prepare_after_prefix == (expected,)
+        assert state.receipt_count == 1 and writer_last_committed_utc_us == before.last_committed_utc_us
+        measured = original(
+            state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts,
+            writer_last_committed_utc_us=writer_last_committed_utc_us,
+        )
+        total = _CODEC.build_segment((initialization, expected)).byte_counts.archive_bytes
+        assert measured.capacity.actual_max_fit == 0 and measured.capacity.projected_totals == (total,)
+        events.append("measured")
+        if stage == "cap":
+            return replace(measured, capacity=replace(measured.capacity, actual_max_fit=None))
+        return measured
+
+    def authorize(action: int, name: str | None, column: str | None, database: str | None, source: str | None) -> int:
+        """只在真实 INSERT/CAS 已到达后拒绝指定后继动作。
+
+        Args:
+            action: SQLite 原编译动作。
+            name: 真实受保护的表。
+            column: 原 SQLite 列。
+            database: SQLite 数据库名称。
+            source: 视图/触发器来源。
+        Returns:
+            SQLite authorizer 标志。
+        Raises:
+            无。
+        """
+        if database != "main":
+            return sqlite3.SQLITE_OK
+        if (stage == "cas" and action == sqlite3.SQLITE_UPDATE and name == "host_store_writer_state"
+                and any(map(_is_receipt_insert, events))):
+            reached.append(stage)
+            return sqlite3.SQLITE_DENY
+        if (stage == "readback" and action == sqlite3.SQLITE_READ and name == "host_store_operation_receipts"
+                and any(map(_is_writer_update, events))):
+            reached.append(stage)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    monkeypatch.setattr(_CODEC, "project_verified_writer_open_capacity", staticmethod(measure))
+    with closing(sqlite3.connect(source, isolation_level=None, cached_statements=0)) as writer:
+        _begin_admin_fixture(writer)
+        writer.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 122880)
+        original_limit = writer.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        assert original_limit == 122880
+        writer.set_trace_callback(events.append)
+        writer.set_authorizer(authorize)
+        try:
+            if stage == "measured":
+                assert broker._persist_host_store_first_segment_rotation_prepare_v1(
+                    writer, sample, expected_initialization=initialization,
+                ) == expected
+            else:
+                with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                    broker._persist_host_store_first_segment_rotation_prepare_v1(
+                        writer, sample, expected_initialization=initialization,
+                    )
+        finally:
+            writer.set_authorizer(None)
+            writer.set_trace_callback(None)
+        assert writer.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) == original_limit
+        assert events.count("measured") == 1 and writer.in_transaction
+        cursor_saves = [i for i, sql in enumerate(events) if _normalized_sql(sql).startswith("savepoint ")]
+        if stage == "cap":
+            assert not cursor_saves and not any(map(_is_receipt_insert, events))
+        else:
+            assert len(cursor_saves) == 1 and events.index("measured") < cursor_saves[0]
+        assert reached == ([stage] if stage in ("cas", "readback") else [])
+        if stage != "measured":
+            assert _writer(writer) == before and _load_rotation_rows(writer, before.activation_manifest_sha256) == (initialization,)
+        # 故障测试明确提交已经局部复原的根，以证明不会留下孤立回执。
+        writer.commit()
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        retained = broker._read_host_store_first_segment_rotation_prepare_v1(cold, expected_initialization=initialization)
+        assert retained == (expected if stage == "measured" else None)
+        assert _writer(cold) == (_expected_rotation_after(before, expected, sample) if stage == "measured" else before)
+
+
+@pytest.mark.parametrize("fault", ("coherent-prior-count", "transaction-t"))
+def test_rotation_prepare_cold_refuses_actual_rotating_provenance_drift(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, fault: str,
+) -> None:
+    """拒绝同一 native ROTATING 目录内已重封但不符原物理前缀的结果。
+
+    Args:
+        legacy: 当前隔离真实旧库和原证据作用域。
+        golden: 原 A0 fixture。
+        tmp_path: 当前独占 SQLite 文件父目录。
+        fault: 尾条请求隐含前驱篡改或 writer T 篡改。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 未到达实际冷验证或错误地接纳重封数据。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    _, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    sample = _rotation_sample(before)
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        _begin_admin_fixture(writer)
+        if fault == "coherent-prior-count":
+            claimed = replace(before, active_segment_canonical_byte_count=before.active_segment_canonical_byte_count + 1)
+            forged = _CODEC.decode_receipt(_independent_prepare_wire(claimed, sample)[2])
+            assert broker._validate_rotation_prepare_receipt_v1(forged)[0].prior_canonical_receipt_byte_count == (
+                claimed.active_segment_canonical_byte_count
+            )
+            _stage_rotation_history_row(writer, before, forged)
+            writer.execute("UPDATE main.host_store_writer_state SET receipt_rotation_state='ROTATING'")
+        else:
+            forged = broker._persist_host_store_first_segment_rotation_prepare_v1(
+                writer, sample, expected_initialization=initialization,
+            )
+            writer.execute("UPDATE main.host_store_writer_state SET last_transaction_sha256=?", ("a" * 64,))
+        verify_host_store_v3_catalog(writer)
+        assert _load_rotation_rows(writer, before.activation_manifest_sha256) == (initialization, forged)
+        writer.commit()
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as readback:
+        _start_read(readback)
+        trace: list[str] = []
+        readback.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._read_host_store_first_segment_rotation_prepare_v1(readback, expected_initialization=initialization)
+        finally:
+            readback.set_trace_callback(None)
+        assert any("order by receipt_ordinal" in _normalized_sql(sql) for sql in trace)
+        assert readback.total_changes == 0
+
+
+def test_rotation_prepare_rejects_extra_physical_writer_before_savepoint(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+) -> None:
+    """目录仍精确时，真实额外 writer 行让冷读与写入均关闭。
+
+    Args:
+        legacy: 实际合成原五表及原锁作用域。
+        golden: 原合法 INIT A0 模板。
+        tmp_path: 独占真实 SQLite 文件目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 额外主库单例被忽略或开始变更。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    _, initialization, before = _native_rotation_init(source, directory, scope, golden)
+    selector = "SELECT singleton_id FROM main.host_store_writer_state ORDER BY singleton_id"
+    expected_ids = [(1,), (2,)]
+    with closing(sqlite3.connect(source, isolation_level=None)) as corruptor:
+        _begin_admin_fixture(corruptor)
+        other_columns = ", ".join(_WRITER_NAMES[1:])
+        corruptor.execute("PRAGMA ignore_check_constraints=ON")
+        corruptor.execute(
+            f"INSERT INTO main.host_store_writer_state (singleton_id, {other_columns}) "
+            f"SELECT 2, {other_columns} FROM main.host_store_writer_state WHERE singleton_id=1",
+        )
+        corruptor.execute("PRAGMA ignore_check_constraints=OFF")
+        verify_host_store_v3_catalog(corruptor)
+        assert corruptor.execute(selector).fetchall() == expected_ids
+        corruptor.commit()
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        verify_host_store_v3_catalog(cold)
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+            broker._read_host_store_first_segment_rotation_prepare_v1(cold, expected_initialization=initialization)
+        assert cold.total_changes == 0 and cold.execute(selector).fetchall() == expected_ids
+
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        _begin_admin_fixture(writer)
+        trace: list[str] = []
+        writer.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_first_segment_rotation_prepare_v1(
+                    writer, _rotation_sample(before), expected_initialization=initialization,
+                )
+        finally:
+            writer.set_trace_callback(None)
+        assert not any(_is_receipt_insert(sql) or _is_writer_update(sql) or
+                       _normalized_sql(sql).startswith("savepoint ") for sql in trace)
+        assert writer.in_transaction and writer.total_changes == 0
+        assert writer.execute(selector).fetchall() == expected_ids
+        assert _load_rotation_rows(writer, before.activation_manifest_sha256) == (initialization,)
+        writer.rollback()

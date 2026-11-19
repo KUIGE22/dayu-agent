@@ -14,7 +14,7 @@ from functools import partial
 from hashlib import sha256
 from struct import Struct, pack
 from threading import Lock
-from typing import Callable, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
+from typing import Callable, Generator, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
 from dayu.contracts.host_store_v3_cutover_first_frame import (
@@ -38,6 +38,7 @@ from dayu.host.host_store_schema import (
     verify_host_store_v3_catalog,
 )
 from dayu.host.host_store_v3_operation_contracts import (
+    HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1,
     HOST_STORE_WRITER_STATE_COLUMNS_V1,
     HostStoreAdminInitializeRequestV1,
     HostStoreAdminInitializedResultV1,
@@ -135,6 +136,7 @@ from dayu.packaging.host_store_v3.receipt_archive import (
     _MAX_ARCHIVE_RECEIPTS,
     _MAX_INDEX_BYTES,
     _MIN_RECEIPT_BYTES,
+    _MAX_RECEIPT_BYTES,
     _PREPARE_ROTATION,
     _Key as _ReceiptKey,
 )
@@ -2986,6 +2988,7 @@ def _open_append_unwind(connection: sqlite3.Connection, cursor: sqlite3.Cursor) 
     """
     if not connection.in_transaction:
         raise _HostStoreOpenAppendConnectionUnusableError()
+
     try:
         cursor.execute(f"ROLLBACK TO {_OPEN_APPEND_SAVEPOINT}")
         cursor.execute(f"RELEASE {_OPEN_APPEND_SAVEPOINT}")
@@ -3425,14 +3428,34 @@ def _persist_host_store_open_append_v1(connection: sqlite3.Connection, projectio
             projection.after.boot_id, projection.after.last_committed_utc_us, projection.after.last_clock_monotonic_us,
         )
         _measure_checked_first_admin_open_capacity_v1(projection, sample, prior=(), open_receipts=())
-        before = _open_append_writer_values(projection.before)
-        after = _open_append_writer_values(projection.after)
     except (
         sqlite3.Error, HostStoreSchemaError, HostStoreOperationReadError,
         HostStoreOperationReceiptSchemaError, HostStoreReceiptArchiveError, HostStoreWriterClockError,
     ):
         raise _HostStoreOpenAppendError() from None
 
+    _write_host_store_open_append_v1(connection, cursor, projection, physical)
+
+
+def _write_host_store_open_append_v1(
+    connection: sqlite3.Connection, cursor: sqlite3.Cursor, projection: _HostStoreOpenAppendProjectionV1,
+    physical: tuple[HostStoreReceiptScalarV1, ...],
+) -> None:
+    """用同一保存点写入已分别核验的一个回执和十九列 CAS。
+
+    Args:
+        connection: 唯一 owner 已持原写事务的连接。
+        cursor: 同一根事务已用于核验实际前置的游标。
+        projection: 已经按当前操作和容量核验的前像、后像与回执。
+        physical: 原 A0 实测的全部 106 项写绑定。
+    Returns:
+        无，根事务仍由原 owner 结算。
+    Raises:
+        _HostStoreOpenAppendError: 固定写入或读回失配。
+        _HostStoreOpenAppendConnectionUnusableError: 保存点或根事务状态无法确认。
+    """
+    before = _open_append_writer_values(projection.before)
+    after = _open_append_writer_values(projection.after)
     entered = False
     try:
         cursor.execute(f"SAVEPOINT {_OPEN_APPEND_SAVEPOINT}")
@@ -3453,3 +3476,402 @@ def _persist_host_store_open_append_v1(connection: sqlite3.Connection, projectio
         raise
     if not connection.in_transaction:
         raise _HostStoreOpenAppendConnectionUnusableError()
+
+_ROTATION_WRITER_ROTATING = "ROTATING"
+_ROTATION_TRANSACTION_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_TRANSACTION_V1\0"
+_ROTATION_SCAN_BYTE_CAP = 2 * _MAX_RECEIPT_BYTES + 4096
+_ROTATION_LIVE_SQL = (
+    "SELECT " + ", ".join(_RECEIPT_COLUMNS)
+    + " FROM main.host_store_operation_receipts ORDER BY receipt_ordinal LIMIT ?"
+)
+_ROTATION_MUTATION_IDS = frozenset(HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1[
+    HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1.index("RUN_CREATE_V1"):
+    HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1.index("OUTCOME_RETENTION_PURGE_V1") + 1
+])
+_ROTATION_PERSIST_ERRORS = (
+    sqlite3.Error, HostStoreSchemaError, HostStoreOperationReadError,
+    HostStoreOperationReceiptSchemaError, HostStoreReceiptArchiveError, HostStoreWriterClockError,
+)
+
+
+@dataclass(slots=True, repr=False)
+class _FirstSegmentReceiptScanV1:
+    """保留末条、实际前驱以及前缀的两个实测计数。"""
+
+    terminal: HostStoreOperationReceiptV1 | None = None
+    predecessor: HostStoreOperationReceiptV1 | None = None
+    preceding_receipt_bytes: int = 0
+    preceding_index_bytes: int = 0
+
+
+def _host_store_rotation_prepare_transaction_sha256_v1(receipt_sha256: bytes, monotonic_us: int) -> bytes:
+    """绑定此次持久 PREPARE 的 A0 摘要和原单调微秒。
+
+    Args:
+        receipt_sha256: 已封 PREPARE Body 摘要的 32 个字节。
+        monotonic_us: 原事务同次时钟的非负单调微秒。
+    Returns:
+        writer 事务摘要的 32 字节。
+    Raises:
+        _HostStoreOpenAppendError: 摘要或单调微秒不符合范围。
+    """
+    if not _is_bytes(receipt_sha256, 32) or not _in_range(monotonic_us, 0, _I64_MAX):
+        raise _HostStoreOpenAppendError()
+    return _admin_digest(_ROTATION_TRANSACTION_DOMAIN, _run_map((1, receipt_sha256, monotonic_us)))
+
+
+@contextmanager
+def _first_segment_receipt_cursor(connection: sqlite3.Connection) -> Iterator[sqlite3.Cursor]:
+    """在读取 106 列活段行前临时收紧原生 SQLite 行大小。
+
+    Args:
+        connection: 已持有该次唯一根事务或冷读快照的实际连接。
+    Yields:
+        尚未执行物理读取的原 SQLite tuple cursor。
+    Raises:
+        sqlite3.Error: 原生 SELECT 或连接观测失败。
+        _HostStoreOpenAppendConnectionUnusableError: 无法证明游标关闭或原限值恢复。
+    """
+    limit = sqlite3.SQLITE_LIMIT_LENGTH
+    initial = connection.getlimit(limit)
+    bounded = min(initial, _ROTATION_SCAN_BYTE_CAP)
+    try:
+        if initial > bounded:
+            connection.setlimit(limit, bounded)
+        if connection.getlimit(limit) != bounded:
+            raise _HostStoreOpenAppendConnectionUnusableError()
+        cursor = _tuple_cursor(connection)
+        try:
+            yield cursor
+        finally:
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                raise _HostStoreOpenAppendConnectionUnusableError() from None
+    finally:
+        try:
+            if initial > bounded:
+                connection.setlimit(limit, initial)
+            if connection.getlimit(limit) != initial:
+                raise _HostStoreOpenAppendConnectionUnusableError()
+        except sqlite3.Error:
+            raise _HostStoreOpenAppendConnectionUnusableError() from None
+
+
+def _first_segment_check_mutation(receipt: HostStoreOperationReceiptV1) -> None:
+    """核对首段历史普通条目的封闭 ID、版本、类别与原负载摘要。
+
+    Args:
+        receipt: 从实际行解码且已检查物理派生值的原 A0。
+    Returns:
+        无。
+    Raises:
+        _HostStoreOpenAppendError: 任何身份或原字节摘要不符。
+    """
+    fields = receipt.body.fields
+    operation = fields[_ReceiptKey.OPERATION_ID]
+    if (
+        type(operation) is not str or operation not in _ROTATION_MUTATION_IDS
+        or fields[_ReceiptKey.OPERATION_VERSION] != 1 or fields[_ReceiptKey.OPERATION_CLASS] != "MUTATION"
+        or fields[_ReceiptKey.REQUEST_SHA256] != sha256(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES])).digest()
+        or fields[_ReceiptKey.RESULT_SHA256] != sha256(cast(bytes, fields[_ReceiptKey.CANONICAL_RESULT_BYTES])).digest()
+    ):
+        raise _HostStoreOpenAppendError()
+
+
+def _first_segment_receipts(
+    cursor: sqlite3.Cursor, writer: WriterRecordV1, expected_initialization: HostStoreOperationReceiptV1,
+    scan: _FirstSegmentReceiptScanV1,
+) -> Generator[HostStoreOperationReceiptV1, None, None]:
+    """在同一 SQLite 快照逐条读取完整首段物理回执。
+
+    Args:
+        cursor: 当前根事务内已限制行长的唯一顺序游标。
+        writer: 同一快照核对的原 writer 行。
+        expected_initialization: owner 独立核对的首笔 INIT 回执。
+        scan: 用于保留实际末条与前缀测量的局部结果。
+    Yields:
+        从原 106 列逆向验证的 A0 回执。
+    Raises:
+        _HostStoreOpenAppendError: 物理行数、独立 INIT 或中间操作不合。
+        HostStoreOperationReceiptSchemaError: 原 A0 或派生列不合。
+        sqlite3.Error: 原生读取失败或行过长。
+    """
+    count = writer.active_segment_receipt_count
+    manifest_sha = writer.activation_manifest_sha256.hex()
+    cursor.execute(_ROTATION_LIVE_SQL, (count + 1,))
+    position = 0
+    for values in cursor:
+        position += 1
+        if position > count:
+            raise _HostStoreOpenAppendError()
+        physical = cast(tuple[HostStoreReceiptScalarV1, ...], values)
+        receipt = HostStoreReceiptArchiveSerializerV1.read_physical_row(
+            dict(zip(_RECEIPT_COLUMNS, physical, strict=True)), expected_post_activation_sha256=manifest_sha,
+        )
+        members = HostStoreReceiptArchiveSerializerV1.index_members(receipt)
+        if members.operation is not None or members.status is not None:
+            raise _HostStoreOpenAppendError()
+        if position == 1:
+            if receipt != expected_initialization:
+                raise _HostStoreOpenAppendError()
+        elif position != count or writer.receipt_rotation_state != _ROTATION_WRITER_ROTATING:
+            _first_segment_check_mutation(receipt)
+
+        if position < count:
+            scan.preceding_receipt_bytes += cast(int, physical[_OPEN_APPEND_WRAPPER_COLUMN])
+            scan.preceding_index_bytes += cast(int, physical[_OPEN_APPEND_INDEX_COLUMN])
+            if position == count - 1:
+                scan.predecessor = receipt
+        else:
+            scan.terminal = receipt
+        del physical, values, members
+        yield receipt
+        del receipt
+
+    if position != count:
+        raise _HostStoreOpenAppendError()
+
+
+def _first_segment_archive_state(writer: WriterRecordV1) -> HostStoreReceiptArchiveOpenStateV1:
+    """将首段 writer 的真实汇总投影给原 archive scanner。
+
+    Args:
+        writer: 此次原快照已读回的首段 writer。
+    Returns:
+        与原物理回执一起接受检查的段汇总。
+    Raises:
+        无。
+    """
+    return HostStoreReceiptArchiveOpenStateV1(
+        segment_id=writer.active_segment_id, first_receipt_ordinal=writer.active_segment_first_receipt_ordinal,
+        receipt_count=writer.active_segment_receipt_count,
+        canonical_receipt_byte_count=writer.active_segment_canonical_byte_count,
+        canonical_archive_index_byte_count=writer.active_segment_archive_index_byte_count,
+        operation_member_count=0, status_member_count=0,
+        prior_receipt_sha256=writer.receipt_chain_head_sha256.hex(), prior_boot_id=writer.boot_id,
+    )
+
+
+def _first_segment_writer(
+    connection: sqlite3.Connection, cursor: sqlite3.Cursor, expected_initialization: HostStoreOperationReceiptV1, *,
+    write: bool,
+) -> WriterRecordV1:
+    """验证同一主库、目录、原独立 INIT 与首段 writer 的固定前置。
+
+    Args:
+        connection: 唯一 owner 持有的原连接和根事务。
+        cursor: 使用原始 tuple 的当前实际 SQLite 游标。
+        expected_initialization: 原 owner 独立重证的精确 INIT。
+        write: 当前入口需要 WAL、FULL、FK 和 OPEN 写作用域。
+    Returns:
+        同一 root 下读回的十九列 writer。
+    Raises:
+        _HostStoreOpenAppendError: scope、独立 INIT 或 writer 不符。
+        HostStoreSchemaError: 原目录不符。
+        HostStoreOperationReadError: writer 或 INIT 的精确读取失败。
+        HostStoreOperationReceiptSchemaError: INIT 原 A0 失配。
+        sqlite3.Error: SQLite 无法检查原状态。
+    """
+    if cursor.execute("PRAGMA query_only").fetchone() != (int(not write),):
+        raise _HostStoreOpenAppendError()
+    if write and any(cursor.execute(statement).fetchone() != expected for statement, expected in (
+        ("PRAGMA main.journal_mode", ("wal",)), ("PRAGMA main.synchronous", (2,)), ("PRAGMA foreign_keys", (1,)),
+    )):
+        raise _HostStoreOpenAppendError()
+    databases = cursor.execute("PRAGMA database_list").fetchmany(3)
+    if (
+        tuple(row[1] for row in databases) not in (("main",), ("main", "temp"))
+        or type(databases[0][2]) is not str or not databases[0][2]
+        or cursor.execute("SELECT 1 FROM temp.sqlite_schema LIMIT 1").fetchone() is not None
+    ):
+        raise _HostStoreOpenAppendError()
+
+    expected_initialization.__post_init__()
+    fields = expected_initialization.body.fields
+    if tuple(fields[:3]) != (1, 1, 1):
+        raise _HostStoreOpenAppendError()
+    initialized = _open_append_first_admin_result(expected_initialization)
+    verify_host_store_v3_catalog(connection)
+    if cursor.execute("SELECT singleton_id FROM main.host_store_writer_state LIMIT 2").fetchall() != [(1,)]:
+        raise _HostStoreOpenAppendError()
+    writer = _open_append_read_writer(cursor)
+    rotating = writer.receipt_rotation_state == _ROTATION_WRITER_ROTATING
+    if (
+        writer.active_segment_id != 1 or writer.active_segment_first_receipt_ordinal != 1
+        or writer.receipt_archive_root_sha256 != _ROTATION_ZERO_HASH or writer.transform_bitmap != 0
+        or writer.activation_manifest_sha256 != initialized.post_activation_manifest_sha256
+        or (writer.defining_receipt_segment_id, writer.defining_receipt_ordinal, writer.defining_receipt_sha256)
+        != (1, 1, bytes.fromhex(expected_initialization.receipt_sha256))
+        or writer.writer_epoch != writer.active_segment_receipt_count
+        or not (1 + int(rotating) <= writer.active_segment_receipt_count <= _MAX_ARCHIVE_RECEIPTS - int(not rotating))
+        or (write and rotating)
+        or cursor.execute("SELECT 1 FROM main.host_store_receipt_segments LIMIT 1").fetchone() is not None
+    ):
+        raise _HostStoreOpenAppendError()
+    return writer
+
+
+def _verify_first_segment_receipts(
+    connection: sqlite3.Connection, writer: WriterRecordV1, expected_initialization: HostStoreOperationReceiptV1,
+    scan: _FirstSegmentReceiptScanV1,
+) -> frozenset[bytes]:
+    """复用原 history-only scanner 核对全部持久首段和 boot。
+
+    Args:
+        connection: 此次实际根事务或只读快照。
+        writer: 同一个物理快照的十九列。
+        expected_initialization: 独立核准的原首笔回执。
+        scan: 用于保留实测前缀和末条的局部结果。
+    Returns:
+        原完整持久首段已出现的 boot 集合。
+    Raises:
+        _HostStoreOpenAppendError: 原物理前置或 INIT 独立关联失配。
+        HostStoreReceiptArchiveError: 原回执链、容量或时钟历史失配。
+        HostStoreOperationReceiptSchemaError: 原 106 列不符合 A0。
+        HostStoreOperationReadError: 原单条 INIT 关联不合。
+        sqlite3.Error: 实际顺序读取失败。
+    """
+    with (
+        _first_segment_receipt_cursor(connection) as cursor,
+        closing(_first_segment_receipts(cursor, writer, expected_initialization, scan)) as open_receipts,
+    ):
+        lineage = HostStoreReceiptArchiveSerializerV1.verify_writer_boot_lineage(
+            _first_segment_archive_state(writer), prior=(), open_receipts=open_receipts,
+            writer_last_committed_utc_us=writer.last_committed_utc_us,
+        )
+    if writer.active_segment_receipt_count == 1:
+        _open_append_prepare_projection(_HostStoreOpenAppendProjectionV1(
+            before=WriterRecordV1(*_SEED), after=writer, receipt=expected_initialization,
+        ))
+    return lineage.chain_boot_ids
+
+
+def _match_first_segment_prepared(
+    writer: WriterRecordV1, scan: _FirstSegmentReceiptScanV1,
+) -> HostStoreOperationReceiptV1:
+    """将实际末条 PREPARE 和实测前缀逐项绑定到 ROTATING writer。
+
+    Args:
+        writer: 同次冷读完整校验的 ROTATING writer。
+        scan: 同次实际回执扫描保留的前驱、末条和前缀计数。
+    Returns:
+        原持久 PREPARE 回执。
+    Raises:
+        _HostStoreOpenAppendError: 本次持久前缀、末条和事务摘要不相符。
+        HostStoreOperationReceiptSchemaError: PREPARE 业务字节不合法。
+    """
+    receipt, predecessor = scan.terminal, scan.predecessor
+    if receipt is None or predecessor is None:
+        raise _HostStoreOpenAppendError()
+    request, _ = _validate_rotation_prepare_receipt_v1(receipt)
+    fields = predecessor.body.fields
+    expected_request = _HostStoreReceiptRotationPrepareRequestV1(
+        segment_id=writer.active_segment_id, first_receipt_ordinal=writer.active_segment_first_receipt_ordinal,
+        pre_writer_epoch=cast(int, fields[_ReceiptKey.POST_WRITER_EPOCH]),
+        prior_receipt_sha256=bytes.fromhex(predecessor.receipt_sha256),
+        prior_canonical_receipt_byte_count=scan.preceding_receipt_bytes,
+        prior_canonical_archive_index_byte_count=scan.preceding_index_bytes,
+        prior_operation_member_count=0, prior_status_member_count=0,
+        prior_archive_root_sha256=writer.receipt_archive_root_sha256,
+        current_activation_manifest_sha256=writer.activation_manifest_sha256,
+        prior_boot_id=cast(bytes, fields[_ReceiptKey.POST_BOOT_ID]),
+    )
+    if request != expected_request or writer.last_transaction_sha256 != _host_store_rotation_prepare_transaction_sha256_v1(
+        bytes.fromhex(receipt.receipt_sha256), writer.last_clock_monotonic_us,
+    ):
+        raise _HostStoreOpenAppendError()
+    return receipt
+
+
+def _persist_host_store_first_segment_rotation_prepare_v1(
+    connection: sqlite3.Connection, sample: HostStoreClockSampleV1, *,
+    expected_initialization: HostStoreOperationReceiptV1,
+) -> HostStoreOperationReceiptV1:
+    """在唯一 owner 的活动写事务中把已核首段从 OPEN 转入 ROTATING。
+
+    Args:
+        connection: 已持原作用域并开启 BEGIN IMMEDIATE 的 SQLite 连接。
+        sample: owner 在此持有期获得的一个时钟样本。
+        expected_initialization: owner 独立核准的原首笔回执。
+    Returns:
+        从同一活事务完整读回的原 PREPARE。持久提交由 owner 负责。
+    Raises:
+        _HostStoreOpenAppendError: 原事务、首段、时钟、容量或写后读回失配。
+        _HostStoreOpenAppendConnectionUnusableError: 无法确认连接可继续使用。
+    """
+    if type(connection) is not sqlite3.Connection or type(expected_initialization) is not HostStoreOperationReceiptV1:
+        raise _HostStoreOpenAppendError()
+    try:
+        if not connection.in_transaction:
+            raise _HostStoreOpenAppendError()
+        with closing(_tuple_cursor(connection)) as cursor:
+            before = _first_segment_writer(connection, cursor, expected_initialization, write=True)
+            chain_boot_ids = _verify_first_segment_receipts(
+                connection, before, expected_initialization, _FirstSegmentReceiptScanV1(),
+            )
+            receipt = _seal_active_rotation_prepare_v1(
+                before, operation_member_count=0, status_member_count=0, sample=sample, chain_boot_ids=chain_boot_ids,
+            )
+            with (
+                _first_segment_receipt_cursor(connection) as live_cursor,
+                closing(_first_segment_receipts(
+                    live_cursor, before, expected_initialization, _FirstSegmentReceiptScanV1(),
+                )) as open_receipts,
+            ):
+                measured = HostStoreReceiptArchiveSerializerV1.project_verified_writer_open_capacity(
+                    _first_segment_archive_state(before), (), (receipt,), prior=(), open_receipts=open_receipts,
+                    writer_last_committed_utc_us=before.last_committed_utc_us,
+                )
+            if measured.capacity.actual_max_fit != 0:
+                raise _HostStoreOpenAppendError()
+            physical = HostStoreReceiptArchiveSerializerV1.project_physical_row(receipt)
+            digest = bytes.fromhex(receipt.receipt_sha256)
+            after = replace(
+                before, writer_epoch=before.writer_epoch + 1, boot_id=sample.boot_id,
+                last_committed_utc_us=sample.utc_us, last_clock_monotonic_us=sample.monotonic_us,
+                last_transaction_sha256=_host_store_rotation_prepare_transaction_sha256_v1(digest, sample.monotonic_us),
+                active_segment_receipt_count=before.active_segment_receipt_count + 1,
+                active_segment_canonical_byte_count=(
+                    before.active_segment_canonical_byte_count + cast(int, physical[_OPEN_APPEND_WRAPPER_COLUMN])
+                ),
+                active_segment_archive_index_byte_count=(
+                    before.active_segment_archive_index_byte_count + cast(int, physical[_OPEN_APPEND_INDEX_COLUMN])
+                ),
+                receipt_chain_head_sha256=digest, receipt_rotation_state=_ROTATION_WRITER_ROTATING,
+            )
+            projection = _HostStoreOpenAppendProjectionV1(before=before, after=after, receipt=receipt)
+            _write_host_store_open_append_v1(connection, cursor, projection, physical)
+            return receipt
+    except _ROTATION_PERSIST_ERRORS:
+        raise _HostStoreOpenAppendError() from None
+
+
+def _read_host_store_first_segment_rotation_prepare_v1(
+    connection: sqlite3.Connection, *, expected_initialization: HostStoreOperationReceiptV1,
+) -> HostStoreOperationReceiptV1 | None:
+    """在独立只读快照验证可重试的 OPEN 或原来的 ROTATING 回执。
+
+    Args:
+        connection: owner 打开的同一主库，已建立只读根快照。
+        expected_initialization: owner 独立核准的原首笔回执。
+    Returns:
+        原持久 PREPARE，或经完整核验的 OPEN 对应的 None。
+    Raises:
+        _HostStoreOpenAppendError: 原快照、目录、首段或持久前后关系失配。
+        _HostStoreOpenAppendConnectionUnusableError: 无法确认连接可继续使用。
+    """
+    if type(connection) is not sqlite3.Connection or type(expected_initialization) is not HostStoreOperationReceiptV1:
+        raise _HostStoreOpenAppendError()
+    try:
+        if not connection.in_transaction:
+            raise _HostStoreOpenAppendError()
+        with closing(_tuple_cursor(connection)) as cursor:
+            writer = _first_segment_writer(connection, cursor, expected_initialization, write=False)
+            scan = _FirstSegmentReceiptScanV1()
+            _verify_first_segment_receipts(connection, writer, expected_initialization, scan)
+        if writer.receipt_rotation_state == _ROTATION_WRITER_ROTATING:
+            return _match_first_segment_prepared(writer, scan)
+        return None
+    except _ROTATION_PERSIST_ERRORS:
+        raise _HostStoreOpenAppendError() from None
