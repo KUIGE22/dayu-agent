@@ -1,10 +1,11 @@
 """用独立黄金与原 V3 DDL 复核回执、归档段和物理投影。"""
 
 import sqlite3
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
 from contextlib import closing
-from dataclasses import replace
-from hashlib import sha256
+from dataclasses import astuple, fields, replace
+from hashlib import file_digest, sha256
 from json import loads
 from pathlib import Path
 from typing import TypedDict
@@ -12,6 +13,7 @@ from typing import TypedDict
 import pytest
 
 from dayu.host.host_store_schema import initialize_host_store_v3_staging
+from dayu.packaging.host_store_v3 import receipt_archive
 from dayu.packaging.host_store_v3.receipt_archive import (
     HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1,
     HostStoreOperationReceiptBodyV1,
@@ -23,6 +25,7 @@ from dayu.packaging.host_store_v3.receipt_archive import (
     HostStoreReceiptArchiveOpenStateV1,
     HostStoreReceiptArchiveSegmentV1,
     HostStoreReceiptArchiveSerializerV1,
+    HostStoreReceiptArchiveWriterBootLineageV1,
     HostStoreReceiptScalarV1,
 )
 
@@ -1482,3 +1485,645 @@ def test_archive_capacity_requires_the_actual_verified_sealed_prefix(archive_gol
     for wrong_prior in ((unverified,), (different,), (*chain, *chain)):
         with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
             _CODEC.project_capacity(state, candidate, prepares, prior=wrong_prior, open_receipts=())
+
+
+_BOOT_A, _BOOT_B, _BOOT_C, _BOOT_ZERO = b"a" * 16, b"b" * 16, b"c" * 16, bytes(16)
+_BOOT_ERROR = "^HOST_STORE_BOOT_IDENTITY_INVALID$"
+_CLOCK_ERROR = "^HOST_STORE_CLOCK_BACKWARD$"
+_ZERO_HEAD = bytes(32).hex()
+
+
+def _lineage_receipt(
+    template: HostStoreOperationReceiptV1, previous: HostStoreOperationReceiptV1 | None, *,
+    ordinal: int, segment: int, local: int, boot: bytes, utc_us: int,
+) -> HostStoreOperationReceiptV1:
+    """重建具有独立相邻锚点和真实 A0 hash 的合成 receipt。
+
+    Args:
+        template: 对应操作的独立 A0 原向量。
+        previous: 精确前驱或 genesis。
+        ordinal: 全局序号及 post epoch。
+        segment: 当前真实段号。
+        local: 本段局部位置。
+        boot: 合成 post boot。
+        utc_us: 合成原 key101 UTC。
+    Returns:
+        合法单条 wrapper，历史顺序需另证。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 合成编辑不满足 A0。
+    """
+    prior_boot = previous.body.fields[100] if previous is not None else _BOOT_ZERO
+    prior_hash = bytes.fromhex(previous.receipt_sha256) if previous is not None else bytes(32)
+    return _amend_receipt(template, {
+        0: ordinal, 1: segment, 2: local, 8: sha256(ordinal.to_bytes(8, "big")).digest(),
+        9: ordinal - 1, 10: ordinal, 99: prior_boot, 100: boot, 101: utc_us, 102: prior_hash,
+    })
+
+
+def _seal_history(
+    receipts: tuple[HostStoreOperationReceiptV1, ...], prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+) -> HostStoreReceiptArchiveSegmentV1:
+    """用真实 canonical archive、物理列形状及重读生成 SEALED 证据。
+
+    Args:
+        receipts: 合成但实际相邻的本段回执。
+        prior: 已核以前各段。
+    Returns:
+        由 verify_segment 产生的真实证据。
+    Raises:
+        HostStoreReceiptArchiveError: 物理投影与字节失配。
+    """
+    segment = _CODEC.build_segment(receipts, prior=prior)
+    return _CODEC.verify_segment(segment.canonical_bytes, checkpoint=_history_checkpoint(segment), prior=prior)
+
+
+def _history_checkpoint(segment: HostStoreReceiptArchiveSegmentV1) -> HostStoreReceiptArchiveCheckpointV1:
+    """按 SQLite 冻结列名投影合成 SEALED 的实际归档事实。
+
+    Args:
+        segment: 已从实际包装计算出原归档字节的段。
+    Returns:
+        真实列形状的合成检查点。
+    Raises:
+        无。
+    """
+    counts = segment.byte_counts
+    return HostStoreReceiptArchiveCheckpointV1(
+        segment_id=segment.segment_id, first_receipt_ordinal=segment.first_receipt_ordinal,
+        last_receipt_ordinal=segment.last_receipt_ordinal, receipt_count=segment.receipt_count,
+        canonical_receipt_byte_count=counts.receipt_member_bytes, canonical_archive_index_byte_count=counts.index_member_bytes,
+        canonical_archive_envelope_byte_count=counts.envelope_bytes, receipt_array_root_sha256=segment.array_roots[0],
+        prior_segment_sha256=segment.prior_segment_sha256, archived_head_receipt_sha256=segment.archived_head_receipt_sha256,
+        archive_content_sha256=segment.archive_content_sha256, archive_byte_count=counts.archive_bytes,
+        archive_state="SEALED", sealed_at_utc_us=1, segment_sha256=segment.segment_sha256,
+    )
+
+
+def _lineage_state(
+    segment: int, first: int, previous: HostStoreOperationReceiptV1 | None,
+    receipts: tuple[HostStoreOperationReceiptV1, ...],
+) -> HostStoreReceiptArchiveOpenStateV1:
+    """从真实合成普通回执推导严格 OPEN 的原计数。
+
+    Args:
+        segment: 当前段号。
+        first: 本段第一全局序号。
+        previous: 已封前段最后一条或 genesis。
+        receipts: 原有序当前段普通回执。
+    Returns:
+        当前全部计数与头。
+    Raises:
+        AssertionError: 用例错误地传入清理回执或错误 boot。
+    """
+    head = receipts[-1] if receipts else previous
+    members = tuple(_CODEC.index_members(receipt) for receipt in receipts)
+    assert all(item.status is None for item in members)
+    boot = head.body.fields[100] if head is not None else _BOOT_ZERO
+    assert isinstance(boot, bytes)
+    return HostStoreReceiptArchiveOpenStateV1(
+        segment_id=segment, first_receipt_ordinal=first, receipt_count=len(receipts),
+        canonical_receipt_byte_count=sum(len(_CODEC.encode_receipt(receipt)) for receipt in receipts),
+        canonical_archive_index_byte_count=sum(_CODEC.measure_index_bytes(receipt) for receipt in receipts),
+        operation_member_count=sum(item.operation is not None for item in members), status_member_count=0,
+        prior_receipt_sha256=head.receipt_sha256 if head is not None else _ZERO_HEAD, prior_boot_id=boot,
+    )
+
+
+@pytest.mark.parametrize(("layout", "boots", "utc", "expected"), (
+    ((2,), (_BOOT_A, _BOOT_A), (10, 10), None),
+    ((1, 1, 1), (_BOOT_A, _BOOT_B, _BOOT_C), (10, 10, 11), None),
+    ((3,), (_BOOT_A, _BOOT_B, _BOOT_A), (10, 11, 12), _BOOT_ERROR),
+    ((4,), (_BOOT_A, _BOOT_B, _BOOT_A, _BOOT_C), (10, 11, 12, 9), _CLOCK_ERROR),
+    ((4, 0), (_BOOT_A, _BOOT_B, _BOOT_A, _BOOT_C), (10, 11, 12, 9), _CLOCK_ERROR),
+    ((3, 0), (_BOOT_A, _BOOT_B, _BOOT_A), (10, 11, 12), _BOOT_ERROR),
+    ((2, 1, 0), (_BOOT_A, _BOOT_B, _BOOT_A), (10, 11, 12), _BOOT_ERROR),
+    ((2, 1), (_BOOT_A, _BOOT_B, _BOOT_A), (10, 11, 12), _BOOT_ERROR),
+    ((2, 1), (_BOOT_C, _BOOT_B, _BOOT_A), (10, 11, 12), None),
+    ((2, 0), (_BOOT_A, _BOOT_A), (10, 9), _CLOCK_ERROR),
+    ((1, 1, 0), (_BOOT_A, _BOOT_B), (10, 9), _CLOCK_ERROR),
+    ((1, 1), (_BOOT_A, _BOOT_B), (10, 9), _CLOCK_ERROR),
+    ((2,), (_BOOT_A, _BOOT_A), (10, 9), _CLOCK_ERROR),
+    ((1,), (_BOOT_ZERO,), (10,), _BOOT_ERROR),
+    ((1, 0), (_BOOT_ZERO,), (10,), _BOOT_ERROR),
+))
+def test_writer_boot_lineage_exact_order_for_sealed_and_open(
+    golden: _Fixture, layout: tuple[int, ...], boots: tuple[bytes, ...], utc: tuple[int, ...], expected: str | None,
+) -> None:
+    """让真实链先通过原结构，再核段内和段间 UTC 与退休 boot。
+
+    Args:
+        golden: 独立原 RUN_CREATE wrapper。
+        layout: SEALED 各段长度及最终 OPEN 长度。
+        boots: 真实合成回执保存的 post boot。
+        utc: 真实合成回执保存的 UTC。
+        expected: 进入严格历史后的固定错误。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 历史判定或实际投影有误。
+    """
+    template = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "run-create"))
+    chronology = iter(zip(boots, utc, strict=True))
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = ()
+    ordinal = 1
+    previous: HostStoreOperationReceiptV1 | None = None
+    before_segment: HostStoreOperationReceiptV1 | None = None
+    current: list[HostStoreOperationReceiptV1] = []
+    first = 1
+    for segment, count in enumerate(layout, 1):
+        before_segment = previous
+        current = []
+        first = ordinal
+        for local in range(1, count + 1):
+            boot, value = next(chronology)
+            previous = _lineage_receipt(
+                template, previous, ordinal=ordinal, segment=segment, local=local, boot=boot, utc_us=value,
+            )
+            current.append(previous)
+            ordinal += 1
+        if segment < len(layout):
+            prior += (_seal_history(tuple(current), prior),)
+    assert next(chronology, None) is None and previous is not None
+    state = _lineage_state(len(layout), first, before_segment, tuple(current))
+    if expected is not None:
+        with pytest.raises(HostStoreReceiptArchiveError, match=expected):
+            _CODEC.verify_writer_boot_lineage(state, prior=prior, open_receipts=iter(current), writer_last_committed_utc_us=utc[-1])
+        return
+    actual = _CODEC.verify_writer_boot_lineage(state, prior=prior, open_receipts=iter(current), writer_last_committed_utc_us=utc[-1])
+    assert actual == HostStoreReceiptArchiveWriterBootLineageV1(
+        len(boots), bytes.fromhex(previous.receipt_sha256), boots[-1], utc[-1], frozenset(boots),
+    )
+
+
+def test_writer_lineage_preserves_the_older_structural_clock_reset_golden(archive_golden: _ArchiveFixture) -> None:
+    """保留原独立字节及结构接受，在严格历史入口拒绝原 UTC 回退。
+
+    Args:
+        archive_golden: 现有未经修改的独立段。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 结构旧合同或历史新合同漂移。
+    """
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = ()
+    for name in ("clear-begin-history", "split-status-segment", "split-repair-segment-clock-reset"):
+        prior += (_assert_archive_case(_archive_case(archive_golden, name), prior=prior),)
+    last = _archive_receipts(_archive_case(archive_golden, "split-repair-segment-clock-reset"))[0]
+    state = _lineage_state(4, 4, last, ())
+    with pytest.raises(HostStoreReceiptArchiveError, match=_CLOCK_ERROR):
+        _CODEC.verify_writer_boot_lineage(state, prior=prior, open_receipts=(), writer_last_committed_utc_us=1)
+
+
+class _OneShotBootReceipts:
+    """检测当前回执严格路径是否在容量计算中再次读取同一源。"""
+
+    def __init__(self, source: tuple[HostStoreOperationReceiptV1, ...]) -> None:
+        """记录一次性的实际源。
+
+        Args:
+            source: 原顺序回执。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.source = source
+        self.iterations = 0
+        self.rows = 0
+
+    def __iter__(self) -> Iterator[HostStoreOperationReceiptV1]:
+        """只在唯一一次迭代中交出回执。
+
+        Args:
+            无。
+        Returns:
+            逐条流。
+        Raises:
+            AssertionError: 重复遍历。
+        """
+        self.iterations += 1
+        assert self.iterations == 1
+        for receipt in self.source:
+            self.rows += 1
+            yield receipt
+
+
+def test_writer_boot_and_capacity_share_only_one_open_scan(golden: _Fixture, archive_golden: _ArchiveFixture) -> None:
+    """用一个真实 OPEN prefix 算两项，并阻止候选改变持久历史。
+
+    Args:
+        golden: 独立普通模板。
+        archive_golden: 独立 PREPARE 模板。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 容量变更、拟写 boot 混入历史或游标二次扫描。
+    """
+    template = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "run-create"))
+    first = _lineage_receipt(template, None, ordinal=1, segment=1, local=1, boot=_BOOT_A, utc_us=10)
+    prior = (_seal_history((first,), ()),)
+    second = _lineage_receipt(template, first, ordinal=2, segment=2, local=1, boot=_BOOT_B, utc_us=12)
+    third = _lineage_receipt(template, second, ordinal=3, segment=2, local=2, boot=_BOOT_C, utc_us=13)
+    state = _lineage_state(2, 2, first, (second,))
+    candidates = (HostStoreReceiptArchiveCandidateV1(third),)
+    prepares = _capacity_prefix_prepares(archive_golden, state, (third,))
+    one_shot = _OneShotBootReceipts((second,))
+    combined = _CODEC.project_verified_writer_open_capacity(
+        state, candidates, prepares, prior=prior, open_receipts=one_shot, writer_last_committed_utc_us=12,
+    )
+    individual = _CODEC.project_verified_open_capacity(state, candidates, prepares, prior=prior, open_receipts=(second,))
+    assert (one_shot.iterations, one_shot.rows) == (1, 1)
+    assert combined.capacity == individual
+    assert combined.lineage == HostStoreReceiptArchiveWriterBootLineageV1(
+        2, bytes.fromhex(second.receipt_sha256), _BOOT_B, 12, frozenset((_BOOT_A, _BOOT_B)),
+    )
+    for boot, utc, error in ((_BOOT_A, 9, _CLOCK_ERROR), (_BOOT_ZERO, 12, _BOOT_ERROR)):
+        bad = _lineage_receipt(template, first, ordinal=2, segment=2, local=1, boot=boot, utc_us=utc)
+        bad_state = _lineage_state(2, 2, first, (bad,))
+        with pytest.raises(HostStoreReceiptArchiveError, match=error):
+            _CODEC.project_verified_writer_open_capacity(
+                bad_state, (), _capacity_prefix_prepares(archive_golden, bad_state, ()), prior=prior,
+                open_receipts=iter((bad,)), writer_last_committed_utc_us=utc,
+            )
+
+
+def _native_receipt_values(
+    receipt: HostStoreOperationReceiptV1, columns: tuple[_Column, ...], wrapper_bytes: int, index_bytes: int,
+) -> tuple[HostStoreReceiptScalarV1, ...]:
+    """给原 SQLite Table 提供实际 A0 typed row 和派生列。
+
+    Args:
+        receipt: 已封的合成原回执。
+        columns: 独立冻结 wire 列序。
+        wrapper_bytes: 实测 wrapper 长度。
+        index_bytes: 实测索引总长。
+    Returns:
+        独立 body 列之后接派生列的 SQLite 绑定元组。
+    Raises:
+        ValueError: 独立列与 receipt 宽度不同。
+    """
+    values = tuple(
+        value.hex() if column["kind"] == "digest" and isinstance(value, bytes) else value
+        for column, value in zip(columns, receipt.body.fields, strict=True)
+    )
+    return (*values, wrapper_bytes, index_bytes, receipt.receipt_sha256)
+
+
+def _native_history_cursor(connection: sqlite3.Connection) -> Iterator[HostStoreOperationReceiptV1]:
+    """在既有只读 snapshot 中用原表和原 codec 流式读回。
+
+    Args:
+        connection: 已开启只读事务的独立连接。
+    Returns:
+        原序号排序的真实逐行回执迭代器。
+    Raises:
+        sqlite3.Error 或 HostStoreOperationReceiptSchemaError: 物理异常。
+    """
+    for values in connection.execute("SELECT * FROM host_store_operation_receipts ORDER BY receipt_ordinal"):
+        yield _CODEC.read_physical_row(dict(zip(HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1, values, strict=True)))
+
+
+def _populate_rotating_history(
+    connection: sqlite3.Connection, golden: _Fixture,
+) -> tuple[bytes, HostStoreReceiptArchiveWriterBootLineageV1]:
+    """用原 V3 DDL 物理写满合成的 ROTATING 历史，末条为原 PREPARE。
+
+    Args:
+        connection: 独占合成 SQLite 临时库的连接。
+        golden: 原 ADMIN、普通与 INTERNAL 独立回执。
+    Returns:
+        第一段的实际归档和最终 native 核验应得到的完整历史。
+    Raises:
+        sqlite3.Error 或 HostStoreOperationReceiptSchemaError: 测试事实不满足原库。
+    """
+    templates = {
+        vector["id"]: _decode_golden(vector) for vector in golden["vectors"]
+        if vector["id"] in {"admin-initialize", "run-create", "internal-rotate"}
+    }
+    connection.execute("BEGIN IMMEDIATE")
+    initialize_host_store_v3_staging(connection)
+    columns = tuple(golden["body_fields"])
+    insert_columns = (*tuple(col["physical_column"] for col in columns), *_DERIVED_COLUMNS)
+    statement = (
+        "INSERT INTO host_store_operation_receipts (" + ",".join(insert_columns) + ") VALUES ("
+        + ",".join("?" for _ in insert_columns) + ")"
+    )
+    defining = _lineage_receipt(
+        templates["admin-initialize"], None, ordinal=1, segment=1, local=1, boot=_BOOT_A, utc_us=1,
+    )
+    first_prepare = _lineage_receipt(
+        templates["internal-rotate"], defining, ordinal=2, segment=1, local=2, boot=_BOOT_A, utc_us=2,
+    )
+    sealed = _CODEC.build_segment((defining, first_prepare))
+    connection.execute(
+        "INSERT INTO host_store_receipt_segments VALUES (" + ",".join(("?",) * 15) + ")",
+        astuple(_history_checkpoint(sealed)),
+    )
+
+    previous = first_prepare
+    wrapper_bytes, index_bytes = 0, 0
+    count = 65_536
+    for local in range(1, count + 1):
+        ordinal = local + 2
+        template = templates["internal-rotate"] if local == count else templates["run-create"]
+        boot = _BOOT_A if local <= count // 2 else _BOOT_B
+        previous = _lineage_receipt(template, previous, ordinal=ordinal, segment=2, local=local, boot=boot, utc_us=ordinal)
+        wrapper_size, index_size = len(_CODEC.encode_receipt(previous)), _CODEC.measure_index_bytes(previous)
+        wrapper_bytes += wrapper_size
+        index_bytes += index_size
+        connection.execute(statement, _native_receipt_values(previous, columns, wrapper_size, index_size))
+    last = count + 2
+    connection.execute(
+        """UPDATE host_store_writer_state
+           SET writer_epoch=?, boot_id=?, last_committed_utc_us=?, last_clock_monotonic_us=?,
+               activation_manifest_sha256=?, defining_receipt_segment_id=1, defining_receipt_ordinal=1,
+               defining_receipt_sha256=?, active_segment_id=2, active_segment_first_receipt_ordinal=3,
+               active_segment_receipt_count=?, active_segment_canonical_byte_count=?, active_segment_archive_index_byte_count=?,
+               receipt_chain_head_sha256=?, receipt_archive_root_sha256=?, receipt_rotation_state='ROTATING'
+           WHERE singleton_id=1""",
+        (last, _BOOT_B, last, last, "1" * 64, defining.receipt_sha256, count, wrapper_bytes, index_bytes,
+         previous.receipt_sha256, sealed.segment_sha256),
+    )
+    connection.commit()
+    return sealed.canonical_bytes, HostStoreReceiptArchiveWriterBootLineageV1(
+        last, bytes.fromhex(previous.receipt_sha256), _BOOT_B, last, frozenset((_BOOT_A, _BOOT_B)),
+    )
+
+
+def test_writer_boot_lineage_reads_full_rotating_sqlite_snapshot(golden: _Fixture, tmp_path: Path) -> None:
+    """只读实际 65,536 条满段，原容量入口仍拒新增 PREPARE。
+
+    Args:
+        golden: 精确回执原模板。
+        tmp_path: 完全隔离的本地合成数据库路径。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 满段、单快照、只读或未来容量边界不成立。
+    """
+    path = tmp_path / "writer-lineage.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA synchronous=FULL")
+        writer.execute("PRAGMA foreign_keys=ON")
+        assert writer.execute("PRAGMA synchronous").fetchone() == (2,)
+        assert writer.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        archive_bytes, expected = _populate_rotating_history(writer, golden)
+    with path.open("rb") as native_file:
+        before = file_digest(native_file, "sha256").digest()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as reader:
+        reader.execute("PRAGMA query_only=ON")
+        reader.execute("PRAGMA foreign_keys=ON")
+        reader.execute("BEGIN")
+        raw_checkpoint = reader.execute("SELECT * FROM host_store_receipt_segments").fetchone()
+        assert raw_checkpoint is not None
+        names = tuple(column.name for column in fields(HostStoreReceiptArchiveCheckpointV1))
+        checkpoint = HostStoreReceiptArchiveCheckpointV1(**dict(zip(names, raw_checkpoint, strict=True)))
+        prior = (_CODEC.verify_segment(archive_bytes, checkpoint=checkpoint),)
+        snapshot = reader.execute(
+            """SELECT writer_epoch, last_committed_utc_us, boot_id, receipt_chain_head_sha256, active_segment_id,
+                      active_segment_first_receipt_ordinal, active_segment_receipt_count,
+                      active_segment_canonical_byte_count, active_segment_archive_index_byte_count, receipt_rotation_state,
+                      receipt_archive_root_sha256
+               FROM host_store_writer_state WHERE singleton_id=1"""
+        ).fetchone()
+        assert snapshot is not None and snapshot[0] == 65_538 and snapshot[9] == "ROTATING"
+        assert snapshot[10] == prior[0].segment_sha256
+        assert reader.execute("SELECT count(*) FROM host_store_operation_receipts").fetchone() == (65_536,)
+        assert reader.execute(
+            "SELECT receipt_ordinal, operation_id FROM host_store_operation_receipts ORDER BY receipt_ordinal DESC LIMIT 1"
+        ).fetchone() == (65_538, "INTERNAL_PREPARE_RECEIPT_SEGMENT_ROTATION_V1")
+        state = HostStoreReceiptArchiveOpenStateV1(
+            segment_id=snapshot[4], first_receipt_ordinal=snapshot[5], receipt_count=snapshot[6],
+            canonical_receipt_byte_count=snapshot[7], canonical_archive_index_byte_count=snapshot[8],
+            operation_member_count=0, status_member_count=0, prior_receipt_sha256=snapshot[3], prior_boot_id=snapshot[2],
+        )
+        assert _CODEC.verify_writer_boot_lineage(
+            state, prior=prior, open_receipts=_native_history_cursor(reader), writer_last_committed_utc_us=snapshot[1],
+        ) == expected
+        stream = _OneShotBootReceipts(())
+        prepare = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "internal-rotate"))
+        with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CAPACITY_ERROR):
+            _CODEC.project_verified_open_capacity(state, (), (prepare,), prior=prior, open_receipts=stream)
+        with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CAPACITY_ERROR):
+            _CODEC.project_verified_writer_open_capacity(
+                state, (), (prepare,), prior=prior, open_receipts=stream, writer_last_committed_utc_us=snapshot[1],
+            )
+        assert stream.iterations == 0
+        with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CAPACITY_ERROR):
+            _CODEC.verify_writer_boot_lineage(
+                replace(state, receipt_count=65_537), prior=(), open_receipts=(),
+                writer_last_committed_utc_us=snapshot[1],
+            )
+        reader.rollback()
+    with path.open("rb") as native_file:
+        assert file_digest(native_file, "sha256").digest() == before
+
+
+def test_writer_boot_lineage_rejects_incomplete_or_mismatched_evidence(golden: _Fixture) -> None:
+    """真实历史、末头和所有完全同快照物理断言必须匹配。
+
+    Args:
+        golden: 独立原普通回执。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 缺失证据、错误序号或不正确的头被接受。
+    """
+    genesis = _lineage_state(1, 1, None, ())
+    stream = _OneShotBootReceipts(())
+    assert _CODEC.verify_writer_boot_lineage(
+        genesis, prior=(), open_receipts=stream, writer_last_committed_utc_us=0,
+    ) == HostStoreReceiptArchiveWriterBootLineageV1(0, bytes(32), bytes(16), 0, frozenset())
+    assert (stream.iterations, stream.rows) == (1, 0)
+    for invalid_utc in (True, -1, 1, _UTC_LIMIT + 1):
+        with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+            _CODEC.verify_writer_boot_lineage(genesis, prior=(), open_receipts=(), writer_last_committed_utc_us=invalid_utc)
+
+    template = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "run-create"))
+    first = _lineage_receipt(template, None, ordinal=1, segment=1, local=1, boot=_BOOT_A, utc_us=10)
+    second = _lineage_receipt(template, first, ordinal=2, segment=1, local=2, boot=_BOOT_B, utc_us=12)
+    state = _lineage_state(1, 1, None, (first, second))
+    for past, current, error in (
+        (genesis, (first,), _ARCHIVE_CAPACITY_ERROR),
+        (state, (), _ARCHIVE_CAPACITY_ERROR),
+        (state, (first,), _ARCHIVE_CAPACITY_ERROR),
+        (state, (first, second, second), _ARCHIVE_CAPACITY_ERROR),
+        (state, (second, first), _ARCHIVE_CHAIN_ERROR),
+        (replace(state, first_receipt_ordinal=2), (first, second), _ARCHIVE_CHAIN_ERROR),
+        (replace(state, prior_receipt_sha256=_ZERO_HEAD), (first, second), _ARCHIVE_CHAIN_ERROR),
+        (replace(state, prior_boot_id=_BOOT_C), (first, second), _ARCHIVE_CHAIN_ERROR),
+        (replace(state, canonical_receipt_byte_count=state.canonical_receipt_byte_count + 1), (first, second), _ARCHIVE_CAPACITY_ERROR),
+    ):
+        with pytest.raises(HostStoreReceiptArchiveError, match=error):
+            _CODEC.verify_writer_boot_lineage(past, prior=(), open_receipts=iter(current), writer_last_committed_utc_us=12)
+    with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+        _CODEC.verify_writer_boot_lineage(state, prior=(), open_receipts=(first, second), writer_last_committed_utc_us=11)
+
+    verified = _seal_history((first, second), ())
+    unverified = _CODEC.build_segment((first, second))
+    third = _lineage_receipt(template, second, ordinal=3, segment=2, local=1, boot=_BOOT_C, utc_us=13)
+    state = _lineage_state(2, 3, second, (third,))
+    for invalid_prior in ((), (unverified,), (verified, verified)):
+        with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+            _CODEC.verify_writer_boot_lineage(
+                state, prior=invalid_prior, open_receipts=(third,), writer_last_committed_utc_us=13,
+            )
+
+
+def test_writer_boot_lineage_last_signed_ordinal_is_history_only(golden: _Fixture) -> None:
+    """实测相邻 int64 终点，无实证巨大前缀时公开入口仍应拒绝。
+
+    Args:
+        golden: 独立普通模板，重封后满足原 A0。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 已存终位与还可增长的容量混淆。
+    """
+    terminal = 9_223_372_036_854_775_807
+    template = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "run-create"))
+    previous = _lineage_receipt(
+        template, None, ordinal=terminal - 1, segment=9, local=1, boot=_BOOT_A, utc_us=99,
+    )
+    last = _lineage_receipt(
+        template, previous, ordinal=terminal, segment=10, local=1, boot=_BOOT_A, utc_us=100,
+    )
+    state = _lineage_state(10, terminal, previous, (last,))
+    earlier = receipt_archive._ChainHead(terminal - 1, bytes.fromhex(previous.receipt_sha256), _BOOT_A)
+    end = receipt_archive._open_archive_head(state, verified_open=True, require_prepare_slot=False)
+    assert end == receipt_archive._advance_head(earlier, last, 10, 1)
+    assert end.ordinal == terminal
+    beyond_terminal = replace(
+        state, receipt_count=2, canonical_receipt_byte_count=2_000, canonical_archive_index_byte_count=500,
+    )
+    with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+        receipt_archive._open_archive_head(beyond_terminal, verified_open=True, require_prepare_slot=False)
+    with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+        _CODEC.verify_writer_boot_lineage(state, prior=(), open_receipts=(last,), writer_last_committed_utc_us=100)
+    with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_CHAIN_ERROR):
+        _CODEC.project_verified_writer_open_capacity(
+            state, (), (), prior=(), open_receipts=(last,), writer_last_committed_utc_us=100,
+        )
+
+
+class _WideReceiptStream(Iterator[HostStoreOperationReceiptV1]):
+    """合成宽回执的真实单遍 source，探测上一条 wrapper 的保留。"""
+
+    def __init__(self, encoded: bytes) -> None:
+        """只缓存原字节，每次下探独立复核对象存活。
+
+        Args:
+            encoded: 宽回执原字节。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.encoded = encoded
+        self.previous: HostStoreOperationReceiptV1 | None = None
+        self.pulls = 0
+
+    def __iter__(self) -> "_WideReceiptStream":
+        """复用真实源游标。
+
+        Args:
+            无。
+        Returns:
+            此迭代器。
+        Raises:
+            无。
+        """
+        return self
+
+    def __next__(self) -> HostStoreOperationReceiptV1:
+        """交出宽回执或检查上次回执是否释放。
+
+        Args:
+            无。
+        Returns:
+            唯一一条解码后的宽回执。
+        Raises:
+            AssertionError: 上次引用仍被保留。
+            StopIteration: 确认回执释放后结束迭代。
+        """
+        if self.pulls:
+            # 仅此 probe 的成员和 getrefcount 自身允许持有上一条回执。
+            refs = sys.getrefcount(self.previous)
+            assert refs == 2
+            self.previous = None
+            self.pulls += 1
+            raise StopIteration
+        self.previous = _CODEC.decode_receipt(self.encoded)
+        self.pulls += 1
+        return self.previous
+
+
+def test_writer_boot_and_capacity_release_wide_receipt_before_pulling_next(
+    golden: _Fixture, archive_golden: _ArchiveFixture,
+) -> None:
+    """用已支持的宽 APPLIED wrapper 对拍并验证迭代期间的生命周期。
+
+    Args:
+        golden: 独立 RUN_CANCEL 已应用分支。
+        archive_golden: 独立 PREPARE 模板。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 联合校验保留了上一条宽回执或改变原容量结果。
+    """
+    template = _decode_golden(next(vector for vector in golden["vectors"] if vector["id"] == "run-cancel-applied"))
+    result = b"\xa5\x00\x02" + bytes(65_534)
+    wide = _amend_receipt(template, {15: result, 14: sha256(result).digest(), 100: _BOOT_A, 101: 10})
+    state = _lineage_state(1, 1, None, (wide,))
+    prepares = _capacity_prefix_prepares(archive_golden, state, ())
+    stream = _WideReceiptStream(_CODEC.encode_receipt(wide))
+    joint = _CODEC.project_verified_writer_open_capacity(
+        state, (), prepares, prior=(), open_receipts=stream, writer_last_committed_utc_us=10,
+    )
+    assert stream.pulls == 2
+    assert joint.lineage == HostStoreReceiptArchiveWriterBootLineageV1(
+        1, bytes.fromhex(wide.receipt_sha256), _BOOT_A, 10, frozenset((_BOOT_A,)),
+    )
+    assert joint.capacity == _CODEC.project_verified_open_capacity(state, (), prepares, prior=(), open_receipts=(wide,))
+
+
+def test_writer_boot_lineage_requires_exact_real_begin_for_live_continuation(archive_golden: _ArchiveFixture) -> None:
+    """验证实际 SEALED BEGIN 绑定，普通 UTC 和头不能替代清理来源。
+
+    Args:
+        archive_golden: 实际 BEGIN、状态续接与其独立计数。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 续接缺原链仍成功，或合法前驱不能重读。
+    """
+    begin_case = _archive_case(archive_golden, "clear-begin-history")
+    continuation_case = _archive_case(archive_golden, "split-status-segment")
+    begin = _archive_receipts(begin_case)[0]
+    continuation = _archive_receipts(continuation_case)[0]
+    prior = (_assert_archive_case(begin_case),)
+    boot = continuation.body.fields[100]
+    utc_us = continuation.body.fields[101]
+    assert type(boot) is bytes and type(utc_us) is int
+    state = HostStoreReceiptArchiveOpenStateV1(
+        segment_id=2, first_receipt_ordinal=2, receipt_count=1,
+        canonical_receipt_byte_count=len(_CODEC.encode_receipt(continuation)),
+        canonical_archive_index_byte_count=_CODEC.measure_index_bytes(continuation, begin=begin),
+        operation_member_count=1, status_member_count=1,
+        prior_receipt_sha256=continuation.receipt_sha256, prior_boot_id=boot,
+    )
+    assert _CODEC.verify_writer_boot_lineage(
+        state, prior=prior, open_receipts=(continuation,), writer_last_committed_utc_us=utc_us,
+    ) == HostStoreReceiptArchiveWriterBootLineageV1(
+        2, bytes.fromhex(continuation.receipt_sha256), boot, utc_us, frozenset((boot,)),
+    )
+    orphan = _lineage_receipt(continuation, None, ordinal=1, segment=1, local=1, boot=boot, utc_us=utc_us)
+    orphan_state = replace(
+        state, segment_id=1, first_receipt_ordinal=1,
+        canonical_receipt_byte_count=len(_CODEC.encode_receipt(orphan)), prior_receipt_sha256=orphan.receipt_sha256,
+    )
+    with pytest.raises(HostStoreReceiptArchiveError, match=_ARCHIVE_LINEAGE_ERROR):
+        _CODEC.verify_writer_boot_lineage(
+            orphan_state, prior=(), open_receipts=(orphan,), writer_last_committed_utc_us=utc_us,
+        )
