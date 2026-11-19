@@ -146,11 +146,16 @@ def commit_research_source(
     admin: Engine, app: Engine, executor: Engine, scope: Row, *, payload_case: AssessmentPayload | AssessmentDecisionV1,
     expected_market: tuple[str, str] | None = None, guarded_hold: bool = False,
     build_outcome: Callable[[Row, Row, bytes], tuple[RunOutcomeEnvelopeV1, str]] = research._typed_outcome,
+    read_assessment_context: Callable[[Connection, Row], tuple[AssessmentExpectedContext, Row]] | None = None,
 ) -> tuple[Row, bytes, AssessmentExpectedContext, str, str]:
-    """提交原生 Job 的合成 C1，返回定位键、原载荷、解析上下文和信封及用量摘要。父链失配时抛异常。"""
+    """从指定的只读证据上下文提交原生 Job 的合成 C1，返回全键、载荷、上下文和信封及用量摘要。"""
+    assert read_assessment_context is None or expected_market is None
     arc = enqueue_and_reserve(admin, app, scope)
     with admin.begin() as conn:
-        context, _ = research._read_assessment_context(conn, scope, expected_market)
+        if read_assessment_context is None:
+            context, _ = research._read_assessment_context(conn, scope, expected_market)
+        else:
+            context, _ = read_assessment_context(conn, scope)
         invocation = seed_bound_research_invocation(conn, scope, arc, guarded_hold=guarded_hold)
     raw = _assessment_payload(context, payload_case)
     envelope, usage = build_outcome(arc, invocation, raw)

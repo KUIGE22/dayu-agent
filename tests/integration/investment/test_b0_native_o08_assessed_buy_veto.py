@@ -16,6 +16,7 @@ from tests.integration.investment import test_b0_buy_fill_review_same_cut as sam
 from tests.integration.investment import test_b0_calibration_confidence_policy as confidence
 from tests.integration.investment import test_b0_calibration_interval_policy as intervals
 from tests.integration.investment import test_b0_experiment_cas_storage_guards as cas
+from tests.integration.investment import test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5 as coinstall
 from tests.integration.investment import test_b0_native_o08_buy_initial_parents as parents
 from tests.integration.investment import test_b0_native_o08_protected_buy_execution as usd
 from tests.integration.investment import test_b0_o10_buy_veto_population as outcomes
@@ -40,6 +41,7 @@ from tests.integration.investment.o08_genesis8_coinstall import (
     install_genesis8_for_protected_buy,
 )
 from tests.integration.investment.o08_native_buy_assessed_peers import (
+    assert_m1_worker_peer_lineage,
     install_native_buy_assessed_peers,
     prepare_native_buy_assessed_peers,
     read_native_buy_assessed_cohort,
@@ -146,10 +148,42 @@ def test_native_m1_capture_is_first_q12_source_for_protected_buy_and_human_ack(
         _run_assessed_buy(admin, app, monkeypatch, m1_path=tmp_path)
 
 
+def test_native_m1_research_worker_drives_peer_veto_and_signed_actual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在同一隔离库由 M1 捕获和公开研究 Worker 驱动同行 VETO、实付与签名。"""
+    capture_path = tmp_path / "m1-capture"
+    capture_path.mkdir()
+    with contextmanager(v6._shadow_v6_database)(
+        codec._pinned(v6._CANDIDATE, v6._CANDIDATE_SHA), install_platform=bootstrap_m1_protected_buy_database,
+    ) as (admin, app):
+        _run_assessed_buy(
+            admin, app, monkeypatch, m1_path=capture_path, research_worker_workspace=tmp_path / "research",
+        )
+
+
 def _run_assessed_buy(
-    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, m1_path: Path | None = None,
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *,
+    m1_path: Path | None = None, research_worker_workspace: Path | None = None,
 ) -> None:
     """按隔离引擎和可选原 M1 来源运行同一 BUY、评估及人工回执流程，失配时抛断言。"""
+    assert research_worker_workspace is None or m1_path is not None
+    database_identity: tuple[int, str, str] | None = None
+    original_backends: tuple[int, int] | None = None
+    if research_worker_workspace is not None:
+        with admin.begin() as reader:
+            reader.exec_driver_sql("SET TRANSACTION READ ONLY")
+            oid, database, version, admin_pid, _ = reader.execute(coinstall._IDENTITY).one()
+            assert isinstance(oid, int) and isinstance(database, str) and isinstance(version, str)
+            assert isinstance(admin_pid, int)
+            assert database == admin.url.database == app.url.database and version == "160014"
+            database_identity = (oid, database, version)
+        with app.begin() as reader:
+            app_oid, app_database, app_version, app_pid, _ = reader.execute(coinstall._IDENTITY).one()
+            assert (app_oid, app_database, app_version) == database_identity
+            assert isinstance(app_pid, int) and app_pid != admin_pid
+            assert reader.exec_driver_sql("SELECT current_user").scalar_one() == "dayu_platform_app"
+            original_backends = (admin_pid, app_pid)
     tenant = uuid4()
     buy._install(admin)
     if m1_path is not None:
@@ -175,7 +209,7 @@ def _run_assessed_buy(
     install_native_buy_settlement(admin)
     with admin.begin() as conn:
         p09.install_terminal_clock_fixture(conn)
-        install_native_buy_assessed_peers(conn)
+        install_native_buy_assessed_peers(conn, research_worker=research_worker_workspace is not None)
         install_native_buy_evidence_guards(conn)
         if m1_path is not None:
             install_m1_protected_buy_capture(conn)
@@ -234,7 +268,7 @@ def _run_assessed_buy(
     )
     peers = prepare_native_buy_assessed_peers(
         admin, app, claim, obligation, monkeypatch, slot_sha256=population.slot_sha256,
-        use_m1_evidence=m1_evidence is not None,
+        use_m1_evidence=m1_evidence is not None, research_worker_workspace=research_worker_workspace,
     )
     settled = settle_native_policy_buy(admin, app, obligation, monkeypatch, p09_terminal_clock=True)
     assert settled.unit_id == unit["unit_id"] and settled.obligation_id == obligation["obligation_id"]
@@ -248,10 +282,15 @@ def _run_assessed_buy(
         patch.setattr(codec, "_pinned", partial(native_brief_source, codec._pinned))
         patch.setattr(confidence, "install_calibration_confidence_policy_fixture", install_native_confidence_partition)
         patch.setattr(intervals, "install_calibration_interval_policy_fixture", install_native_calibration_interval)
-        outcomes._seal_assessed_common_cut(admin, app, cohort, frozen, patch)
+        outcome_keys, written = outcomes._seal_assessed_common_cut(admin, app, cohort, frozen, patch)
 
     keys = {**cohort.unit, "tenant": tenant}
-    with admin.begin() as observer:
+    observer_engine = admin
+    if database_identity is not None:
+        app.dispose()
+        admin.dispose()
+        observer_engine = admin.execution_options(isolation_level="REPEATABLE READ")
+    with observer_engine.begin() as observer:
         observer.exec_driver_sql("SET TRANSACTION READ ONLY")
         v6._tenant(observer, keys)
         assert cas._read(observer, cas._EXPERIMENT, keys)["state"] == "EVALUATED"
@@ -259,4 +298,16 @@ def _run_assessed_buy(
         assert read_evidence(observer, unit) == sealed_evidence
         assert observer.execute(parents._VERIFY_BUY).scalar_one() == buy._COMBINED_BODY_SHA
         _assert_retained_routines(protected, parents._protected_routines(observer))
+        if database_identity is not None:
+            assert observer.exec_driver_sql("SHOW transaction_isolation").scalar_one() == "repeatable read"
+            assert observer.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+            final_oid, final_database, final_version, final_pid, _ = observer.execute(coinstall._IDENTITY).one()
+            assert (final_oid, final_database, final_version) == database_identity
+            assert isinstance(final_pid, int) and original_backends is not None and final_pid not in original_backends
+            assert_m1_worker_peer_lineage(observer, peers)
+            bill = observer.execute(brief._BILL, outcome_keys).mappings().one()
+            assert all(bill[name] == peers.assessment.result[name] for name in (
+                "invocation_id", "invocation_version", "intent_sha256",
+            ))
+            outcomes._assert_coinstalled_business_chain(observer, outcome_keys, written)
     assert o08._read_committed(admin, locator) == retained_policy
