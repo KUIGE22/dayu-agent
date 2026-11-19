@@ -23,11 +23,15 @@
 
 from __future__ import annotations
 
+import unicodedata
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from hashlib import sha256
+from re import compile as compile_pattern
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
-from dayu.investment.domain.identifiers import CompanyId, SecurityId, TenantScope
+from dayu.investment.domain.identifiers import CompanyId, SecurityId, TenantId, TenantScope
 from dayu.investment.domain.jobs import (
     AgentRunCorrelation,
     AgentRunCorrelationObservation,
@@ -40,6 +44,7 @@ from dayu.investment.domain.jobs import (
     JobCancellationRequest,
     JobClaim,
     JobCompletion,
+    JobCorrelationInvariantError,
     JobEnqueueReceipt,
     JobEnqueueRequest,
     JobFailure,
@@ -47,6 +52,7 @@ from dayu.investment.domain.jobs import (
     JobIdempotencyRecord,
     JobLeaseHandle,
     JobRecoveryResult,
+    JobRepositoryFailureError,
 )
 from dayu.investment.domain.source import (
     CompanyProjection,
@@ -957,6 +963,160 @@ class WorkspaceImportRepositoryProtocol(Protocol):
         ...
 
 
+_SEND_AUTHORITY_I63_MAX = 2**63 - 1
+_SEND_AUTHORITY_TIME_MAX = 253402300799999999
+_SEND_AUTHORITY_TIMEOUT_MAX = 600_000
+_SEND_AUTHORITY_RUN_MAX_BYTES = 256
+_SEND_AUTHORITY_HASH = compile_pattern(r"[0-9a-f]{64}")
+_SEND_AUTHORITY_TENANT = compile_pattern(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SEND_AUTHORITY_ZERO_TENANT = "00000000-0000-0000-0000-000000000000"
+
+
+def _canonical_frame_v1(value: bytes) -> bytes:
+    """编码一个原 FRAME 字段。
+
+    Args:
+        value: 原始 UTF-8 字段字节。
+    Returns:
+        十进制字节数、边界标记与原字段。
+    Raises:
+        无。
+    """
+    return str(len(value)).encode("ascii") + b":" + value
+
+
+def _send_authority_run_valid(run: str) -> bool:
+    """验证原宿主 run 文本编码。
+
+    Args:
+        run: 待校验的精确 run 字符串。
+    Returns:
+        是否为 NFC，且满足 UTF-8 字节边界、空白与 NUL 限制。
+    Raises:
+        无。
+    """
+    if type(run) is not str or run.strip() != run or "\x00" in run:
+        return False
+    try:
+        return (
+            1 <= len(run.encode("utf-8")) <= _SEND_AUTHORITY_RUN_MAX_BYTES
+            and unicodedata.normalize("NFC", run) == run
+        )
+    except UnicodeError:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class BoundAgentSendAuthorityStoreRequestV1:
+    """以原绑定键及宿主超时定位原研究调用的存储请求。"""
+
+    schema_version: Literal[1]
+    correlation_id: UUID
+    reserved_host_run_id: str
+    invocation_id: UUID
+    invocation_version: int
+    sink_key_sha256: str
+    binding_fingerprint: str
+    host_timeout_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderSendAuthorityStoreResultV1:
+    """同一已提交发行的原 11 项存储结果。"""
+
+    schema_version: Literal[1]
+    correlation_id: UUID
+    reserved_host_run_id: str
+    send_authority_id: UUID
+    send_authority_fence: int
+    send_authority_expires_at_utc_us: int
+    start_dispatch_version: int
+    sink_key_sha256: str
+    binding_fingerprint: str
+    authority_fingerprint: str
+    transaction_now_utc_us: int
+
+
+def verify_bound_agent_send_authority_request_fingerprint_v1(
+    scope: TenantScope, lease: JobLeaseHandle, request: BoundAgentSendAuthorityStoreRequestV1,
+) -> str:
+    """独立校验原请求并计算候选指纹。
+
+    Args:
+        scope: 规范租户范围。
+        lease: 原领取凭据，明文仅用于本地计算。
+        request: 精确 8 项存储请求。
+    Returns:
+        原请求 FRAME 的 SHA-256。
+    Raises:
+        JobCorrelationInvariantError: 租户、凭据或请求字段形状不合法。
+    """
+    if type(scope) is not TenantScope or type(scope.tenant_id) is not TenantId or type(lease) is not JobLeaseHandle:
+        raise JobCorrelationInvariantError()
+    tenant = scope.tenant_id.value
+    # 先核对精确规范文本，PG owning Session 的既有根校验负责 UUID 转换。
+    if (type(tenant) is not str or not _SEND_AUTHORITY_TENANT.fullmatch(tenant)
+            or tenant == _SEND_AUTHORITY_ZERO_TENANT or type(lease.tenant_id) is not TenantId or lease.tenant_id != scope.tenant_id):
+        raise JobCorrelationInvariantError()
+    if type(request) is not BoundAgentSendAuthorityStoreRequestV1:
+        raise JobCorrelationInvariantError()
+    if (
+        type(request.schema_version) is not int or request.schema_version != 1
+        or any(type(value) is not UUID or value.int == 0 for value in (
+            lease.job_id, lease.attempt_id, request.correlation_id, request.invocation_id,
+        ))
+        or any(type(value) is not int or not 1 <= value <= _SEND_AUTHORITY_I63_MAX
+               for value in (lease.fence, request.invocation_version))
+        or type(request.host_timeout_ms) is not int or not 1 <= request.host_timeout_ms <= _SEND_AUTHORITY_TIMEOUT_MAX
+        or not _send_authority_run_valid(request.reserved_host_run_id)
+        or any(type(value) is not str or not _SEND_AUTHORITY_HASH.fullmatch(value)
+               for value in (lease.raw_token, request.sink_key_sha256, request.binding_fingerprint))
+    ):
+        raise JobCorrelationInvariantError()
+    fields = (
+        "BOUND_AGENT_SEND_AUTHORITY_REQUEST_V1", str(request.schema_version), tenant, lease.job_id.hex,
+        lease.attempt_id.hex, str(lease.fence), sha256(lease.raw_token.encode("ascii")).hexdigest(),
+        request.correlation_id.hex, request.reserved_host_run_id, request.invocation_id.hex, str(request.invocation_version),
+        request.sink_key_sha256, request.binding_fingerprint, str(request.host_timeout_ms),
+    )
+    return sha256(b"".join(_canonical_frame_v1(field.encode("utf-8")) for field in fields)).hexdigest()
+
+
+def verify_provider_send_authority_fingerprint_v1(
+    request_fingerprint: str, result: ProviderSendAuthorityStoreResultV1,
+) -> str:
+    """校验发行结果标量并复算其原 FRAME 指纹。
+
+    Args:
+        request_fingerprint: 已独立计算的原请求指纹。
+        result: 数据库返回的精确 11 项结果。
+    Returns:
+        原发行 FRAME 的 SHA-256。
+    Raises:
+        JobRepositoryFailureError: 返回数据不符合原规格。
+    """
+    if (
+        type(result) is not ProviderSendAuthorityStoreResultV1
+        or type(result.schema_version) is not int or result.schema_version != 1
+        or any(type(value) is not UUID or value.int == 0 for value in (result.correlation_id, result.send_authority_id))
+        or type(result.send_authority_fence) is not int or not 1 <= result.send_authority_fence <= _SEND_AUTHORITY_I63_MAX
+        or type(result.start_dispatch_version) is not int or not 0 <= result.start_dispatch_version <= _SEND_AUTHORITY_I63_MAX
+        or type(result.transaction_now_utc_us) is not int or type(result.send_authority_expires_at_utc_us) is not int
+        or not 0 <= result.transaction_now_utc_us < result.send_authority_expires_at_utc_us <= _SEND_AUTHORITY_TIME_MAX
+        or not _send_authority_run_valid(result.reserved_host_run_id)
+        or any(type(value) is not str or not _SEND_AUTHORITY_HASH.fullmatch(value)
+               for value in (request_fingerprint, result.sink_key_sha256, result.binding_fingerprint, result.authority_fingerprint))
+    ):
+        raise JobRepositoryFailureError()
+    fields = (
+        "PROVIDER_SEND_AUTHORITY_V1", request_fingerprint, str(result.schema_version), result.correlation_id.hex,
+        result.reserved_host_run_id, result.send_authority_id.hex, str(result.send_authority_fence),
+        str(result.send_authority_expires_at_utc_us), str(result.start_dispatch_version), result.sink_key_sha256,
+        result.binding_fingerprint, str(result.transaction_now_utc_us),
+    )
+    return sha256(b"".join(_canonical_frame_v1(field.encode("utf-8")) for field in fields)).hexdigest()
+
+
 @runtime_checkable
 class AgentRunOutcomeStoreProtocol(Protocol):
     """泛型 F0 outcome 的精确提交与原持久记录读回协议。"""
@@ -1014,6 +1174,8 @@ class AgentRunOutcomeStoreProtocol(Protocol):
 
 __all__ = [
     "AgentRunOutcomeStoreProtocol",
+    "BoundAgentSendAuthorityStoreRequestV1",
+    "ProviderSendAuthorityStoreResultV1",
     "IdentityRepositoryProtocol",
     "JobStoreProtocol",
     "RepositoryConflictError",
@@ -1024,4 +1186,6 @@ __all__ = [
     "ScheduleStoreProtocol",
     "SourceRepositoryProtocol",
     "WorkspaceImportRepositoryProtocol",
+    "verify_bound_agent_send_authority_request_fingerprint_v1",
+    "verify_provider_send_authority_fingerprint_v1",
 ]

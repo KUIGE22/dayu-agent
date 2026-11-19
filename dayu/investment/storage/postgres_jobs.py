@@ -29,8 +29,10 @@ from typing import Never, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
 from psycopg import Connection as PsycopgConnection
+from psycopg import Error as PsycopgError
 from sqlalchemy import text
-from sqlalchemy.engine import Engine, Result, Row
+from sqlalchemy.engine import Engine, Result, Row, RowMapping
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
@@ -93,10 +95,47 @@ from dayu.investment.storage.postgres_agent_outcomes import (
     commit_agent_run_outcome_on_session,
     read_agent_run_outcome_on_session,
 )
-from dayu.investment.storage.protocols import AgentRunOutcomeStoreProtocol, JobStoreProtocol
+from dayu.investment.storage.protocols import (
+    AgentRunOutcomeStoreProtocol,
+    BoundAgentSendAuthorityStoreRequestV1,
+    JobStoreProtocol,
+    ProviderSendAuthorityStoreResultV1,
+    _SEND_AUTHORITY_TIME_MAX,
+    verify_bound_agent_send_authority_request_fingerprint_v1,
+    verify_provider_send_authority_fingerprint_v1,
+)
 
 _SCHEMA = PLATFORM_SCHEMA_NAME
 _AGENT_OUTCOME_MAX_FENCE = 9223372036854775807
+_SEND_AUTHORITY_COLUMNS = (
+    "schema_version", "correlation_id", "reserved_host_run_id", "send_authority_id",
+    "send_authority_fence", "send_authority_issued_at", "send_authority_expires_at",
+    "send_authority_request_fingerprint", "start_dispatch_version", "sink_key_sha256",
+    "binding_fingerprint", "send_authority_fingerprint",
+)
+_SEND_AUTHORITY_ENTRY = text(f"""
+    SELECT * FROM {_SCHEMA}.issue_bound_agent_send_authority_v1(
+        CAST(:tenant_id AS uuid), CAST(:job_run_id AS uuid), CAST(:attempt_id AS uuid),
+        CAST(:lease_fence AS bigint), CAST(:lease_token_sha256 AS text), CAST(:schema_version AS integer),
+        CAST(:correlation_id AS uuid), CAST(:reserved_host_run_id AS text), CAST(:invocation_id AS uuid),
+        CAST(:invocation_version AS bigint), CAST(:sink_key_sha256 AS text), CAST(:binding_fingerprint AS text),
+        CAST(:host_timeout_ms AS bigint), CAST(:request_fingerprint AS text))
+""")
+_SEND_AUTHORITY_ERRORS = {
+    "AGENT_CORRELATION_INPUT_INVALID": JobInputError,
+    "AGENT_CORRELATION_JOB_ATTEMPT_LINEAGE_INVALID": JobCorrelationInvariantError,
+    "JOB_CORRELATION_REQUEST_FINGERPRINT_MISMATCH": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_ACTIVE_AUTHORITY_AMBIGUOUS": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_ACTIVE_SLOT_OWNED_BY_HISTORY": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_SLOT_LIFECYCLE_UNBOUND": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_TENANT_CONTEXT_MISMATCH": JobRepositoryFailureError,
+    "JOB_NOT_FOUND": JobNotFoundError,
+    "JOB_STATE_CONFLICT": JobStateConflictError,
+    "JOB_LEASE_LOST": JobLeaseLostError,
+    "JOB_DEADLINE_EXCEEDED": JobDeadlineExceededError,
+}
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
 
 _QUEUE_SCOPE = (
     "AND (d.job_type = :settlement_job_type) = :settlement_only "
@@ -184,6 +223,73 @@ _CORRELATION_COLS = (
     "state, observed_at, last_observation_sha256, created_at, updated_at, version"
 )
 
+
+
+def _datetime_to_utc_microseconds(value: datetime) -> int:
+    """将发行的原 PG 时间转换为精确 Unix 微秒。
+
+    Args:
+        value: 原有时区 PG 时间。
+    Returns:
+        整数 UTC 微秒。
+    Raises:
+        JobRepositoryFailureError: 无时区或超出原合同边界。
+    """
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise JobRepositoryFailureError()
+    try:
+        delta = value.astimezone(timezone.utc) - _UNIX_EPOCH
+    except (ValueError, OverflowError):
+        raise JobRepositoryFailureError() from None
+    micros = delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
+    if not 0 <= micros <= _SEND_AUTHORITY_TIME_MAX:
+        raise JobRepositoryFailureError()
+    return micros
+
+
+def _decode_send_authority(
+    row: RowMapping, request: BoundAgentSendAuthorityStoreRequestV1, request_fingerprint: str,
+) -> ProviderSendAuthorityStoreResultV1:
+    """从原十二列复核发行 ABI、同值请求与两个独立 FRAME。
+
+    Args:
+        row: 同一 SELECT 读出的 PostgreSQL 原行。
+        request: 原调用的完整请求。
+        request_fingerprint: 已独立计算的候选请求指纹。
+    Returns:
+        经验证的原存储结果。
+    Raises:
+        JobRepositoryFailureError: 任何返回列、类型、同值键或指纹漂移。
+    """
+    if (
+        tuple(row.keys()) != _SEND_AUTHORITY_COLUMNS
+        or type(row["schema_version"]) is not int or row["schema_version"] != 1
+        or row["send_authority_request_fingerprint"] != request_fingerprint
+        or type(row["send_authority_request_fingerprint"]) is not str
+    ):
+        raise JobRepositoryFailureError()
+    result = ProviderSendAuthorityStoreResultV1(
+        schema_version=1,
+        correlation_id=row["correlation_id"],
+        reserved_host_run_id=row["reserved_host_run_id"],
+        send_authority_id=row["send_authority_id"],
+        send_authority_fence=row["send_authority_fence"],
+        send_authority_expires_at_utc_us=_datetime_to_utc_microseconds(row["send_authority_expires_at"]),
+        start_dispatch_version=row["start_dispatch_version"],
+        sink_key_sha256=row["sink_key_sha256"],
+        binding_fingerprint=row["binding_fingerprint"],
+        authority_fingerprint=row["send_authority_fingerprint"],
+        transaction_now_utc_us=_datetime_to_utc_microseconds(row["send_authority_issued_at"]),
+    )
+    if (
+        verify_provider_send_authority_fingerprint_v1(request_fingerprint, result) != result.authority_fingerprint
+        or (result.correlation_id, result.reserved_host_run_id, result.sink_key_sha256, result.binding_fingerprint)
+        != (request.correlation_id, request.reserved_host_run_id, request.sink_key_sha256, request.binding_fingerprint)
+        or result.send_authority_fence != 1 or result.start_dispatch_version != 0
+        or result.send_authority_expires_at_utc_us - result.transaction_now_utc_us > request.host_timeout_ms * 1_000
+    ):
+        raise JobRepositoryFailureError()
+    return result
 
 def _canonical_uuid(value: str, label: str) -> str:
     """校验并返回 canonical UUID 字符串。
@@ -3297,6 +3403,56 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         except Exception:
             self._rollback_and_close(session)
             raise
+        return result
+
+    def issue_bound_agent_send_authority(
+        self, scope: TenantScope, lease: JobLeaseHandle, *, request: BoundAgentSendAuthorityStoreRequestV1,
+    ) -> ProviderSendAuthorityStoreResultV1:
+        """用原领取凭据调用受限 PostgreSQL owner，在提交后返回发行。
+
+        Args:
+            scope: 原租户范围。
+            lease: 原领取凭据，用于首次发行或原键重放。
+            request: 绑定后的原八字段请求。
+        Returns:
+            由 PostgreSQL 提交且经独立 FRAME 验证的原发行。
+        Raises:
+            JobCorrelationInvariantError: 输入、父键或原请求冲突。
+            JobLeaseLostError: 首次发行的租约已过期。
+            JobDeadlineExceededError: 首次发行超过原任务截止。
+            JobStateConflictError: 原状态不准许发行。
+            JobRepositoryFailureError: 查询、持久结果或提交/清理失败。
+        """
+        request_fingerprint = verify_bound_agent_send_authority_request_fingerprint_v1(scope, lease, request)
+        session, tenant = self._session(scope, require_owned_transaction=True)
+        try:
+            row = session.execute(_SEND_AUTHORITY_ENTRY, {
+                "tenant_id": tenant.value,
+                "job_run_id": lease.job_id,
+                "attempt_id": lease.attempt_id,
+                "lease_fence": lease.fence,
+                "lease_token_sha256": _hash_token(lease.raw_token),
+                "schema_version": request.schema_version,
+                "correlation_id": request.correlation_id,
+                "reserved_host_run_id": request.reserved_host_run_id,
+                "invocation_id": request.invocation_id,
+                "invocation_version": request.invocation_version,
+                "sink_key_sha256": request.sink_key_sha256,
+                "binding_fingerprint": request.binding_fingerprint,
+                "host_timeout_ms": request.host_timeout_ms,
+                "request_fingerprint": request_fingerprint,
+            }).mappings().one()
+            result = _decode_send_authority(row, request, request_fingerprint)
+        except DBAPIError as error:
+            original = error.orig
+            if isinstance(original, PsycopgError) and original.sqlstate == "P0001":
+                error_type = _SEND_AUTHORITY_ERRORS.get(original.diag.message_primary or "")
+                if error_type is not None:
+                    self._abort_agent_outcome(session, error_type())
+            self._abort_agent_outcome(session, JobRepositoryFailureError())
+        except BaseException as error:
+            self._abort_agent_outcome(session, error)
+        self._finish_agent_outcome(session)
         return result
 
     def _abort_agent_outcome(self, session: Session, error: BaseException) -> Never:
