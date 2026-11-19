@@ -288,7 +288,9 @@ def test_receipt_independent_body_wrapper_and_all_index_member_bytes(golden: _Fi
         assert indexes.status == _raw(vector["status_index_hex"]), case_id
         assert len(wrapper) == vector["canonical_receipt_byte_count"] == len(body_bytes) + 37
         assert _CODEC.measure_index_bytes(receipt, begin=begin) == vector["canonical_archive_index_byte_count"], case_id
-        assert _CODEC.read_physical_row(_typed_row(golden, vector), begin=begin) == receipt, case_id
+        independent_row = _typed_row(golden, vector)
+        assert _CODEC.project_physical_row(receipt, begin=begin) == tuple(independent_row.values()), case_id
+        assert _CODEC.read_physical_row(independent_row, begin=begin) == receipt, case_id
         if case_id in _GOLDEN_COUNTS:
             assert (len(body_bytes), len(wrapper)) == _GOLDEN_COUNTS[case_id]
         if case_id in _GOLDEN_IDENTITY_COUNTS:
@@ -329,7 +331,9 @@ def test_receipt_physical_roundtrip_uses_unchanged_sqlite_catalog(golden: _Fixtu
             begin_id = vector["begin_id"]
             begin = _decode_golden(inputs[begin_id]) if begin_id is not None else None
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(statement, tuple(row.values()))
+            physical = _CODEC.project_physical_row(_decode_golden(vector), begin=begin)
+            assert physical == tuple(row.values())
+            conn.execute(statement, physical)
             returned = conn.execute("SELECT * FROM host_store_operation_receipts").fetchone()
             assert returned is not None
             actual: dict[str, HostStoreReceiptScalarV1] = dict(zip(actual_columns, returned, strict=True))
@@ -478,6 +482,9 @@ def test_receipt_continuation_requires_same_begin_identity_and_retention_domain(
         spliced_prior = _CODEC.seal(HostStoreOperationReceiptBodyV1(tuple(prior_values)))
         with pytest.raises(HostStoreOperationReceiptSchemaError, match=_ERROR):
             _CODEC.index_members(current, begin=spliced_prior)
+        for supplied_begin in (None, spliced_prior):
+            with pytest.raises(HostStoreOperationReceiptSchemaError, match=_ERROR):
+                _CODEC.project_physical_row(current, begin=supplied_begin)
         with pytest.raises(HostStoreOperationReceiptSchemaError, match=_ERROR):
             _CODEC.index_members(current, begin=current)
         ordinal = _schema(golden, "receipt_ordinal")
@@ -2127,3 +2134,45 @@ def test_writer_boot_lineage_requires_exact_real_begin_for_live_continuation(arc
         _CODEC.verify_writer_boot_lineage(
             orphan_state, prior=(), open_receipts=(orphan,), writer_last_committed_utc_us=utc_us,
         )
+
+
+def test_forward_physical_projection_keeps_extended_original_blob(
+    golden: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在实际扩容上限证明投影保留原字节对象，并避免重建大 wrapper。
+
+    Args:
+        golden: 已独立冻结的原 RUN_CANCEL APPLIED 小结果。
+        monkeypatch: 阻止本次投影误调用完整 wrapper 序列化。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 规范宽度、派生值、摘要 TEXT 或 payload 与原值不一致。
+    """
+    vector = next(item for item in golden["vectors"] if item["id"] == "run-cancel-applied")
+    template = _decode_golden(vector)
+    original_result = template.body.fields[15]
+    assert type(original_result) is bytes
+    maximum_result = 33_688_579
+    extended = b"\xa5\x00\x02" + bytes(maximum_result - 3)
+    receipt = _amend_receipt(template, {14: sha256(extended).digest(), 15: extended})
+
+    def forbid_wrapper(_receipt: HostStoreOperationReceiptV1) -> bytes:
+        """在扩容物理投影时阻止完整规范 wrapper 的分配。"""
+        raise AssertionError("physical row must measure without encoding a wrapper")
+
+    monkeypatch.setattr(_CODEC, "encode_receipt", forbid_wrapper)
+    physical = _CODEC.project_physical_row(receipt)
+    # 该最大值正好使用 major-2 + u32 头，原小值仍使用独立旧 oracle。
+    expanded_width = 1 + len(maximum_result.to_bytes(4, "big")) + maximum_result
+    original_width = len(_test_head(2, len(original_result))) + len(original_result)
+    delta = expanded_width - original_width
+    row = dict(zip(HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1, physical, strict=True))
+    assert len(physical) == 106
+    assert row["canonical_request_bytes"] is receipt.body.fields[7]
+    assert row["canonical_result_bytes"] is extended
+    assert row["result_sha256"] == sha256(extended).hexdigest()
+    assert row["canonical_receipt_byte_count"] == vector["canonical_receipt_byte_count"] + delta
+    assert row["canonical_archive_index_byte_count"] == vector["canonical_archive_index_byte_count"]
+    assert row["receipt_sha256"] == receipt.receipt_sha256
+    assert _CODEC.read_physical_row(row) == receipt

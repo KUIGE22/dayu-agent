@@ -1385,6 +1385,35 @@ class HostStoreReceiptArchiveSerializerV1:
         return total
 
     @staticmethod
+    def project_physical_row(
+        receipt: HostStoreOperationReceiptV1, *, begin: HostStoreOperationReceiptV1 | None = None,
+    ) -> tuple[HostStoreReceiptScalarV1, ...]:
+        """将规范回执写投影为原 106 列顺序，保留原 BLOB 对象。
+
+        Args:
+            receipt: 已经封好并验证的规范回执。
+            begin: 仅原状态续接适用的完整 BEGIN。
+        Returns:
+            原物理顺序的只读绑定值，派生三列由原编码规则实测。
+        Raises:
+            HostStoreOperationReceiptSchemaError: 回执、BEGIN 或字节计数不符合原合同。
+        """
+        _require(type(receipt) is HostStoreOperationReceiptV1)
+        fields = receipt.body.fields
+        values = tuple(
+            cast(bytes, value).hex() if value is not None and spec.kind is _Kind.DIGEST else value
+            for spec, value in zip(_FIELDS, fields, strict=True)
+        )
+        manifest_index = _Key.POST_ACTIVATION_MANIFEST_SHA256
+        return (
+            *values[:manifest_index],
+            _measured_wrapper_size(fields),
+            HostStoreReceiptArchiveSerializerV1.measure_index_bytes(receipt, begin=begin),
+            *values[manifest_index:],
+            receipt.receipt_sha256,
+        )
+
+    @staticmethod
     def read_physical_row(
         row: Mapping[str, HostStoreReceiptScalarV1], *, begin: HostStoreOperationReceiptV1 | None = None,
         expected_post_activation_sha256: str | None = None,

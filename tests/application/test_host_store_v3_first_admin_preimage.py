@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from json import loads
 from pathlib import Path
+from struct import pack
 from typing import Literal, cast
 from uuid import UUID
 
@@ -22,8 +28,16 @@ from dayu.host.host_store_legacy_normalization_receipt import (
     LegacyMigrationReceiptScope,
     prepare_legacy_run_cancel_normalization,
 )
-from dayu.host.host_store_schema import HostStoreSchemaError, LegacyHostStoreCatalog, identify_legacy_host_store_catalog
+from dayu.host.host_store_legacy_preflight import preflight_legacy_host_store
+from dayu.host.host_store_schema import (
+    HostStoreSchemaError,
+    LegacyHostStoreCatalog,
+    identify_legacy_host_store_catalog,
+    verify_host_store_v3_catalog,
+    verify_host_store_v3_seed,
+)
 from dayu.packaging.host_store_v3 import receipt_archive as archive
+from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
 from tests.application import test_host_store_legacy_rebuild as legacy_fixture
 from tests.application import test_host_store_v3_cutover_protocol as outer_fixture
 from tests.application import test_host_store_v3_receipt_archive as archive_fixture
@@ -41,8 +55,12 @@ _PREDECESSOR_INVALID = "^HOST_STORE_FIRST_ADMIN_PREDECESSOR_INVALID$"
 _TARGET_INVALID = "^HOST_STORE_FIRST_ADMIN_TARGET_INVALID$"
 _CONFLICT = "^HOST_STORE_MIGRATION_CONFLICT$"
 _READ_REQUIRED = "^HOST_STORE_LEGACY_REBUILD_TRANSACTION_REQUIRED$"
+_APPEND_INVALID = "^HOST_STORE_OPEN_RECEIPT_APPEND_INVALID$"
 _CODEC = archive.HostStoreReceiptArchiveSerializerV1
 _Legacy = tuple[HostStore, Path, LegacyMigrationReceiptScope]
+_WRITER_NAMES = contract.HOST_STORE_WRITER_STATE_COLUMNS_V1
+_WRITER_SELECT = "SELECT " + ",".join(_WRITER_NAMES) + " FROM main.host_store_writer_state"
+_MONOTONIC_US = 1
 
 
 def _start_read(connection: sqlite3.Connection) -> None:
@@ -282,79 +300,142 @@ def test_admin_business_value_refuses_wrong_identity_and_nonexact_types() -> Non
             contract.encode_host_store_first_admin_source_facts_v1(contract.HostStoreFirstAdminSourceFactsV1(catalog, facts))
 
 
-def _stage_epoch1(
-    connection: sqlite3.Connection, golden: archive_fixture._Fixture, *, roots: LegacyHostStoreContentRoots | None,
+def _make_admin_receipt(
+    golden: archive_fixture._Fixture, *, roots: LegacyHostStoreContentRoots,
     backup: LegacyHostStoreBackup,
 ) -> archive.HostStoreOperationReceiptV1:
-    """在合成夹具的外层事务中写固定结构回执和首个 epoch。
+    """生成合成首办使用的真实持久编解码形状。
 
     Args:
-        connection: 仅测试控制的写事务连接。
         golden: 原 A0 独立结构向量。
-        roots: 当前 scope 的真实原根。normalized 负例不产生受支持根。
+        roots: 真实原始 CURRENT_FIVE 的五表根。
         backup: 已由真实原备份代码确定的持久证据。
     Returns:
-        实际 A0 生成、落盘的结构回执。
+        实际 A0 已封好的回执。
     Raises:
-        sqlite3.Error: 结构夹具不满足实际物理约束。
         HostStoreOperationReceiptSchemaError: 原 A0 校验失败。
     """
     template = next(vector for vector in golden["vectors"] if vector["id"] == "admin-initialize-structured")
     body = list(archive_fixture._decode_golden(template).body.fields)
-    if roots is not None:
-        facts = tuple(
-            contract.HostStoreFirstAdminTableFactV1(row.table, row.row_count, row.sha256) for row in roots.tables
-        )
-        pre = contract.host_store_first_admin_source_root_v1(
-            contract.HostStoreFirstAdminSourceFactsV1(roots.catalog_sha256, facts),
-        )
-        post = contract.host_store_first_admin_post_business_root_v1(
-            contract.HostStoreFirstAdminPostBusinessFactsV1(_SUCCESSOR, facts),
-        )
-        provisional = outer_fixture._preparation(outer_fixture._request())
-        prepared_sha = bytes.fromhex(provisional.preparation_sha256)
-        init = replace(_request(), original_predecessor_root=pre, accepted_prepared_record_sha256=prepared_sha)
-        result = replace(
-            _result(), original_predecessor_root=pre, post_business_root=post,
-            post_activation_manifest_sha256=cast(bytes, body[16]),
-            backup_database_sha256=bytes.fromhex(backup.database_sha256),
-            backup_manifest_sha256=bytes.fromhex(backup.manifest_sha256), prepared_record_sha256=prepared_sha,
-        )
-        request_bytes = contract.encode_host_store_admin_initialize_request_v1(init)
-        result_bytes = contract.encode_host_store_admin_initialized_result_v1(result)
-        body[6:9] = (
-            sha256(request_bytes).digest(), request_bytes,
-            contract._host_store_admin_initialize_semantic_key_v1(
-                init, result.original_capability_record_sha256, result.original_nonce_sha256,
-            ),
-        )
-        body[11:13] = (pre, post)
-        body[14:16] = (sha256(result_bytes).digest(), result_bytes)
-    stored = _CODEC.seal(archive.HostStoreOperationReceiptBodyV1(tuple(body)))
-    width = len(_CODEC.encode_receipt(stored))
-    index_width = _CODEC.measure_index_bytes(stored)
-    columns = archive.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
-    physical: dict[str, archive.HostStoreReceiptScalarV1] = {}
-    for spec, item in zip(archive._FIELDS, body, strict=True):
-        physical[spec.column] = item.hex() if spec.kind is archive._Kind.DIGEST and isinstance(item, bytes) else item
-    physical.update(
-        canonical_receipt_byte_count=width, canonical_archive_index_byte_count=index_width, receipt_sha256=stored.receipt_sha256,
+    facts = tuple(
+        contract.HostStoreFirstAdminTableFactV1(row.table, row.row_count, row.sha256) for row in roots.tables
     )
-    connection.execute(
-        f"INSERT INTO main.host_store_operation_receipts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-        tuple(physical[column] for column in columns),
+    pre = contract.host_store_first_admin_source_root_v1(
+        contract.HostStoreFirstAdminSourceFactsV1(roots.catalog_sha256, facts),
     )
-    connection.execute(
-        """UPDATE main.host_store_writer_state
-        SET writer_epoch=1, boot_id=?, last_committed_utc_us=?, last_clock_monotonic_us=1,
-            last_transaction_sha256=?, activation_manifest_sha256=?, defining_receipt_segment_id=1,
-            defining_receipt_ordinal=1, defining_receipt_sha256=?, active_segment_receipt_count=1,
-            active_segment_canonical_byte_count=?, active_segment_archive_index_byte_count=?, receipt_chain_head_sha256=?
-        WHERE singleton_id=1 AND writer_epoch=0""",
-        (body[100], body[101], stored.receipt_sha256, cast(bytes, body[16]).hex(), stored.receipt_sha256,
-         width, index_width, stored.receipt_sha256),
+    post = contract.host_store_first_admin_post_business_root_v1(
+        contract.HostStoreFirstAdminPostBusinessFactsV1(_SUCCESSOR, facts),
     )
-    return stored
+    provisional = outer_fixture._preparation(outer_fixture._request())
+    raw_prepared = cutover.encode_host_store_cutover_outer_record_v2(provisional)
+    prepared = cutover.decode_host_store_cutover_outer_record_v2(raw_prepared)
+    assert type(prepared) is cutover.HostStoreCutoverOuterPreparationV2
+    prepared_sha = bytes.fromhex(prepared.preparation_sha256)
+    init = replace(_request(), original_predecessor_root=pre, accepted_prepared_record_sha256=prepared_sha)
+    result = replace(
+        _result(), original_predecessor_root=pre, post_business_root=post,
+        post_activation_manifest_sha256=cast(bytes, body[16]),
+        backup_database_sha256=bytes.fromhex(backup.database_sha256),
+        backup_manifest_sha256=bytes.fromhex(backup.manifest_sha256), prepared_record_sha256=prepared_sha,
+    )
+    request_bytes = contract.encode_host_store_admin_initialize_request_v1(init)
+    result_bytes = contract.encode_host_store_admin_initialized_result_v1(result)
+    body[6:9] = (
+        sha256(request_bytes).digest(), request_bytes,
+        contract._host_store_admin_initialize_semantic_key_v1(
+            init, result.original_capability_record_sha256, result.original_nonce_sha256,
+        ),
+    )
+    body[11:13] = (pre, post)
+    body[14:16] = (sha256(result_bytes).digest(), result_bytes)
+    return _CODEC.seal(archive.HostStoreOperationReceiptBodyV1(tuple(body)))
+
+
+def _writer(connection: sqlite3.Connection) -> contract.WriterRecordV1:
+    """从实际 SQLite 独立读取冻结的十九项 writer 属性。
+
+    Args:
+        connection: 合成读或写真连接。
+    Returns:
+        同一主库实际 writer 的原 typed 状态。
+    Raises:
+        AssertionError: 主库并非恰有一个 writer。
+    """
+    (row,) = connection.execute(_WRITER_SELECT).fetchall()
+    return contract._writer_record_from_sqlite(tuple(row))
+
+
+def _independent_first_transaction(receipt_sha256: bytes) -> bytes:
+    """按当前合成原时钟字面向量独立求初办事务根。
+
+    Args:
+        receipt_sha256: 该回执原 A0 Body SHA-256。
+    Returns:
+        初办 transaction digest。
+    Raises:
+        AssertionError: 合成样本超出该短字面向量。
+    """
+    assert 0 <= _MONOTONIC_US < 24 and len(receipt_sha256) == 32
+    body = b"\xa3\x00\x01\x01\x58\x20" + receipt_sha256 + bytes((2, _MONOTONIC_US))
+    return sha256(b"DAYU_HOST_STORE_FIRST_ADMIN_TRANSACTION_V1\0" + pack(">Q", len(body)) + body).digest()
+
+
+def _physical_append_projection(
+    before: contract.WriterRecordV1, receipt: archive.HostStoreOperationReceiptV1,
+) -> broker._HostStoreOpenAppendProjectionV1:
+    """独立从真实 snapshot 和正常 A0 物化预计 writer 十九列。
+
+    Args:
+        before: 当前实际旧 writer 投影。
+        receipt: 已封好的原回执。
+    Returns:
+        相邻的新 writer 和完整回执的物理表达。
+    Raises:
+        HostStoreOperationReadError: 合成测试输入的物理形状不合。
+    """
+    body = receipt.body.fields
+    receipt_sha = bytes.fromhex(receipt.receipt_sha256)
+    after = replace(
+        before, writer_epoch=1, boot_id=cast(bytes, body[100]), last_committed_utc_us=cast(int, body[101]),
+        last_clock_monotonic_us=_MONOTONIC_US, last_transaction_sha256=_independent_first_transaction(receipt_sha),
+        activation_manifest_sha256=cast(bytes, body[16]), defining_receipt_segment_id=1, defining_receipt_ordinal=1,
+        defining_receipt_sha256=receipt_sha, active_segment_receipt_count=1,
+        active_segment_canonical_byte_count=len(_CODEC.encode_receipt(receipt)),
+        active_segment_archive_index_byte_count=_CODEC.measure_index_bytes(receipt), receipt_chain_head_sha256=receipt_sha,
+    )
+    return broker._HostStoreOpenAppendProjectionV1(before=before, after=after, receipt=receipt)
+
+
+def _write_first_admin_epoch(
+    connection: sqlite3.Connection, golden: archive_fixture._Fixture, roots: LegacyHostStoreContentRoots,
+    backup: LegacyHostStoreBackup,
+) -> archive.HostStoreOperationReceiptV1:
+    """实际调用生产物理尾段写已物化的合成 ADMIN1。
+
+    Args:
+        connection: 唯一测试父持有的合成维护事务。
+        golden: 原完整 A0 结构向量，仅提供封闭字段模板。
+        roots: 原实际 CURRENT_FIVE 五表。
+        backup: 原真实持久 C。
+    Returns:
+        用于独立冷读的已封回执。
+    Raises:
+        RuntimeError: 物理写入或实际持有事务失败。
+    """
+    receipt = _make_admin_receipt(golden, roots=roots, backup=backup)
+    traces: list[str] = []
+    projection = _physical_append_projection(_writer(connection), receipt)
+    connection.set_trace_callback(traces.append)
+    try:
+        broker._persist_host_store_open_append_v1(connection, projection)
+    finally:
+        connection.set_trace_callback(None)
+    assert connection.in_transaction and _writer(connection) == projection.after
+    updates = [_normalized_sql(statement) for statement in traces if _is_writer_update(statement)]
+    (cas,) = updates
+    where = cas.split(" where ", 1)[1]
+    assert tuple(re.findall(r"([a-z0-9_]+)\s+is\s+", where)) == _WRITER_NAMES
+    return receipt
 
 
 @pytest.fixture
@@ -383,7 +464,7 @@ def staged(
     owner.execute("PRAGMA query_only=OFF")
     owner.execute("BEGIN IMMEDIATE")
     backup = rebuild.prepare_legacy_host_store_v3_upgrade(owner, directory, scope)
-    receipt = _stage_epoch1(owner, golden, roots=roots, backup=backup)
+    receipt = _write_first_admin_epoch(owner, golden, roots, backup)
     owner.commit()
     return store, directory, scope, roots, backup, receipt.receipt_sha256
 
@@ -448,6 +529,9 @@ def test_first_admin_refuses_verified_normalized_c_at_epoch1(
     """
     store, directory, scope = legacy
     writer = store.get_connection()
+    writer.execute("BEGIN")
+    original_current_five = preflight_legacy_host_store(writer)
+    writer.rollback()
     for column in ("cancel_requested_at", "cancel_requested_reason", "cancel_reason"):
         writer.execute(f"ALTER TABLE runs DROP COLUMN {column}")
     assert identify_legacy_host_store_catalog(writer) is LegacyHostStoreCatalog.PRE_RUN_CANCEL
@@ -461,7 +545,8 @@ def test_first_admin_refuses_verified_normalized_c_at_epoch1(
     writer.commit()
     writer.execute("BEGIN IMMEDIATE")
     backup = rebuild.prepare_legacy_host_store_v3_upgrade(writer, directory, scope)
-    _stage_epoch1(writer, golden, roots=None, backup=backup)
+    # 故意把真实原 CURRENT_FIVE facts 和随后产生的 normalized C 配错。
+    _write_first_admin_epoch(writer, golden, original_current_five, backup)
     writer.commit()
     with closing(sqlite3.connect((tmp_path / "legacy.sqlite").as_uri() + "?mode=ro", uri=True)) as cold:
         _start_read(cold)
@@ -692,3 +777,598 @@ def _stage_missing_index_entries(source: Path) -> None:
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as witness:
         assert witness.execute(index).fetchone() == (original,)
         assert witness.execute("SELECT count(*) FROM runs NOT INDEXED").fetchone() == (1,)
+
+
+def _normalized_sql(statement: str) -> str:
+    """将实际 SQLite trace 的折行和标识符引号统一。
+
+    Args:
+        statement: 只来自当前合成连接的已执行语句。
+    Returns:
+        用于判断审计目标的 SQL 文本。
+    Raises:
+        无。
+    """
+    return " ".join(statement.replace('"', "").lower().split())
+
+
+def _is_writer_update(statement: str) -> bool:
+    """辨认真正 writer CAS 语句。
+
+    Args:
+        statement: 当前实例的 native trace。
+    Returns:
+        实际 UPDATE 目标是主库 writer 时为真。
+    Raises:
+        无。
+    """
+    return _normalized_sql(statement).startswith("update main.host_store_writer_state ")
+
+
+def _is_receipt_insert(statement: str) -> bool:
+    """辨认原 receipt 主表的真实 INSERT。
+
+    Args:
+        statement: 当前实例的 native trace。
+    Returns:
+        实际 INSERT 本表时为真。
+    Raises:
+        无。
+    """
+    return _normalized_sql(statement).startswith("insert into main.host_store_operation_receipts ")
+
+
+def _begin_admin_fixture(connection: sqlite3.Connection) -> None:
+    """将一次合成 SQLite 文件置于本身拥有的写事务。
+
+    Args:
+        connection: 独占合成文件新连接。
+    Returns:
+        无。主库处于 WAL/FULL/FK 的 BEGIN IMMEDIATE。
+    Raises:
+        sqlite3.Error 或 AssertionError: 实际 SQLite 配置失败。
+    """
+    connection.execute("PRAGMA synchronous=FULL")
+    connection.execute("PRAGMA foreign_keys=ON")
+    assert connection.execute("PRAGMA main.journal_mode").fetchone() == ("wal",)
+    assert connection.execute("PRAGMA main.synchronous").fetchone() == (2,)
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    connection.execute("BEGIN IMMEDIATE")
+
+
+def _load_scoped_receipt(connection: sqlite3.Connection, expected_m: str) -> archive.HostStoreOperationReceiptV1:
+    """在新快照从实际 106 物理列得到原唯一 A0。
+
+    Args:
+        connection: 受本测试管理的新物理读快照。
+        expected_m: 原合成材料的独立预期 M，占位结构不代表安装准入。
+    Returns:
+        实际符合原独立 M 和 A0 派生值的回执。
+    Raises:
+        ValueError 或 AssertionError: 冷读物理投影不准确。
+    """
+    columns = archive.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
+    (row,) = connection.execute("SELECT " + ",".join(columns) + " FROM main.host_store_operation_receipts").fetchall()
+    return _CODEC.read_physical_row(dict(zip(columns, row, strict=True)), expected_post_activation_sha256=expected_m)
+
+
+def _cached_native_source(
+    connection: sqlite3.Connection, directory: Path, scope: LegacyMigrationReceiptScope,
+    golden: archive_fixture._Fixture,
+) -> tuple[LegacyHostStoreContentRoots, LegacyHostStoreBackup, archive.HostStoreOperationReceiptV1]:
+    """用真实 CURRENT_FIVE、原持久 C 和实际同事务重建建立隔离前提。
+
+    Args:
+        connection: 当前实际合成 writer，尚未开始事务。
+        directory: 本次独占 C/manifest 目录。
+        scope: 原测试来源亲自获取的 scope。
+        golden: 原 A0 结构字段。
+    Returns:
+        独立原根、原 C 和按真实输入编码的 typed ADMIN A0。
+    Raises:
+        sqlite3.Error: 实际前像、备份或事务操作失败。
+    """
+    _begin_admin_fixture(connection)
+    roots = preflight_legacy_host_store(connection)
+    assert roots.catalog is LegacyHostStoreCatalog.CURRENT_FIVE and roots.catalog_sha256 == _CATALOG
+    backup = rebuild.prepare_legacy_host_store_v3_upgrade(connection, directory, scope)
+    verify_host_store_v3_seed(connection)
+    return roots, backup, _make_admin_receipt(golden, roots=roots, backup=backup)
+
+
+def _exit_first_admin_cut(connection: sqlite3.Connection, directory: Path, scope: LegacyMigrationReceiptScope, cut: str) -> None:
+    """在指定且已被真实 SQLite 证实的阶段结束子进程。
+
+    Args:
+        connection: 本次进程唯一的实际合成 writer。
+        directory: 原持久 C 目录。
+        scope: 该子实际同一个旧锁与来源范围。
+        cut: 原计划选择的有意义中断边界。
+    Returns:
+        无。合法 cut 不会返回。
+    Raises:
+        AssertionError: 没有真实达到指定阶段。
+    """
+    golden_doc = cast(archive_fixture._Fixture, loads(archive_fixture._FIXTURE.with_suffix(".json").read_bytes()))
+    _, _, receipt = _cached_native_source(connection, directory, scope, golden_doc)
+    if cut == "ddl":
+        os._exit(81)
+
+    updates_seen = False
+    inserts_seen = False
+
+    def trace(statement: str) -> None:
+        """用随后到达的 SQL 证明前一条原生写已完成。
+
+        Args:
+            statement: 当前进程专属 SQLite trace。
+        Returns:
+            无。命中指定边界结束进程。
+        Raises:
+            无。
+        """
+        nonlocal updates_seen, inserts_seen
+        if _is_receipt_insert(statement):
+            inserts_seen = True
+        if _is_writer_update(statement):
+            if cut == "insert" and inserts_seen:
+                os._exit(82)
+            updates_seen = True
+        if cut == "cas" and inserts_seen and updates_seen and (
+            _normalized_sql(statement).startswith("select ")
+            and " from main.host_store_" in _normalized_sql(statement)
+        ):
+            os._exit(83)
+
+    projection = _physical_append_projection(_writer(connection), receipt)
+    connection.set_trace_callback(trace)
+    broker._persist_host_store_open_append_v1(connection, projection)
+    connection.set_trace_callback(None)
+    if cut != "commit":
+        raise AssertionError("指定 SQLite 写入切点未达到")
+    assert inserts_seen and updates_seen and connection.in_transaction
+    assert _writer(connection) == projection.after
+    connection.commit()
+    os._exit(84)
+
+
+def _first_admin_cut_child() -> None:
+    """从独立测试进程固定原锁、scope 和根事务。
+
+    Args:
+        无。脚本参数只含测试独有的绝对路径、切点和合成原迁移标识。
+    Returns:
+        无。实际 worker 会在既定切点退出。
+    Raises:
+        OSError 或 AssertionError: 真实文件锁或切点不成立。
+    """
+    import fcntl
+
+    source, evidence, lock_path, migration, nonce, cut = sys.argv[1:]
+    lock = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(lock)
+        scope = LegacyMigrationReceiptScope(UUID(migration), info.st_dev, info.st_ino, bytes.fromhex(nonce))
+        with closing(sqlite3.connect(source, isolation_level=None, cached_statements=0)) as owned:
+            _exit_first_admin_cut(owned, Path(evidence), scope, cut)
+    finally:
+        os.close(lock)
+
+
+@pytest.mark.parametrize(("cut", "exit_code"), (("ddl", 81), ("insert", 82), ("cas", 83), ("commit", 84)))
+@pytest.mark.skipif(os.name != "posix", reason="独立进程切点复用本地文件锁")
+def test_admin_atomic_native_cut_real_commit_cold_readback(legacy: _Legacy, tmp_path: Path, cut: str, exit_code: int) -> None:
+    """真实进程失去 in-flight 事务或 COMMIT 回复，用冷连接观察实际 durable facts。
+
+    Args:
+        legacy: 测试独占的原五表及旧作用域。
+        tmp_path: 真合成 PostgreSQL 之外的本地 SQLite 文件目录。
+        cut: 实施计划的四个 SQLite 切点之一。
+        exit_code: 对应已真实进入切点的测试状态。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 主库发生半提交、C 漂移或收到非预期业务回复。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    lock = tmp_path / "maintenance.lock"
+    ro = source.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(ro, uri=True)) as initial:
+        _start_read(initial)
+        roots = rebuild._observe_first_admin_legacy_predecessor_v1(initial)
+    child = subprocess.run(
+        (
+            sys.executable, "-B", "-c",
+            "from tests.application.test_host_store_v3_first_admin_preimage import _first_admin_cut_child;"
+            "_first_admin_cut_child()",
+            str(source), str(directory), str(lock), str(scope.migration_id), scope.fence_nonce.hex(), cut,
+        ),
+        check=False, capture_output=True, timeout=15,
+    )
+    assert child.returncode == exit_code, child.stderr.decode()
+    assert child.stdout == b"" and child.stderr == b""
+    with closing(sqlite3.connect(ro, uri=True)) as cold:
+        _start_read(cold)
+        backup, durable = _load_verified_preimage(cold, directory, scope)
+        assert durable.catalog_sha256 == roots.catalog_sha256.hex() and durable.table_roots == roots.tables
+        if cut != "commit":
+            assert cold.execute("PRAGMA main.user_version").fetchone() == (0,)
+            assert rebuild._observe_first_admin_legacy_predecessor_v1(cold) == roots
+            assert cold.execute("SELECT name FROM main.sqlite_schema WHERE name LIKE 'host_store_%'").fetchall() == []
+            return
+        assert cold.execute("PRAGMA main.user_version").fetchone() == (3,)
+        assert rebuild._observe_first_admin_legacy_projection_v1(cold, directory, scope) == (backup, roots)
+        golden_doc = cast(archive_fixture._Fixture, loads(archive_fixture._FIXTURE.with_suffix(".json").read_bytes()))
+        expected_receipt = _make_admin_receipt(golden_doc, roots=roots, backup=backup)
+        retained = _load_scoped_receipt(cold, _synthetic_expected_manifest())
+        assert retained == expected_receipt
+        assert _CODEC.encode_receipt(retained) == _CODEC.encode_receipt(expected_receipt)
+        assert tuple(_writer(cold)._values()) == _physical_append_projection(
+            _expected_admin_seed(), expected_receipt,
+        ).after._values()
+        receipt_sha256 = bytes.fromhex(retained.receipt_sha256)
+        after = _writer(cold)
+        assert after.last_transaction_sha256 == _independent_first_transaction(receipt_sha256)
+        assert after.defining_receipt_sha256 == after.receipt_chain_head_sha256 == receipt_sha256
+        assert (after.active_segment_receipt_count, after.active_segment_canonical_byte_count,
+                after.active_segment_archive_index_byte_count) == (
+            1, len(_CODEC.encode_receipt(retained)), _CODEC.measure_index_bytes(retained),
+        )
+        assert cold.total_changes == 0
+
+
+def _expected_admin_seed() -> contract.WriterRecordV1:
+    """给冷读端一个独立固定的原十九列起点。
+
+    Args:
+        无。
+    Returns:
+        原 DDL 完整 epoch0 writer。
+    Raises:
+        HostStoreOperationReadError: 固定种子向量有失配时。
+    """
+    zero = bytes(32)
+    return contract.WriterRecordV1(1, 0, bytes(16), 0, 0, zero, zero, 0, None, None, None, 1, 1, 0, 0, 0, zero, zero, "OPEN")
+
+
+def _synthetic_expected_manifest() -> str:
+    """从固定独立向量得到此测试结构 M。
+
+    Args:
+        无。
+    Returns:
+        原合成固定 M 的物理 TEXT，完全不授予安装或运行。
+    Raises:
+        ValueError 或 AssertionError: 原 fixture 不存在。
+    """
+    independent = cast(archive_fixture._Fixture, loads(archive_fixture._FIXTURE.with_suffix(".json").read_bytes()))
+    vector = next(item for item in independent["vectors"] if item["id"] == "admin-initialize-structured")
+    return cast(str, vector["fields"][16])
+
+
+@pytest.mark.parametrize("fault", ("cas", "readback"))
+def test_admin_native_savepoint_restores_even_if_test_root_commits(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, fault: str,
+) -> None:
+    """实际 SQLite 拒绝 CAS 或后置读取，局部保存点使原根仍可安全回滚。
+
+    Args:
+        legacy: 原物理旧库和独立合成 scope。
+        golden: 已冻结的 A0 结构向量。
+        tmp_path: 本次已拥有的真实文件目录。
+        fault: SQLite 原生授权停止的精确阶段。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 目标 SQL 未达到或失败后留下孤立回执。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(source, isolation_level=None, cached_statements=0)) as writer:
+        _cached_roots, _backup, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        traces: list[str] = []
+        denied: list[int] = []
+
+        def authorizer(action: int, table: str | None, column: str | None, database: str | None, source: str | None) -> int:
+            """拒绝已经越过原真实写之一的确切目标 SQL。
+
+            Args:
+                action: SQLite 正在编制的 native action。
+                table: 实际表名。
+                column: 实际列名。
+                database: SQLite 当前编制的库。
+                source: native trigger/view 名。
+            Returns:
+                SQLite 实际是否允许当前动作的原状态。
+            Raises:
+                无。
+            """
+            inserted = any(map(_is_receipt_insert, traces))
+            cas_seen = any(map(_is_writer_update, traces))
+            should_deny = database == "main" and table in ("host_store_writer_state", "host_store_operation_receipts") and (
+                (fault == "cas" and inserted and action == sqlite3.SQLITE_UPDATE)
+                or (fault == "readback" and inserted and cas_seen and action == sqlite3.SQLITE_READ)
+            )
+            if should_deny:
+                denied.append(action)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        writer.set_trace_callback(traces.append)
+        writer.set_authorizer(authorizer)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_open_append_v1(writer, _physical_append_projection(before, receipt))
+        finally:
+            writer.set_authorizer(None)
+            writer.set_trace_callback(None)
+        assert denied == [sqlite3.SQLITE_UPDATE if fault == "cas" else sqlite3.SQLITE_READ]
+        assert any(map(_is_receipt_insert, traces))
+        assert any(map(_is_writer_update, traces)) == (fault == "readback")
+        statements = tuple(map(_normalized_sql, traces))
+        assert sum(item.startswith("savepoint ") for item in statements) == 1
+        assert sum(item.startswith("rollback to ") for item in statements) == 1
+        assert sum(item.startswith("release ") for item in statements) == 1
+        assert writer.in_transaction and _writer(writer) == before
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        # 只在此测试刻意提交真实的已重建根，证实局部失败没有留下可误提交的孤儿。
+        writer.commit()
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        verify_host_store_v3_seed(cold)
+        assert _writer(cold) == before
+        assert cold.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+
+
+def _coherently_reseal_bad_admin(
+    receipt: archive.HostStoreOperationReceiptV1, variant: str,
+) -> archive.HostStoreOperationReceiptV1:
+    """造外层仍合法的单项 B1a 违反，从而确切到达物理写前校验。
+
+    Args:
+        receipt: 来自当前实际 CURRENT_FIVE preimage 的真实合成 ADMIN1。
+        variant: 要破坏的一个原约束。
+    Returns:
+        已经重封且 A0 自身合法的异常 receipt。
+    Raises:
+        ValueError: 未知变体或原 A0 实际不一致。
+    """
+    fields = list(receipt.body.fields)
+    request = contract.decode_host_store_admin_initialize_request_v1(cast(bytes, fields[7]))
+    result = contract.decode_host_store_admin_initialized_result_v1(cast(bytes, fields[15]))
+    if variant in ("action", "execution", "prepared", "pre-root"):
+        match variant:
+            case "action":
+                request = replace(request, action=2)
+            case "execution":
+                request = replace(request, cutover_execution_id=b"\xdf" * 16)
+            case "prepared":
+                request = replace(request, accepted_prepared_record_sha256=b"\xdf" * 32)
+            case _:
+                request = replace(request, original_predecessor_root=b"\xdf" * 32)
+        raw_request = contract.encode_host_store_admin_initialize_request_v1(request)
+        fields[6:9] = (
+            sha256(raw_request).digest(), raw_request,
+            contract._host_store_admin_initialize_semantic_key_v1(
+                request, result.original_capability_record_sha256, result.original_nonce_sha256,
+            ),
+        )
+    elif variant in ("post-root", "post-manifest"):
+        if variant == "post-root":
+            result = replace(result, post_business_root=b"\xdf" * 32)
+        else:
+            result = replace(result, post_activation_manifest_sha256=b"\xdf" * 32)
+        raw_result = contract.encode_host_store_admin_initialized_result_v1(result)
+        fields[14:16] = (sha256(raw_result).digest(), raw_result)
+    elif variant == "opaque-request":
+        fields[6], fields[7] = sha256(b"x").digest(), b"x"
+    elif variant == "opaque-result":
+        fields[14], fields[15] = sha256(b"x").digest(), b"x"
+    else:
+        key = {"request-sha": 6, "semantic": 8, "result-sha": 14}[variant]
+        fields[key] = b"\xdf" * 32
+    sealed = _CODEC.seal(archive.HostStoreOperationReceiptBodyV1(tuple(fields)))
+    assert _CODEC.decode_receipt(_CODEC.encode_receipt(sealed)) == sealed
+    return sealed
+
+
+@pytest.mark.parametrize("variant", (
+    "opaque-request", "opaque-result", "request-sha", "result-sha", "semantic", "action",
+    "execution", "prepared", "pre-root", "post-root", "post-manifest", "writer-manifest", "writer-monotonic",
+))
+def test_admin_atomic_rejects_resealed_b1a_or_writer_drift_before_dml(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, variant: str,
+) -> None:
+    """在实际合成 genesis 的同一真实事务先证原载荷，再确认变造零写。
+
+    Args:
+        legacy: 确切原五表和原迁移的合成范围。
+        golden: 已封原 A0 结构字节见证。
+        tmp_path: 测试独占的真实 SQLite 文件目录。
+        variant: 一项重封的内部载荷或后置 writer 漂移。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 漂移被误接受，或门限被更早不相干条件掩盖。
+    """
+    _, directory, scope = legacy
+    with closing(sqlite3.connect(tmp_path / "legacy.sqlite", isolation_level=None)) as writer:
+        _, _, original = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        if variant.startswith("writer-"):
+            projection = _physical_append_projection(before, original)
+            if variant == "writer-manifest":
+                projection = replace(projection, after=replace(projection.after, activation_manifest_sha256=b"\xdf" * 32))
+            else:
+                projection = replace(projection, after=replace(projection.after, last_clock_monotonic_us=2))
+        else:
+            projection = _physical_append_projection(before, _coherently_reseal_bad_admin(original, variant))
+        trace: list[str] = []
+        writer.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_open_append_v1(writer, projection)
+        finally:
+            writer.set_trace_callback(None)
+        assert not any(_is_receipt_insert(sql) or _is_writer_update(sql) or
+                       _normalized_sql(sql).startswith("savepoint ") for sql in trace)
+        assert writer.in_transaction and _writer(writer) == before
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        # 同一实际已重建 file/connection 的未改候选是正向控制。
+        broker._persist_host_store_open_append_v1(writer, _physical_append_projection(before, original))
+        assert _load_scoped_receipt(writer, _synthetic_expected_manifest()) == original
+        writer.rollback()
+
+
+@pytest.mark.parametrize("dirty", ("ghost-sealed", "nonzero-last-transaction"))
+def test_admin_atomic_exact_seed_rejects_physically_valid_dirty_genesis(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, dirty: str,
+) -> None:
+    """原 DDL 允许的脏 seed 不能越过完整真实 genesis oracle。
+
+    Args:
+        legacy: 临时源、原五表与独立保存的迁移 scope。
+        golden: 用于结构模板的原字节。
+        tmp_path: 当前测试独占文件路径。
+        dirty: 原子写必须拒绝的物理合法但语义非法前驱。
+    Returns:
+        无。
+    Raises:
+        AssertionError: dirty fixture 没到达实际完整 seed，或写入越权。
+    """
+    _, directory, scope = legacy
+    with closing(sqlite3.connect(tmp_path / "legacy.sqlite", isolation_level=None)) as writer:
+        _, _, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        projection = _physical_append_projection(before, receipt)
+        if dirty == "ghost-sealed":
+            writer.execute(
+                """INSERT INTO main.host_store_receipt_segments VALUES
+                   (1,1,1,1,602,146,182,?,?,?, ?,930,'SEALED',1,?)""",
+                tuple(bytes((index,)).hex() * 32 for index in range(1, 6)),
+            )
+            assert _writer(writer) == before
+            assert writer.execute("SELECT count(*) FROM main.host_store_receipt_segments").fetchone() == (1,)
+        else:
+            writer.execute("UPDATE main.host_store_writer_state SET last_transaction_sha256=?", ("a" * 64,))
+        verify_host_store_v3_catalog(writer)
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        assert writer.execute("PRAGMA main.integrity_check").fetchall() == [("ok",)]
+        with pytest.raises(HostStoreSchemaError, match="^HOST_STORE_V3_SEED_DRIFT$"):
+            verify_host_store_v3_seed(writer)
+        trace: list[str] = []
+        writer.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_open_append_v1(writer, projection)
+        finally:
+            writer.set_trace_callback(None)
+        assert not any(_is_receipt_insert(sql) or _is_writer_update(sql) or
+                       _normalized_sql(sql).startswith("savepoint ") for sql in trace)
+        assert writer.in_transaction
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        writer.rollback()
+
+
+def test_admin_atomic_accepts_native_count_changes_on(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+) -> None:
+    """保留 SQLite count_changes=ON 的实际更新并核对完整写回，随后根回滚。
+
+    Args:
+        legacy: 合成有效旧库及 scope。
+        golden: 原 A0 结构字段向量。
+        tmp_path: 当前临时 SQLite 文件。
+    Returns:
+        无。
+    Raises:
+        AssertionError: SQLite 行数读法或原根原子性漂移。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        roots, _, receipt = _cached_native_source(writer, directory, scope, golden)
+        writer.execute("PRAGMA count_changes=ON")
+        assert writer.execute("PRAGMA count_changes").fetchone() == (1,)
+        projection = _physical_append_projection(_writer(writer), receipt)
+        broker._persist_host_store_open_append_v1(writer, projection)
+        assert writer.in_transaction and _writer(writer) == projection.after
+        assert writer.execute("PRAGMA count_changes").fetchone() == (1,)
+        assert _load_scoped_receipt(writer, _synthetic_expected_manifest()) == receipt
+        writer.rollback()
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        assert cold.execute("PRAGMA main.user_version").fetchone() == (0,)
+        assert rebuild._observe_first_admin_legacy_predecessor_v1(cold) == roots
+        assert cold.execute(
+            "SELECT count(*) FROM main.sqlite_schema WHERE name='host_store_operation_receipts'",
+        ).fetchone() == (0,)
+
+
+def test_admin_atomic_denied_savepoint_unwind_requires_discard(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+) -> None:
+    """否决真实 CAS 后再次否决局部回滚，原写连接必须废弃才能读取稳定种子。
+
+    Args:
+        legacy: 合成旧库及独立原迁移 scope。
+        golden: 原 A0 固定字段向量。
+        tmp_path: 测试独占的实际 SQLite 文件目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原生拒绝未按顺序到达或废弃后留下孤立写。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(source, isolation_level=None, cached_statements=0)) as writer:
+        _, _, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        projection = _physical_append_projection(before, receipt)
+        # 仅此 synthetic 故障先持久化 seed，使独立连接可以验证“留下一条孤本”的风险。
+        writer.commit()
+        _begin_admin_fixture(writer)
+        traces: list[str] = []
+        refused: list[str] = []
+
+        def deny(action: int, table: str | None, name: str | None, database: str | None, source: str | None) -> int:
+            """依次拒绝已达的 native CAS 与原保存点的清理。
+
+            Args:
+                action: SQLite 正在编译的原生事件类型。
+                table: UPDATE 目标表或 SAVEPOINT 动作。
+                name: 物理列名或保存点名。
+                database: 原生 schema。
+                source: SQLite 触发器/视图来源。
+            Returns:
+                该真实 SQLite 动作的许可结果。
+            Raises:
+                无。
+            """
+            if action == sqlite3.SQLITE_UPDATE and table == "host_store_writer_state" and database == "main":
+                if any(map(_is_receipt_insert, traces)):
+                    refused.append("cas")
+                    return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_SAVEPOINT and table == "ROLLBACK" and name == "dayu_host_store_open_receipt_append_v1":
+                refused.append("unwind")
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        writer.set_trace_callback(traces.append)
+        writer.set_authorizer(deny)
+        with pytest.raises(
+            broker._HostStoreOpenAppendConnectionUnusableError,
+            match="^HOST_STORE_OPEN_RECEIPT_APPEND_CONNECTION_UNUSABLE$",
+        ):
+            broker._persist_host_store_open_append_v1(writer, projection)
+        assert refused == ["cas", "unwind"]
+        assert writer.in_transaction
+        # 保持连接不可用，退出 closing 直接丢弃根，绝不尝试提交。
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        verify_host_store_v3_seed(cold)
+        assert _writer(cold) == before
+        assert cold.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)

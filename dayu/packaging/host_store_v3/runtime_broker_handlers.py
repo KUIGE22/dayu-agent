@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
 from struct import Struct, pack
@@ -32,6 +32,7 @@ from dayu.contracts.official_launcher_evidence import (
 from dayu.host.host_store_schema import (
     HostStoreSchemaError,
     _tuple_cursor,
+    _verify_host_store_v3_seed_integrity,
     _V3_CATALOG_SHA256,
     verify_host_store_v3_catalog,
 )
@@ -83,9 +84,11 @@ from dayu.host.host_store_v3_operation_contracts import (
     _RUN_CANCEL_ID_CAP,
     _RUN_ERROR_CAP,
     _RUN_PENDING,
+    _WRITER_HASH_KEYS,
     _bounded_text,
     _encode_scalar,
     _header,
+    _host_store_admin_initialize_semantic_key_v1,
     _is_bytes,
     _obs_scalar,
     _run_map,
@@ -115,8 +118,11 @@ from dayu.host.host_store_v3_operation_contracts import (
 )
 
 from dayu.packaging.host_store_v3.receipt_archive import (
+    HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1,
     HostStoreOperationReceiptSchemaError,
+    HostStoreOperationReceiptV1,
     HostStoreReceiptArchiveSerializerV1,
+    HostStoreReceiptScalarV1,
     _Key as _ReceiptKey,
 )
 from dayu.process_liveness import OwnerIdentity
@@ -2649,3 +2655,370 @@ def _observe_cutover_first_frame_v1(
             with ExitStack() as owned:
                 owned.callback(_close_cutover_endpoint, server)
                 owned.callback(_close_cutover_endpoint, facts.child)
+
+
+_FIRST_ADMIN_TRANSACTION_DOMAIN = b"DAYU_HOST_STORE_FIRST_ADMIN_TRANSACTION_V1\0"
+_OPEN_APPEND_SAVEPOINT = "dayu_host_store_open_receipt_append_v1"
+_OPEN_APPEND_INVALID = "HOST_STORE_OPEN_RECEIPT_APPEND_INVALID"
+_OPEN_APPEND_UNUSABLE = "HOST_STORE_OPEN_RECEIPT_APPEND_CONNECTION_UNUSABLE"
+_OPEN_APPEND_INITIALIZED = "INITIALIZED"
+_OPEN_APPEND_CLASS = "ADMIN"
+_OPEN_APPEND_OPEN = "OPEN"
+_RECEIPT_COLUMNS = HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
+_OPEN_APPEND_RECEIPT_INSERT = (
+    "INSERT INTO main.host_store_operation_receipts (" + ", ".join(_RECEIPT_COLUMNS)
+    + ") VALUES (" + ", ".join("?" for _ in _RECEIPT_COLUMNS) + ")"
+)
+_OPEN_APPEND_WRITER_CAS = (
+    "UPDATE main.host_store_writer_state SET "
+    + ", ".join(f"{column} = ?" for column in HOST_STORE_WRITER_STATE_COLUMNS_V1)
+    + " WHERE " + " AND ".join(f"{column} IS ?" for column in HOST_STORE_WRITER_STATE_COLUMNS_V1)
+)
+_OPEN_APPEND_RECEIPT_SELECT = (
+    "SELECT " + ", ".join(_RECEIPT_COLUMNS) + " FROM main.host_store_operation_receipts"
+    + " WHERE receipt_ordinal = ? AND segment_id = ? AND segment_receipt_ordinal = ? LIMIT 2"
+)
+_OPEN_APPEND_WRAPPER_COLUMN = _RECEIPT_COLUMNS.index("canonical_receipt_byte_count")
+_OPEN_APPEND_INDEX_COLUMN = _RECEIPT_COLUMNS.index("canonical_archive_index_byte_count")
+
+
+class _HostStoreOpenAppendError(RuntimeError):
+    """首个 SQLite 物理 append 的固定失败，不携带原行或路径。"""
+
+    def __init__(self) -> None:
+        """建立不可写入或未通过原读回的固定诊断。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        super().__init__(_OPEN_APPEND_INVALID)
+
+
+class _HostStoreOpenAppendConnectionUnusableError(_HostStoreOpenAppendError):
+    """不能确认根事务或局部回滚，原唯一 owner 必须丢弃该连接。"""
+
+    def __init__(self) -> None:
+        """返回必须由根 owner 处理的不可继续诊断。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        RuntimeError.__init__(self, _OPEN_APPEND_UNUSABLE)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _HostStoreOpenAppendProjectionV1:
+    """同一真实写事务的候选实物投影，不承载运行授权。"""
+
+    before: WriterRecordV1
+    after: WriterRecordV1
+    receipt: HostStoreOperationReceiptV1
+    begin: HostStoreOperationReceiptV1 | None = field(default=None)
+
+
+def _host_store_first_admin_transaction_sha256_v1(receipt_sha256: bytes, monotonic_us: int) -> bytes:
+    """按独立首办域绑定原回执摘要和同次 writer 单调微秒。
+
+    Args:
+        receipt_sha256: 已完整封存的原 A0 Body SHA，恰 32 字节。
+        monotonic_us: 同次真实事务的非负 signed-int64 单调微秒。
+    Returns:
+        writer last_transaction_sha256 的原 32 字节摘要。
+    Raises:
+        _HostStoreOpenAppendError: 前像的类型或边界错误。
+    """
+    if not _is_bytes(receipt_sha256, 32) or not _in_range(monotonic_us, 0, _I64_MAX):
+        raise _HostStoreOpenAppendError()
+    return _admin_digest(_FIRST_ADMIN_TRANSACTION_DOMAIN, _run_map((1, receipt_sha256, monotonic_us)))
+
+
+def _open_append_writer_values(writer: WriterRecordV1) -> tuple[HostStoreReadScalarV1, ...]:
+    """按原冻结十九列为 SQLite 转回 lowerhex TEXT，保留 boot BLOB。
+
+    Args:
+        writer: 已严格核对的 writer 投影。
+    Returns:
+        完整 SQLite 绑定值，包括 NULL。
+    Raises:
+        无。
+    """
+    return tuple(
+        cast(bytes, value).hex() if value is not None and index in _WRITER_HASH_KEYS else value
+        for index, value in enumerate(writer._values())
+    )
+
+
+def _open_append_seed_cursor(connection: sqlite3.Connection) -> sqlite3.Cursor:
+    """在原真实写事务核实际连接、full seed 及完整性。
+
+    Args:
+        connection: 已由唯一父端进入根事务的同一主库。
+    Returns:
+        供此函数继续使用的原生元组游标。
+    Raises:
+        _HostStoreOpenAppendError: 连接不在当前受持写事务或物理条件不符。
+        HostStoreSchemaError: 目录、全 seed、外键或物理完整性不符。
+        sqlite3.Error: 无法读取实际 SQLite。
+    """
+    if type(connection) is not sqlite3.Connection or not connection.in_transaction:
+        raise _HostStoreOpenAppendError()
+    cursor = _tuple_cursor(connection)
+    for statement, expected in (
+        ("PRAGMA query_only", (0,)), ("PRAGMA main.journal_mode", ("wal",)),
+        ("PRAGMA main.synchronous", (2,)), ("PRAGMA foreign_keys", (1,)),
+    ):
+        if cursor.execute(statement).fetchone() != expected:
+            raise _HostStoreOpenAppendError()
+    databases = tuple(name for _, name, _ in cursor.execute("PRAGMA database_list"))
+    if databases not in (("main",), ("main", "temp")) or cursor.execute(
+        "SELECT 1 FROM temp.sqlite_schema LIMIT 1"
+    ).fetchone() is not None:
+        raise _HostStoreOpenAppendError()
+    _verify_host_store_v3_seed_integrity(connection)
+    return cursor
+
+
+def _open_append_read_writer(cursor: sqlite3.Cursor) -> WriterRecordV1:
+    """严格读回当前事务基于同一主游标的全部原列。
+
+    Args:
+        cursor: 此函数已建立的原 native tuple cursor。
+    Returns:
+        恰一实际行的经接受 typed writer。
+    Raises:
+        _HostStoreOpenAppendError: 原 singleton 数量异常。
+        HostStoreOperationReadError: 原投影无效。
+        sqlite3.Error: 原读回失败。
+    """
+    rows = cast(list[tuple[HostStoreReadScalarV1, ...]], cursor.execute(_WRITER_SQL).fetchall())
+    if len(rows) != 1:
+        raise _HostStoreOpenAppendError()
+    return _writer_record_from_sqlite(rows[0])
+
+
+def _open_append_first_admin_result(receipt: HostStoreOperationReceiptV1) -> HostStoreAdminInitializedResultV1:
+    """读取原 B1a 业务 payload，并核首次原请求、结果及语义的实际摘要。
+
+    Args:
+        receipt: 现有 A0 已封原回执。
+    Returns:
+        通过接合验证的原 INITIALIZED 结果。
+    Raises:
+        _HostStoreOpenAppendError: 业务类型或 SHA/业务前驱不符。
+        HostStoreOperationReadError: 原严格编解码拒绝。
+    """
+    fields = receipt.body.fields
+    request_raw = fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]
+    result_raw = fields[_ReceiptKey.CANONICAL_RESULT_BYTES]
+    if (
+        (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
+         fields[_ReceiptKey.OPERATION_CLASS], fields[_ReceiptKey.RESULT_CODE])
+        != (_ADMIN_OPERATION, _ADMIN_ORDINAL, _OPEN_APPEND_CLASS, _OPEN_APPEND_INITIALIZED)
+        or type(request_raw) is not bytes or type(result_raw) is not bytes
+    ):
+        raise _HostStoreOpenAppendError()
+    request = decode_host_store_admin_initialize_request_v1(request_raw)
+    result = decode_host_store_admin_initialized_result_v1(result_raw)
+    if (
+        request.action != _ADMIN_FIRST
+        or request.cutover_execution_id != result.cutover_execution_id
+        or request.original_predecessor_root != result.original_predecessor_root
+        or request.accepted_prepared_record_sha256 != result.prepared_record_sha256
+        or fields[_ReceiptKey.REQUEST_SHA256] != sha256(request_raw).digest()
+        or fields[_ReceiptKey.RESULT_SHA256] != sha256(result_raw).digest()
+        or fields[_ReceiptKey.SEMANTIC_KEY_SHA256] != _host_store_admin_initialize_semantic_key_v1(
+            request, result.original_capability_record_sha256, result.original_nonce_sha256,
+        )
+        or fields[_ReceiptKey.PRE_BUSINESS_ROOT_SHA256] != result.original_predecessor_root
+        or fields[_ReceiptKey.POST_BUSINESS_ROOT_SHA256] != result.post_business_root
+        or fields[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256] != result.post_activation_manifest_sha256
+    ):
+        raise _HostStoreOpenAppendError()
+    return result
+
+
+def _open_append_prepare_projection(
+    cursor: sqlite3.Cursor, projection: _HostStoreOpenAppendProjectionV1,
+) -> tuple[HostStoreReceiptScalarV1, ...]:
+    """完整比对真实 seed 到一次 INIT 的所有物理状态，尚未触发写入。
+
+    Args:
+        cursor: 当前根事务已验原 seed 的同一实际游标。
+        projection: 本次现有 canonical 回执及 before/after 事实。
+    Returns:
+        已核的 106 物理绑定列。
+    Raises:
+        _HostStoreOpenAppendError: 当前没有受审的 epoch 迁移或相邻事实不符。
+        HostStoreOperationReadError: 原 writer 或业务 wire 不符。
+        HostStoreOperationReceiptSchemaError: 原 A0 无法物理投影。
+    """
+    actual_before = _open_append_read_writer(cursor)
+    before, after, receipt = projection.before, projection.after, projection.receipt
+    if actual_before != before or before.writer_epoch != 0 or projection.begin is not None:
+        raise _HostStoreOpenAppendError()
+    result = _open_append_first_admin_result(receipt)
+    fields = receipt.body.fields
+    next_epoch = before.writer_epoch + 1
+    next_count = before.active_segment_receipt_count + 1
+    if (
+        before.receipt_rotation_state != _OPEN_APPEND_OPEN
+        or fields[_ReceiptKey.RECEIPT_ORDINAL] != next_epoch
+        or fields[_ReceiptKey.SEGMENT_ID] != before.active_segment_id
+        or fields[_ReceiptKey.SEGMENT_RECEIPT_ORDINAL] != next_count
+        or fields[_ReceiptKey.PRE_WRITER_EPOCH] != before.writer_epoch
+        or fields[_ReceiptKey.POST_WRITER_EPOCH] != next_epoch
+        or fields[_ReceiptKey.PRIOR_RECEIPT_SHA256] != before.receipt_chain_head_sha256
+        or fields[_ReceiptKey.PRIOR_BOOT_ID] != before.boot_id
+        or fields[_ReceiptKey.POST_BOOT_ID] != after.boot_id
+        or fields[_ReceiptKey.COMMITTED_AT_UTC_US] != after.last_committed_utc_us
+    ):
+        raise _HostStoreOpenAppendError()
+
+    physical = HostStoreReceiptArchiveSerializerV1.project_physical_row(receipt)
+    digest = bytes.fromhex(receipt.receipt_sha256)
+    expected_after = replace(
+        before, writer_epoch=next_epoch, boot_id=after.boot_id, last_committed_utc_us=after.last_committed_utc_us,
+        last_clock_monotonic_us=after.last_clock_monotonic_us,
+        last_transaction_sha256=_host_store_first_admin_transaction_sha256_v1(digest, after.last_clock_monotonic_us),
+        activation_manifest_sha256=result.post_activation_manifest_sha256,
+        defining_receipt_segment_id=before.active_segment_id, defining_receipt_ordinal=next_epoch,
+        defining_receipt_sha256=digest, active_segment_receipt_count=next_count,
+        active_segment_canonical_byte_count=(
+            before.active_segment_canonical_byte_count + cast(int, physical[_OPEN_APPEND_WRAPPER_COLUMN])
+        ),
+        active_segment_archive_index_byte_count=(
+            before.active_segment_archive_index_byte_count + cast(int, physical[_OPEN_APPEND_INDEX_COLUMN])
+        ),
+        receipt_chain_head_sha256=digest,
+    )
+    if expected_after != after:
+        raise _HostStoreOpenAppendError()
+    return physical
+
+
+def _open_append_execute_one(
+    cursor: sqlite3.Cursor, statement: str, bindings: tuple[HostStoreReceiptScalarV1, ...],
+) -> None:
+    """执行原固定写语句并核对实际影响一行。
+
+    Args:
+        cursor: 本次私有事务中的实际游标。
+        statement: 本模块中唯一固定的 INSERT 或 CAS。
+        bindings: 规范原列绑定值。
+    Returns:
+        无。
+    Raises:
+        _HostStoreOpenAppendError: 当前语句未精确写一行。
+        sqlite3.Error: 真 SQL 执行失败。
+    """
+    cursor.execute(statement, bindings)
+    # SQLite 在 count_changes 开启时返回实际行数，CPython 的 rowcount 此时可能仍为零。
+    reported = cursor.fetchall()
+    if not (reported == [(1,)] if reported else cursor.rowcount == 1):
+        raise _HostStoreOpenAppendError()
+
+
+def _open_append_read_receipt(
+    cursor: sqlite3.Cursor, projection: _HostStoreOpenAppendProjectionV1, physical: tuple[HostStoreReceiptScalarV1, ...],
+) -> None:
+    """按完整 ordinal/segment/local 键复核所有实际存储列和原 A0。
+
+    Args:
+        cursor: 本地保存点内的同一 SQLite 游标。
+        projection: 已经完全核验的预期写入。
+        physical: 预期的原 106 列绑定值。
+    Returns:
+        无。
+    Raises:
+        _HostStoreOpenAppendError: 原物理行或 A0 不同。
+        HostStoreOperationReceiptSchemaError: A0 原派生或类型失配。
+        sqlite3.Error: 无法读取实际原行。
+    """
+    fields = projection.receipt.body.fields
+    key = (fields[_ReceiptKey.RECEIPT_ORDINAL], fields[_ReceiptKey.SEGMENT_ID], fields[_ReceiptKey.SEGMENT_RECEIPT_ORDINAL])
+    rows = cast(list[tuple[HostStoreReceiptScalarV1, ...]], cursor.execute(_OPEN_APPEND_RECEIPT_SELECT, key).fetchall())
+    if rows != [physical]:
+        raise _HostStoreOpenAppendError()
+    actual = HostStoreReceiptArchiveSerializerV1.read_physical_row(
+        dict(zip(_RECEIPT_COLUMNS, rows[0], strict=True)), expected_post_activation_sha256=projection.after.activation_manifest_sha256.hex(),
+    )
+    if actual != projection.receipt:
+        raise _HostStoreOpenAppendError()
+
+
+def _open_append_unwind(connection: sqlite3.Connection, cursor: sqlite3.Cursor) -> None:
+    """撤销已建立的局部保存点，失败则原 owner 必须废弃此连接。
+
+    Args:
+        connection: 当前实际根事务连接。
+        cursor: 本次 INSERT/CAS 使用的唯一写游标。
+    Returns:
+        无。原根事务仍活动，局部两条写入均撤销。
+    Raises:
+        _HostStoreOpenAppendConnectionUnusableError: 无法证明本地撤销。
+    """
+    if not connection.in_transaction:
+        raise _HostStoreOpenAppendConnectionUnusableError()
+    try:
+        cursor.execute(f"ROLLBACK TO {_OPEN_APPEND_SAVEPOINT}")
+        cursor.execute(f"RELEASE {_OPEN_APPEND_SAVEPOINT}")
+    except BaseException:
+        raise _HostStoreOpenAppendConnectionUnusableError() from None
+    if not connection.in_transaction:
+        raise _HostStoreOpenAppendConnectionUnusableError()
+
+
+def _persist_host_store_open_append_v1(connection: sqlite3.Connection, projection: _HostStoreOpenAppendProjectionV1) -> None:
+    """在已持真实根事务内一次写入回执和 seed CAS，成功前完整读回。
+
+    Args:
+        connection: 已获实际事务权限的唯一 broker 持有的主 sqlite 连接。
+        projection: 只承载预期原行和 canonical bytes 的固定投影。
+    Returns:
+        无。本地保存点成功释放。原根事务仍由调用方结算。
+    Raises:
+        _HostStoreOpenAppendError: 启动种子、计划、写/读不合，原 owner 必须回滚根事务。
+        _HostStoreOpenAppendConnectionUnusableError: 无法证明局部撤销，原 owner 必须丢弃连接。
+    """
+    if (
+        type(projection) is not _HostStoreOpenAppendProjectionV1
+        or type(projection.before) is not WriterRecordV1 or type(projection.after) is not WriterRecordV1
+        or type(projection.receipt) is not HostStoreOperationReceiptV1
+    ):
+        raise _HostStoreOpenAppendError()
+    try:
+        cursor = _open_append_seed_cursor(connection)
+        physical = _open_append_prepare_projection(cursor, projection)
+        before = _open_append_writer_values(projection.before)
+        after = _open_append_writer_values(projection.after)
+    except (sqlite3.Error, HostStoreSchemaError, HostStoreOperationReadError, HostStoreOperationReceiptSchemaError):
+        raise _HostStoreOpenAppendError() from None
+
+    entered = False
+    try:
+        cursor.execute(f"SAVEPOINT {_OPEN_APPEND_SAVEPOINT}")
+        entered = True
+        _open_append_execute_one(cursor, _OPEN_APPEND_RECEIPT_INSERT, physical)
+        _open_append_execute_one(cursor, _OPEN_APPEND_WRITER_CAS, after + before)
+        if _open_append_read_writer(cursor) != projection.after:
+            raise _HostStoreOpenAppendError()
+        _open_append_read_receipt(cursor, projection, physical)
+        cursor.execute(f"RELEASE {_OPEN_APPEND_SAVEPOINT}")
+    except BaseException as error:
+        if entered:
+            _open_append_unwind(connection, cursor)
+        elif not isinstance(error, sqlite3.Error) or not connection.in_transaction:
+            raise _HostStoreOpenAppendConnectionUnusableError() from None
+        if isinstance(error, (sqlite3.Error, HostStoreOperationReadError, HostStoreOperationReceiptSchemaError)):
+            raise _HostStoreOpenAppendError() from None
+        raise
+    if not connection.in_transaction:
+        raise _HostStoreOpenAppendConnectionUnusableError()
