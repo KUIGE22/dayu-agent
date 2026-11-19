@@ -1078,6 +1078,9 @@ _ARCHIVE_ARRAY_INVALID = "HOST_STORE_RECEIPT_ARCHIVE_ARRAY_ROOT_INVALID"
 _ARCHIVE_INDEX_INVALID = "HOST_STORE_ARCHIVE_INDEX_ENCODING_INVALID"
 _ARCHIVE_CAPACITY_INVALID = "HOST_STORE_RECEIPT_ARCHIVE_INDEX_CAPACITY_INVALID"
 _ARCHIVE_CHAIN_INVALID = "HOST_STORE_RECEIPT_SEGMENT_CHAIN_INVALID"
+_BOOT_IDENTITY_INVALID = "HOST_STORE_BOOT_IDENTITY_INVALID"
+_CLOCK_BACKWARD = "HOST_STORE_CLOCK_BACKWARD"
+_MAX_COMMITTED_UTC_US = 253_402_300_799_999_999
 _ARCHIVE_LINEAGE_INVALID = "HOST_CLEAR_RECOVERY_TOKEN_ARCHIVE_LINEAGE_INVALID"
 _ARCHIVE_RECEIPT_INCOMPLETE = "HOST_STORE_OPERATION_RECEIPT_BYTES_INCOMPLETE"
 _PREPARE_ROTATION = "INTERNAL_PREPARE_RECEIPT_SEGMENT_ROTATION_V1"
@@ -1154,12 +1157,23 @@ class _SegmentSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class _SealedClockFacts:
+    """从已封 archive 实际 receipt 顺序得到的局部时钟事实。"""
+
+    first_utc_us: int
+    last_utc_us: int
+    utc_nondecreasing: bool
+    boot_runs: tuple[bytes, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class _ArchiveProof:
     """仅在完整 SEALED 比对之后签发的内存验证证据。"""
 
     source: bytes = field(repr=False)
     summary: _SegmentSummary
     last_boot_id: bytes
+    clock_facts: _SealedClockFacts
     begin_spans: tuple[tuple[_TokenIdentity, _ReceiptSpan], ...] = field(repr=False)
     uniqueness_keys: frozenset[_UniqueKey] = field(repr=False)
 
@@ -1220,6 +1234,25 @@ class HostStoreReceiptArchiveVerifiedCapacityProjectionV1:
 
     actual_max_fit: int | None
     projected_totals: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveWriterBootLineageV1:
+    """已核对的持久 writer 头和原 boot 集合。"""
+
+    writer_epoch: int
+    receipt_chain_head_sha256: bytes
+    boot_id: bytes = field(repr=False)
+    last_committed_utc_us: int
+    chain_boot_ids: frozenset[bytes] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveVerifiedWriterOpenV1:
+    """同一次实际持久前缀校验的历史与容量。"""
+
+    lineage: HostStoreReceiptArchiveWriterBootLineageV1
+    capacity: HostStoreReceiptArchiveVerifiedCapacityProjectionV1
 
 
 class HostStoreReceiptArchiveSerializerV1:
@@ -1492,6 +1525,66 @@ class HostStoreReceiptArchiveSerializerV1:
         )
         return HostStoreReceiptArchiveVerifiedCapacityProjectionV1(*projection)
 
+    @staticmethod
+    def verify_writer_boot_lineage(
+        state: HostStoreReceiptArchiveOpenStateV1, *,
+        prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+        open_receipts: Iterable[HostStoreOperationReceiptV1],
+        writer_last_committed_utc_us: int,
+    ) -> HostStoreReceiptArchiveWriterBootLineageV1:
+        """校验同一持久快照的全部 boot/UTC 历史，允许已写满的段。
+
+        Args:
+            state: 同一原 writer 读回提供的活段区间及头。
+            prior: 已从实际 SEALED checkpoint 验证的完整前档。
+            open_receipts: 从同一持锁范围逐条核对的完整物理流。
+            writer_last_committed_utc_us: 同一 writer 读回的原 UTC。
+        Returns:
+            来自原持久回执的头和原 boot 集合。
+        Raises:
+            HostStoreReceiptArchiveError: 原链、快照或历史时间不成立。
+            HostStoreOperationReceiptSchemaError: 原 receipt bytes 不成立。
+        """
+        head = _open_archive_head(state, verified_open=True, require_prepare_slot=False)
+        _, lineage = _scan_writer_boot_lineage(
+            state, head, prior, open_receipts, writer_last_committed_utc_us,
+        )
+        return lineage
+
+    @staticmethod
+    def project_verified_writer_open_capacity(
+        state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+        prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *,
+        prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+        open_receipts: Iterable[HostStoreOperationReceiptV1],
+        writer_last_committed_utc_us: int,
+    ) -> HostStoreReceiptArchiveVerifiedWriterOpenV1:
+        """一次验证持久 OPEN 历史，然后在原扫描上量候选和 PREPARE。
+
+        Args:
+            state: 同一原 writer 读回提供的活段区间及头。
+            candidates: 可能接着写入的已生成封闭候选。
+            prepare_after_prefix: 各前缀对应的精确 PREPARE。
+            prior: 由实际 SEALED 主链核得的完整前档。
+            open_receipts: 同一持锁范围的唯一一次完整有序物理流。
+            writer_last_committed_utc_us: 同一 writer 读回的原 UTC。
+        Returns:
+            只含已持久事实的 lineage 和候选精确容量。
+        Raises:
+            HostStoreReceiptArchiveError: 原链、历史、容量或留位不成立。
+            HostStoreOperationReceiptSchemaError: 原 receipt bytes 不成立。
+        """
+        head = _capacity_head(state, candidates, prepare_after_prefix, verified_open=True)
+        scan, lineage = _scan_writer_boot_lineage(
+            state, head, prior, open_receipts, writer_last_committed_utc_us,
+        )
+        totals = _project_scanned_capacity(
+            state, candidates, prepare_after_prefix, scan, verified_open=True, aggregate_only=False,
+        )
+        return HostStoreReceiptArchiveVerifiedWriterOpenV1(
+            lineage, HostStoreReceiptArchiveVerifiedCapacityProjectionV1(*totals),
+        )
+
 
 def _archive_require(condition: bool, code: str) -> None:
     """以固定公开诊断拒绝归档形状或证明漂移。
@@ -1537,6 +1630,104 @@ class _ChainHead:
 
 
 _GENESIS_HEAD = _ChainHead(0, _ZERO_HASH, _ZERO_BOOT)
+
+
+@dataclass(slots=True)
+class _SealedClockScan:
+    """保留单个 SEALED 段的实际时间边界与连续 boot 区间。"""
+
+    first_utc_us: int = 0
+    last_utc_us: int = 0
+    utc_nondecreasing: bool = True
+    boot_runs: list[bytes] = field(default_factory=list, repr=False)
+
+    def observe(self, boot_id: bytes, utc_us: int) -> None:
+        """观察实际 validated receipt，只记录 facts，不改变原结构拒绝规则。
+
+        Args:
+            boot_id: 当前实际 post boot。
+            utc_us: 当前实际 key101。
+        Returns:
+            无。
+        Raises:
+            无。原 receipt 已验证域和类型。
+        """
+        if not self.boot_runs:
+            self.first_utc_us = utc_us
+        self.utc_nondecreasing = self.utc_nondecreasing and self.last_utc_us <= utc_us
+        if not self.boot_runs or self.boot_runs[-1] != boot_id:
+            self.boot_runs.append(boot_id)
+        self.last_utc_us = utc_us
+
+    def freeze(self) -> _SealedClockFacts:
+        """将本段局部校验事实固定到原 proof。
+
+        Args:
+            无。
+        Returns:
+            不含原大 payload 的不可变时钟摘要。
+        Raises:
+            无。SEALED 入参已要求至少一条。
+        """
+        return _SealedClockFacts(self.first_utc_us, self.last_utc_us, self.utc_nondecreasing, tuple(self.boot_runs))
+
+
+@dataclass(slots=True)
+class _WriterBootFold:
+    """按连续持久头顺序检查 boot 重入和 UTC 倒退。"""
+
+    last_utc_us: int = 0
+    current_boot: bytes = _ZERO_BOOT
+    boot_ids: set[bytes] = field(default_factory=set, repr=False)
+    boot_invalid: bool = False
+
+    def _visit_boot(self, boot_id: bytes) -> None:
+        """处理已验证的连续 boot 区间。
+
+        Args:
+            boot_id: 从真实原 key100 取得的 boot。
+        Returns:
+            无。
+        Raises:
+            无。延后至当前段的原 UTC 通过再报告 boot 问题。
+        """
+        if type(boot_id) is not bytes or len(boot_id) != 16 or boot_id == _ZERO_BOOT:
+            self.boot_invalid = True
+        elif boot_id != self.current_boot:
+            self.boot_invalid = self.boot_invalid or boot_id in self.boot_ids
+            self.boot_ids.add(boot_id)
+            self.current_boot = boot_id
+
+    def observe(self, boot_id: bytes, utc_us: int) -> None:
+        """检查单条已验 live receipt 的原时钟，相同 UTC 合法。
+
+        Args:
+            boot_id: 已验逐条相邻后的实际 post boot。
+            utc_us: 该条原 key101。
+        Returns:
+            无。
+        Raises:
+            HostStoreReceiptArchiveError: 时钟回退。
+        """
+        _archive_require(self.last_utc_us <= utc_us, _CLOCK_BACKWARD)
+        self._visit_boot(boot_id)
+        self.last_utc_us = utc_us
+
+    def extend(self, facts: _SealedClockFacts) -> None:
+        """按已验原 SEALED 时间摘要推进，无需重读原大 wrapper。
+
+        Args:
+            facts: 固定到该段实际原 bytes 和 checkpoint 的局部事实。
+        Returns:
+            无。
+        Raises:
+            HostStoreReceiptArchiveError: 原内外段的 UTC 或 boot 不成立。
+        """
+        _archive_require(facts.utc_nondecreasing and self.last_utc_us <= facts.first_utc_us, _CLOCK_BACKWARD)
+        for boot_id in facts.boot_runs:
+            self._visit_boot(boot_id)
+        _archive_require(not self.boot_invalid, _BOOT_IDENTITY_INVALID)
+        self.last_utc_us = facts.last_utc_us
 
 
 @dataclass(frozen=True, slots=True)
@@ -1746,11 +1937,14 @@ def _segment_readback(
     )
 
 
-def _scan_from_prior(prior: tuple[HostStoreReceiptArchiveSegmentV1, ...]) -> _SegmentScan:
+def _scan_from_prior(
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], *, boot_fold: _WriterBootFold | None = None,
+) -> _SegmentScan:
     """验证明确覆盖 genesis 到前档的完整历史前缀。
 
     Args:
         prior: 有序的已核 SEALED 段。
+        boot_fold: 若严格检查持久 writer，同步折叠实际段时钟。
     Returns:
         从最后已核链头延伸的扫描状态。
     Raises:
@@ -1782,6 +1976,8 @@ def _scan_from_prior(prior: tuple[HostStoreReceiptArchiveSegmentV1, ...]) -> _Se
         scan.segment_id += 1
         scan.prior_root = bytes.fromhex(segment.segment_sha256)
         scan.head = _ChainHead(segment.last_receipt_ordinal, bytes.fromhex(segment.archived_head_receipt_sha256), proof.last_boot_id)
+        if boot_fold is not None:
+            boot_fold.extend(proof.clock_facts)
     return scan
 
 
@@ -2142,12 +2338,14 @@ def _verify_archive(
     array_start = reader.offset
     _expect_archive_head(reader, 4, header.count, _ARCHIVE_ARRAY_INVALID)
     _archive_require(header.count <= (reader.limit - reader.offset) // _MIN_RECEIPT_BYTES, _ARCHIVE_ARRAY_INVALID)
+    clocks = _SealedClockScan()
     for local in range(1, header.count + 1):
         start = reader.offset
         receipt = _read_receipt(reader)
         end = reader.offset
         scan.append(receipt, local=local, wrapper_size=end - start, source=_HistoricalBegin(raw, _ReceiptSpan(start, end)))
         scan.require_member_budget()
+        clocks.observe(scan.head.boot_id, cast(int, receipt.body.fields[_Key.COMMITTED_AT_UTC_US]))
         del receipt
 
     raw_view = memoryview(raw)
@@ -2159,18 +2357,21 @@ def _verify_archive(
     _archive_require(header.receipt_root == arrays.roots[0] and header.segment_root == root, _ARCHIVE_ARRAY_INVALID)
     summary = _archive_summary(raw, scan, arrays, counts, header.first, root)
     _compare_checkpoint(checkpoint, summary)
-    proof = _ArchiveProof(raw, summary, scan.head.boot_id, tuple(scan.own_begins), frozenset(scan.own_keys))
+    proof = _ArchiveProof(raw, summary, scan.head.boot_id, clocks.freeze(), tuple(scan.own_begins), frozenset(scan.own_keys))
     return _segment_readback(raw, summary, proof)
 
 
-def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1, *, verified_open: bool) -> _ChainHead:
+def _open_archive_head(
+    state: HostStoreReceiptArchiveOpenStateV1, *, verified_open: bool, require_prepare_slot: bool = True,
+) -> _ChainHead:
     """从有界 typed OPEN 汇总提取当前真实前驱。
 
     Args:
         state: 当前归档段与已持久前驱的同一快照。
         verified_open: 严格路径必读真实回执流。
+        require_prepare_slot: 容量必须为新 PREPARE 留局部和全局序位。
     Returns:
-        下一候选所需的前一条头。
+        可与实际最后已持久回执校验的头。
     Raises:
         HostStoreReceiptArchiveError: 计数、规范整数或前驱摘要越界。
     """
@@ -2178,9 +2379,10 @@ def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1, *, verified_op
     _archive_outer_bytes(state.receipt_count, state.operation_member_count, state.status_member_count)
     counts = state.receipt_count, state.canonical_receipt_byte_count, state.canonical_archive_index_byte_count
     wrapper_cap = _MAX_CANCEL_APPLIED_RECEIPT_BYTES if verified_open else _MAX_RECEIPT_BYTES
+    next_ordinal_cap = _I64_MAX if require_prepare_slot else _I64_MAX + 1
     _archive_require(
         all(type(value) is int for value in counts)
-        and state.receipt_count < _MAX_ARCHIVE_RECEIPTS
+        and (not require_prepare_slot or state.receipt_count < _MAX_ARCHIVE_RECEIPTS)
         and _MIN_RECEIPT_BYTES * state.receipt_count <= state.canonical_receipt_byte_count
         <= min(_MAX_INDEX_BYTES, wrapper_cap * state.receipt_count)
         and state.receipt_count <= state.canonical_archive_index_byte_count <= _MAX_INDEX_BYTES
@@ -2193,7 +2395,7 @@ def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1, *, verified_op
     _archive_require(
         type(state.segment_id) is int and 1 <= state.segment_id <= _I64_MAX
         and type(state.first_receipt_ordinal) is int and 1 <= state.first_receipt_ordinal <= _I64_MAX
-        and state.first_receipt_ordinal + state.receipt_count <= _I64_MAX
+        and state.first_receipt_ordinal + state.receipt_count <= next_ordinal_cap
         and type(state.prior_boot_id) is bytes and len(state.prior_boot_id) == 16
         and type(state.prior_receipt_sha256) is str and _LOWER_HEX64.fullmatch(state.prior_receipt_sha256) is not None,
         _ARCHIVE_CHAIN_INVALID,
@@ -2209,7 +2411,8 @@ def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1, *, verified_op
 def _projection_scan(
     state: HostStoreReceiptArchiveOpenStateV1, head: _ChainHead,
     prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
-    open_receipts: Iterable[HostStoreOperationReceiptV1] | None, *, verified_open: bool,
+    open_receipts: Iterable[HostStoreOperationReceiptV1] | None, *,
+    verified_open: bool, boot_fold: _WriterBootFold | None = None,
 ) -> _SegmentScan:
     """将精确 OPEN 回执与已核历史绑定到同一容量快照。
 
@@ -2219,6 +2422,7 @@ def _projection_scan(
         prior: 连续已核的 SEALED 前段。
         open_receipts: 同一快照的当前段原回执，或无历史证明的汇总模式。
         verified_open: 严格入口要求完整流。
+        boot_fold: 如请求验证 writer 历史，同一次迭代折叠原时钟。
     Returns:
         实际验证过的有序扫描，或只有当前汇总的扫描。
     Raises:
@@ -2233,7 +2437,7 @@ def _projection_scan(
     stream: Iterable[HostStoreOperationReceiptV1] = open_receipts
     if not verified_open:
         _archive_require(type(open_receipts) is tuple and len(open_receipts) == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
-    scan = _scan_from_prior(prior)
+    scan = _scan_from_prior(prior, boot_fold=boot_fold)
     _archive_require(
         scan.segment_id == state.segment_id and scan.head.ordinal + 1 == state.first_receipt_ordinal,
         _ARCHIVE_CHAIN_INVALID,
@@ -2247,6 +2451,8 @@ def _projection_scan(
         wrapper_size = _measured_wrapper_size(receipt.body.fields)
         scan.append(receipt, local=seen, wrapper_size=wrapper_size)
         scan.require_member_budget()
+        if boot_fold is not None:
+            boot_fold.observe(scan.head.boot_id, cast(int, receipt.body.fields[_Key.COMMITTED_AT_UTC_US]))
         del receipt
     _archive_require(seen == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
     _archive_require(scan.head == head, _ARCHIVE_CHAIN_INVALID)
@@ -2261,6 +2467,43 @@ def _projection_scan(
         _ARCHIVE_CAPACITY_INVALID,
     )
     return scan
+
+
+def _scan_writer_boot_lineage(
+    state: HostStoreReceiptArchiveOpenStateV1, head: _ChainHead,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+    open_receipts: Iterable[HostStoreOperationReceiptV1], writer_last_committed_utc_us: int,
+) -> tuple[_SegmentScan, HostStoreReceiptArchiveWriterBootLineageV1]:
+    """让原完整 OPEN 扫描同时验证持久 writer 的时钟边界。
+
+    Args:
+        state: 持锁范围内的原段汇总。
+        head: 待用实际原 chain 对比的持久头。
+        prior: 实际 SEALED checkpoint 验得的前段。
+        open_receipts: 当前实际物理回执的一次有序迭代。
+        writer_last_committed_utc_us: 同快照实际 writer UTC。
+    Returns:
+        已校验私有 scan 和只含持久事实的证据。
+    Raises:
+        HostStoreReceiptArchiveError: 回执链、原 writer 时钟或配额事实失败。
+    """
+    _archive_require(isinstance(open_receipts, Iterable), _ARCHIVE_CAPACITY_INVALID)
+    _archive_require(
+        type(writer_last_committed_utc_us) is int and 0 <= writer_last_committed_utc_us <= _MAX_COMMITTED_UTC_US,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    fold = _WriterBootFold()
+    scan = _projection_scan(state, head, prior, open_receipts, verified_open=True, boot_fold=fold)
+    _archive_require(not fold.boot_invalid, _BOOT_IDENTITY_INVALID)
+    _archive_require(
+        fold.last_utc_us == writer_last_committed_utc_us and fold.current_boot == scan.head.boot_id,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    actual_outer = _archive_outer_bytes(state.receipt_count, state.operation_member_count, state.status_member_count)
+    _archive_require(scan.wrapper_bytes + scan.index_bytes + actual_outer <= _MAX_INDEX_BYTES, _ARCHIVE_CAPACITY_INVALID)
+    return scan, HostStoreReceiptArchiveWriterBootLineageV1(
+        scan.head.ordinal, scan.head.receipt_hash, scan.head.boot_id, fold.last_utc_us, frozenset(fold.boot_ids),
+    )
 
 
 def _check_capacity_receipt(receipt: HostStoreOperationReceiptV1, *, verified_open: bool) -> None:
@@ -2299,6 +2542,29 @@ def _project_archive_capacity(
         HostStoreReceiptArchiveError: 溢出计数、PREPARE 形态或前驱错误。
         HostStoreOperationReceiptSchemaError: 候选 wrapper 或 BEGIN 无法规范化。
     """
+    head = _capacity_head(state, candidates, prepare_after_prefix, verified_open=verified_open)
+    scan = _projection_scan(state, head, prior, open_receipts, verified_open=verified_open)
+    return _project_scanned_capacity(
+        state, candidates, prepare_after_prefix, scan, verified_open=verified_open, aggregate_only=open_receipts is None,
+    )
+
+
+def _capacity_head(
+    state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+    prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *, verified_open: bool,
+) -> _ChainHead:
+    """在遍历任何原流之前核候选数量、PREPARE 和待核头。
+
+    Args:
+        state: 当前可继续写入的 OPEN 区间。
+        candidates: 有序候选元组。
+        prepare_after_prefix: 对应每个前缀的候选 PREPARE。
+        verified_open: 当前入口是否必须核实际原流。
+    Returns:
+        原结构容量规则待核的头。
+    Raises:
+        HostStoreReceiptArchiveError: 无可保留序位或形状失配。
+    """
     head = _open_archive_head(state, verified_open=verified_open)
     _archive_require(
         type(candidates) is tuple and type(prepare_after_prefix) is tuple
@@ -2306,9 +2572,31 @@ def _project_archive_capacity(
         and len(candidates) <= _MAX_ARCHIVE_RECEIPTS - state.receipt_count - 1,
         _ARCHIVE_CAPACITY_INVALID,
     )
-    scan = _projection_scan(state, head, prior, open_receipts, verified_open=verified_open)
-    base_operations = state.operation_member_count if open_receipts is None else 0
-    base_statuses = state.status_member_count if open_receipts is None else 0
+    return head
+
+
+def _project_scanned_capacity(
+    state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+    prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], scan: _SegmentScan, *,
+    verified_open: bool, aggregate_only: bool,
+) -> tuple[int | None, tuple[int, ...]]:
+    """仅在现有已核前缀上量候选，不重新拉取物理流。
+
+    Args:
+        state: 已选当前 OPEN 区间和持久事实。
+        candidates: 在该 scan 后续的候选。
+        prepare_after_prefix: 对应每个前缀的候选 PREPARE。
+        scan: 本次已完成的严格前缀或旧纯诊断汇总。
+        verified_open: 此路径是否有完整原流。
+        aggregate_only: 只有旧诊断入口可从指定的原汇总计算起步。
+    Returns:
+        真正可容纳的最大前缀和所有实测总量。
+    Raises:
+        HostStoreReceiptArchiveError: 回执邻接或 PREPARE 不成立。
+        HostStoreOperationReceiptSchemaError: 某条实际 wrapper 不闭合。
+    """
+    base_operations = state.operation_member_count if aggregate_only else 0
+    base_statuses = state.status_member_count if aggregate_only else 0
     _, operations, statuses = scan.groups
     projections: list[int] = []
     best: int | None = None
