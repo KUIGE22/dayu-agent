@@ -39,6 +39,7 @@
 - `tests/integration/`
   - 端到端集成测试
 - `tests/application/test_host_store_v3_schema.py` 使用合成 SQLite 文件核对两种旧库目录、非零空文件头拒绝、v3 事务回滚和独立只读连接读回，并实写验证 escrow 摘要与恢复租约的成组约束。
+- `tests/application/test_host_store_v3_schema_fence.py` 使用合成目录和独立 POSIX 进程验证代际锁的首次创建、共享与独占竞争、inode 漂移、进程终止后重新获取、FD 复用及 close-on-exec。
 - `tests/application/test_host_store_legacy_content.py` 用三条独立 SQLite 连接验证源、只读快照和实际备份的内容根，以固定向量校验二进制帧，并覆盖存储类、非规范 UTF-8、非有限 REAL 和中间目录的拒绝路径。
 - `tests/application/test_host_store_legacy_preflight.py` 通过原 writer 生成五表参考行，并用合成坏行覆盖时间、枚举、交付 JSON、恢复快照、租约、旧取消谱系和父链。拒绝前后核对源连接写入计数。
 - `tests/application/test_host_store_legacy_normalization.py` 覆盖补列前后内容证明、SQLite 在线备份独立读回、第二条 DDL 失败回滚和提交前子进程退出的读回。
