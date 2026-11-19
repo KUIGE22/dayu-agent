@@ -193,7 +193,7 @@ def _replace_column(
     return (*values[:index], replacement, *values[index + 1:])
 
 
-def test_operation_ids_are_closed_and_only_two_real_reads_are_compiled() -> None:
+def test_operation_ids_are_closed_and_seven_reads_are_compiled() -> None:
     """用独立四类目录核对顺序及实际只读差集。
 
     Args:
@@ -206,7 +206,12 @@ def test_operation_ids_are_closed_and_only_two_real_reads_are_compiled() -> None
     wanted = contract.HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1
     assert type(wanted) is tuple and len(wanted) == len(set(wanted)) == 44
     assert wanted == _OPERATIONS
-    assert contract.missing_host_store_v3_operation_ids_v1() == _OPERATIONS[2:]
+    assert contract.missing_host_store_v3_operation_ids_v1() == tuple(
+        name for name in _OPERATIONS[2:] if name not in {
+            "SESSION_READ_V1", "SESSION_LIST_V1", "CONCURRENCY_READ_V1",
+            "PENDING_TURN_READ_V1", "PENDING_TURN_LIST_V1",
+        }
+    )
     assert tuple(filter(lambda symbol: symbol.startswith("RUN_"), wanted[:15])) == _OPERATIONS[2:4]
 
 

@@ -42,7 +42,7 @@ Host 对外承担九项稳定能力：
 
 HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite 主库对象的完整定义和版本，识别两种旧库目录，并核验未激活的 v3 种子。暂存初始化需要调用者持有空白库写事务并启用外键。当前 Host 启动仍使用现有存储入口，v3 暂存初始化由隔离测试调用。
 
-`host_store_v3_operation_contracts.py` 定义 `SCHEMA_VERIFY_V3` 与 `WRITER_STATE_READ_V1` 的规范 CBOR 和 44 项固定目录顺序。中心 broker 的两项私有处理函数消费同一个已建立的 SQLite 只读快照，分别核验原 V3 目录和读取原十九列 writer。当前 P0 启动返回 `NOT_ACTIVATED`。其余 42 项、完整注册目录和启动准入属于后续工作。
+`host_store_v3_operation_contracts.py` 固定 44 项操作顺序和七项私有读合同。中心 broker 的私有读处理函数使用已建立的 SQLite 只读快照，核验原 V3 目录、读取十九列 writer，以及读取 Session、并发 lane 和待办摘要。Session 观察隐藏完整清理墓碑。两类列表按原库 BINARY 规则排序有界主键，再在同一快照逐行读取观察字段。并发读使用 owner 已解析的生效配置并计入实际 permit，待办摘要保留原正文和交付上下文。字符列按原库编码严格解码，重测 UTF-8 上限。当前 P0 启动返回 `NOT_ACTIVATED`，操作目录报告剩余 37 项。
 
 `host_store_schema_fence.py` 在规范 Host 数据库的父目录验证并持有 `.host_store_schema_generation.lock`。独占初始化须持有原维护范围和本进程的私有创建掩码授权。普通获取只打开已有锁，可按操作要求选择共享或独占模式。进程在获取时复核原 F0 数据库槽位，持有期内复核祖先及锁 inode。fork 子进程只关闭继承副本，父进程继续持锁。此模块目前由合成测试调用。
 

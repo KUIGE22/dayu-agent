@@ -1,7 +1,11 @@
-"""Host V3 中心 broker 当前已编译的两项私有读处理单元。"""
+"""Host V3 中心 broker 已编译的私有只读处理单元。"""
 
+import json
 import sqlite3
-from typing import cast
+from contextlib import closing
+from dataclasses import dataclass
+from functools import partial
+from typing import Callable, Iterator, Literal, TypeVar, cast
 
 from dayu.host.host_store_schema import (
     HostStoreSchemaError,
@@ -11,13 +15,47 @@ from dayu.host.host_store_schema import (
 )
 from dayu.host.host_store_v3_operation_contracts import (
     HOST_STORE_WRITER_STATE_COLUMNS_V1,
+    DeliveryContextV1,
+    HostStoreConcurrencyReadRequestV1,
+    HostStoreConcurrencyReadResponseV1,
+    HostStoreOneLaneRequestV1,
+    HostStorePendingSessionSceneRequestV1,
+    HostStorePendingTurnIdRequestV1,
+    HostStorePendingTurnListRequestV1,
+    HostStorePendingTurnReadRequestV1,
+    HostStorePendingTurnReadResponseV1,
+    HostStoreSessionListRequestV1,
+    HostStoreSessionReadRequestV1,
+    HostStoreSessionReadResponseV1,
+    LaneReadRowV1,
+    PendingTurnReadRowV1,
+    SessionReadRowV1,
     HostStoreOperationReadError,
     HostStoreReadScalarV1,
     HostStoreSchemaVerifyRequestV3,
     HostStoreSchemaVerifyResponseV3,
     HostStoreWriterStateReadRequestV1,
     HostStoreWriterStateReadResponseV1,
+    _I64_MAX,
+    _OBSERVATION_ID_CAP,
+    _OBSERVATION_LIST_CAP,
+    _OBSERVATION_LONG_TEXT_CAP,
+    _OBSERVATION_SHORT_TEXT_CAP,
+    _bounded_text,
+    _in_range,
+    _pack_pending_turn_list_v1,
+    _pack_session_list_v1,
+    _schema_require,
+    _validate_observation_time,
     _writer_record_from_sqlite,
+    encode_host_store_concurrency_read_request_v1,
+    encode_host_store_concurrency_read_response_v1,
+    encode_host_store_pending_turn_list_request_v1,
+    encode_host_store_pending_turn_read_request_v1,
+    encode_host_store_pending_turn_read_response_v1,
+    encode_host_store_session_list_request_v1,
+    encode_host_store_session_read_request_v1,
+    encode_host_store_session_read_response_v1,
 )
 
 _WRITER_SQL = (
@@ -86,3 +124,604 @@ def _read_writer_state_v1(
     if len(rows) != 1:
         raise HostStoreOperationReadError("SCHEMA_DRIFT")
     return HostStoreWriterStateReadResponseV1(_writer_record_from_sqlite(rows[0]))
+
+
+_ENCODING_NAMES = {"UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be"}
+_NativeEncoding = Literal["utf-8", "utf-16-le", "utf-16-be"]
+_Parameters = tuple[str | int | None, ...]
+_PhysicalRow = tuple[HostStoreReadScalarV1, ...]
+_Projection = TypeVar("_Projection", SessionReadRowV1, PendingTurnReadRowV1)
+_TextColumn = tuple[str, int]
+_SESSION_TEXT_COLUMNS: tuple[_TextColumn, ...] = (
+    ("session_id", _OBSERVATION_ID_CAP),
+    ("source", _OBSERVATION_SHORT_TEXT_CAP),
+    ("state", _OBSERVATION_SHORT_TEXT_CAP),
+    ("scene_name", _OBSERVATION_ID_CAP),
+    ("created_at", _OBSERVATION_SHORT_TEXT_CAP),
+    ("last_activity_at", _OBSERVATION_SHORT_TEXT_CAP),
+    ("metadata_json", _OBSERVATION_LONG_TEXT_CAP),
+)
+_PENDING_TEXT_COLUMNS: tuple[_TextColumn, ...] = (
+    ("pending_turn_id", _OBSERVATION_ID_CAP),
+    ("session_id", _OBSERVATION_ID_CAP),
+    ("scene_name", _OBSERVATION_ID_CAP),
+    ("user_text", _OBSERVATION_LONG_TEXT_CAP),
+    ("source_run_id", _OBSERVATION_ID_CAP),
+    ("state", _OBSERVATION_SHORT_TEXT_CAP),
+    ("metadata_json", _OBSERVATION_LONG_TEXT_CAP),
+)
+_PENDING_ORDER_TEXT_COLUMN = ("updated_at", _OBSERVATION_SHORT_TEXT_CAP)
+_SESSION_VISIBLE = (
+    "NOT (state COLLATE BINARY='clear_intent_absent_tombstone' AND source COLLATE BINARY='__system_clear_intent__')"
+)
+_SESSION_LIST_WHERE = (
+    " FROM main.sessions WHERE " + _SESSION_VISIBLE
+    + " AND (?1 IS NULL OR state COLLATE BINARY=?1)"
+    " AND (?2 IS NULL OR source COLLATE BINARY=?2)"
+    " AND (?3 IS NULL OR scene_name COLLATE BINARY=?3)"
+)
+_PENDING_LIST_WHERE = (
+    " FROM main.pending_conversation_turns"
+    " WHERE (?1 IS NULL OR session_id COLLATE BINARY=?1)"
+    " AND (?2 IS NULL OR scene_name COLLATE BINARY=?2)"
+    " AND (?3 IS NULL OR state COLLATE BINARY=?3)"
+    " AND (?4=0 OR resumable=1)"
+)
+_SESSION_SORT_COLUMN = ("created_at", _OBSERVATION_SHORT_TEXT_CAP)
+_LANE_COUNT_SQL = "SELECT COUNT(*) FROM main.permits WHERE lane COLLATE BINARY=?"
+_LIMIT_LIST = f" LIMIT {_OBSERVATION_LIST_CAP + 1}"
+_DELIVERY_FIELDS = (
+    "delivery_channel", "delivery_target", "delivery_thread_id", "delivery_group_id", "interactive_key",
+    "chat_key", "wechat_runtime_identity", "filtered",
+)
+_DeliveryMetadata = dict[str, str | bool]
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreConcurrencyLaneInventoryV1:
+    """独占 owner 已解析的生效配置，不接受请求端赋予 cap。"""
+
+    lanes: tuple[tuple[str, int], ...]
+
+    def __post_init__(self) -> None:
+        """验证真实配置 inventory 的大小、唯一 lane 和 cap。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            HostStoreOperationReadError: owner 配置形状不可解释。
+        """
+        _schema_require(type(self.lanes) is tuple and 1 <= len(self.lanes) <= _OBSERVATION_LIST_CAP)
+        seen: set[str] = set()
+        for item in self.lanes:
+            _schema_require(type(item) is tuple and len(item) == 2)
+            lane, cap = item
+            _bounded_text(lane, _OBSERVATION_ID_CAP, identifier=True)
+            _schema_require(lane not in seen and _in_range(cap, 1, _I64_MAX))
+            seen.add(lane)
+
+
+def _snapshot_encoding(connection: sqlite3.Connection) -> _NativeEncoding:
+    """在 owner 的同一只读事务采样原库的编码。
+
+    Args:
+        connection: 持有围栏和数据库身份的同一连接。
+    Returns:
+        已确认的原生 TEXT 编码，无 fallback。
+    Raises:
+        HostStoreOperationReadError: 快照前提或编码形状不合法。
+        sqlite3.Error: 原生查询故障，留给 owner。
+    """
+    _ensure_read_snapshot(connection)
+    row = cast(_PhysicalRow | None, _tuple_cursor(connection).execute("PRAGMA main.encoding").fetchone())
+    if row is None or len(row) != 1 or type(row[0]) is not str or row[0] not in _ENCODING_NAMES:
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    return cast(_NativeEncoding, _ENCODING_NAMES[row[0]])
+
+
+def _observed_text_selection(columns: tuple[_TextColumn, ...], encoding: _NativeEncoding) -> str:
+    """只投影每个原 TEXT 的类型、字节宽度和有界 BLOB。
+
+    Args:
+        columns: 代码内冻结的观察列和 UTF-8 cap。
+        encoding: 同一快照已取得的原生库编码。
+    Returns:
+        不含用户输入标识的固定 SQL 片段。
+    Raises:
+        无。
+    """
+    fields: list[str] = []
+    for column, cap in columns:
+        storage = f"typeof({column})"
+        is_text = f"{storage}='text'"
+        raw = f"CAST({column} AS BLOB)"
+        width = f"length({raw})"
+        fields.extend((
+            storage,
+            f"CASE WHEN {is_text} THEN {width} END",
+            f"CASE WHEN {_is_bounded_text_sql(column, cap, encoding)} THEN {raw} END",
+        ))
+    return ", ".join(fields)
+
+
+def _is_bounded_text_sql(column: str, cap: int, encoding: _NativeEncoding) -> str:
+    """生成固定观察字段的 SQLite 原生 TEXT 宽度检查。
+
+    Args:
+        column: 代码中固定的物理标识列。
+        cap: 规范 UTF-8 的边界。
+        encoding: 同一读快照中取得的原生编码。
+    Returns:
+        仅含冻结列名与原生大小约束的 SQL 条件。
+    Raises:
+        无。
+    """
+    native_cap = cap if encoding == "utf-8" else 2 * cap
+    return f"typeof({column})='text' AND length(CAST({column} AS BLOB))<={native_cap}"
+
+
+def _read_physical_texts(
+    row: _PhysicalRow,
+    columns: tuple[_TextColumn, ...],
+    encoding: _NativeEncoding,
+    *,
+    nullable_indexes: frozenset[int],
+) -> tuple[str | None, ...]:
+    """按原库 encoding 解码已隔离的 TEXT，重测 wire UTF-8。
+
+    Args:
+        row: SQL 给出的三列一组原物理 witness。
+        columns: 按观察合同排列的物理列和 wire cap。
+        encoding: 同一快照采样的原生库编码。
+        nullable_indexes: 真正接受 SQL NULL 的字段位置。
+    Returns:
+        只含保真文本和合法 null 的类型投影。
+    Raises:
+        HostStoreOperationReadError: 物理类型、native 长度、严格解码或 wire 大小漂移。
+    """
+    _schema_require(type(row) is tuple and len(row) == 3 * len(columns))
+    values: list[str | None] = []
+    for index, (_, cap) in enumerate(columns):
+        start = 3 * index
+        storage, width, raw = row[start:start + 3]
+        if index in nullable_indexes and type(storage) is str and storage == "null" and width is None and raw is None:
+            values.append(None)
+            continue
+        native_cap = cap if encoding == "utf-8" else 2 * cap
+        if (
+            type(storage) is not str or storage != "text" or type(width) is not int
+            or type(raw) is not bytes or not 0 <= width <= native_cap or width != len(raw)
+        ):
+            raise HostStoreOperationReadError("SCHEMA_DRIFT")
+        try:
+            value = raw.decode(encoding)
+        except UnicodeDecodeError:
+            raise HostStoreOperationReadError("SCHEMA_DRIFT") from None
+        values.append(_bounded_text(value, cap, allow_empty=True))
+    return tuple(values)
+
+
+def _single_json_record(raw: str) -> None:
+    """识别字符串外的结构，避免深度或数组进入 JSON 解码器。
+
+    Args:
+        raw: 已通过严格 UTF-8 上限的物理 metadata。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 不可能是单层 JSON 对象的结构。
+    """
+    in_string = False
+    escaped = False
+    opened = False
+    closed = False
+    separators = 0
+    for char in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            _schema_require(not opened)
+            opened = True
+        elif char == "}":
+            _schema_require(opened and not closed)
+            closed = True
+        elif char == ",":
+            # 没有嵌套容器时，引号外的分隔符限制 decoder 的原始成员分配。
+            separators += 1
+            _schema_require(separators < len(_DELIVERY_FIELDS))
+        elif char in "[]":
+            raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    _schema_require(opened and closed and not in_string)
+
+
+def _reject_json_number(_source: str) -> None:
+    """拒绝数字和 JSON 扩展常量，避免数值解析消耗。
+
+    Args:
+        _source: 标准库找到的原 token，不传播其内容。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 原 metadata 不接受数值。
+    """
+    raise HostStoreOperationReadError("SCHEMA_DRIFT")
+
+
+def _checked_delivery_pairs(values: list[tuple[str, str | bool | None]]) -> _DeliveryMetadata:
+    """按原 JSON 成员验键、去重和严格类型。
+
+    Args:
+        values: 标准库已完成转义解码的单层成员。
+    Returns:
+        所有真实存在且已规范的交付上下文字段。
+    Raises:
+        HostStoreOperationReadError: 未知、重复、错误类型或非规范标量。
+    """
+    _schema_require(len(values) <= len(_DELIVERY_FIELDS))
+    result: _DeliveryMetadata = {}
+    for key, value in values:
+        _schema_require(key in _DELIVERY_FIELDS and key not in result)
+        if key == "filtered":
+            _schema_require(type(value) is bool)
+        else:
+            _bounded_text(value, _OBSERVATION_LONG_TEXT_CAP, trimmed=True)
+        result[key] = cast(str | bool, value)
+    return result
+
+
+def _read_delivery_metadata(raw: str) -> DeliveryContextV1:
+    """从可信列的有界 JSON 拆出八个原观察字段。
+
+    Args:
+        raw: 已验证原物理 TEXT 及严格 UTF-8 cap。
+    Returns:
+        原规范上下文，无任何推测或变形。
+    Raises:
+        HostStoreOperationReadError: JSON、嵌套、字段或语义失配。
+    """
+    _single_json_record(raw)
+    try:
+        values = cast(_DeliveryMetadata, json.loads(
+            raw, object_pairs_hook=_checked_delivery_pairs,
+            parse_int=_reject_json_number, parse_float=_reject_json_number, parse_constant=_reject_json_number,
+        ))
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise HostStoreOperationReadError("SCHEMA_DRIFT") from None
+    return DeliveryContextV1(
+        *[cast(str | None, values.get(name)) for name in _DELIVERY_FIELDS[:-1]],
+        filtered=cast(bool | None, values.get("filtered")),
+    )
+
+
+def _session_row(row: _PhysicalRow, encoding: _NativeEncoding) -> SessionReadRowV1:
+    """解释精确七列普通 Session 事实。
+
+    Args:
+        row: 仅包含按计划组织的物理列。
+        encoding: 同一只读快照库编码。
+    Returns:
+        经过严格物理校验的 Session 观察记录。
+    Raises:
+        HostStoreOperationReadError: 物理行、列或交付 JSON 不成立。
+    """
+    session_id, source, state, scene, created, activity, metadata = cast(
+        tuple[str, str, str, str | None, str, str, str],
+        _read_physical_texts(row, _SESSION_TEXT_COLUMNS, encoding, nullable_indexes=frozenset({3})),
+    )
+    return SessionReadRowV1(session_id, source, state, scene, created, activity, _read_delivery_metadata(metadata))
+
+
+def _pending_row(row: _PhysicalRow, encoding: _NativeEncoding, *, ordered: bool) -> PendingTurnReadRowV1:
+    """解释待办普通观察，规范检查辅助排序日期并丢弃它。
+
+    Args:
+        row: 原摘要列，列表额外含辅助日期。
+        encoding: 同一只读快照库编码。
+        ordered: 本次是否为带 updated_at 校验的物理列表。
+    Returns:
+        原八字段普通待办摘要。
+    Raises:
+        HostStoreOperationReadError: 物理投影、resumable、时间或交付 JSON 错误。
+    """
+    columns = (*_PENDING_TEXT_COLUMNS, _PENDING_ORDER_TEXT_COLUMN) if ordered else _PENDING_TEXT_COLUMNS
+    values = _read_physical_texts(row[:-1], columns, encoding, nullable_indexes=frozenset())
+    resumable = row[-1]
+    _schema_require(type(resumable) is int and resumable in (0, 1))
+    pending_id, session_id, scene, text, source, state, metadata = cast(
+        tuple[str, str, str, str, str, str, str], values[:len(_PENDING_TEXT_COLUMNS)],
+    )
+    if ordered:
+        _validate_observation_time(values[-1])
+    return PendingTurnReadRowV1(pending_id, session_id, scene, text, source, bool(resumable), state, _read_delivery_metadata(metadata))
+
+
+def _selected_one(cursor: sqlite3.Cursor) -> _PhysicalRow | None:
+    """读取 LIMIT 2 下的本应可唯一匹配的选中行。
+
+    Args:
+        cursor: 当前事务的固定精确查询游标。
+    Returns:
+        选中物理行，或真正未选中时的 null。
+    Raises:
+        HostStoreOperationReadError: 命中多条原行。
+        sqlite3.Error: 原生读取失败，留给 owner。
+    """
+    rows = cast(list[_PhysicalRow], cursor.fetchall())
+    _schema_require(len(rows) < 2)
+    return rows[0] if rows else None
+
+
+def _selected_list_count(connection: sqlite3.Connection, fixed_from: str, parameters: _Parameters) -> int:
+    """在同一快照用仅计数的有界查询先测规范 array 头。
+
+    Args:
+        connection: 真实同一只读事务。
+        fixed_from: 代码冻结的表及条件片段。
+        parameters: 已验过滤条件。
+    Returns:
+        同下面单行消费查询的精确 count。
+    Raises:
+        HostStoreOperationReadError: 计数漂移或合法结果集合越界。
+        sqlite3.Error: 原生查询失败传给 owner。
+    """
+    sql = "SELECT COUNT(*) FROM (SELECT 1" + fixed_from + _LIMIT_LIST + ")"
+    return _observed_count(_tuple_cursor(connection).execute(sql, parameters), maximum=_OBSERVATION_LIST_CAP)
+
+
+def _observed_count(cursor: sqlite3.Cursor, *, maximum: int) -> int:
+    """取得唯一精确 SQLite count，检查相应资源限制。
+
+    Args:
+        cursor: 固定 COUNT 查询。
+        maximum: 此读操作允许的最大 count。
+    Returns:
+        捕获到的原非负整数。
+    Raises:
+        HostStoreOperationReadError: count 物理形状漂移或资源边界溢出。
+        sqlite3.Error: 原生读取失败传给 owner。
+    """
+    row = cast(_PhysicalRow | None, cursor.fetchone())
+    if row is None or len(row) != 1 or type(row[0]) is not int or not 0 <= row[0] <= _I64_MAX:
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    if row[0] > maximum:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    return row[0]
+
+
+def _list_key_cursor(
+    connection: sqlite3.Connection,
+    fixed_from: str,
+    parameters: _Parameters,
+    primary: _TextColumn,
+    order_by_time: _TextColumn,
+    encoding: _NativeEncoding,
+) -> sqlite3.Cursor:
+    """以 SQLite 原生 BINARY 排序有界主键且只向 sorter 提供窄列。
+
+    Args:
+        connection: 同一 owner 的 SQLite 只读事务。
+        fixed_from: 代码冻结的实体表和筛选条件。
+        parameters: 经验证的绑定值。
+        primary: 原实体真实主键的物理列及其字节边界。
+        order_by_time: 已冻结的排序时间列及其字节边界。
+        encoding: 当前库已验证的原生编码。
+    Returns:
+        只返回原主键 witness 的排序游标。
+    Raises:
+        sqlite3.Error: 原生筛选或排序失败，传给 owner。
+    """
+    key, key_cap = primary
+    order_time, time_cap = order_by_time
+    key_guard = _is_bounded_text_sql(key, key_cap, encoding)
+    time_guard = _is_bounded_text_sql(order_time, time_cap, encoding)
+    # 两个 CASE 保持 BINARY TEXT 比较。非法过宽值进入后续选中行校验且不会成为大排序键。
+    order = (
+        f" ORDER BY (CASE WHEN {time_guard} THEN {order_time} END) COLLATE BINARY DESC,"
+        f" (CASE WHEN {key_guard} THEN {key} END) COLLATE BINARY ASC"
+    )
+    sql = "SELECT " + _observed_text_selection((primary,), encoding) + fixed_from + order + _LIMIT_LIST
+    return _tuple_cursor(connection).execute(sql, parameters)
+
+
+def _list_observation_rows(
+    keys: sqlite3.Cursor,
+    rows: sqlite3.Cursor,
+    primary: _TextColumn,
+    row_sql: str,
+    encoding: _NativeEncoding,
+    project: Callable[[_PhysicalRow, _NativeEncoding], _Projection],
+) -> Iterator[_Projection]:
+    """按先前锁定快照内的主键顺序读出每一个有界完整投影。
+
+    Args:
+        keys: 同一只读快照中只含主键有界 witness 的排序游标。
+        rows: 同一快照内只运行固定原主键等值查找的游标。
+        primary: 实体真实主键的物理列及其 byte cap。
+        row_sql: 代码冻结的原表主键参数化查询。
+        encoding: 同一快照已验证的原生编码。
+        project: 实体固定的物理行校验与 DTO 构造。
+    Yields:
+        每次一个完整观察行，已释放该行的原物理字节。
+    Raises:
+        HostStoreOperationReadError: 选中主键或其精确行的形状不成立。
+        sqlite3.Error: 原生读取失败由 owner 分类。
+    """
+    for witness in keys:
+        (key,) = _read_physical_texts(
+            cast(_PhysicalRow, witness), (primary,), encoding, nullable_indexes=frozenset(),
+        )
+        _bounded_text(key, primary[1], identifier=True)
+        row = _selected_one(rows.execute(row_sql, (key,)))
+        if row is None:
+            raise HostStoreOperationReadError("SCHEMA_DRIFT")
+        observation = project(row, encoding)
+        del row
+        yield observation
+        del observation
+
+
+def _read_session_v1(connection: sqlite3.Connection, request: HostStoreSessionReadRequestV1) -> bytes:
+    """从原 sessions 读取可见普通记录并编码完整有界结果。
+
+    Args:
+        connection: 具备真实 owner 资格的同一只读事务连接。
+        request: 精确原 session_id。
+    Returns:
+        已验证的规范 SESSION_RECORD 或 null。
+    Raises:
+        HostStoreOperationReadError: 请求、快照、行形状或资源约束失败。
+        sqlite3.Error: 原生 SQLite 故障传给 owner。
+    """
+    encode_host_store_session_read_request_v1(request)
+    encoding = _snapshot_encoding(connection)
+    columns = _observed_text_selection(_SESSION_TEXT_COLUMNS, encoding)
+    sql = f"SELECT {columns} FROM main.sessions WHERE session_id COLLATE BINARY=? AND {_SESSION_VISIBLE} LIMIT 2"
+    row = _selected_one(_tuple_cursor(connection).execute(sql, (request.session_id,)))
+    return encode_host_store_session_read_response_v1(
+        HostStoreSessionReadResponseV1(None if row is None else _session_row(row, encoding)),
+    )
+
+
+def _list_sessions_v1(connection: sqlite3.Connection, request: HostStoreSessionListRequestV1) -> bytes:
+    """读取原 Session 过滤列表并按 native BINARY 顺序单行编码。
+
+    Args:
+        connection: 同一真实 owner 的只读事务连接。
+        request: 三个独立可为空筛选条件。
+    Returns:
+        全部已选的完整规范列表。
+    Raises:
+        HostStoreOperationReadError: 请求、快照、物理状态或资源限制不成立。
+        sqlite3.Error: 原生故障传给 owner。
+    """
+    encode_host_store_session_list_request_v1(request)
+    encoding = _snapshot_encoding(connection)
+    parameters = (request.state, request.source, request.scene_name)
+    count = _selected_list_count(connection, _SESSION_LIST_WHERE, parameters)
+    primary = _SESSION_TEXT_COLUMNS[0]
+    columns = _observed_text_selection(_SESSION_TEXT_COLUMNS, encoding)
+    row_sql = f"SELECT {columns} FROM main.sessions WHERE session_id COLLATE BINARY=? LIMIT 2"
+    with (
+        closing(_list_key_cursor(connection, _SESSION_LIST_WHERE, parameters, primary, _SESSION_SORT_COLUMN, encoding)) as keys,
+        closing(_tuple_cursor(connection)) as rows,
+    ):
+        selected = _list_observation_rows(keys, rows, primary, row_sql, encoding, _session_row)
+        return _pack_session_list_v1(selected, count)
+
+
+def _lane_row(connection: sqlite3.Connection, lane: str, cap: int) -> LaneReadRowV1:
+    """查一个允许 lane 的真实 permit 数量，保留独立 cap。
+
+    Args:
+        connection: 已建立的同一快照。
+        lane: 精确 lane。
+        cap: 真实配置值或未知 lane 的 0。
+    Returns:
+        仅三项允许的普通观察标量。
+    Raises:
+        HostStoreOperationReadError: SQLite count 形态非法。
+        sqlite3.Error: 原生故障传给 owner。
+    """
+    cursor = _tuple_cursor(connection).execute(_LANE_COUNT_SQL, (lane,))
+    return LaneReadRowV1(lane, cap, _observed_count(cursor, maximum=_I64_MAX))
+
+
+def _read_concurrency_v1(
+    connection: sqlite3.Connection,
+    request: HostStoreConcurrencyReadRequestV1,
+    inventory: HostStoreConcurrencyLaneInventoryV1,
+) -> bytes:
+    """按真实生效配置读取指定或全部 lane，含零持有项。
+
+    Args:
+        connection: 同一真实 owner 的只读事务连接。
+        request: 已验证的 ONE 或 ALL 选择。
+        inventory: owner 的真实已解析配置投影。
+    Returns:
+        已验证规范 lane 列表。
+    Raises:
+        HostStoreOperationReadError: 请求、快照、inventory 或物理计数不成立。
+        sqlite3.Error: 原生故障传给 owner。
+    """
+    encode_host_store_concurrency_read_request_v1(request)
+    _schema_require(type(inventory) is HostStoreConcurrencyLaneInventoryV1)
+    _ensure_read_snapshot(connection)
+    configured = dict(inventory.lanes)
+    if type(request) is HostStoreOneLaneRequestV1:
+        cap = configured.get(request.lane, 0)
+        result = HostStoreConcurrencyReadResponseV1("ONE_LANE", (_lane_row(connection, request.lane, cap),))
+    else:
+        ordered = sorted(configured, key=str.encode)
+        result = HostStoreConcurrencyReadResponseV1(
+            "ALL_LANES", tuple(_lane_row(connection, lane, configured[lane]) for lane in ordered),
+        )
+    return encode_host_store_concurrency_read_response_v1(result)
+
+
+def _read_pending_turn_v1(connection: sqlite3.Connection, request: HostStorePendingTurnReadRequestV1) -> bytes:
+    """读取原单行待办普通摘要。
+
+    Args:
+        connection: 同一真实 owner 的只读事务连接。
+        request: 精确待办 ID 或 session-scene 唯一键。
+    Returns:
+        规范待办普通摘要或真实 null。
+    Raises:
+        HostStoreOperationReadError: 请求、快照、选中行或资源约束错误。
+        sqlite3.Error: 原生故障传给 owner。
+    """
+    encode_host_store_pending_turn_read_request_v1(request)
+    encoding = _snapshot_encoding(connection)
+    columns = _observed_text_selection(_PENDING_TEXT_COLUMNS, encoding)
+    parameters: _Parameters
+    if type(request) is HostStorePendingTurnIdRequestV1:
+        predicate = "pending_turn_id COLLATE BINARY=?"
+        parameters = (request.pending_turn_id,)
+    else:
+        predicate = "session_id COLLATE BINARY=? AND scene_name COLLATE BINARY=?"
+        matched = cast(HostStorePendingSessionSceneRequestV1, request)
+        parameters = (matched.session_id, matched.scene_name)
+    sql = f"SELECT {columns}, resumable FROM main.pending_conversation_turns WHERE {predicate} LIMIT 2"
+    row = _selected_one(_tuple_cursor(connection).execute(sql, parameters))
+    return encode_host_store_pending_turn_read_response_v1(
+        HostStorePendingTurnReadResponseV1(None if row is None else _pending_row(row, encoding, ordered=False)),
+    )
+
+
+def _list_pending_turns_v1(connection: sqlite3.Connection, request: HostStorePendingTurnListRequestV1) -> bytes:
+    """读取待办筛选摘要并保持 native BINARY 顺序。
+
+    Args:
+        connection: 同一真实 owner 的只读事务连接。
+        request: 待办筛选值及精确 resumable 开关。
+    Returns:
+        未截断的完整规范待办列表。
+    Raises:
+        HostStoreOperationReadError: 请求、快照、选中行或包络错误。
+        sqlite3.Error: 原生故障传给 owner。
+    """
+    encode_host_store_pending_turn_list_request_v1(request)
+    encoding = _snapshot_encoding(connection)
+    parameters = (request.session_id, request.scene_name, request.state, int(request.resumable_only))
+    count = _selected_list_count(connection, _PENDING_LIST_WHERE, parameters)
+    primary = _PENDING_TEXT_COLUMNS[0]
+    columns = _observed_text_selection((*_PENDING_TEXT_COLUMNS, _PENDING_ORDER_TEXT_COLUMN), encoding)
+    row_sql = (
+        f"SELECT {columns}, resumable FROM main.pending_conversation_turns"
+        " WHERE pending_turn_id COLLATE BINARY=? LIMIT 2"
+    )
+    with (
+        closing(_list_key_cursor(connection, _PENDING_LIST_WHERE, parameters, primary, _PENDING_ORDER_TEXT_COLUMN, encoding)) as keys,
+        closing(_tuple_cursor(connection)) as rows,
+    ):
+        selected = _list_observation_rows(keys, rows, primary, row_sql, encoding, partial(_pending_row, ordered=True))
+        return _pack_pending_turn_list_v1(selected, count)
