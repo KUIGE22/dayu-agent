@@ -38,6 +38,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 
 if os.name == "posix":
@@ -50,6 +51,7 @@ from functools import lru_cache, partial
 from struct import Struct
 from pathlib import Path
 from typing import Literal, NoReturn, Self, SupportsIndex, TypeAlias, Protocol, TypeVar, get_args
+from uuid import UUID
 
 from dayu.contracts.agent_canonical_json import CanonicalInteger, CanonicalRecord, encode_canonical_json
 from dayu.contracts.official_launcher_evidence import (
@@ -2681,17 +2683,32 @@ def _linux_metadata_hz() -> int:
     raise OSError(errno.EINVAL, "sysconf")
 
 
-def _linux_metadata_boot_view(
-    root: int, namespace: tuple[int, int], controls: _LinuxCheckpoint,
-) -> _LinuxMetadataView:
-    """从 root 取得同轮启动和 tick 参数，返回完整视图，失证时抛固定错误。"""
+def _linux_metadata_boot_id(root: int, controls: _LinuxCheckpoint) -> str:
+    """从本轮已持 procfs 读取并验证规范 boot UUID。
+
+    Args:
+        root: 本次观察已核的 procfs 根 FD。
+        controls: 同次原生操作的控制检查。
+    Returns:
+        内核原小写 UUID 文本，不含 LF。
+    Raises:
+        _LinuxTaskSourceError: 路径、限制或原 UUID 不可信。
+    """
     code = "BOOT_UNPROVEN"
     with _linux_reclassify_proc(code), _linux_holding() as fds:
         directory = root
         for name in ("sys", "kernel", "random"):
             directory, _ = _linux_open_proc_component(fds, directory, name, controls, directory=True, code=code)
         leaf, _ = _linux_open_proc_component(fds, directory, "boot_id", controls, directory=False, code=code)
-        boot_id = _linux_parse_boot_id(_linux_read_bounded(leaf, _LINUX_METADATA_BOOT_ID_LIMIT, controls, code))
+        return _linux_parse_boot_id(_linux_read_bounded(leaf, _LINUX_METADATA_BOOT_ID_LIMIT, controls, code))
+
+
+def _linux_metadata_boot_view(
+    root: int, namespace: tuple[int, int], controls: _LinuxCheckpoint,
+) -> _LinuxMetadataView:
+    """从 root 取得同轮启动和 tick 参数，返回完整视图，失证时抛固定错误。"""
+    code = "BOOT_UNPROVEN"
+    boot_id = _linux_metadata_boot_id(root, controls)
     with _linux_reclassify_proc(code):
         btime = _linux_parse_boot_time(_linux_read_at(root, "stat", controls, code=code))
     hz = _linux_native(controls, _linux_metadata_hz, code=code)
@@ -2724,6 +2741,26 @@ def _linux_compare_metadata_view(before: _LinuxMetadataView, after: _LinuxMetada
         raise _LinuxTaskSourceError("BOOT_DRIFT")
 
 
+def _linux_proc_mount_id(
+    root: int, observer_fdinfo: int, controls: _LinuxCheckpoint, *, code: _LinuxTaskCode,
+) -> int:
+    """用已证观察线程的 fdinfo 核根 FD 对应的真实挂载。
+
+    Args:
+        root: 持续打开的 procfs 根 FD。
+        observer_fdinfo: 已核观察线程的 fdinfo 目录 FD。
+        controls: 同次原生操作的控制检查。
+        code: 当前观察位置的固定失败码。
+    Returns:
+        正的原生 u64 挂载 ID。
+    Raises:
+        _LinuxTaskSourceError: fdinfo 读取、字段或挂载身份不合法。
+    """
+    data = _linux_read_at(observer_fdinfo, str(root), controls, code=code)
+    field = _linux_fields(data, frozenset({b"mnt_id"}), code)[b"mnt_id"]
+    return _linux_one_number(field, 1, _LINUX_TASK_MAX_U64, code)
+
+
 def _linux_open_metadata_observer(
     handles: list[int], root: int, pid: int, controls: _LinuxCheckpoint, *,
     before: _LinuxMetadataObserver | None = None,
@@ -2740,10 +2777,7 @@ def _linux_open_metadata_observer(
         thread = _linux_observer_witness(handles, root, pid, tid, controls)
         fds, _ = _linux_open_proc_slot(handles, thread, "fd", controls, directory=True, code=code)
         info, _ = _linux_open_proc_slot(handles, thread, "fdinfo", controls, directory=True, code=code)
-        data = _linux_read_at(info, str(root), controls, code=code)
-        mnt_id = _linux_one_number(
-            _linux_fields(data, frozenset({b"mnt_id"}), code)[b"mnt_id"], 1, _LINUX_TASK_MAX_U64, code,
-        )
+        mnt_id = _linux_proc_mount_id(root, info, controls, code=code)
         if before is not None and mnt_id != before.mount_id:
             raise _LinuxTaskSourceError("PROCFS_DRIFT")
     ns_code = "PROCFS_DOMAIN_UNPROVEN" if before is None else "CLOCK_EPOCH_DRIFT"
@@ -2756,6 +2790,114 @@ def _linux_open_metadata_observer(
     if before is not None:
         _linux_compare_metadata_view(before.view, view)
     return _LinuxMetadataObserver(pid, tid, info, ns, mnt_id, view, fds)
+
+
+_LINUX_HOST_STORE_ZERO_OFFSETS = b"monotonic           0         0\nboottime            0         0\n"
+_HOST_STORE_WRITER_CLOCK_UNPROVEN = "HOST_STORE_WRITER_CLOCK_UNPROVEN"
+
+
+class _LinuxHostStoreClockSourceError(RuntimeError):
+    """表示本次原生时钟来源无法证明。"""
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxHostStoreClockCheckpoint:
+    """仅在当前调用中绑定真实 leader 的 PID 和 TID。"""
+
+    leader: int
+
+    def check(self) -> None:
+        """复核此时仍由初始进程的同一实际 leader 采样。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            _LinuxTaskSourceError: 进程或执行线程发生变化。
+        """
+        if os.getpid() != self.leader or threading.get_native_id() != self.leader:
+            raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+
+
+@dataclass(frozen=True, slots=True)
+class _LinuxHostStoreClockView:
+    """一次持有期间可比较的挂载、时间命名空间和原 boot。"""
+
+    mount_id: int
+    time_namespace: tuple[int, int]
+    boot_id: bytes = field(repr=False)
+
+
+def _linux_host_store_clock_view(
+    handles: list[int], root: int, controls: _LinuxHostStoreClockCheckpoint,
+) -> _LinuxHostStoreClockView:
+    """证明本次 clock 输入属于指定根和同一 live leader。
+
+    Args:
+        handles: 本次采样拥有的 FD 清单，根和 ns 继续持有。
+        root: 原或独立新开的已核 procfs 根。
+        controls: 同一次调用中的真实 leader 检查。
+    Returns:
+        禁止偏移后的 mount、namespace 和 UUID16。
+    Raises:
+        _LinuxTaskSourceError: 任一身份、原生读取或偏移未证。
+    """
+    code = "PROCFS_DOMAIN_UNPROVEN"
+    pid = controls.leader
+    thread = _linux_observer_witness(handles, root, pid, pid, controls)
+    with _linux_holding() as temporary:
+        info, _ = _linux_open_proc_slot(temporary, thread, "fdinfo", controls, directory=True, code=code)
+        mount_id = _linux_proc_mount_id(root, info, controls, code=code)
+        ns, _ = _linux_open_proc_component(temporary, thread, "ns", controls, directory=True, code=code)
+        namespace = _linux_metadata_time_namespace(handles, ns, pid, controls, code=code)
+        process, _ = _linux_open_proc_slot(temporary, root, str(pid), controls, directory=True, code=code)
+        offsets, _ = _linux_open_proc_component(temporary, process, "timens_offsets", controls, directory=False, code=code)
+        if _linux_read_bounded(offsets, len(_LINUX_HOST_STORE_ZERO_OFFSETS), controls, code) != _LINUX_HOST_STORE_ZERO_OFFSETS:
+            raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+    boot_id = UUID(_linux_metadata_boot_id(root, controls)).bytes
+    if boot_id == bytes(16):
+        raise _LinuxTaskSourceError("BOOT_UNPROVEN")
+    return _LinuxHostStoreClockView(mount_id, namespace, boot_id)
+
+
+def _sample_linux_host_store_clock_v1() -> tuple[bytes, int, int]:
+    """采样 Linux ARM64 实际 leader 所在的同一内核时钟坐标。
+
+    Args:
+        无。
+    Returns:
+        原 OS UUID16、UTC ns、单调 ns，只在全部关闭与复验后交付。
+    Raises:
+        _LinuxHostStoreClockSourceError: 原生来源、身份或时钟无法证明。
+    """
+    try:
+        pid = os.getpid()
+        if (
+            sys.platform != "linux" or os.uname().machine != "aarch64" or os.geteuid() <= 0
+            or type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31
+        ):
+            raise _LinuxTaskSourceError("PROCFS_DOMAIN_UNPROVEN")
+        controls = _LinuxHostStoreClockCheckpoint(pid)
+        controls.check()
+        _linux_metadata_profile(controls)
+        with _linux_holding() as handles:
+            original, identity = _linux_proc_root(handles, controls)
+            observed = _linux_host_store_clock_view(handles, original, controls)
+            utc = _linux_native(controls, partial(time.clock_gettime_ns, time.CLOCK_REALTIME), code="CLOCK_INVALID")
+            mono = _linux_native(controls, partial(time.clock_gettime_ns, time.CLOCK_MONOTONIC), code="CLOCK_INVALID")
+            retained = _linux_require_procfs(original, controls, directory=True)
+            if (retained.st_dev, retained.st_ino) != identity:
+                raise _LinuxTaskSourceError("PROCFS_DRIFT")
+            if _linux_host_store_clock_view(handles, original, controls) != observed:
+                raise _LinuxTaskSourceError("CLOCK_EPOCH_DRIFT")
+            fresh, fresh_identity = _linux_proc_root(handles, controls)
+            if fresh_identity != identity or _linux_host_store_clock_view(handles, fresh, controls) != observed:
+                raise _LinuxTaskSourceError("PROCFS_DRIFT")
+        controls.check()
+    except (_LinuxTaskSourceError, OSError, OverflowError, ValueError):
+        raise _LinuxHostStoreClockSourceError(_HOST_STORE_WRITER_CLOCK_UNPROVEN) from None
+    return observed.boot_id, utc, mono
 
 
 def _linux_cwd_text(raw: bytes) -> str | None:

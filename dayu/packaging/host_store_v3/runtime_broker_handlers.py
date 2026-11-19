@@ -9,6 +9,7 @@ from functools import partial
 from struct import pack
 from typing import Callable, Iterator, Literal, TypeVar, cast
 
+from dayu import process_liveness
 from dayu.host.host_store_schema import (
     HostStoreSchemaError,
     _tuple_cursor,
@@ -45,7 +46,9 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreSchemaVerifyResponseV3,
     HostStoreWriterStateReadRequestV1,
     HostStoreWriterStateReadResponseV1,
+    WriterRecordV1,
     _I64_MAX,
+    _MAX_UTC_US,
     _OBSERVATION_ID_CAP,
     _OBSERVATION_LIST_CAP,
     _OBSERVATION_LONG_TEXT_CAP,
@@ -1123,3 +1126,126 @@ def _match_run_cancel_original_receipt_v1(
         return _MatchedRunCancelReceiptV1(result, member, ordinal, receipt.receipt_sha256)
     except (HostStoreOperationReadError, HostStoreOperationReceiptSchemaError, HostStoreRunCancelIdentityError):
         raise HostStoreRunCancelIdentityError(failure) from None
+
+
+_ZERO_WRITER_BOOT = bytes(16)
+_NS_PER_US = 1000
+_CLOCK_UNPROVEN = "HOST_STORE_WRITER_CLOCK_UNPROVEN"
+_CLOCK_CONTINUITY_INVALID = "HOST_STORE_WRITER_CLOCK_CONTINUITY_INVALID"
+_WriterClockCode = Literal["HOST_STORE_WRITER_CLOCK_UNPROVEN", "HOST_STORE_WRITER_CLOCK_CONTINUITY_INVALID"]
+
+
+class HostStoreWriterClockError(RuntimeError):
+    """只公开时钟样本或连续性失效的固定分类。"""
+
+    def __init__(self, code: _WriterClockCode) -> None:
+        """保存无原值的固定诊断。
+
+        Args:
+            code: 当前时钟边界的闭合失败值。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.code = code
+        super().__init__(code)
+
+
+def _valid_writer_boot_id(boot: bytes) -> bool:
+    """校验非零内核启动 UUID 的原字节形状。
+
+    Args:
+        boot: 当前或历史启动 UUID。
+    Returns:
+        精确 bytes、16字节且非零时为真。
+    Raises:
+        无。
+    """
+    return type(boot) is bytes and len(boot) == len(_ZERO_WRITER_BOOT) and boot != _ZERO_WRITER_BOOT
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreClockSampleV1:
+    """同一内核坐标中的只读时钟事实。"""
+
+    boot_id: bytes
+    utc_us: int
+    monotonic_us: int
+
+    def __post_init__(self) -> None:
+        """确保有效的样本类型与原 UTC/单调范围。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            HostStoreWriterClockError: boot、UTC 或单调值无法表示。
+        """
+        if (
+            not _valid_writer_boot_id(self.boot_id) or not _in_range(self.utc_us, 0, _MAX_UTC_US)
+            or not _in_range(self.monotonic_us, 0, _I64_MAX)
+        ):
+            raise HostStoreWriterClockError(_CLOCK_UNPROVEN)
+
+
+class HostStoreClockV1:
+    """使用固有 Linux 来源的中央 owner 内部时钟。"""
+
+    def sample(self) -> HostStoreClockSampleV1:
+        """读取一对 native 时间并按整数转换到微秒。
+
+        Args:
+            无。
+        Returns:
+            严格 UUID16 及两种时间。本样本不提供业务权限。
+        Raises:
+            HostStoreWriterClockError: 原生来源、类型或时间范围无法证明。
+        """
+        try:
+            boot, utc_ns, mono_ns = process_liveness._sample_linux_host_store_clock_v1()
+        except process_liveness._LinuxHostStoreClockSourceError:
+            raise HostStoreWriterClockError(_CLOCK_UNPROVEN) from None
+        if type(utc_ns) is not int or type(mono_ns) is not int or utc_ns < 0 or mono_ns < 0:
+            raise HostStoreWriterClockError(_CLOCK_UNPROVEN)
+        return HostStoreClockSampleV1(boot, utc_ns // _NS_PER_US, mono_ns // _NS_PER_US)
+
+
+def _check_host_store_writer_clock_v1(
+    previous: WriterRecordV1, sample: HostStoreClockSampleV1, *, chain_boot_ids: frozenset[bytes],
+) -> None:
+    """纯校验给定 writer、合法样本与完整已见 boot 的连续性。
+
+    Args:
+        previous: 已从同一事务观察的原 writer projection。
+        sample: 此次首办的已核源样本。
+        chain_boot_ids: 已证健康完整链中出现过的 boot；当前层只校验值。
+    Returns:
+        无。此判断不提供后续写权限或来源证明。
+    Raises:
+        HostStoreWriterClockError: 样本无提交资格、时间回退或历史 boot 重用。
+    """
+    if (
+        type(previous) is not WriterRecordV1 or type(sample) is not HostStoreClockSampleV1
+        or type(chain_boot_ids) is not frozenset or any(not _valid_writer_boot_id(boot) for boot in chain_boot_ids)
+    ):
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+    try:
+        previous.__post_init__()
+        sample.__post_init__()
+    except (HostStoreOperationReadError, HostStoreWriterClockError):
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID) from None
+    if sample.utc_us == 0 or sample.utc_us < previous.last_committed_utc_us:
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+    if previous.writer_epoch == 0:
+        if chain_boot_ids:
+            raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+        return
+    if previous.boot_id not in chain_boot_ids:
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+    if sample.boot_id == previous.boot_id:
+        if sample.monotonic_us < previous.last_clock_monotonic_us:
+            raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+    elif sample.boot_id in chain_boot_ids:
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
