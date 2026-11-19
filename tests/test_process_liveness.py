@@ -2202,3 +2202,135 @@ def test_s3_start_identity_final_checkpoint_follows_native_close_and_encoding(mo
         liveness_module._linux_collect_metadata(4242, controls, budget)
     assert trace == ["close", "check", "encode", "check", "encode", "check", "encode", "check", "check"]
     assert _start_balance(budget) == (0, 0, 0) and budget.available_held_fds == 16384
+
+
+def _cutover_target_sample(owner_pid: int) -> liveness_module._LinuxProcessMetadataSample:
+    """从原 START 测例构造两次 observer 共用的四槽诊断事实。
+
+    Args:
+        owner_pid: 测试观察者的真实 PID。
+    Returns:
+        表示独立观察阶段的合成投影。
+    Raises:
+        StrictProcessObservationErrorV1: 测试输入与已有 START 规则不合。
+    """
+    original = _start_snapshot()
+    snapshot = replace(
+        original, target=replace(original.target, ppid=owner_pid), parent=replace(original.parent, tid=owner_pid, tgid=owner_pid),
+        executable_vnode=(6, 62, 0o100755, 1, 1000, 1000, 5, 0, 0),
+    )
+    start, credentials, parent = liveness_module._linux_build_start_identities(
+        snapshot, MagicMock(spec=liveness_module._LinuxCheckpoint), liveness_module._StrictProcessReadBudgetV1(),
+    )
+    source = liveness_module._LinuxTaskSample(
+        (snapshot.target,), tuple(
+            liveness_module._LinuxFdRow(fd, (2, 20 + fd, 0o20000 if fd != 19 else 0o140000, 1, 1000, 1000, 0, 0, 0))
+            for fd in (0, 1, 2, 19)
+        ),
+    )
+    return liveness_module._LinuxProcessMetadataSample(snapshot, None, source, start, credentials, parent)
+
+
+def test_cutover_direct_child_claims_two_samples_and_one_spent_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """保留本父原 START 结果、四槽、严格两次读取和同一累计预算。
+
+    Args:
+        monkeypatch: 用固定投影切入已分别验过的底层 reader。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 使用了额外 round、本次观察预算被重置或返回多余原值。
+    """
+    sample = _cutover_target_sample(os.getpid())
+    seen: list[tuple[int, int, int]] = []
+
+    def read(
+        *, pid: int, controls: liveness_module._LinuxTaskControls, budget: liveness_module._StrictProcessReadBudgetV1,
+    ) -> liveness_module._LinuxProcessMetadataSample:
+        """记录真实上层传入的同一 controls/budget，扣除本次合成支出。"""
+        assert pid == sample.start.pid
+        controls.check()
+        seen.append((id(controls), id(budget), budget.remaining_descriptor_visits))
+        budget.remaining_descriptor_visits -= 8
+        return sample
+
+    monkeypatch.setattr(liveness_module, "_read_linux_metadata_source", read)
+    clock = _ProbeClock()
+    clock.fixed = 4
+    observer = liveness_module.prepare_linux_cutover_direct_child_observer_v1(sample.start.pid, 19, 100, clock.epoch, clock, _ProbeCancel())
+    first = observer.observe()
+    second = observer.observe()
+    assert first == second and first.start == sample.start and first.parent == sample.parent
+    assert first.credentials == sample.credentials and first.executable_sha256 == bytes.fromhex("1" * 64)
+    assert [(row.number, row.device, row.inode) for row in first.descriptors] == [(fd, 2, 20 + fd) for fd in (0, 1, 2, 19)]
+    assert len(seen) == 2 and seen[0][:2] == seen[1][:2] and seen[0][2] - seen[1][2] == 8
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^INPUT_INVALID$"):
+        observer.observe()
+
+
+@pytest.mark.parametrize(("variant", "failure"), (
+    ("wrong-parent", "PARENT_UNPROVEN"), ("wrong-task-child", "PARENT_UNPROVEN"),
+    ("extra-fd", "FD_DRIFT"), ("missing-fd", "FD_DRIFT"), ("moved-fd", "FD_DRIFT"),
+))
+def test_cutover_bad_direct_child_or_descriptor_projection_consumes_observer(
+    monkeypatch: pytest.MonkeyPatch, variant: str, failure: str,
+) -> None:
+    """原定父子和 FD 四槽都必须通过，失败后不重采。
+
+    Args:
+        monkeypatch: 设置一次确定的底层异常投影。
+        variant: 被变造的实际父子或槽证据。
+        failure: 应成立的固定失败码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 已失证或未完整读取的原样本被接受。
+    """
+    sample = _cutover_target_sample(os.getpid())
+    if variant == "wrong-parent":
+        sample = replace(sample, parent=replace(sample.parent, start=replace(sample.parent.start, pid=1)))
+    elif variant == "wrong-task-child":
+        sample = replace(sample, task_source=replace(
+            sample.task_source, tasks=(replace(sample.metadata.target, tgid=999),),
+        ))
+    else:
+        table = sample.task_source.table
+        if variant == "extra-fd":
+            table = (*table, replace(table[-1], number=20))
+        elif variant == "missing-fd":
+            table = table[1:]
+        else:
+            table = (*table[:-1], replace(table[-1], number=20))
+        sample = replace(sample, task_source=replace(sample.task_source, table=table))
+    native_read = MagicMock(return_value=sample)
+    monkeypatch.setattr(liveness_module, "_read_linux_metadata_source", native_read)
+    clock = _ProbeClock()
+    clock.fixed = 4
+    observer = liveness_module.prepare_linux_cutover_direct_child_observer_v1(sample.start.pid, 20 if variant == "extra-fd" else 19,
+                                                                           100, clock.epoch, clock, _ProbeCancel())
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match=f"^{failure}$"):
+        observer.observe()
+    with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match="^INPUT_INVALID$"):
+        observer.observe()
+    assert native_read.call_count == 1
+
+
+def test_cutover_observer_rejects_self_malformed_controls_and_expired_clock() -> None:
+    """本地窄入口只接收真实可独占观察的整型槽和有限 controls。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 输入未核对就交还观察器。
+    """
+    clock = _ProbeClock()
+    clock.fixed = 4
+    for pid, fd, deadline, epoch, failure in (
+        (os.getpid(), 19, 100, clock.epoch, "INPUT_INVALID"), (4242, True, 100, clock.epoch, "INPUT_INVALID"),
+        (4242, 2, 100, clock.epoch, "INPUT_INVALID"), (4242, 19, 0, clock.epoch, "INPUT_INVALID"),
+        (4242, 19, 4, clock.epoch, "DEADLINE_EXCEEDED"), (4242, 19, 100, "f" * 64, "CLOCK_EPOCH_DRIFT"),
+    ):
+        with pytest.raises(liveness_module.StrictProcessObservationErrorV1, match=f"^{failure}$"):
+            liveness_module.prepare_linux_cutover_direct_child_observer_v1(pid, fd, deadline, epoch, clock, _ProbeCancel())

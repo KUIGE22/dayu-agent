@@ -9,12 +9,20 @@ import socket
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable, Sequence
-from contextlib import closing, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
+from struct import pack
+from time import monotonic_ns
 from types import SimpleNamespace
 from typing import Literal, TypeAlias, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
+
+from dayu.contracts import host_store_v3_cutover_first_frame as frames
 
 _LEAF = Path(__file__).resolve().parents[3] / "dayu/cli/workspace_migrations/host_store_v3_cutover_client.py"
 _PLATFORM_INVALID = "HOST_STORE_CUTOVER_PRIVATE_SOCKET_PLATFORM_INVALID"
@@ -402,3 +410,263 @@ class CutoverChildDescriptorTests(unittest.TestCase):
             with self.assertRaises(OSError) as captured:
                 os.fstat(fd)
             assert captured.exception.errno == errno.EBADF
+
+
+def _literal_cutover_frames() -> tuple[bytes, bytes]:
+    """给出不调用生产 codec 的首帧黄金字节。
+
+    Args:
+        无。
+    Returns:
+        54B challenge 和 115B first，含完整数值字段及固定头。
+    Raises:
+        无。
+    """
+    execution = bytes(range(1, 17))
+    nonce = bytes(range(17, 49))
+    challenge = b"DYFC\x01\x01" + execution + nonce
+    first = (
+        b"DYFC\x01\x02" + execution + nonce + bytes.fromhex("7fffffff") + b"\xbc" * 32
+        + bytes.fromhex("000000030000000000000000ffffffffffffffff0001000502")
+    )
+    return challenge, first
+
+
+def test_closed_cutover_frame_golden_and_hostile_bytes() -> None:
+    """验证两帧逐字节、全部严格键宽和原整数闭区间。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 任一原始字节或恶意变体行为漂移。
+    """
+    challenge, first = _literal_cutover_frames()
+    challenge_value = frames.HostStoreCutoverChallengeV1(bytes(range(1, 17)), bytes(range(17, 49)))
+    first_value = frames.HostStoreCutoverFirstFrameV1(
+        challenge_value.cutover_execution_id, challenge_value.nonce, (1 << 31) - 1, b"\xbc" * 32,
+        3, 0, (1 << 64) - 1, 1, 5, 2,
+    )
+    assert frames.HOST_STORE_CUTOVER_CHALLENGE_BYTES_V1 == len(challenge) == 54
+    assert frames.HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1 == len(first) == 115
+    assert frames.encode_host_store_cutover_challenge_v1(challenge_value) == challenge
+    assert frames.decode_host_store_cutover_challenge_v1(challenge) == challenge_value
+    assert frames.encode_host_store_cutover_first_frame_v1(first_value) == first
+    assert frames.decode_host_store_cutover_first_frame_v1(first) == first_value
+
+    for invalid in (challenge[:-1], challenge + b"\0", b"X" + challenge[1:], challenge[:4] + b"\x02" + challenge[5:],
+                    challenge[:5] + b"\x02" + challenge[6:],
+                    challenge[:6] + bytes(16) + challenge[22:], challenge[:22] + bytes(32)):
+        with pytest.raises(frames.HostStoreCutoverFirstFrameError, match=_PLATFORM_INVALID):
+            frames.decode_host_store_cutover_challenge_v1(invalid)
+    for offset, replacement in (
+        (0, b"\0"), (4, b"\x02"), (5, b"\x01"), (6, bytes(16)), (22, bytes(32)),
+        (54, bytes(4)), (54, bytes.fromhex("80000000")), (58, bytes(32)), (90, bytes(4)),
+        (90, bytes.fromhex("80000000")), (102, bytes(8)), (110, b"\0\x02"), (112, b"\0\x01"), (114, b"\x03"),
+    ):
+        with pytest.raises(frames.HostStoreCutoverFirstFrameError, match=_PLATFORM_INVALID):
+            frames.decode_host_store_cutover_first_frame_v1(first[:offset] + replacement + first[offset + len(replacement):])
+    for invalid in (first[:-1], first + b"\0", cast(bytes, bytearray(first))):
+        with pytest.raises(frames.HostStoreCutoverFirstFrameError, match=_PLATFORM_INVALID):
+            frames.decode_host_store_cutover_first_frame_v1(invalid)
+    for invalid in (
+        replace(first_value, pid=True), replace(first_value, fd_device=-1), replace(first_value, fd_device=1 << 64),
+        replace(first_value, client_file_sha256=b"x"), replace(first_value, sockaddr_family=socket.AF_UNIX),
+        replace(first_value, cloexec_flags=True), cast(frames.HostStoreCutoverFirstFrameV1, challenge_value),
+    ):
+        with pytest.raises(frames.HostStoreCutoverFirstFrameError, match=_PLATFORM_INVALID):
+            frames.encode_host_store_cutover_first_frame_v1(invalid)
+
+
+@pytest.mark.parametrize(
+    ("closing_mask", "final_payload", "accepted"),
+    ((select.POLLIN, b"", False), (select.POLLIN | select.POLLHUP, b"", True),
+     (select.POLLIN | select.POLLHUP, b"x", False), (select.POLLHUP, b"", True)),
+)
+def test_child_requires_actual_hup_and_preserves_one_actual_scope(
+    closing_mask: int, final_payload: bytes, accepted: bool,
+) -> None:
+    """确认子正常入口在没有 HUP 时不把空记录当父关闭。
+
+    Args:
+        closing_mask: 本次 poll 的终止状态。
+        final_payload: 带 HUP 后原 recvmsg 见到的记录。
+        accepted: 应按确切物理终态接受或拒绝。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 正常通道或拒绝未达到确切终点。
+    """
+    leaf = runpy.run_path(str(_LEAF))
+    run = leaf["_run_cutover_first_frame_child_v1"]
+    rejected = leaf["_CutoverInheritedFdError"]
+    endpoint = Mock(spec=socket.socket)
+    sent: list[bytes] = []
+    challenge, _ = _literal_cutover_frames()
+    fd_proof = SimpleNamespace(fd=7, st_dev=11, st_ino=13, sockaddr_family=1, socket_type=5,
+                               inherited_cloexec=False, restored_cloexec=True)
+    owner: list[str] = []
+    child_file_digest = b"\x65" * 32
+
+    @contextmanager
+    def inherited(argv: Sequence[str]) -> Iterator[tuple[socket.socket, SimpleNamespace]]:
+        """用显式顺序见证保留唯一原 guard 的生命周期。
+
+        Args:
+            argv: 原本只解析 FD 的入口参数。
+        Yields:
+            用于该用例的定位凭据和实际注入 socket 接口。
+        Raises:
+            AssertionError: 生命周期事件或入参有变化。
+        """
+        assert list(argv) == ["--inherited-bootstrap-fd=7"]
+        owner.append("guarded")
+        try:
+            yield cast(socket.socket, endpoint), fd_proof
+        finally:
+            owner.append("closed")
+
+    def send(wire: bytes, flags: int) -> int:
+        """记录唯一 FIRST 和发送方式。
+
+        Args:
+            wire: 应验证过的完整首帧。
+            flags: 生产发送调用的非阻塞标记。
+        Returns:
+            本次原样记录的消息大小。
+        Raises:
+            AssertionError: 首帧失序或发送方式改变。
+        """
+        assert owner == ["guarded"] and flags == socket.MSG_DONTWAIT
+        sent.append(wire)
+        return len(wire)
+
+    endpoint.send.side_effect = send
+    observe = Mock(side_effect=[select.POLLIN, select.POLLOUT, closing_mask])
+    receive = Mock(side_effect=[challenge, final_payload])
+    with patch.dict(run.__globals__, {
+        "_read_inherited_bootstrap_fd_v1": inherited,
+        "_child_leaf_sha256": Mock(return_value=child_file_digest),
+        "_child_poll": observe, "_receive_child_packet": receive,
+    }), patch.object(sys, "platform", "linux"):
+        if accepted:
+            run(["--inherited-bootstrap-fd=7"])
+        else:
+            with pytest.raises(rejected, match=_PLATFORM_INVALID):
+                run(["--inherited-bootstrap-fd=7"])
+    assert owner == ["guarded", "closed"] and len(sent) == 1
+    assert len({call.args[2] for call in observe.call_args_list + receive.call_args_list}) == 1
+    assert receive.call_count == (2 if closing_mask & select.POLLHUP else 1)
+    assert frames.decode_host_store_cutover_first_frame_v1(sent[0]) == frames.HostStoreCutoverFirstFrameV1(
+        bytes(range(1, 17)), bytes(range(17, 49)), os.getpid(), child_file_digest, 7, 11, 13, 1, 5, 2,
+    )
+
+
+def test_child_fd_guard_failure_never_imports_neutral_codec() -> None:
+    """证明原 FD 检查先执行，失败路径无业务依赖加载。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 先导入了 frame 合同或错误未映射。
+    """
+    leaf = runpy.run_path(str(_LEAF))
+    run = leaf["_run_cutover_first_frame_child_v1"]
+    rejected = leaf["_CutoverInheritedFdError"]
+    with patch("builtins.__import__", side_effect=AssertionError("unexpected import")), pytest.raises(
+        rejected, match=_PLATFORM_INVALID,
+    ):
+        run(["--inherited-bootstrap-fd=unusable"])
+
+
+def test_child_physical_digest_and_exact_file_alias_rejection(tmp_path: Path) -> None:
+    """以合成实际普通文件检验 raw bytes 和别名失败。
+
+    Args:
+        tmp_path: pytest 专属目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 脚本字节、别名、空文件或生命周期不符。
+    """
+    leaf = runpy.run_path(str(_LEAF))
+    measure = leaf["_child_leaf_sha256"]
+    rejected = leaf["_CutoverInheritedFdError"]
+    content = b"abc\n"
+    primary = tmp_path.resolve() / "synthetic.py"
+    primary.write_bytes(content)
+    alternative = primary.with_name("symlink.py")
+    alternative.symlink_to(primary)
+    deadline = monotonic_ns() + 2_000_000_000
+    with patch.dict(measure.__globals__, {"__file__": str(primary)}):
+        assert measure(deadline) == sha256(content).digest()
+        with pytest.raises(rejected, match=_PLATFORM_INVALID):
+            measure(monotonic_ns())
+        primary.write_bytes(b"")
+        with pytest.raises(rejected, match=_PLATFORM_INVALID):
+            measure(deadline)
+    with patch.dict(measure.__globals__, {"__file__": str(alternative)}), pytest.raises(rejected, match=_PLATFORM_INVALID):
+        measure(deadline)
+
+
+def test_child_discharges_every_delivered_right_before_invalid_body() -> None:
+    """真实工作区管道用于验证错误控制项的多 FD 归责和零泄漏。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 受交 FD 未关闭或者使用了错误原生 flags。
+    """
+    leaf = runpy.run_path(str(_LEAF))
+    receive = leaf["_receive_child_packet"]
+    rejected = leaf["_CutoverInheritedFdError"]
+    one, keep_one = os.pipe()
+    two, keep_two = os.pipe()
+    endpoint = Mock(spec=socket.socket)
+    abi = 0x40000000
+    ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=ii", one, two) + b"x")]
+    endpoint.recvmsg.return_value = (b"too long", ancillary, socket.MSG_TRUNC | socket.MSG_CTRUNC | abi, None)
+    try:
+        with patch.object(socket, "MSG_CMSG_CLOEXEC", abi, create=True), pytest.raises(rejected, match=_PLATFORM_INVALID):
+            receive(endpoint, 54, monotonic_ns() + 2_000_000_000)
+        endpoint.recvmsg.assert_called_once_with(54, socket.CMSG_SPACE(4), socket.MSG_DONTWAIT | abi)
+        for descriptor in (one, two):
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(descriptor)
+        assert os.fstat(keep_one) and os.fstat(keep_two)
+    finally:
+        for descriptor in (one, two, keep_one, keep_two):
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                assert exc.errno == errno.EBADF
+
+
+def test_child_poll_never_accepts_readiness_at_absolute_deadline() -> None:
+    """轮询向上取整也不会接受正好到期的实际就绪结果。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 标记、毫秒上界或最终期限核对未执行。
+    """
+    leaf = runpy.run_path(str(_LEAF))
+    wait = leaf["_child_poll"]
+    rejected = leaf["_CutoverInheritedFdError"]
+    endpoint = Mock(spec=socket.socket)
+    endpoint.fileno.return_value = 7
+    poller = Mock()
+    poller.poll.side_effect = [[], [(7, select.POLLIN)]]
+    clock = Mock(side_effect=(0, 28_000_001, 29_500_001, 30_000_001))
+    with patch.dict(wait.__globals__, {"monotonic_ns": clock}), patch.object(select, "poll", return_value=poller):
+        with pytest.raises(rejected, match=_PLATFORM_INVALID):
+            wait(endpoint, select.POLLIN, 30_000_001)
+    poller.register.assert_called_once_with(7, select.POLLIN)
+    assert [call.args for call in poller.poll.call_args_list] == [(25,), (1,)]

@@ -1,16 +1,34 @@
 """Host V3 中心 broker 的私有读取和切换传输原语。"""
 
+import os
+import select
 import socket
 import sqlite3
+import stat
+import subprocess
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
-from struct import pack
+from struct import Struct, pack
+from threading import Lock
 from typing import Callable, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
+from dayu.contracts.host_store_v3_cutover_first_frame import (
+    HOST_STORE_CUTOVER_CHALLENGE_BYTES_V1,
+    HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1,
+    HostStoreCutoverChallengeV1,
+    HostStoreCutoverFirstFrameError,
+    HostStoreCutoverFirstFrameV1,
+    decode_host_store_cutover_first_frame_v1,
+    encode_host_store_cutover_challenge_v1,
+)
+from dayu.contracts.official_launcher_evidence import (
+    HostStoreQuiescenceCancellationV1,
+    HostStoreQuiescenceMonotonicClockV1,
+)
 from dayu.host.host_store_schema import (
     HostStoreSchemaError,
     _tuple_cursor,
@@ -2073,3 +2091,561 @@ class _CutoverAdminOrdinal1ConnectionStateV2:
         """
         self._binding = self._commit = self._settlement = None
         self._phase = "INVALIDATED"
+
+
+_CUTOVER_POLL_CAP_MS = 25
+_CUTOVER_NS_PER_MS = 1_000_000
+_CUTOVER_U32_MAX = (1 << 32) - 1
+_CUTOVER_I31_MAX = (1 << 31) - 1
+_CUTOVER_U64_MAX = (1 << 64) - 1
+_CUTOVER_UCRED = Struct("=iII")
+_CUTOVER_RIGHT = Struct("=i")
+_CUTOVER_PASSCRED = 16
+_CUTOVER_CREDENTIALS = 2
+_CUTOVER_RECEIVE_CLOEXEC = 0x40000000
+_CutoverFdIdentity = tuple[int, int, int]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CutoverFirstStdioV1:
+    """父独占的 /dev/null 事实，供实际 stdio 三槽投影比对。"""
+
+    fd: int
+    identity: _CutoverFdIdentity
+
+
+def _cutover_fd_identity(info: os.stat_result) -> _CutoverFdIdentity:
+    """只投影受证 vnode 的设备、inode 及 mode。
+
+    Args:
+        info: 真实本地 FD 的 stat。
+    Returns:
+        与已接受的 Linux F0 三项等值的原值。
+    Raises:
+        无。
+    """
+    return info.st_dev, info.st_ino, info.st_mode
+
+
+def _cutover_stdio_identity(fd: int) -> _CutoverFdIdentity:
+    """校验仍独占的父 stdio 设备和打开模式。
+
+    Args:
+        fd: 原持有 /dev/null 的句柄。
+    Returns:
+        合法原设备的同代身份。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 路径、类型、真实 rdev 或 flags 不成立。
+        OSError: 本次系统读回失败。
+    """
+    import fcntl
+
+    info = os.fstat(fd)
+    if (
+        fd < _CUTOVER_SOCKET_MIN_FD or not stat.S_ISCHR(info.st_mode)
+        or (os.major(info.st_rdev), os.minor(info.st_rdev)) != (1, 3)
+        or os.get_inheritable(fd)
+        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR
+    ):
+        raise _CutoverPrivateSocketPlatformError()
+    return _cutover_fd_identity(info)
+
+
+@contextmanager
+def _open_cutover_first_stdio_v1() -> Iterator[_CutoverFirstStdioV1]:
+    """持有一次 Linux 正确的 /dev/null，供原父真实 Popen 映射三槽。
+
+    Args:
+        无。
+    Yields:
+        保留的父句柄及在 spawn 之前取得的独立 vnode。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 平台、设备、读取或关闭异常。
+    """
+    if sys.platform != "linux":
+        raise _CutoverPrivateSocketPlatformError()
+    try:
+        fd = os.open("/dev/null", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (AttributeError, OSError):
+        raise _CutoverPrivateSocketPlatformError() from None
+    try:
+        try:
+            before = _cutover_stdio_identity(fd)
+        except (AttributeError, ImportError, OSError, ValueError):
+            raise _CutoverPrivateSocketPlatformError() from None
+        yield _CutoverFirstStdioV1(fd, before)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            raise _CutoverPrivateSocketPlatformError() from None
+
+
+@dataclass(slots=True, repr=False)
+class _CutoverFirstFrameControlsV1:
+    """父两阶段及内部所有 F0 读共用的截止、取消和单调高水位。"""
+
+    deadline_monotonic_ns: int
+    epoch_sha256: str
+    clock: HostStoreQuiescenceMonotonicClockV1
+    cancellation: HostStoreQuiescenceCancellationV1
+    last_ns: int = 0
+
+    def monotonic_epoch_identity_sha256(self) -> str:
+        """返回仍与原同代期待相等的完整时钟身份。
+
+        Args:
+            无。
+        Returns:
+            同一个已验代 SHA。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 当前单调代发生变化。
+        """
+        epoch = self.clock.monotonic_epoch_identity_sha256()
+        if type(epoch) is not str or epoch != self.epoch_sha256:
+            raise _CutoverPrivateSocketPlatformError()
+        return epoch
+
+    def now_monotonic_ns(self) -> int:
+        """为父协议和原 F0 检查防止本次时钟回退。
+
+        Args:
+            无。
+        Returns:
+            仍在期限内的本次严格单调纳秒。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 当前读值回退、越界或到期。
+        """
+        now = self.clock.now_monotonic_ns()
+        if not _in_range(now, self.last_ns, self.deadline_monotonic_ns - 1):
+            raise _CutoverPrivateSocketPlatformError()
+        self.last_ns = now
+        return now
+
+    def wait_until_monotonic_ns(
+        self, *, target_monotonic_ns: int, cancellation: HostStoreQuiescenceCancellationV1,
+    ) -> None:
+        """拒绝通过 F0 时钟协议另起等待，父端使用同限 poll。
+
+        Args:
+            target_monotonic_ns: 接口的目标时钟值。
+            cancellation: 接口的取消源。
+        Returns:
+            无。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 此切片没有额外等待入口。
+        """
+        raise _CutoverPrivateSocketPlatformError()
+
+    def remaining_ns(self) -> int:
+        """检查当前取消和时钟代，返回当前连接的剩余时间。
+
+        Args:
+            无。
+        Returns:
+            当前严格为正的剩余纳秒。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 取消、期限或时钟接缝失证。
+        """
+        try:
+            self.cancellation.raise_if_cancelled()
+            self.monotonic_epoch_identity_sha256()
+            now = self.now_monotonic_ns()
+            self.monotonic_epoch_identity_sha256()
+        except Exception:
+            raise _CutoverPrivateSocketPlatformError() from None
+        return self.deadline_monotonic_ns - now
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CutoverFirstChallengeFactsV1:
+    """只读保存已实际排队的原连接和挑战事实。"""
+
+    server: socket.socket
+    child: socket.socket
+    server_identity: _CutoverFdIdentity
+    child_identity: _CutoverFdIdentity
+    child_fd: int
+    controls: _CutoverFirstFrameControlsV1
+    challenge: HostStoreCutoverChallengeV1
+    owner_pid: int
+
+
+class _CutoverFirstChallengeMintV1:
+    """本模块内真实排队路径的签发标记。"""
+
+    __slots__ = ()
+
+
+_CUTOVER_FIRST_CHALLENGE_MINT = _CutoverFirstChallengeMintV1()
+
+
+class _CutoverFirstChallengePendingV1:
+    """同一父持有 pair 的一次性非终态，不可复制、重建或线传。"""
+
+    __slots__ = ("__facts", "__owner_pid", "__lock")
+
+    def __init__(self, mint: _CutoverFirstChallengeMintV1, facts: _CutoverFirstChallengeFactsV1) -> None:
+        """仅由本模块验证后的真实排队路径建立一次会话。
+
+        Args:
+            mint: 原排队位置持有的唯一签发标记。
+            facts: 已排队后冻结的同连接事实。
+        Returns:
+            无。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 调用不是原排队签发路径。
+        """
+        if mint is not _CUTOVER_FIRST_CHALLENGE_MINT:
+            raise _CutoverPrivateSocketPlatformError()
+        self.__facts: _CutoverFirstChallengeFactsV1 | None = facts
+        self.__owner_pid = facts.owner_pid
+        self.__lock = Lock()
+
+    def _consume(self) -> _CutoverFirstChallengeFactsV1:
+        """仅允许原父取得一次真实事实，交出后立即失效。
+
+        Args:
+            无。
+        Returns:
+            本连接的只读事实，后续全部核验由同一父继续。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 此状态已消费或不归当前父。
+        """
+        if os.getpid() != self.__owner_pid:
+            raise _CutoverPrivateSocketPlatformError()
+        with self.__lock:
+            facts, self.__facts = self.__facts, None
+        if facts is None:
+            raise _CutoverPrivateSocketPlatformError()
+        return facts
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        """防止同一排队 challenge 被同进程复制或跨执行恢复。
+
+        Args:
+            protocol: Python 序列化协议版本。
+        Returns:
+            无。
+        Raises:
+            _CutoverPrivateSocketPlatformError: 此持有态不可导出。
+        """
+        raise _CutoverPrivateSocketPlatformError()
+
+
+def _cutover_check_endpoint(endpoint: socket.socket, passcred: int) -> _CutoverFdIdentity:
+    """用真实 fd/readback 证明原匿名顺序包端及选定 credentials 状态。
+
+    Args:
+        endpoint: 本地原 pair 的一个端点。
+        passcred: 要求的内核 SO_PASSCRED 布尔投影。
+    Returns:
+        原端点的受证 vnode。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 任一真实属性不成立。
+        OSError: 系统读回失败。
+    """
+    fd = endpoint.fileno()
+    if fd < _CUTOVER_SOCKET_MIN_FD:
+        raise _CutoverPrivateSocketPlatformError()
+    info = os.fstat(fd)
+    name = endpoint.getsockname()
+    peer = endpoint.getpeername()
+    if (
+        not stat.S_ISSOCK(info.st_mode) or os.get_inheritable(fd)
+        or not ((type(name) is str and name == "") or (type(name) is bytes and name == b""))
+        or not ((type(peer) is str and peer == "") or (type(peer) is bytes and peer == b""))
+        or endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
+        or endpoint.getsockopt(socket.SOL_SOCKET, _CUTOVER_PASSCRED) != passcred
+    ):
+        raise _CutoverPrivateSocketPlatformError()
+    return _cutover_fd_identity(info)
+
+
+def _queue_cutover_first_challenge_v1(
+    server: socket.socket, child: socket.socket, *, cutover_execution_id: bytes,
+    deadline_monotonic_ns: int, expected_monotonic_epoch_identity_sha256: str,
+    clock: HostStoreQuiescenceMonotonicClockV1, cancellation: HostStoreQuiescenceCancellationV1,
+) -> _CutoverFirstChallengePendingV1:
+    """在同一实际匿名 pair 上先排队，后开启逐包 credentials。
+
+    Args:
+        server: 已由实际父端 private pair owner 创建的保留端。
+        child: 仅允许被实际直系子继承的原端。
+        cutover_execution_id: 父端独立确认的本次执行 ID。
+        deadline_monotonic_ns: 同阶段共享的绝对截止纳秒。
+        expected_monotonic_epoch_identity_sha256: 本次原单调代。
+        clock: 当前父同代单调源。
+        cancellation: 同一个父端取消源。
+    Returns:
+        只能用一次的本地父态。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 平台、窗口、端点或实际发包不成立。
+    """
+    controls = _CutoverFirstFrameControlsV1(deadline_monotonic_ns, expected_monotonic_epoch_identity_sha256, clock, cancellation)
+    ready = False
+    try:
+        process_liveness.verify_linux_cutover_first_frame_profile_v1(
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            expected_monotonic_epoch_identity_sha256=expected_monotonic_epoch_identity_sha256,
+            clock=controls, cancellation=cancellation,
+        )
+        if (
+            getattr(socket, "SO_PASSCRED", None) != _CUTOVER_PASSCRED
+            or getattr(socket, "SCM_CREDENTIALS", None) != _CUTOVER_CREDENTIALS
+            or getattr(socket, "MSG_CMSG_CLOEXEC", None) != _CUTOVER_RECEIVE_CLOEXEC
+            or not callable(getattr(os, "waitid", None))
+            or not _is_bytes(cutover_execution_id, 16) or cutover_execution_id == bytes(16)
+        ):
+            raise _CutoverPrivateSocketPlatformError()
+        server_identity = _cutover_check_endpoint(server, 0)
+        child_identity = _cutover_check_endpoint(child, 0)
+        if server_identity == child_identity:
+            raise _CutoverPrivateSocketPlatformError()
+        child_fd = child.fileno()
+        controls.remaining_ns()
+        challenge = HostStoreCutoverChallengeV1(cutover_execution_id, os.urandom(32))
+        raw = encode_host_store_cutover_challenge_v1(challenge)
+        if server.send(raw, socket.MSG_DONTWAIT) != HOST_STORE_CUTOVER_CHALLENGE_BYTES_V1:
+            raise _CutoverPrivateSocketPlatformError()
+        controls.remaining_ns()
+        if _cutover_check_endpoint(server, 0) != server_identity or _cutover_check_endpoint(child, 0) != child_identity:
+            raise _CutoverPrivateSocketPlatformError()
+        server.setsockopt(socket.SOL_SOCKET, _CUTOVER_PASSCRED, 1)
+        if _cutover_check_endpoint(server, 1) != server_identity:
+            raise _CutoverPrivateSocketPlatformError()
+        controls.remaining_ns()
+        facts = _CutoverFirstChallengeFactsV1(
+            server, child, server_identity, child_identity, child_fd, controls, challenge, os.getpid(),
+        )
+        result = _CutoverFirstChallengePendingV1(_CUTOVER_FIRST_CHALLENGE_MINT, facts)
+        ready = True
+        return result
+    except (AttributeError, OSError, ValueError, process_liveness.StrictProcessObservationErrorV1):
+        raise _CutoverPrivateSocketPlatformError() from None
+    finally:
+        if not ready:
+            with ExitStack() as owned:
+                owned.callback(_close_cutover_endpoint, server)
+                owned.callback(_close_cutover_endpoint, child)
+
+
+def _cutover_live_unreaped_child(process: subprocess.Popen[bytes]) -> None:
+    """只证明此实际子仍活，保留由同一 owner 之后回收的权利。
+
+    Args:
+        process: 本次父实际启动的唯一 Popen。
+    Returns:
+        无。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 无可保留的原 child。
+        OSError: 原 waitid 失败。
+    """
+    wait_only = cast(Callable[[int, int, int], tuple[int, ...] | None], getattr(os, "waitid", None))
+    if (
+        type(process) is not subprocess.Popen or process.returncode is not None
+        or not _in_range(process.pid, 1, _CUTOVER_I31_MAX)
+        or wait_only(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    ):
+        raise _CutoverPrivateSocketPlatformError()
+
+
+def _cutover_wait_packet(poller: select.poll, fd: int, controls: _CutoverFirstFrameControlsV1) -> None:
+    """等原首包已到，保持未 consume，等待只受同一绝对期限限制。
+
+    Args:
+        poller: 只登记原父端。
+        fd: 原父端数字槽。
+        controls: 该连接唯一绝对期限和取消。
+    Returns:
+        已确认原首包可读。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 错端点、死亡、控制或错误就绪。
+        OSError: poll 系统故障。
+    """
+    while True:
+        remaining = controls.remaining_ns()
+        timeout = min(_CUTOVER_POLL_CAP_MS, (remaining + _CUTOVER_NS_PER_MS - 1) // _CUTOVER_NS_PER_MS)
+        events = poller.poll(timeout)
+        controls.remaining_ns()
+        if events:
+            if len(events) != 1 or events[0][0] != fd:
+                raise _CutoverPrivateSocketPlatformError()
+            flags = events[0][1]
+            if flags != select.POLLIN:
+                raise _CutoverPrivateSocketPlatformError()
+            return
+
+
+def _cutover_close_received_rights(ancillary: list[tuple[int, int, bytes]]) -> None:
+    """归责本包所有实际由内核交给 CPython 的可完整 native int。
+
+    Args:
+        ancillary: CPython 实际返回的受 cap 控制项，可能同时被截断。
+    Returns:
+        无。实际收到的原 FD 都已尝试关闭。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 至少一个应回收的 FD 关闭失败。
+    """
+    failed = False
+    for level, kind, payload in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            for offset in range(0, len(payload) - _CUTOVER_RIGHT.size + 1, _CUTOVER_RIGHT.size):
+                fd = _CUTOVER_RIGHT.unpack_from(payload, offset)[0]
+                try:
+                    os.close(fd)
+                except OSError:
+                    failed = True
+    if failed:
+        raise _CutoverPrivateSocketPlatformError()
+
+
+def _cutover_receive_first_frame(server: socket.socket) -> tuple[HostStoreCutoverFirstFrameV1, tuple[int, int, int]]:
+    """只读一包并立即归责实际 FD，然后核鉴别信息与原 wire。
+
+    Args:
+        server: 本次父拥有的已就绪原端点，SO_PASSCRED=1。
+    Returns:
+        经共享解码的 FIRST 和本包真实 (PID,UID,GID)。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 包形态、附带凭据或归责失败。
+        OSError: 当前真实 recvmsg 失败。
+    """
+    cap = socket.CMSG_SPACE(_CUTOVER_UCRED.size) + socket.CMSG_SPACE(_CUTOVER_RIGHT.size)
+    packet = server.recvmsg(
+        HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1, cap, socket.MSG_DONTWAIT | _CUTOVER_RECEIVE_CLOEXEC,
+    )
+    # 默认 CPython 回收构造返回值失败时的 rights。已返回的项不跨时钟或取消检查。
+    try:
+        raw, ancillary, flags, address = packet
+    finally:
+        _cutover_close_received_rights(packet[1])
+    if flags not in (0, _CUTOVER_RECEIVE_CLOEXEC) or address not in (None, "", b"") or len(ancillary) != 1:
+        raise _CutoverPrivateSocketPlatformError()
+    level, kind, payload = ancillary[0]
+    if (level, kind) != (socket.SOL_SOCKET, _CUTOVER_CREDENTIALS) or len(payload) != _CUTOVER_UCRED.size:
+        raise _CutoverPrivateSocketPlatformError()
+    try:
+        frame = decode_host_store_cutover_first_frame_v1(raw)
+    except HostStoreCutoverFirstFrameError:
+        raise _CutoverPrivateSocketPlatformError() from None
+    pid, uid, gid = _CUTOVER_UCRED.unpack(payload)
+    return frame, (pid, uid, gid)
+
+
+def _cutover_matching_observation(
+    observed: process_liveness.StrictLinuxCutoverDirectChildObservationV1, facts: _CutoverFirstChallengeFactsV1,
+    stdio: _CutoverFirstStdioV1, executable_sha256: bytes, executable_vnode: tuple[int, int], uid: int, gid: int,
+) -> None:
+    """核原生父进程证据和四槽的独立预计，保留严格同默认凭据。
+
+    Args:
+        observed: 同一 raw critical section 取的真实 F0 投影。
+        facts: 父排队时留存的原 pair。
+        stdio: 父排队前持有的独立标准设备。
+        executable_sha256: 独立可信解释器的原生 bytes SHA。
+        executable_vnode: 独立解释器的 dev/ino。
+        uid: 已明确选择的 workspace owner uid。
+        gid: 已明确选择的 workspace owner gid。
+    Returns:
+        无。该轮完全比对。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 进程或数字槽证据不一。
+    """
+    creds = observed.credentials
+    descriptor_set = tuple((entry.device, entry.inode, entry.mode) for entry in observed.descriptors)
+    if (
+        observed.parent.start.pid != facts.owner_pid
+        or observed.executable_sha256 != executable_sha256 or observed.executable_vnode[:2] != executable_vnode
+        or (creds.real_uid, creds.effective_uid, creds.saved_uid, creds.fs_uid) != (uid, uid, uid, uid)
+        or (creds.real_gid, creds.effective_gid, creds.saved_gid, creds.fs_gid) != (gid, gid, gid, gid)
+        or descriptor_set != (stdio.identity, stdio.identity, stdio.identity, facts.child_identity)
+    ):
+        raise _CutoverPrivateSocketPlatformError()
+
+
+def _observe_cutover_first_frame_v1(
+    pending: _CutoverFirstChallengePendingV1, process: subprocess.Popen[bytes], *,
+    stdio: _CutoverFirstStdioV1, expected_child_file_sha256: bytes, expected_executable_sha256: bytes,
+    expected_executable_dev_inode: tuple[int, int], expected_uid: int, expected_gid: int,
+) -> process_liveness.StrictLinuxCutoverDirectChildObservationV1:
+    """同一父进程先核源、收原包、再核源，成功保持原匿名 channel。
+
+    Args:
+        pending: 只可消费一次、实际在本父发送的待确认状态。
+        process: 本父已经 exec 的原 direct Popen；生命周期仍由父独占。
+        stdio: 在 spawn 前实际持有的独立 /dev/null。
+        expected_child_file_sha256: 父另证的实际安装 #7 原文件摘要。
+        expected_executable_sha256: 父另证的实际安装解释器原字节摘要。
+        expected_executable_dev_inode: 已核解释器的 dev/ino。
+        expected_uid: 真实 workspace owner uid。
+        expected_gid: 真实 workspace owner gid。
+    Returns:
+        父持真实匿名端点并得到完全相同的双轮局部事实。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 任一实际来源或期限不成立。
+    """
+    if type(pending) is not _CutoverFirstChallengePendingV1:
+        raise _CutoverPrivateSocketPlatformError()
+    facts = pending._consume()
+    ready = False
+    server, controls = facts.server, facts.controls
+    try:
+        controls.remaining_ns()
+        if (
+            facts.child.fileno() != -1 or _cutover_check_endpoint(server, 1) != facts.server_identity
+            or type(stdio) is not _CutoverFirstStdioV1 or _cutover_stdio_identity(stdio.fd) != stdio.identity
+            or not _admin_nonzero_sha(expected_child_file_sha256) or not _admin_nonzero_sha(expected_executable_sha256)
+            or type(expected_executable_dev_inode) is not tuple or len(expected_executable_dev_inode) != 2
+            or not _in_range(expected_executable_dev_inode[0], 0, _CUTOVER_U64_MAX)
+            or not _in_range(expected_executable_dev_inode[1], 1, _CUTOVER_U64_MAX)
+            or not _in_range(expected_uid, 1, _CUTOVER_U32_MAX) or not _in_range(expected_gid, 0, _CUTOVER_U32_MAX)
+            or (expected_uid, expected_gid) != (os.geteuid(), os.getegid())
+        ):
+            raise _CutoverPrivateSocketPlatformError()
+        _cutover_live_unreaped_child(process)
+        fd = server.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        _cutover_wait_packet(poller, fd, controls)
+        observer = process_liveness.prepare_linux_cutover_direct_child_observer_v1(
+            process.pid, facts.child_fd, controls.deadline_monotonic_ns, controls.epoch_sha256, controls, controls.cancellation,
+        )
+        first = observer.observe()
+        _cutover_matching_observation(
+            first, facts, stdio, expected_executable_sha256, expected_executable_dev_inode, expected_uid, expected_gid,
+        )
+        controls.remaining_ns()
+        frame, credentials = _cutover_receive_first_frame(server)
+        controls.remaining_ns()
+        challenge = facts.challenge
+        if (
+            credentials != (process.pid, expected_uid, expected_gid) or frame.pid != process.pid
+            or frame.cutover_execution_id != challenge.cutover_execution_id or frame.nonce != challenge.nonce
+            or frame.client_file_sha256 != expected_child_file_sha256 or frame.bootstrap_fd != facts.child_fd
+            or (frame.fd_device, frame.fd_inode) != facts.child_identity[:2]
+        ):
+            raise _CutoverPrivateSocketPlatformError()
+        second = observer.observe()
+        if (
+            second != first or _cutover_check_endpoint(server, 1) != facts.server_identity
+            or _cutover_stdio_identity(stdio.fd) != stdio.identity
+        ):
+            raise _CutoverPrivateSocketPlatformError()
+        _cutover_live_unreaped_child(process)
+        controls.remaining_ns()
+        if poller.poll(0):
+            raise _CutoverPrivateSocketPlatformError()
+        server.setsockopt(socket.SOL_SOCKET, _CUTOVER_PASSCRED, 0)
+        if _cutover_check_endpoint(server, 0) != facts.server_identity:
+            raise _CutoverPrivateSocketPlatformError()
+        controls.remaining_ns()
+        ready = True
+        return second
+    except (AttributeError, OSError, ValueError, process_liveness.StrictProcessObservationErrorV1):
+        raise _CutoverPrivateSocketPlatformError() from None
+    finally:
+        if not ready:
+            with ExitStack() as owned:
+                owned.callback(_close_cutover_endpoint, server)
+                owned.callback(_close_cutover_endpoint, facts.child)

@@ -50,7 +50,7 @@ V3 writer 的 Linux ARM64 时钟由当前进程的 leader 采样。它在同一�
 
 `host_store_v3_operation_contracts.py` 固定 44 项操作顺序和九项私有读合同。中心 broker 的私有读处理函数使用已建立的 SQLite 只读快照，核验原 V3 目录、读取十九列 writer，以及读取 Session、并发 lane 和待办摘要。Session 观察隐藏完整清理墓碑。两类列表按原库 BINARY 规则排序有界主键，再在同一快照逐行读取观察字段。并发读使用 owner 已解析的生效配置并计入实际 permit，待办摘要保留原正文和交付上下文。字符列按原库编码严格解码，重测 UTF-8 上限。RUN 读取在同一快照核对 writer epoch 和 receipt-chain head，以原生 BINARY 窄键排序后逐主键读回十九个公开字段，隐藏未发布父行。当前 P0 启动返回 `NOT_ACTIVATED`，操作目录报告剩余 35 项。
 
-私有切换传输原语使用匿名 AF_UNIX SEQPACKET socketpair。Linux 创建时原子设置 CLOEXEC，Darwin 逐端设置并读回。平台或内核无法证明该通道时固定拒绝。切换子端核对唯一原继承 FD，恢复 CLOEXEC 后才交还端点及本地读回；失败由当前 owner 关闭所选 FD。这组原语尚处于机械资格范围，P0 console 保持原 stub。
+私有切换传输原语使用匿名 AF_UNIX SEQPACKET socketpair。Linux 创建时原子设置 CLOEXEC，Darwin 逐端设置并读回。平台或内核无法证明该通道时固定拒绝。切换子端核对唯一原继承 FD，恢复 CLOEXEC 后才交还端点及本地读回；失败由当前 owner 关闭所选 FD。父端在同一匿名通道先排入 54 字节挑战，随后启用 Linux 逐包凭据。实际子端完成唯一 FD 和 CLOEXEC 核验后，使用共享 115 字节编解码器回送首帧。父端在收包前后用原 F0 观察同一个仍未回收的直系子，核验实际父子、解释器、三个标准槽和原 bootstrap 槽。子端等待原通道真实关闭才退出。当前 P0 console 返回 `NOT_ACTIVATED`，切换首帧不签发 ADMIN。
 
 `host_store_schema_fence.py` 在规范 Host 数据库的父目录验证并持有 `.host_store_schema_generation.lock`。独占初始化须持有原维护范围和本进程的私有创建掩码授权。普通获取只打开已有锁，可按操作要求选择共享或独占模式。进程在获取时复核原 F0 数据库槽位，持有期内复核祖先及锁 inode。fork 子进程只关闭继承副本，父进程继续持锁。此模块目前由合成测试调用。
 

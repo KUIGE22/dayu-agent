@@ -3624,3 +3624,153 @@ def _read_linux_self_metadata_source(
     except _LinuxTaskSourceError as error:
         code = error.code
     raise StrictProcessObservationErrorV1(detail_code=code, pid=known_pid, tid=None, fd=None)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StrictLinuxCutoverDirectChildFdV1:
+    """实际目标 FD 数字槽和 kernel stat 的受限投影。"""
+
+    number: int
+    device: int
+    inode: int
+    mode: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StrictLinuxCutoverDirectChildObservationV1:
+    """已知直系子进程的原生 START、执行文件和四槽 FD 事实。"""
+
+    start: StrictProcessStartIdentityV1
+    credentials: StrictProcessCredentialsV1
+    parent: StrictProcessParentIdentityV1
+    executable_vnode: tuple[int, ...]
+    executable_sha256: bytes
+    descriptors: tuple[StrictLinuxCutoverDirectChildFdV1, ...]
+
+
+class LinuxCutoverDirectChildObserverV1:
+    """让同一父进程在同一累计读预算内顺序观察同一已知 child 两次。"""
+
+    __slots__ = ("_pid", "_bootstrap_fd", "_owner_pid", "_controls", "_budget", "_remaining")
+
+    def __init__(self, pid: int, bootstrap_fd: int, controls: _LinuxTaskControls) -> None:
+        """私有工厂在验证输入后建立同一观察 scope。
+
+        Args:
+            pid: 当前父进程持有的实际 direct child PID。
+            bootstrap_fd: 要证明的唯一非标准槽。
+            controls: 两次共享的 clock/cancellation/absolute deadline。
+        Returns:
+            无。
+        Raises:
+            无。形式检查由工厂执行。
+        """
+        self._pid = pid
+        self._bootstrap_fd = bootstrap_fd
+        self._owner_pid = os.getpid()
+        self._controls = controls
+        self._budget = _StrictProcessReadBudgetV1()
+        self._remaining = 2
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        """拒绝复制、序列化或恢复观察 scope。
+
+        Args:
+            protocol: Python 复制协议版本。
+        Returns:
+            无。
+        Raises:
+            StrictProcessObservationErrorV1: 序列化请求不可用。
+        """
+        raise StrictProcessObservationErrorV1(detail_code="INPUT_INVALID", pid=None, tid=None, fd=None)
+
+    def observe(self) -> StrictLinuxCutoverDirectChildObservationV1:
+        """用原 F0 全轮取下一份真实子证据，任何失败终止此观察器。
+
+        Args:
+            无。
+        Returns:
+            不含路径、raw proc 或持有描述符的冻结真值。
+        Raises:
+            StrictProcessObservationErrorV1: 调用序位、源、父子身份或槽位异常。
+        """
+        pid = self._pid
+        if self._remaining <= 0 or os.getpid() != self._owner_pid:
+            raise StrictProcessObservationErrorV1(detail_code="INPUT_INVALID", pid=pid, tid=None, fd=None)
+        remaining = self._remaining - 1
+        self._remaining = 0
+        sample = _read_linux_metadata_source(pid=pid, controls=self._controls, budget=self._budget)
+        if (
+            sample.start.pid != pid or sample.metadata.target.tid != pid or sample.parent.start.pid != self._owner_pid
+            or not sample.task_source.tasks
+            or any(task.tgid != pid or task.ppid != self._owner_pid or task.dead for task in sample.task_source.tasks)
+        ):
+            raise StrictProcessObservationErrorV1(detail_code="PARENT_UNPROVEN", pid=pid, tid=None, fd=None)
+        descriptors = sample.task_source.table
+        if tuple(entry.number for entry in descriptors) != (0, 1, 2, self._bootstrap_fd):
+            raise StrictProcessObservationErrorV1(detail_code="FD_DRIFT", pid=pid, tid=None, fd=None)
+        result = StrictLinuxCutoverDirectChildObservationV1(
+            sample.start, sample.credentials, sample.parent, sample.metadata.executable_vnode,
+            bytes.fromhex(sample.metadata.executable_full_bytes_sha256),
+            tuple(StrictLinuxCutoverDirectChildFdV1(entry.number, *entry.stat_identity[:3]) for entry in descriptors),
+        )
+        _strict_argument_checkpoint(self._controls, pid)
+        self._remaining = remaining
+        return result
+
+
+def verify_linux_cutover_first_frame_profile_v1(
+    *, deadline_monotonic_ns: int, expected_monotonic_epoch_identity_sha256: str,
+    clock: HostStoreQuiescenceMonotonicClockV1, cancellation: HostStoreQuiescenceCancellationV1,
+) -> None:
+    """复用原 F0 native 平台检查，在发送挑战之前拒绝其它平台。
+
+    Args:
+        deadline_monotonic_ns: 当前连接共用的绝对截止。
+        expected_monotonic_epoch_identity_sha256: 已独立选择的当前时钟代。
+        clock: 当前父进程同代单调源。
+        cancellation: 当前一次连接的取消源。
+    Returns:
+        无。
+    Raises:
+        StrictProcessObservationErrorV1: 平台、时钟或取消失证。
+    """
+    controls = _LinuxTaskControls(deadline_monotonic_ns, expected_monotonic_epoch_identity_sha256, clock, cancellation)
+    try:
+        _linux_validate_task_controls(controls)
+        _linux_metadata_profile(_LinuxMetadataControls(controls, None))
+    except _LinuxTaskSourceError as error:
+        raise StrictProcessObservationErrorV1(detail_code=error.code, pid=None, tid=None, fd=None) from None
+
+
+def prepare_linux_cutover_direct_child_observer_v1(
+    pid: int, bootstrap_fd: int, deadline_monotonic_ns: int, expected_monotonic_epoch_identity_sha256: str,
+    clock: HostStoreQuiescenceMonotonicClockV1, cancellation: HostStoreQuiescenceCancellationV1,
+) -> LinuxCutoverDirectChildObserverV1:
+    """为实际 Popen known child 初始化原生双观察能力。
+
+    Args:
+        pid: 通过实际父端选择的 direct child PID。
+        bootstrap_fd: 原 inherited socket 的数字位置。
+        deadline_monotonic_ns: 同一次父端的绝对截止。
+        expected_monotonic_epoch_identity_sha256: 本次同代时钟身份。
+        clock: 本次受证单调源。
+        cancellation: 该连接唯一取消源。
+    Returns:
+        同父进程私有的不可导出双观察器。
+    Raises:
+        StrictProcessObservationErrorV1: 槽位、PID 或 controls 非法。
+    """
+    controls = _LinuxTaskControls(deadline_monotonic_ns, expected_monotonic_epoch_identity_sha256, clock, cancellation)
+    valid_pid = pid if type(pid) is int and 1 <= pid <= _LINUX_TASK_MAX_I31 else None
+    try:
+        _linux_validate_task_input(pid, controls)
+        if (
+            type(bootstrap_fd) is not int or not 3 <= bootstrap_fd <= _LINUX_TASK_MAX_I31
+            or pid == os.getpid()
+        ):
+            raise _LinuxTaskSourceError("INPUT_INVALID")
+        _strict_argument_checkpoint(controls, pid)
+    except _LinuxTaskSourceError as error:
+        raise StrictProcessObservationErrorV1(detail_code=error.code, pid=valid_pid, tid=None, fd=None) from None
+    return LinuxCutoverDirectChildObserverV1(pid, bootstrap_fd, controls)

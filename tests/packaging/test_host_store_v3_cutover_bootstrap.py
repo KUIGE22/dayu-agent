@@ -1,17 +1,28 @@
 """验证 Host V3 私有传输父端、真实继承及单叶离线打包证明。"""
 
+import csv
 import errno
 import os
+import select
 import socket
+import stat
+import subprocess
 import sys
+import time
+from base64 import urlsafe_b64encode
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
+from struct import Struct
 from zipfile import ZipFile
 
 import pytest
 
+from dayu import process_liveness
+from dayu.contracts.official_launcher_evidence import HostStoreQuiescenceCancellationV1
 from dayu.packaging.host_store_v3 import runtime_broker_handlers as handlers
 from tests.cli.workspace_migrations.test_host_store_v3_cutover_client import _assert_direct_child
 from test_host_store_v3_package_distribution import (
@@ -31,6 +42,22 @@ _PLATFORM_INVALID = "^HOST_STORE_CUTOVER_PRIVATE_SOCKET_PLATFORM_INVALID$"
 _NATIVE_UNSUPPORTED = (errno.EPROTONOSUPPORT, errno.EPROTOTYPE, errno.EAFNOSUPPORT, errno.ENOSYS)
 _TEST_LINUX_ATOMIC_FLAG = 0x80000
 _CHILD_LEAF = "dayu/cli/workspace_migrations/host_store_v3_cutover_client.py"
+_COMMON_CODEC = "dayu/contracts/host_store_v3_cutover_first_frame.py"
+_SYNTHETIC_EPOCH = sha256(b"first-frame-test-local-monotonic").hexdigest()
+_FIRST_FRAME_AUDIT = """import sys
+forbidden = {'socket.__new__', 'socket.bind', 'socket.connect', 'sqlite3.connect', 'subprocess.Popen',
+             'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.exec'}
+attempted = []
+def audit(event, args):
+    if event in forbidden:
+        attempted.append(event)
+        raise RuntimeError('unexpected resource')
+sys.addaudithook(audit)
+from dayu.contracts.host_store_v3_cutover_first_frame import HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1
+assert HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1 == 115
+assert not attempted
+assert not any(name == 'dayu.host' or name == 'dayu.cli' or name.startswith('dayu.services') for name in sys.modules)
+"""
 _SOURCE_PARENT = Path("/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp")
 _TRANSPORT_WORKTREES = (
     _SOURCE_PARENT / "Primary-Host-V3-Private-Transport-worktree-20261120",
@@ -279,9 +306,9 @@ def test_exact_cutover_leaf_independent_offline_wheel(tmp_path: Path) -> None:
             (stage / name).mkdir(mode=0o700)
         source_dir, wheel_dir, venv = stage / "source", stage / "wheel", stage / "venv"
         with _hold_source(root) as original:
-            leaf = _read_fd(original.files[_CHILD_LEAF])
-            pin = sha256(leaf).hexdigest()
-            assert [row.sha256 for row in original.rows if row.path == _CHILD_LEAF] == [pin]
+            expected_files = {path: _read_fd(original.files[path]) for path in (_CHILD_LEAF, _COMMON_CODEC)}
+            for path, raw in expected_files.items():
+                assert [row.sha256 for row in original.rows if row.path == path] == [sha256(raw).hexdigest()]
             _copy_source(original, source_dir)
             with _hold_source(root) as second:
                 assert second.rows == original.rows
@@ -296,15 +323,35 @@ def test_exact_cutover_leaf_independent_offline_wheel(tmp_path: Path) -> None:
                 wheels = list(wheel_dir.glob("*.whl"))
                 assert len(wheels) == 1
                 with ZipFile(wheels[0]) as archive:
-                    assert archive.namelist().count(_CHILD_LEAF) == 1
-                    assert archive.read(_CHILD_LEAF) == leaf
+                    for path, raw in expected_files.items():
+                        assert archive.namelist().count(path) == 1
+                        assert archive.read(path) == raw
                 _run_stage((
                     str(venv / "bin/python"), "-I", "-B", "-m", "pip", "install", "--no-deps", "--no-index",
                     "--disable-pip-version-check", "--no-cache-dir", "--no-compile", str(wheels[0]),
                 ), environment)
-                installed = list((venv / "lib").glob("python*/site-packages/" + _CHILD_LEAF))
-                assert len(installed) == 1 and not installed[0].is_symlink()
-                assert installed[0].read_bytes() == leaf and sha256(installed[0].read_bytes()).hexdigest() == pin
+                site_paths = tuple((venv / "lib").glob("python*/site-packages"))
+                assert len(site_paths) == 1
+                site = site_paths[0]
+                records = tuple(site.glob("dayu_agent-*.dist-info/RECORD"))
+                assert len(records) == 1
+                with records[0].open(encoding="utf-8", newline="") as record:
+                    rows = tuple(csv.reader(record))
+                for path, raw in expected_files.items():
+                    installed = site / path
+                    assert not installed.is_symlink() and installed.read_bytes() == raw
+                    token = urlsafe_b64encode(sha256(raw).digest()).rstrip(b"=").decode("ascii")
+                    assert [row for row in rows if row[0] == path] == [[path, "sha256=" + token, str(len(raw))]]
+                interpreter = venv / "bin/python"
+                _run_stage((str(interpreter), "-I", "-B", "-c", _FIRST_FRAME_AUDIT), environment)
+                if _qualified_installed_first_frame_profile():
+                    installed_child = site / _CHILD_LEAF
+                    expected_sha = sha256(expected_files[_CHILD_LEAF]).digest()
+                    homedir = stage / "home"
+                    for outcome in ("accept", "wrong_sender", "expired"):
+                        _run_installed_cutover_first_frame(interpreter, installed_child, expected_sha, home=homedir, outcome=outcome)
+                    wrong_sha = bytes((expected_sha[0] ^ 1,)) + expected_sha[1:]
+                    _run_installed_cutover_first_frame(interpreter, installed_child, wrong_sha, home=homedir, outcome="reject")
                 console = _record(_run_stage((str(venv / "bin/dayu-host-store-v3"),), environment))
                 assert console["stdout"] == _recipe()["runtime_success_stdout"].replace("\\n", "\n")
                 assert console["stderr"] == ""
@@ -312,3 +359,201 @@ def test_exact_cutover_leaf_independent_offline_wheel(tmp_path: Path) -> None:
                 with _hold_source(root) as postflight:
                     assert postflight.rows == original.rows
     assert not stage.exists()
+
+
+class _SyntheticFirstFrameClock:
+    """真实单调时间与本次合成测试的稳定代。"""
+
+    def monotonic_epoch_identity_sha256(self) -> str:
+        """返回稳定合成时钟代。无输入，无异常。"""
+        return _SYNTHETIC_EPOCH
+
+    def now_monotonic_ns(self) -> int:
+        """返回原系统单调纳秒。无输入，无异常。"""
+        return time.monotonic_ns()
+
+    def wait_until_monotonic_ns(
+        self, *, target_monotonic_ns: int, cancellation: HostStoreQuiescenceCancellationV1,
+    ) -> None:
+        """父使用 poll。额外等待是测试失败。"""
+        raise AssertionError("unexpected second waiting route")
+
+
+class _SyntheticFirstFrameCancellation:
+    """只用于没有取消的合成路径。"""
+
+    def raise_if_cancelled(self) -> None:
+        """不发出测试取消，无参数及结果。"""
+        return None
+
+
+def _qualified_installed_first_frame_profile() -> bool:
+    """用产品原生 profile 检查，仅决定是否执行安装子端的 Linux 正向测试。
+
+    Args:
+        无。
+    Returns:
+        当前平台满足生产的原生观察合同。
+    Raises:
+        StrictProcessObservationErrorV1: 观察失败并非受测 ABI 不受支持。
+    """
+    if sys.platform != "linux" or os.geteuid() == 0:
+        return False
+    clock = _SyntheticFirstFrameClock()
+    try:
+        process_liveness.verify_linux_cutover_first_frame_profile_v1(
+            deadline_monotonic_ns=clock.now_monotonic_ns() + 5_000_000_000,
+            expected_monotonic_epoch_identity_sha256=_SYNTHETIC_EPOCH,
+            clock=clock, cancellation=_SyntheticFirstFrameCancellation(),
+        )
+    except process_liveness.StrictProcessObservationErrorV1 as error:
+        if error.detail_code != "ABI_UNSUPPORTED":
+            raise
+        return False
+    return True
+
+
+def _run_installed_cutover_first_frame(
+    interpreter: Path, child_file: Path, child_sha: bytes, *, home: Path,
+    outcome: Literal["accept", "reject", "wrong_sender", "expired"] = "accept",
+) -> None:
+    """让真实测试父直接 exec 已从真实 wheel/RECORD 独立核验的 #7。
+
+    Args:
+        interpreter: 独立验证的一次性 wheel 安装 venv 的实际解释器。
+        child_file: 同一不可混淆安装中的 #7 绝对路径。
+        child_sha: FIRST 比对所用独立摘要。拒绝用例传受控错误值。
+        home: 已验独占的合成 HOME，避免 NSS 或 ambient site 的额外资源探测。
+        outcome: 本次可实际到达的父端判定。
+    Returns:
+        确证 EOF/实际 child 回收、无其它派发和原父端清理。
+    Raises:
+        AssertionError: 合成试验未沿真实父/子路径完成。
+    """
+    home_stat = home.lstat()
+    assert home.is_absolute() and stat.S_ISDIR(home_stat.st_mode) and stat.S_IMODE(home_stat.st_mode) == 0o700
+    assert home_stat.st_uid == os.geteuid()
+    executable = interpreter.resolve(strict=True)
+    interpreter_stat = executable.stat()
+    with executable.open("rb") as source:
+        executable_sha = sha256(source.read()).digest()
+    clock = _SyntheticFirstFrameClock()
+    cancellation = _SyntheticFirstFrameCancellation()
+    window_ns = 2_000_000_000 if outcome == "expired" else 15_000_000_000
+    deadline = clock.now_monotonic_ns() + window_ns
+    with handlers._open_cutover_private_socket_pair_v1() as (server, child), handlers._open_cutover_first_stdio_v1() as stdio:
+        pending = handlers._queue_cutover_first_challenge_v1(
+            server, child, cutover_execution_id=b"cutover-fixture1", deadline_monotonic_ns=deadline,
+            expected_monotonic_epoch_identity_sha256=_SYNTHETIC_EPOCH, clock=clock, cancellation=cancellation,
+        )
+        child_fd = child.fileno()
+        process: subprocess.Popen[bytes] = subprocess.Popen(
+            (str(interpreter), "-I", "-B", str(child_file), f"--inherited-bootstrap-fd={child_fd}"),
+            cwd="/", env={"HOME": str(home), "LANG": "C", "LC_ALL": "C"},
+            stdin=stdio.fd, stdout=stdio.fd, stderr=stdio.fd,
+            close_fds=True, pass_fds=(child_fd,),
+        )
+        try:
+            if outcome == "wrong_sender":
+                _requeue_first_as_test_parent(server, child, process.pid)
+            child.close()
+            values = {
+                "expected_executable_sha256": executable_sha,
+                "expected_executable_dev_inode": (interpreter_stat.st_dev, interpreter_stat.st_ino),
+                "expected_uid": os.geteuid(), "expected_gid": os.getegid(),
+            }
+            if outcome != "accept":
+                if outcome == "expired":
+                    assert select.select((server,), (), (), 1)[0] == [server]
+                    while (remaining := deadline - clock.now_monotonic_ns()) > 0:
+                        time.sleep(remaining / 1_000_000_000)
+                with patch.object(handlers, "_cutover_receive_first_frame", wraps=handlers._cutover_receive_first_frame) as reader:
+                    with pytest.raises(handlers._CutoverPrivateSocketPlatformError, match=_PLATFORM_INVALID):
+                        handlers._observe_cutover_first_frame_v1(
+                            pending, process, stdio=stdio, expected_child_file_sha256=child_sha, **values,
+                        )
+                    assert reader.call_count == (0 if outcome == "expired" else 1)
+                assert server.fileno() == -1
+            else:
+                observation = handlers._observe_cutover_first_frame_v1(
+                    pending, process, stdio=stdio, expected_child_file_sha256=child_sha, **values,
+                )
+                assert observation.start.pid == process.pid and observation.parent.start.pid == os.getpid()
+                assert observation.start.kernel_start_token.startswith("LINUX_TICKS:")
+                assert tuple(entry.number for entry in observation.descriptors) == (0, 1, 2, child_fd)
+                assert server.getsockname() in ("", b"") and server.getpeername() in ("", b"")
+                assert server.getsockopt(socket.SOL_SOCKET, handlers._CUTOVER_PASSCRED) == 0
+                assert not os.get_inheritable(server.fileno())
+                server.close()
+            # 过期路径未收取 FIRST，真实 Linux 以 reset 结束子端。
+            assert process.wait(timeout=5) == (2 if outcome == "expired" else 0)
+        finally:
+            if process.returncode is None:
+                server.close()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+    assert server.fileno() == child.fileno() == -1
+
+
+def _requeue_first_as_test_parent(server: socket.socket, child: socket.socket, pid: int) -> None:
+    """保留真实 #7 子存活，用相同原 FIRST 达到内核发送进程的敌对负例。
+
+    Args:
+        server: 测试父拥有的真实保留端。
+        child: 测试父尚未关闭的唯一 child-end 副本。
+        pid: 原实际 Popen 直接子进程 PID。
+    Returns:
+        已从实际父进程向同一原通道排入相同 FIRST 内容。
+    Raises:
+        AssertionError: 原真实首帧或内核凭据未到达。
+    """
+    assert select.select((server,), (), (), 5)[0] == [server]
+    ucred = Struct("=iII")
+    raw, ancillary, flags, address = server.recvmsg(
+        115, socket.CMSG_SPACE(ucred.size), socket.MSG_DONTWAIT | handlers._CUTOVER_RECEIVE_CLOEXEC,
+    )
+    assert len(raw) == 115 and flags in (0, handlers._CUTOVER_RECEIVE_CLOEXEC)
+    assert address in (None, "", b"") and len(ancillary) == 1
+    level, kind, data = ancillary[0]
+    assert (level, kind) == (socket.SOL_SOCKET, handlers._CUTOVER_CREDENTIALS)
+    assert ucred.unpack(data) == (pid, os.geteuid(), os.getegid())
+    assert child.send(raw, socket.MSG_DONTWAIT) == len(raw)
+
+
+@pytest.mark.parametrize(("platform", "uid", "detail", "qualified"), (
+    ("darwin", 501, None, False), ("linux", 0, None, False), ("linux", 1000, None, True),
+    ("linux", 1000, "ABI_UNSUPPORTED", False), ("linux", 1000, "DEADLINE_EXCEEDED", False),
+))
+def test_offline_wheel_only_gates_native_first_frame_for_exact_profile(
+    monkeypatch: pytest.MonkeyPatch, platform: str, uid: int, detail: Literal["ABI_UNSUPPORTED", "DEADLINE_EXCEEDED"] | None,
+    qualified: bool,
+) -> None:
+    """仅以正式 profile 的 ABI 拒绝关闭正向矩阵，保留其它故障。
+
+    Args:
+        monkeypatch: 局部选择平台及原 profile 的结果。
+        platform: 测试入口的系统类别。
+        uid: 测试入口的当前有效 UID。
+        detail: 真实 profile 检查的分支诊断。
+        qualified: 此平台能否运行真实正向。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 意外屏蔽了 profile 故障或绕过原判定。
+    """
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    error = (
+        process_liveness.StrictProcessObservationErrorV1(detail_code=detail, pid=None, tid=None, fd=None)
+        if detail else None
+    )
+    with patch.object(process_liveness, "verify_linux_cutover_first_frame_profile_v1", side_effect=error) as verify:
+        if detail == "DEADLINE_EXCEEDED":
+            with pytest.raises(process_liveness.StrictProcessObservationErrorV1, match="^DEADLINE_EXCEEDED$"):
+                _qualified_installed_first_frame_profile()
+        else:
+            assert _qualified_installed_first_frame_profile() is qualified
+        assert verify.call_count == int(platform == "linux" and uid != 0)

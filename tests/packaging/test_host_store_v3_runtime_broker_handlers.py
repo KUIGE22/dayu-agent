@@ -1,13 +1,21 @@
 """复核 ordinal 1 不可变前像及独立父端连接状态，不接触真实事务。"""
 
 import copy
+import os
 import pickle
+import socket
+import subprocess
+import sys
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, astuple, dataclass, fields, replace
 from hashlib import sha256
+from struct import Struct
 from typing import Literal, cast
 
 import pytest
 
+from dayu.contracts.host_store_v3_cutover_first_frame import HostStoreCutoverChallengeV1
+from dayu.contracts.official_launcher_evidence import HostStoreQuiescenceCancellationV1
 from dayu.host import host_store_v3_cutover_protocol as outer
 from dayu.host.host_store_v3_operation_contracts import (
     HostStoreAdminInitializeRequestV1,
@@ -716,3 +724,183 @@ def test_disconnect_and_commit_unknown_stop_the_attempt(unknown: bool) -> None:
     assert new_state.settlement is None
     state.invalidate()
     assert state.phase == "INVALIDATED" and state._commit is None
+
+
+_FIRST_FRAME_INVALID = "^HOST_STORE_CUTOVER_PRIVATE_SOCKET_PLATFORM_INVALID$"
+_FIRST_FRAME_EPOCH = "44" * 32
+
+
+@dataclass(slots=True)
+class _FirstFrameClock:
+    """可逐次检查当前父绝对时钟边界的合成读数。"""
+
+    now: int = 10
+    epoch: str = _FIRST_FRAME_EPOCH
+
+    def monotonic_epoch_identity_sha256(self) -> str:
+        """读取当前合成代，无输入和异常。"""
+        return self.epoch
+
+    def now_monotonic_ns(self) -> int:
+        """读取当前合成时钟，无输入和异常。"""
+        return self.now
+
+    def wait_until_monotonic_ns(
+        self, *, target_monotonic_ns: int, cancellation: HostStoreQuiescenceCancellationV1,
+    ) -> None:
+        """此 guard 不可另起等待；请求时抛 AssertionError。"""
+        raise AssertionError("no additional wait")
+
+
+@dataclass(slots=True)
+class _FirstFrameCancel:
+    """只测试无副作用的取消或控制异常。"""
+
+    cancelled: bool = False
+
+    def raise_if_cancelled(self) -> None:
+        """未取消无返回，取消抛固定 RuntimeError。"""
+        if self.cancelled:
+            raise RuntimeError("synthetic cancellation")
+
+
+def test_cutover_parent_uses_one_clock_and_never_extends_deadline() -> None:
+    """按同一绝对期限拒时钟回退、换代、精确到期和取消。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原结束条件被新的读数延长。
+    """
+    clock = _FirstFrameClock()
+    cancellation = _FirstFrameCancel()
+    controls = broker._CutoverFirstFrameControlsV1(20, _FIRST_FRAME_EPOCH, clock, cancellation)
+    assert controls.remaining_ns() == 10
+    for reading, epoch, cancelled in ((9, _FIRST_FRAME_EPOCH, False), (20, _FIRST_FRAME_EPOCH, False),
+                                       (11, "55" * 32, False), (11, _FIRST_FRAME_EPOCH, True)):
+        clock.now, clock.epoch, cancellation.cancelled = reading, epoch, cancelled
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            controls.remaining_ns()
+    clock.now, clock.epoch, cancellation.cancelled = 19, _FIRST_FRAME_EPOCH, False
+    assert controls.remaining_ns() == 1
+
+
+def test_cutover_first_frame_foreign_platform_closes_both_before_nonce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """外平台不得生成挑战或留下已交该阶段的套接字。
+
+    Args:
+        monkeypatch: 仅限定平台与随机源的负路径。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 未在原平台检查时拒绝。
+    """
+    def reject_nonce(_amount: int) -> bytes:
+        """调用即失败，原平台还未证实。"""
+        raise AssertionError("nonce before native profile")
+
+    server, child = socket.socketpair()
+    with ExitStack() as cleanup:
+        cleanup.callback(server.close)
+        cleanup.callback(child.close)
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(os, "urandom", reject_nonce)
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            broker._queue_cutover_first_challenge_v1(
+                server, child, cutover_execution_id=_EXECUTION, deadline_monotonic_ns=20,
+                expected_monotonic_epoch_identity_sha256=_FIRST_FRAME_EPOCH,
+                clock=_FirstFrameClock(), cancellation=_FirstFrameCancel(),
+            )
+        assert server.fileno() == child.fileno() == -1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires genuine Linux SCM_RIGHTS and CLOEXEC")
+def test_cutover_first_frame_closes_all_actual_rights_under_dual_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实原包同时触发 TRUNC/CTRUNC，逐个见证已交 CPython 的 FD 关闭。
+
+    Args:
+        monkeypatch: 在一条真实原生 recvmsg 返回后记录其实际数字槽。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 没有到达实际双截断，或已交付的 fd 未清理。
+    """
+    received: list[int] = []
+    flags_seen: list[int] = []
+    receiver = socket.socket.recvmsg
+    integer = Struct("=i")
+
+    def track(
+        endpoint: socket.socket, data_capacity: int, control_capacity: int, flags: int,
+    ) -> tuple[bytes, list[tuple[int, int, bytes]], int, str | bytes | None]:
+        """记录内核实际交付的有限项，立即交回生产归责代码。"""
+        data, control, received_flags, address = receiver(endpoint, data_capacity, control_capacity, flags)
+        flags_seen.append(received_flags)
+        received.extend(
+            fd for level, kind, raw in control if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            for (fd,) in integer.iter_unpack(raw)
+        )
+        assert all(not os.get_inheritable(fd) for fd in received)
+        return data, control, received_flags, address
+
+    with broker._open_cutover_private_socket_pair_v1() as (server, child), broker._open_cutover_first_stdio_v1() as stdio:
+        server.setsockopt(socket.SOL_SOCKET, broker._CUTOVER_PASSCRED, 1)
+        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, integer.pack(stdio.fd) * 8)]
+        assert child.sendmsg((b"z" * 116,), rights) == 116
+        monkeypatch.setattr(socket.socket, "recvmsg", track)
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            broker._cutover_receive_first_frame(server)
+        assert len(flags_seen) == 1 and flags_seen[0] & socket.MSG_TRUNC and flags_seen[0] & socket.MSG_CTRUNC
+        assert len(received) == 2 and len(set(received)) == 2
+        for fd in received:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == 9
+        assert os.fstat(stdio.fd).st_ino == stdio.identity[1]
+
+
+def test_cutover_pending_requires_local_mint_and_consumes_even_on_failed_observation() -> None:
+    """普通事实无法重建待确认对象，失败与重放也不恢复其原资格。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 公开可写状态、重建或失败后的再次消费被接受。
+    """
+    with ExitStack() as cleanup:
+        server, child = socket.socketpair()
+        cleanup.callback(server.close)
+        cleanup.callback(child.close)
+        # 此处只验证单次消费，不模拟 Linux 请求验证成功。
+        clock = _FirstFrameClock(now=20)
+        controls = broker._CutoverFirstFrameControlsV1(20, _FIRST_FRAME_EPOCH, clock, _FirstFrameCancel())
+        facts = broker._CutoverFirstChallengeFactsV1(
+            server, child, (1, 2, 3), (1, 4, 3), child.fileno(), controls,
+            HostStoreCutoverChallengeV1(_EXECUTION, _NONCE), os.getpid(),
+        )
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            broker._CutoverFirstChallengePendingV1(broker._CutoverFirstChallengeMintV1(), facts)
+        with pytest.raises(FrozenInstanceError):
+            setattr(facts, "child_fd", 100)
+        pending = broker._CutoverFirstChallengePendingV1(broker._CUTOVER_FIRST_CHALLENGE_MINT, facts)
+        for reset in ("used", "server", "challenge"):
+            with pytest.raises(AttributeError):
+                setattr(pending, reset, False)
+        for copier in (copy.copy, copy.deepcopy, pickle.dumps):
+            with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+                copier(pending)
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            broker._observe_cutover_first_frame_v1(
+                pending, cast(subprocess.Popen[bytes], None), stdio=broker._CutoverFirstStdioV1(-1, (0, 0, 0)),
+                expected_child_file_sha256=_ZERO, expected_executable_sha256=_ZERO,
+                expected_executable_dev_inode=(0, 0), expected_uid=1, expected_gid=1,
+            )
+        assert server.fileno() == child.fileno() == -1
+        with pytest.raises(AttributeError):
+            setattr(pending, "used", False)
+        with pytest.raises(broker._CutoverPrivateSocketPlatformError, match=_FIRST_FRAME_INVALID):
+            pending._consume()
