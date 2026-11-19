@@ -424,6 +424,36 @@ unset DAYU_SHADOW_O16_PREREQUISITE_INSTALL_DSN
 通过后输出有序安装 SQL 的 SHA-256。同一完整安装可按同命令只读复核。发布合成 W01 和 QP
 仍由原独立审批登录及 SYSTEM 例程完成。此安装只负责前置组件，首次 R21 审批与三臂 O16 发布需另行接入。
 
+#### 安装并执行 R21 审批
+
+在同一专用 PostgreSQL 库已通过 P1 后，准备一个活跃的合成租户及两个独立的非特权数据库登录。
+初装为审核者与后续运行者分别绑定租户。成功输出 `SHADOW_R21_APPROVAL_INSTALLED` 和实际安装
+的两项原 R21 SQL 及授权 SQL 的有序摘要。完整同版用同一参数只读复核。
+
+```bash
+export DAYU_SHADOW_O16_COHORT_INSTALL_DSN='<同一专用库的安装 DSN>'
+python -B -m utils.install_shadow_o16_cohort \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID" --r21-reviewer "$R21_REVIEWER" --o16-runner "$O16_RUNNER"
+unset DAYU_SHADOW_O16_COHORT_INSTALL_DSN
+```
+
+在真实 W01/QP 与合成 Q12 已持久化后，审核者使用专用登录和三项独立核对的摘要审批实际 Q06 估值。
+
+```bash
+export DAYU_SHADOW_R21_REVIEW_DSN='<该合成租户审核者的受限 DSN>'
+python -B -m dayu.investment.storage.postgres_shadow_o16 approve-mark \
+  --tenant-id "$SHADOW_TENANT_ID" --unit-id "$Q12_UNIT_ID" \
+  --unit-version "$Q12_UNIT_VERSION" --unit-sha256 "$Q12_UNIT_SHA256" \
+  --content-sha256 "$R21_VALUES_SHA256" --market-bytes-sha256 "$R21_MARKET_SHA256" \
+  --source-roster-sha256 "$R21_ROSTER_SHA256"
+unset DAYU_SHADOW_R21_REVIEW_DSN
+```
+
+审批 Q03 前收盘时，使用 `approve-reference` 及实际 Q03 manifest 摘要。合格单元需要同范围的
+`--decision-slot-id`，原不合格缺价且原覆盖证据完整时省略该参数。成功返回实际已提交的父键、摘要和批准时刻。
+此入口可审批 R21，O16 三臂材料化由后续运行门提供。
+
 #### 运行隔离影子结算
 
 使用同一隔离库的 `DAYU_PLATFORM_ENABLED=1`、`DAYU_PLATFORM_PROFILE=integration` 和

@@ -361,9 +361,15 @@ def _verify_roles(conn: Connection, *, installed: bool) -> None:
         raise ShadowResearchInstallError("原安装角色或成员关系不符")
 
 
-def _verify_predecessor_relations(conn: Connection, *, installed: bool) -> None:
-    """验收直接共装 Q02–Q09、Q11–Q14 的原 FORCE RLS 及有效写授权边界。"""
-    rows = tuple(conn.execute(_REL_AUTHORIZATION, {"tables": list(_PREDECESSOR_RELS), "expr": _BASE_TENANT_EXPR}))
+def _read_predecessor_relations(conn: Connection) -> tuple[tuple, ...]:
+    """读取固定的原前驱关系、策略和列授予。"""
+    return tuple(tuple(row) for row in conn.execute(
+        _REL_AUTHORIZATION, {"tables": list(_PREDECESSOR_RELS), "expr": _BASE_TENANT_EXPR},
+    ))
+
+
+def _verify_predecessor_relation_rows(rows: tuple[tuple, ...], *, installed: bool) -> None:
+    """核固定前驱关系视图的原 FORCE RLS 及有效写授权边界。"""
     if {row[0] for row in rows} != set(_PREDECESSOR_RELS):
         raise ShadowResearchInstallError("原 Q02–Q14 前驱关系缺失")
     for name, kind, persistence, enabled, force, owner, policies, tenant, table_acl, column_acl in rows:
@@ -405,6 +411,11 @@ def _verify_predecessor_relations(conn: Connection, *, installed: bool) -> None:
             {(column, _COLUMN_OWNER, "UPDATE") for column in _PHASE_COLUMNS} if installed else set()
         ):
             raise ShadowResearchInstallError("原 Q09 核定列更新权限不符")
+
+
+def _verify_predecessor_relations(conn: Connection, *, installed: bool) -> None:
+    """使用同根物理快照执行原 P1 关系验收。"""
+    _verify_predecessor_relation_rows(_read_predecessor_relations(conn), installed=installed)
 
 
 def _verify_installed(conn: Connection, plan: _Plan) -> str:
