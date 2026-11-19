@@ -48,9 +48,11 @@ _LEGACY_HOST_MODULES = (
     "dayu/packaging/host_store_v3/runtime_broker.py",
 )
 _RECEIPT_MODULE = "dayu/packaging/host_store_v3/receipt_archive.py"
+_STATIC_MODULE = "dayu/packaging/host_store_v3/static_activation_registry.py"
+_A1_HOST_MODULES = (*_LEGACY_HOST_MODULES, _RECEIPT_MODULE, _STATIC_MODULE)
 _AUTHORIZED_WORKTREES = {
-    _FORBIDDEN[1] / "workspace/tmp/B0-F0-Predecessor-worktree-20261114": False,
-    _FORBIDDEN[1] / "workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119": True,
+    _FORBIDDEN[1] / "workspace/tmp/B0-F0-Predecessor-worktree-20261114": _LEGACY_HOST_MODULES,
+    _FORBIDDEN[1] / "workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119": _A1_HOST_MODULES,
 }
 _OUTPUT_CAP = 1048576
 _STAGE_NS = 120000000000
@@ -624,24 +626,28 @@ def _project_inputs(source: Path, rows: tuple[_FileRow, ...]) -> tuple[str, tupl
     return _text(project["version"]), _source_dependencies(project)
 
 
-def _packaged_host_modules(source: Path) -> tuple[str, ...]:
-    """列出原 P0 模块和经冻结源批准的纯回执模块。
+def _require_host_module_projection(root: Path, expected: tuple[str, ...]) -> None:
+    """按已获准发行角色校验指定目录中的 exact Host package files。
 
     Args:
-        source: 此步骤已固定的可信源码树。
+        root: 当前受控源码副本或安装根。
+        expected: 从授权源角色获得的精确路径，顺序固定。
     Returns:
-        原三条或加规范回执模块后的四条相对路径。
+        无。
     Raises:
-        AssertionError: 单独的回执路径出现不合法文件类型。
+        AssertionError 或 OSError: 路径缺失、文件集合或类型失配。
     """
-    receipt = source / _RECEIPT_MODULE
-    if receipt.is_symlink() or receipt.exists():
-        assert stat.S_ISREG(receipt.lstat().st_mode)
-        return (*_LEGACY_HOST_MODULES, _RECEIPT_MODULE)
-    return _LEGACY_HOST_MODULES
+    package = root / _HOST_PACKAGE
+    runtime = package / "host_store_v3"
+    assert stat.S_ISDIR(package.lstat().st_mode) and stat.S_ISDIR(runtime.lstat().st_mode)
+    assert {item.name for item in package.iterdir()} == {"__init__.py", "host_store_v3"}
+    assert {item.name for item in runtime.iterdir()} == {Path(name).name for name in expected[1:]}
+    assert all(stat.S_ISREG((root / name).lstat().st_mode) for name in expected)
 
 
-def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source: Path) -> _Record:
+def _wheel(
+    path: Path, version: str, dependency_rows: tuple[bytes, ...], source: Path, expected: tuple[str, ...],
+) -> _Record:
     """只读ZIP核唯一规范wheel、literal metadata和完整runtime资源。
 
     Args:
@@ -649,6 +655,7 @@ def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source:
         version: copied project版本。
         dependency_rows: source完整42行。
         source: verified copy。
+        expected: 对应该源角色的闭合包文件。
     Returns:
         wheel和runtime内容摘要。
     Raises:
@@ -673,7 +680,6 @@ def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source:
         parser.read_string(archive.read(entry_names[0]).decode())
         assert parser["console_scripts"]["dayu-host-store-v3"] == "dayu.packaging.host_store_v3.runtime_broker:main"
         runtime_prefix = "dayu/packaging/host_store_v3/"
-        expected = _packaged_host_modules(source)
         assert {name for name in names if name.startswith(_HOST_PACKAGE + "/")} == set(expected)
         for name in expected:
             assert archive.read(name) == source.joinpath(*name.split("/")).read_bytes()
@@ -681,12 +687,13 @@ def _wheel(path: Path, version: str, dependency_rows: tuple[bytes, ...], source:
         return {"wheel_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "runtime_sha256": hashlib.sha256(archive.read(runtime_prefix + "runtime_broker.py")).hexdigest()}
 
 
-def _check_installed_host_modules(virtualenv: Path, source: Path) -> None:
+def _check_installed_host_modules(virtualenv: Path, source: Path, expected: tuple[str, ...]) -> None:
     """独立核对该临时 venv 中 Host 包的精确成员和原源码字节。
 
     Args:
         virtualenv: 此五阶段 smoke 自己持有的隔离安装目录。
         source: 同一 smoke 的冻结源码副本。
+        expected: 经过 source role 预先绑定的精确模块投影。
     Returns:
         无。
     Raises:
@@ -695,15 +702,9 @@ def _check_installed_host_modules(virtualenv: Path, source: Path) -> None:
     roots = tuple(virtualenv.glob("lib/python*/site-packages"))
     assert len(roots) == 1
     installed = roots[0]
-    package = installed / _HOST_PACKAGE
-    runtime = package / "host_store_v3"
-    assert stat.S_ISDIR(package.lstat().st_mode) and stat.S_ISDIR(runtime.lstat().st_mode)
-    assert {item.name for item in package.iterdir()} == {"__init__.py", "host_store_v3"}
-    expected = _packaged_host_modules(source)
-    assert {item.name for item in runtime.iterdir()} == {Path(name).name for name in expected[1:]}
+    _require_host_module_projection(installed, expected)
     for name in expected:
-        member = installed / name
-        assert stat.S_ISREG(member.lstat().st_mode) and member.read_bytes() == (source / name).read_bytes()
+        assert (installed / name).read_bytes() == (source / name).read_bytes()
 
 
 def _environment(root: Path) -> dict[str, str]:
@@ -1015,13 +1016,13 @@ def _outside_forbidden(root: Path) -> None:
         assert not resolved.is_relative_to(protected) and not protected.is_relative_to(resolved)
 
 
-def _source_root() -> Path:
+def _source_root() -> tuple[Path, tuple[str, ...]]:
     """以当前测试自身no-follow regular位置绑定隔离source。
 
     Args:
         无。
     Returns:
-        当前隔离仓库根。
+        当前隔离仓库根和此角色唯一允许的包集合。
     Raises:
         AssertionError: 测试身份或源根指向Main。
     """
@@ -1030,8 +1031,7 @@ def _source_root() -> Path:
     assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     root = path.parents[2]
     assert root in _AUTHORIZED_WORKTREES
-    assert (_RECEIPT_MODULE in _packaged_host_modules(root)) is _AUTHORIZED_WORKTREES[root]
-    return root
+    return root, _AUTHORIZED_WORKTREES[root]
 
 
 def _manifest_identity(rows: tuple[_FileRow, ...]) -> str:
@@ -1086,7 +1086,7 @@ def _smoke(tmp_path: Path) -> _Record:
     recipe = _recipe()
     root = tmp_path / "p0-owned-wheel"
     _outside_forbidden(root)
-    authority = _source_root()
+    authority, expected_modules = _source_root()
     protected = _protected_roots()
     tools = _tool_audit()
     expected_rows: tuple[_FileRow, ...] | None = None
@@ -1112,6 +1112,7 @@ def _smoke(tmp_path: Path) -> _Record:
                 _copy_source(source, copied)
                 with _hold_source(authority) as second:
                     assert second.rows == source.rows
+                _require_host_module_projection(copied, expected_modules)
                 version, dependencies = _project_inputs(copied, source.rows)
                 receipt["dependency_rows_sha256"] = hashlib.sha256(b"\n".join(dependencies)).hexdigest()
                 receipt["dependency_row_count"] = len(dependencies)
@@ -1121,13 +1122,13 @@ def _smoke(tmp_path: Path) -> _Record:
                     stages.append(_run_stage((str(_TOOL), "-I", "-B", "-m", "pip", "wheel", "--no-deps", "--no-index", "--no-build-isolation", "--disable-pip-version-check", "--no-cache-dir", "--wheel-dir", str(root / "wheel"), str(copied)), environment))
                     wheels = list((root / "wheel").iterdir())
                     assert len(wheels) == 1 and wheels[0].is_file()
-                    receipt["wheel"] = _wheel(wheels[0], version, dependencies, copied)
+                    receipt["wheel"] = _wheel(wheels[0], version, dependencies, copied, expected_modules)
                     python = str(root / "venv/bin/python")
                     stages.append(_run_stage((python, "-I", "-B", "-m", "pip", "install", "--no-deps", "--no-index", "--disable-pip-version-check", "--no-cache-dir", "--no-compile", str(wheels[0])), environment))
                     stages.append(_run_stage((python, "-I", "-B", "-c", _p3a_successor_import_code(recipe).decode(), str(root / "venv"), str(copied / "pyproject.toml")), environment))
                     assert _record(stages[3])["stdout"] == recipe["import_success_stdout"].replace("\\n", "\n")
                     assert _record(stages[3])["stderr"] == ""
-                    _check_installed_host_modules(root / "venv", copied)
+                    _check_installed_host_modules(root / "venv", copied, expected_modules)
                     stages.append(_run_stage((str(root / "venv/bin/dayu-host-store-v3"),), environment))
                     assert _record(stages[4])["stdout"] == recipe["runtime_success_stdout"].replace("\\n", "\n")
                     assert _record(stages[4])["stderr"] == "" and len(stages) == 5
@@ -1805,10 +1806,14 @@ def _complete_tiny_project(root: Path) -> _Record:
     (package / "__init__.py").write_bytes(b"")
     (package / "runtime_broker.py").write_bytes(b'"""synthetic runtime fixture, never executed."""\n')
     (package / "receipt_archive.py").write_bytes(b'"""synthetic pure receipt module, never executed."""\n')
+    (package / "static_activation_registry.py").write_bytes(b'"""synthetic static module, never executed."""\n')
     return project
 
 
-def _make_wheel(wheel: Path, source: Path, project: _Record, *, name: str = "dayu-agent", resource: bool = False) -> None:
+def _make_wheel(
+    wheel: Path, source: Path, project: _Record, *, name: str = "dayu-agent", resource: bool = False,
+    modules: tuple[str, ...] = _A1_HOST_MODULES,
+) -> None:
     """只制作synthetic ZIP，用于metadata与全owner故障单元测试。
 
     Args:
@@ -1817,6 +1822,7 @@ def _make_wheel(wheel: Path, source: Path, project: _Record, *, name: str = "day
         project: synthetic dependency表。
         name: metadata名字poison。
         resource: 是否添加被禁止runtime资源。
+        modules: 用于生成合成 wheel 的指定包集合。
     Returns:
         无。
     Raises:
@@ -1828,7 +1834,7 @@ def _make_wheel(wheel: Path, source: Path, project: _Record, *, name: str = "day
     with zipfile.ZipFile(wheel, "x") as archive:
         archive.writestr("dayu_agent-1.2.3.dist-info/METADATA", metadata)
         archive.writestr("dayu_agent-1.2.3.dist-info/entry_points.txt", "[console_scripts]\ndayu-host-store-v3 = dayu.packaging.host_store_v3.runtime_broker:main\n")
-        for member in _packaged_host_modules(source):
+        for member in modules:
             archive.writestr(member, (source / member).read_bytes())
         if resource:
             archive.writestr("dayu/packaging/host_store_v3/forbidden.json", "{}")
@@ -1877,7 +1883,7 @@ class _FiveStageFake:
             _make_wheel(self.root / "wheel/dayu_agent-1.2.3-py3-none-any.whl", self.root / "source", self.project)
         if index == 3:
             installed = self.root / "venv/lib/python3.11/site-packages"
-            for name in _packaged_host_modules(self.root / "source"):
+            for name in _A1_HOST_MODULES:
                 member = installed / name
                 member.parent.mkdir(parents=True, exist_ok=True)
                 member.write_bytes((self.root / "source" / name).read_bytes())
@@ -1907,7 +1913,7 @@ def test_full_owner_cleans_exclusive_root_on_every_stage_and_preserves_source(tm
     parent = tmp_path / "owned-parent"
     parent.mkdir(mode=0o700)
     fake = _FiveStageFake(fail_stage, project)
-    monkeypatch.setattr(sys.modules[__name__], "_source_root", Mock(return_value=source))
+    monkeypatch.setattr(sys.modules[__name__], "_source_root", Mock(return_value=(source, _A1_HOST_MODULES)))
     monkeypatch.setattr(sys.modules[__name__], "_tool_audit", Mock(return_value={"synthetic": "read-only"}))
     monkeypatch.setattr(sys.modules[__name__], "_protected_roots", Mock(return_value={"synthetic_protected_root": [1, 2]}))
     monkeypatch.setattr(sys.modules[__name__], "_run_stage", fake.run)
@@ -1945,7 +1951,7 @@ def test_all_setuptools_and_wheel_inputs_are_closed_before_install(tmp_path: Pat
         wheel = tmp_path / ("other-1.2.3-py3-none-any.whl" if mutation == "wheel_filename" else "dayu_agent-1.2.3-py3-none-any.whl")
         _make_wheel(wheel, source, project, name="dayu_agent" if mutation == "metadata_name" else "dayu-agent", resource=mutation == "runtime_resource")
         with pytest.raises(AssertionError):
-            _wheel(wheel, "1.2.3", _source_dependencies(project), source)
+            _wheel(wheel, "1.2.3", _source_dependencies(project), source, _A1_HOST_MODULES)
     else:
         text = (source / "pyproject.toml").read_text()
         replacements = {"backend_escape": ('build-backend="setuptools.build_meta"', 'build-backend="setuptools.build_meta"\nbackend-path=["../outside"]'), "readme_escape": ('readme="README.md"', 'readme="../private"'), "license_escape": ('license={file="LICENSE"}', 'license={file="../outside"}'), "package_find_escape": ('where=["."]', 'where=["../outside"]'), "package_data_escape": ('[tool.setuptools.package-data]', '[tool.setuptools.package-data]\n"dayu.config"=["../../outside"]')}
@@ -2403,3 +2409,36 @@ def test_p3a_installed_program_checks_complete_42_rows(
             _execute_installed_successor(source, tmp_path / "venv", requirements, monkeypatch, name=name, extras=extras)
         captured = capsys.readouterr()
         assert captured.out == captured.err == ""
+
+
+def test_source_role_pins_legacy_and_a1_paths_independent_of_wheel_members(tmp_path: Path) -> None:
+    """对照真实 ZIP，确认旧角色意外带新模块与新角色缺项都关闭。
+
+    Args:
+        tmp_path: pytest 拥有的合成源码副本和 ZIP 目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 文件存在性被错误用来推断发行角色。
+    """
+    source = _tiny_source(tmp_path)
+    project = _complete_tiny_project(source)
+    dependencies = _source_dependencies(project)
+    _require_host_module_projection(source, _A1_HOST_MODULES)
+    with pytest.raises(AssertionError):
+        _require_host_module_projection(source, _LEGACY_HOST_MODULES)
+    path = tmp_path / "dayu_agent-1.2.3-py3-none-any.whl"
+    _make_wheel(path, source, project, modules=_A1_HOST_MODULES)
+    _wheel(path, "1.2.3", dependencies, source, _A1_HOST_MODULES)
+    with pytest.raises(AssertionError):
+        _wheel(path, "1.2.3", dependencies, source, _LEGACY_HOST_MODULES)
+    path.unlink()
+    (source / _STATIC_MODULE).unlink()
+    with pytest.raises(AssertionError):
+        _require_host_module_projection(source, _A1_HOST_MODULES)
+    (source / _RECEIPT_MODULE).unlink()
+    _require_host_module_projection(source, _LEGACY_HOST_MODULES)
+    _make_wheel(path, source, project, modules=_LEGACY_HOST_MODULES)
+    _wheel(path, "1.2.3", dependencies, source, _LEGACY_HOST_MODULES)
+    with pytest.raises(AssertionError):
+        _wheel(path, "1.2.3", dependencies, source, _A1_HOST_MODULES)

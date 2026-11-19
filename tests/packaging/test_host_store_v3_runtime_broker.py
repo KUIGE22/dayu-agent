@@ -383,7 +383,7 @@ def _forbidden_runtime_access() -> NoReturn:
 
 
 def test_static_stub_graph_and_empty_package_files() -> None:
-    """实际入口保持固定调用图，包内只增加独立的纯回执模块。
+    """实际入口保持固定调用图和封闭的 Host 包文件集合。
 
     Returns:
         无。
@@ -395,7 +395,7 @@ def test_static_stub_graph_and_empty_package_files() -> None:
     assert (source.parent / "__init__.py").read_bytes() == b""
     assert (source.parent.parent / "__init__.py").read_bytes() == b""
     assert {path.name for path in source.parent.iterdir() if path.name != "__pycache__"} == {
-        "__init__.py", "runtime_broker.py", "receipt_archive.py",
+        "__init__.py", "runtime_broker.py", "receipt_archive.py", "static_activation_registry.py",
     }
     codec = ast.parse((source.parent / "receipt_archive.py").read_text())
     assert tuple(
@@ -415,12 +415,27 @@ def test_static_stub_graph_and_empty_package_files() -> None:
         )
         for node in ast.walk(codec)
     )
+    static = ast.parse((source.parent / "static_activation_registry.py").read_text())
+    assert tuple(
+        ast.unparse(node) for node in ast.walk(static) if isinstance(node, (ast.Import, ast.ImportFrom))
+    ) == (
+        "import os", "import stat", "from contextlib import ExitStack", "from dataclasses import dataclass",
+        "from hashlib import sha256", "from unicodedata import normalize",
+    )
+    assert {
+        node.attr for node in ast.walk(static)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os"
+    } == {
+        "O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK",
+        "open", "close", "stat_result", "get_inheritable", "fstat", "stat", "read", "listdir",
+    }
 
 
 @pytest.mark.parametrize("mutation", (
     "import sqlite3\n",
     "from dayu.packaging.host_store_v3.runtime_broker_handlers import run_host_store_v3_runtime_broker_v1\n",
     "from dayu.packaging.host_store_v3 import receipt_archive\n",
+    "from dayu.packaging.host_store_v3 import static_activation_registry\n",
     "import os\nos.umask(63)\n",
     "sys.stdout.write('unexpected import output')\n",
     "import_output = sys.stdout.write('unexpected import output')\n",
