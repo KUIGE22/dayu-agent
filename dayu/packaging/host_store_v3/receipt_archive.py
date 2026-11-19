@@ -1,4 +1,4 @@
-"""Host V3 操作回执的确定性 CBOR 与物理行校验。"""
+"""Host V3 操作回执、归档段的确定性 CBOR 与物理证据校验。"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from re import compile as compile_pattern
 
 HostStoreReceiptScalarV1 = int | str | bytes | None
 _I64_MAX = (1 << 63) - 1
+_MIN_RECEIPT_BYTES = 602
 _MAX_RECEIPT_BYTES = 131_072
 _MAX_INDEX_BYTES = 1_073_741_824
 _BODY_DOMAIN = b"DAYU_HOST_STORE_OPERATION_RECEIPT_BODY_V1\0"
@@ -654,6 +655,7 @@ class _Reader:
         """
         self.raw = raw
         self.offset = 0
+        self.limit = len(raw)
 
     def take(self, count: int) -> bytes:
         """读取接下来确定长度的原子区段。
@@ -666,7 +668,7 @@ class _Reader:
             HostStoreOperationReceiptSchemaError: 输入截断。
         """
         end = self.offset + count
-        _require(end <= len(self.raw))
+        _require(end <= self.limit)
         value = self.raw[self.offset:end]
         self.offset = end
         return value
@@ -819,6 +821,33 @@ def _read_body(reader: _Reader) -> HostStoreOperationReceiptBodyV1:
     return HostStoreOperationReceiptBodyV1(tuple(values))
 
 
+def _read_receipt(reader: _Reader) -> HostStoreOperationReceiptV1:
+    """从有限读器消费一个完整 A0 wrapper。
+
+    Args:
+        reader: 当前回执所在的有界原字节。
+    Returns:
+        已重算 Body 摘要的回执。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 结构、字段或摘要漂移。
+    """
+    start = reader.offset
+    limit = reader.limit
+    reader.limit = min(limit, start + _MAX_RECEIPT_BYTES)
+    try:
+        reader.expect(5, 2)
+        reader.expect(0, 0)
+        body = _read_body(reader)
+        reader.expect(0, 1)
+        digest = reader.scalar()
+        _require(_MIN_RECEIPT_BYTES <= reader.offset - start)
+        if type(digest) is not bytes or len(digest) != 32:
+            raise HostStoreOperationReceiptSchemaError()
+        return HostStoreOperationReceiptV1(body, digest.hex())
+    finally:
+        reader.limit = limit
+
+
 def _operation_member(fields: tuple[HostStoreReceiptScalarV1, ...], digest: bytes) -> bytes | None:
     """序列化 CLEAR_STAGE、EXTERNAL_STATE 或 RUN_CANCEL 的适用分支。
 
@@ -893,6 +922,156 @@ def _status_member(receipt: HostStoreOperationReceiptV1, begin: HostStoreOperati
     ))
 
 
+_ARCHIVE_TAG = b"HOST_STORE_RECEIPT_ARCHIVE_V1"
+_ARCHIVE_DOMAINS = (
+    b"DAYU_HOST_STORE_ARCHIVE_RECEIPTS_ARRAY_ROOT_V1\0",
+    b"DAYU_HOST_STORE_ARCHIVE_IDENTITY_INDEX_ARRAY_ROOT_V1\0",
+    b"DAYU_HOST_STORE_ARCHIVE_OPERATION_READBACK_ARRAY_ROOT_V1\0",
+    b"DAYU_HOST_STORE_ARCHIVE_STATUS_TOKEN_ARRAY_ROOT_V1\0",
+)
+_SEGMENT_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_SEGMENT_ROOT_V1\0"
+_MAX_ARCHIVE_RECEIPTS = 65_536
+_ARCHIVE_FIXED_BYTES = 178
+_ARCHIVE_ARRAY_INVALID = "HOST_STORE_RECEIPT_ARCHIVE_ARRAY_ROOT_INVALID"
+_ARCHIVE_INDEX_INVALID = "HOST_STORE_ARCHIVE_INDEX_ENCODING_INVALID"
+_ARCHIVE_CAPACITY_INVALID = "HOST_STORE_RECEIPT_ARCHIVE_INDEX_CAPACITY_INVALID"
+_ARCHIVE_CHAIN_INVALID = "HOST_STORE_RECEIPT_SEGMENT_CHAIN_INVALID"
+_ARCHIVE_LINEAGE_INVALID = "HOST_CLEAR_RECOVERY_TOKEN_ARCHIVE_LINEAGE_INVALID"
+_ARCHIVE_RECEIPT_INCOMPLETE = "HOST_STORE_OPERATION_RECEIPT_BYTES_INCOMPLETE"
+_PREPARE_ROTATION = "INTERNAL_PREPARE_RECEIPT_SEGMENT_ROTATION_V1"
+_ZERO_HASH = bytes(32)
+_ZERO_BOOT = bytes(16)
+_TokenIdentity = tuple[HostStoreReceiptScalarV1, ...]
+_UniqueKey = tuple[HostStoreReceiptScalarV1, ...]
+_ArrayCounts = tuple[int, int, int, int]
+_ArrayRoots = tuple[str, str, str, str]
+_IndexGroups = tuple[list[bytes], list[bytes], list[bytes]]
+_TOKEN_IDENTITY_KEYS = (
+    _Key.CLEANUP_STATUS_TOKEN_ID, _Key.CLEANUP_STATUS_TOKEN_SHA256, _Key.CLEANUP_SESSION_ID,
+    _Key.CLEANUP_SESSION_INCARNATION, _Key.CLEANUP_GENERATION, _Key.CLEANUP_REQUEST_ID,
+)
+
+
+class HostStoreReceiptArchiveError(ValueError):
+    """归档校验失败，仅携带固定诊断。"""
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveByteCountsV1:
+    """按 wrapper、索引与外层头分别测量的归档字节。"""
+
+    receipt_member_bytes: int
+    index_member_bytes: int
+    envelope_bytes: int
+    archive_bytes: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreReceiptArchiveCheckpointV1:
+    """已选物理 SEALED 行的完整投影。"""
+
+    segment_id: int
+    first_receipt_ordinal: int
+    last_receipt_ordinal: int
+    receipt_count: int
+    canonical_receipt_byte_count: int
+    canonical_archive_index_byte_count: int
+    canonical_archive_envelope_byte_count: int
+    receipt_array_root_sha256: str
+    prior_segment_sha256: str
+    archived_head_receipt_sha256: str
+    archive_content_sha256: str
+    archive_byte_count: int
+    archive_state: str
+    sealed_at_utc_us: int
+    segment_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ReceiptSpan:
+    """指向已核验归档中单条 wrapper 的原始跨度。"""
+
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SegmentSummary:
+    """确定性归档外层、链头及独立实测值。"""
+
+    segment_id: int
+    first_receipt_ordinal: int
+    last_receipt_ordinal: int
+    array_counts: _ArrayCounts
+    array_roots: _ArrayRoots
+    prior_segment_sha256: str
+    segment_sha256: str
+    archived_head_receipt_sha256: str
+    archive_content_sha256: str
+    byte_counts: HostStoreReceiptArchiveByteCountsV1
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveProof:
+    """仅在完整 SEALED 比对之后签发的内存验证证据。"""
+
+    source: bytes = field(repr=False)
+    summary: _SegmentSummary
+    last_boot_id: bytes
+    begin_spans: tuple[tuple[_TokenIdentity, _ReceiptSpan], ...] = field(repr=False)
+    uniqueness_keys: frozenset[_UniqueKey] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveSegmentV1:
+    """规范归档字节、实测事实及可选 SEALED 核验证据。"""
+
+    canonical_bytes: bytes = field(repr=False)
+    segment_id: int
+    first_receipt_ordinal: int
+    last_receipt_ordinal: int
+    receipt_count: int
+    array_counts: _ArrayCounts
+    array_roots: _ArrayRoots
+    prior_segment_sha256: str
+    segment_sha256: str
+    archived_head_receipt_sha256: str
+    archive_content_sha256: str
+    byte_counts: HostStoreReceiptArchiveByteCountsV1
+    _proof: _ArchiveProof | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostStoreReceiptArchiveOpenStateV1:
+    """从同一 OPEN writer 快照取得的容量和前驱。"""
+
+    segment_id: int
+    first_receipt_ordinal: int
+    receipt_count: int
+    canonical_receipt_byte_count: int
+    canonical_archive_index_byte_count: int
+    operation_member_count: int
+    status_member_count: int
+    prior_receipt_sha256: str
+    prior_boot_id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveCandidateV1:
+    """为容量仲裁提供完整回执和适用的原始 BEGIN。"""
+
+    receipt: HostStoreOperationReceiptV1
+    begin: HostStoreOperationReceiptV1 | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveCapacityProjectionV1:
+    """按前缀长度的实测总量与可接受最大前缀。"""
+
+    actual_max_fit: int | None
+    projected_totals: tuple[int, ...]
+
+
 class HostStoreReceiptArchiveSerializerV1:
     """共享的回执字节、索引成员和物理 readback 验证器。"""
 
@@ -954,7 +1133,7 @@ class HostStoreReceiptArchiveSerializerV1:
         """
         _require(type(receipt) is HostStoreOperationReceiptV1)
         raw = b"\xa2\x00" + _encode_map(receipt.body.fields) + b"\x01\x58\x20" + bytes.fromhex(receipt.receipt_sha256)
-        _require(602 <= len(raw) <= _MAX_RECEIPT_BYTES)
+        _require(_MIN_RECEIPT_BYTES <= len(raw) <= _MAX_RECEIPT_BYTES)
         return raw
 
     @staticmethod
@@ -968,17 +1147,11 @@ class HostStoreReceiptArchiveSerializerV1:
         Raises:
             HostStoreOperationReceiptSchemaError: framing、值、hash 或尾部字节失配。
         """
-        _require(type(raw) is bytes and 602 <= len(raw) <= _MAX_RECEIPT_BYTES)
+        _require(type(raw) is bytes and _MIN_RECEIPT_BYTES <= len(raw) <= _MAX_RECEIPT_BYTES)
         reader = _Reader(raw)
-        reader.expect(5, 2)
-        reader.expect(0, 0)
-        body = _read_body(reader)
-        reader.expect(0, 1)
-        digest = reader.scalar()
+        receipt = _read_receipt(reader)
         _require(reader.offset == len(raw))
-        if type(digest) is not bytes or len(digest) != 32:
-            raise HostStoreOperationReceiptSchemaError()
-        return HostStoreOperationReceiptV1(body, digest.hex())
+        return receipt
 
     @staticmethod
     def index_members(
@@ -1060,3 +1233,896 @@ class HostStoreReceiptArchiveSerializerV1:
             manifest = row[_FIELDS[_Key.POST_ACTIVATION_MANIFEST_SHA256].column]
             _require(type(expected_post_activation_sha256) is str and expected_post_activation_sha256 == manifest)
         return receipt
+
+    @staticmethod
+    def build_segment(
+        receipts: tuple[HostStoreOperationReceiptV1, ...], *, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
+    ) -> HostStoreReceiptArchiveSegmentV1:
+        """从相邻 A0 回执渲染一个完整归档段。
+
+        Args:
+            receipts: 当前段按序的非空合法回执。
+            prior: 已与物理 SEALED 行比对的连续历史段，自第一段开始。
+        Returns:
+            规范字节和实测事实，等待物理核对。
+        Raises:
+            HostStoreReceiptArchiveError: 历史、索引、容量或段形状失配。
+        """
+        return _build_archive(receipts, prior)
+
+    @staticmethod
+    def verify_segment(
+        raw: bytes, *, checkpoint: HostStoreReceiptArchiveCheckpointV1,
+        prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
+    ) -> HostStoreReceiptArchiveSegmentV1:
+        """比对完整归档和同一稳定快照的 SEALED 行。
+
+        Args:
+            raw: 实际读回的不可变规范段字节。
+            checkpoint: 已选的物理 checkpoint。
+            prior: 按序已验证的前档。
+        Returns:
+            可在后续段作历史证据的精确归档字节和摘要。
+        Raises:
+            HostStoreOperationReceiptSchemaError: 原 A0 回执结构或摘要不成立。
+            HostStoreReceiptArchiveError: 外层、索引、校验列或相邻链失配。
+        """
+        return _verify_archive(raw, checkpoint, prior)
+
+    @staticmethod
+    def outer_byte_count(receipt_count: int, operation_count: int, status_count: int) -> int:
+        """计算固定外层与四个 definite array 头的实际字节数。
+
+        Args:
+            receipt_count: 两个基础数组的共同大小，零可用于结构诊断。
+            operation_count: 适用 operation members 数。
+            status_count: 适用 status members 数。
+        Returns:
+            182..198 中实际头字节。
+        Raises:
+            HostStoreReceiptArchiveError: 个数范围或关系不成立。
+        """
+        return _archive_outer_bytes(receipt_count, operation_count, status_count)
+
+    @staticmethod
+    def project_capacity(
+        state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+        prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *,
+        prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
+        open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None = None,
+    ) -> HostStoreReceiptArchiveCapacityProjectionV1:
+        """按各前缀具体编码与对应 PREPARE 测量剩余容量。
+
+        Args:
+            state: 同一 OPEN 状态的前驱与实际汇总。
+            candidates: 有序候选及适用 BEGIN。
+            prepare_after_prefix: 自 k=0 起各前缀的精确 PREPARE 回执。
+            prior: 早于 OPEN 段的连续已核 SEALED 历史。
+            open_receipts: 与 state 同快照的完整 OPEN 前缀。None 仅使用汇总及本批可证的 BEGIN。
+        Returns:
+            所有实际总量和最大可容许业务前缀。
+        Raises:
+            HostStoreReceiptArchiveError: 范围、时序、前驱或留位证据不成立。
+        """
+        return _project_archive_capacity(state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts)
+
+
+def _archive_require(condition: bool, code: str) -> None:
+    """以固定公开诊断拒绝归档形状或证明漂移。
+
+    Args:
+        condition: 待核验的不变量。
+        code: 该类不变量唯一的固定错误。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 条件不成立。
+    """
+    if not condition:
+        raise HostStoreReceiptArchiveError(code)
+
+
+def _archive_outer_bytes(n: int, oi: int, ti: int) -> int:
+    """测量固定外层与各 array 头，不将成员计入外层。
+
+    Args:
+        n: 回执与 identity 项数。
+        oi: operation 项数。
+        ti: status 项数。
+    Returns:
+        外层总字节。
+    Raises:
+        HostStoreReceiptArchiveError: 计数或相互包含关系错误。
+    """
+    _archive_require(
+        all(type(value) is int for value in (n, oi, ti)) and 0 <= ti <= oi <= n <= _MAX_ARCHIVE_RECEIPTS,
+        _ARCHIVE_CAPACITY_INVALID,
+    )
+    return _ARCHIVE_FIXED_BYTES + 2 * len(_head(4, n)) + len(_head(4, oi)) + len(_head(4, ti))
+
+
+@dataclass(frozen=True, slots=True)
+class _ChainHead:
+    """相邻声明核对需要的原回执头。"""
+
+    ordinal: int
+    receipt_hash: bytes
+    boot_id: bytes
+
+
+_GENESIS_HEAD = _ChainHead(0, _ZERO_HASH, _ZERO_BOOT)
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoricalBegin:
+    """已验证归档中的 immutable BEGIN wrapper 指针。"""
+
+    source: bytes = field(repr=False)
+    span: _ReceiptSpan
+
+    def read(self) -> HostStoreOperationReceiptV1:
+        """重读受证 BEGIN 的单条有界原字节。
+
+        Args:
+            无。
+        Returns:
+            已由 A0 核过的 BEGIN。
+        Raises:
+            HostStoreOperationReceiptSchemaError: wrapper 或范围无效。
+        """
+        return HostStoreReceiptArchiveSerializerV1.decode_receipt(self.source[self.span.start:self.span.end])
+
+
+@dataclass(slots=True)
+class _SegmentScan:
+    """逐条归档扫描，持有短索引与原始跨度。"""
+
+    segment_id: int
+    prior_root: bytes
+    head: _ChainHead
+    begins: dict[bytes, tuple[_TokenIdentity, _HistoricalBegin | HostStoreOperationReceiptV1]] = field(default_factory=dict)
+    keys: set[_UniqueKey] = field(default_factory=set)
+    own_begins: list[tuple[_TokenIdentity, _ReceiptSpan]] = field(default_factory=list)
+    own_keys: set[_UniqueKey] = field(default_factory=set)
+    groups: _IndexGroups = field(default_factory=lambda: ([], [], []))
+    wrapper_bytes: int = 0
+    index_bytes: int = 0
+
+    def append(
+        self, receipt: HostStoreOperationReceiptV1, *, local: int, wrapper_size: int,
+        source: _HistoricalBegin | None = None, asserted_begin: HostStoreOperationReceiptV1 | None = None,
+    ) -> None:
+        """验证相邻前驱及各索引语义，再测量该条候选。
+
+        Args:
+            receipt: 完整 A0 回执。
+            local: 当前段内连续序号。
+            wrapper_size: wrapper 实测长度。
+            source: 校验归档时该条回执的原始跨度。
+            asserted_begin: 调用方可选断言，必须与实际链中核到的 BEGIN 完全相同。
+        Returns:
+            无。
+        Raises:
+            HostStoreReceiptArchiveError: 链、唯一性、BEGIN 或容量失败。
+        """
+        self.head = _advance_head(self.head, receipt, self.segment_id, local)
+        keys = _archive_uniqueness_keys(receipt.body.fields)
+        _archive_require(all(key not in self.keys for key in keys), _ARCHIVE_INDEX_INVALID)
+        self.keys.update(keys)
+        self.own_keys.update(keys)
+
+        begin = self._clearing_begin(receipt, source)
+        if asserted_begin is not None:
+            _archive_require(
+                type(asserted_begin) is HostStoreOperationReceiptV1 and asserted_begin == begin, _ARCHIVE_LINEAGE_INVALID,
+            )
+        members = HostStoreReceiptArchiveSerializerV1.index_members(receipt, begin=begin)
+        for group, member in zip(self.groups, (members.identity, members.operation, members.status), strict=True):
+            if member is not None:
+                group.append(member)
+                self.index_bytes += len(member)
+        self.wrapper_bytes += wrapper_size
+
+    def require_member_budget(self) -> None:
+        """在保留实际归档成员之前校验其总量。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            HostStoreReceiptArchiveError: 段成员已不可能放入一个合法归档。
+        """
+        _archive_require(
+            self.wrapper_bytes + self.index_bytes + _ARCHIVE_FIXED_BYTES <= _MAX_INDEX_BYTES,
+            _ARCHIVE_CAPACITY_INVALID,
+        )
+
+    def _clearing_begin(
+        self, receipt: HostStoreOperationReceiptV1, source: _HistoricalBegin | None,
+    ) -> HostStoreOperationReceiptV1 | None:
+        """绑定状态成员到本段或已核历史的确切 BEGIN。
+
+        Args:
+            receipt: 当前正在验证的回执。
+            source: 当前回执在原归档中的跨度。
+        Returns:
+            只有续接状态带对应的 BEGIN。
+        Raises:
+            HostStoreReceiptArchiveError: BEGIN 缺失、重复或同 token 身份不同。
+        """
+        fields = receipt.body.fields
+        operation, stage = fields[_Key.OPERATION_ID], fields[_Key.CLEANUP_STAGE]
+        kind = _TOKEN_KINDS.get((operation, stage)) if type(operation) is str and type(stage) is str else None
+        if kind is None:
+            return None
+        identity = tuple(fields[key] for key in _TOKEN_IDENTITY_KEYS)
+        token = identity[0]
+        if type(token) is not bytes:
+            raise HostStoreReceiptArchiveError(_ARCHIVE_LINEAGE_INVALID)
+        prior = self.begins.get(token)
+        if kind == 1:
+            _archive_require(prior is None, _ARCHIVE_LINEAGE_INVALID)
+            self.begins[token] = identity, receipt if source is None else source
+            if source is not None:
+                self.own_begins.append((identity, source.span))
+            return None
+        if prior is None or prior[0] != identity:
+            raise HostStoreReceiptArchiveError(_ARCHIVE_LINEAGE_INVALID)
+        begin = prior[1]
+        return begin.read() if isinstance(begin, _HistoricalBegin) else begin
+
+
+def _archive_uniqueness_keys(fields: tuple[HostStoreReceiptScalarV1, ...]) -> tuple[_UniqueKey, ...]:
+    """按归档查找与原物理约束识别重复操作。
+
+    Args:
+        fields: 已验证的完整 A0 Body。
+    Returns:
+        各本条参与的去重键，独立于索引 member 字节排序。
+    Raises:
+        无。
+    """
+    identity = ("identity", fields[_Key.OPERATION_ID], fields[_Key.OPERATION_VERSION], fields[_Key.SEMANTIC_KEY_SHA256])
+    operation = fields[_Key.OPERATION_ID]
+    if operation in _CLEAR_STAGES:
+        return identity, (
+            "clear", fields[_Key.CLEANUP_SESSION_ID], fields[_Key.CLEANUP_SESSION_INCARNATION],
+            fields[_Key.CLEANUP_GENERATION], fields[_Key.CLEANUP_STAGE], fields[_Key.CLEANUP_STAGE_VERSION],
+        )
+    if operation in _EXTERNAL:
+        return identity, (
+            "external", fields[_Key.CLEANUP_EXTERNAL_STATE_IDENTITY_SHA256], fields[_Key.CLEANUP_PEER_CLASS],
+            fields[_Key.CLEANUP_PURPOSE], fields[_Key.CLEANUP_CAPABILITY], fields[_Key.CLEANUP_AUTHORITY_SHA256],
+            fields[_Key.CLEANUP_STAGE_VERSION],
+        )
+    if operation == _RUN_CANCEL:
+        run_id = fields[_Key.RUN_CANCEL_RUN_ID]
+        request = ("cancel", run_id, fields[_Key.RUN_CANCEL_REQUEST_ID])
+        first = fields[_Key.RUN_CANCEL_FIRST_REQUEST_ID]
+        if first is None:
+            return identity, request
+        return identity, request, ("cancel-version", run_id, first, fields[_Key.RUN_CANCEL_ROW_VERSION_AFTER])
+    return (identity,)
+
+
+def _advance_head(
+    head: _ChainHead, receipt: HostStoreOperationReceiptV1, segment_id: int, local: int,
+) -> _ChainHead:
+    """核验回执前驱并返回精确的新链头。
+
+    Args:
+        head: 已验证前条或原 seed。
+        receipt: 当前 A0 回执。
+        segment_id: 当前归档段号。
+        local: 本段内连续位置。
+    Returns:
+        当前条真实哈希、序号与 post boot。
+    Raises:
+        HostStoreReceiptArchiveError: 形状、序号、boot 或 hash 断链。
+    """
+    _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
+    fields = receipt.body.fields
+    post_boot = fields[_Key.POST_BOOT_ID]
+    if type(post_boot) is not bytes:
+        raise HostStoreReceiptArchiveError(_ARCHIVE_CHAIN_INVALID)
+    ordinal = head.ordinal + 1
+    _archive_require(
+        fields[_Key.SEGMENT_ID] == segment_id
+        and fields[_Key.SEGMENT_RECEIPT_ORDINAL] == local
+        and fields[_Key.RECEIPT_ORDINAL] == ordinal
+        and fields[_Key.PRE_WRITER_EPOCH] == head.ordinal
+        and fields[_Key.PRIOR_RECEIPT_SHA256] == head.receipt_hash
+        and fields[_Key.PRIOR_BOOT_ID] == head.boot_id,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    return _ChainHead(ordinal, bytes.fromhex(receipt.receipt_sha256), post_boot)
+
+
+def _segment_readback(
+    raw: bytes, summary: _SegmentSummary, proof: _ArchiveProof | None = None,
+) -> HostStoreReceiptArchiveSegmentV1:
+    """构造段读回并保留共享原 bytes。
+
+    Args:
+        raw: 本段规范字节。
+        summary: 独立推导的元数据。
+        proof: 只有完成 SEALED checkpoint 验证才生成。
+    Returns:
+        类型化段。
+    Raises:
+        无。
+    """
+    return HostStoreReceiptArchiveSegmentV1(
+        raw, summary.segment_id, summary.first_receipt_ordinal, summary.last_receipt_ordinal, summary.array_counts[0],
+        summary.array_counts, summary.array_roots, summary.prior_segment_sha256, summary.segment_sha256,
+        summary.archived_head_receipt_sha256, summary.archive_content_sha256, summary.byte_counts, proof,
+    )
+
+
+def _scan_from_prior(prior: tuple[HostStoreReceiptArchiveSegmentV1, ...]) -> _SegmentScan:
+    """验证明确覆盖 genesis 到前档的完整历史前缀。
+
+    Args:
+        prior: 有序的已核 SEALED 段。
+    Returns:
+        从最后已核链头延伸的扫描状态。
+    Raises:
+        HostStoreReceiptArchiveError: 前档缺失、换字节、重复键或段链断开。
+    """
+    _archive_require(type(prior) is tuple, _ARCHIVE_CHAIN_INVALID)
+    scan = _SegmentScan(1, _ZERO_HASH, _GENESIS_HEAD)
+    for segment in prior:
+        if type(segment) is not HostStoreReceiptArchiveSegmentV1:
+            raise HostStoreReceiptArchiveError(_ARCHIVE_CHAIN_INVALID)
+        proof = segment._proof
+        if (
+            type(proof) is not _ArchiveProof
+            or proof.source is not segment.canonical_bytes
+            or _segment_readback(proof.source, proof.summary) != segment
+            or segment.segment_id != scan.segment_id
+            or segment.first_receipt_ordinal != scan.head.ordinal + 1
+            or segment.prior_segment_sha256 != scan.prior_root.hex()
+        ):
+            raise HostStoreReceiptArchiveError(_ARCHIVE_CHAIN_INVALID)
+
+        _archive_require(scan.keys.isdisjoint(proof.uniqueness_keys), _ARCHIVE_INDEX_INVALID)
+        scan.keys.update(proof.uniqueness_keys)
+        for identity, span in proof.begin_spans:
+            token = identity[0]
+            if type(token) is not bytes or token in scan.begins:
+                raise HostStoreReceiptArchiveError(_ARCHIVE_LINEAGE_INVALID)
+            scan.begins[token] = identity, _HistoricalBegin(proof.source, span)
+        scan.segment_id += 1
+        scan.prior_root = bytes.fromhex(segment.segment_sha256)
+        scan.head = _ChainHead(segment.last_receipt_ordinal, bytes.fromhex(segment.archived_head_receipt_sha256), proof.last_boot_id)
+    return scan
+
+
+def _archive_array_root(domain: bytes, count: int, encoded: list[bytes] | memoryview) -> bytes:
+    """用同一 framing 计算由成员或原切片表示的数组根。
+
+    Args:
+        domain: 四个数组之一的固定域（含 NUL）。
+        count: 明确数组项数。
+        encoded: 原数组跨度或散列前已确定顺序的具体成员。
+    Returns:
+        32 字节根。
+    Raises:
+        无。
+    """
+    if isinstance(encoded, memoryview):
+        digest = sha256(domain + count.to_bytes(8, "big") + len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    else:
+        header = _head(4, count)
+        size = len(header) + sum(map(len, encoded))
+        digest = sha256(domain + count.to_bytes(8, "big") + size.to_bytes(8, "big") + header)
+        for member in encoded:
+            digest.update(member)
+    return digest.digest()
+
+
+def _sort_archive_indexes(groups: _IndexGroups) -> None:
+    """按完整 member 原字节无符号字典序排序并拒绝相等。
+
+    Args:
+        groups: 三组由 A0 独立派生的实际 members。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 重复 member。
+    """
+    for group in groups:
+        group.sort()
+        _archive_require(all(left != right for left, right in zip(group, group[1:])), _ARCHIVE_INDEX_INVALID)
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveArrays:
+    """固定四组数组计数和 bstr 根。"""
+
+    counts: _ArrayCounts
+    roots: tuple[bytes, bytes, bytes, bytes]
+
+
+def _archive_arrays(scan: _SegmentScan, receipts: list[bytes] | memoryview) -> _ArchiveArrays:
+    """测量实际索引组并计算四个不同的数组根。
+
+    Args:
+        scan: 已核索引。
+        receipts: 精确 wrapper spans 或 build 的原成员。
+    Returns:
+        有顺序的数组计数和根。
+    Raises:
+        HostStoreReceiptArchiveError: 某个数组重复。
+    """
+    _sort_archive_indexes(scan.groups)
+    identities, operations, statuses = scan.groups
+    n, oi, ti = len(identities), len(operations), len(statuses)
+    return _ArchiveArrays((n, n, oi, ti), (
+        _archive_array_root(_ARCHIVE_DOMAINS[0], n, receipts),
+        _archive_array_root(_ARCHIVE_DOMAINS[1], n, identities),
+        _archive_array_root(_ARCHIVE_DOMAINS[2], oi, operations),
+        _archive_array_root(_ARCHIVE_DOMAINS[3], ti, statuses),
+    ))
+
+
+def _archive_prefix(
+    segment_id: int, first: int, last: int, arrays: _ArchiveArrays, prior_root: bytes,
+) -> tuple[bytes, bytes]:
+    """构造 outer 的前七对和自排除的本段根。
+
+    Args:
+        segment_id: 正的当前段号。
+        first: 第一条全局序号。
+        last: 最后一条全局序号。
+        arrays: 四个实际 count/root。
+        prior_root: 确切前段根。
+    Returns:
+        可一字不变放入两个 map 的键0..6及本段摘要。
+    Raises:
+        无。调用者先校验冻结整数范围。
+    """
+    fields = (
+        _ARCHIVE_TAG.decode("ascii"), segment_id.to_bytes(8, "big"), first.to_bytes(8, "big"),
+        last.to_bytes(8, "big"), arrays.counts[0].to_bytes(4, "big"), arrays.roots[0], prior_root,
+    )
+    common = _encode_map(fields)[1:]
+    commitments = b"".join(
+        _head(0, index) + b"\x82" + _head(0, count) + _encode_value(root)
+        for index, (count, root) in enumerate(zip(arrays.counts, arrays.roots, strict=True))
+    )
+    preimage = b"\xa8" + common + b"\x08\xa4" + commitments
+    digest = sha256(_SEGMENT_DOMAIN + (8).to_bytes(8, "big") + len(preimage).to_bytes(8, "big") + preimage).digest()
+    return common, digest
+
+
+def _section_counts(scan: _SegmentScan, arrays: _ArchiveArrays) -> HostStoreReceiptArchiveByteCountsV1:
+    """按相同原成员计数给出实际 byte totals。
+
+    Args:
+        scan: 当前段 wrapper 与索引累计。
+        arrays: 已排序的真实数组计数。
+    Returns:
+        四份相互闭合的物理计数。
+    Raises:
+        HostStoreReceiptArchiveError: 实际归档超出总上限。
+    """
+    n, _, oi, ti = arrays.counts
+    envelope = _archive_outer_bytes(n, oi, ti)
+    total = scan.wrapper_bytes + scan.index_bytes + envelope
+    _archive_require(total <= _MAX_INDEX_BYTES, _ARCHIVE_CAPACITY_INVALID)
+    return HostStoreReceiptArchiveByteCountsV1(scan.wrapper_bytes, scan.index_bytes, envelope, total)
+
+
+def _archive_summary(
+    raw: bytes, scan: _SegmentScan, arrays: _ArchiveArrays, counts: HostStoreReceiptArchiveByteCountsV1,
+    first: int, root: bytes,
+) -> _SegmentSummary:
+    """把绝对字节事实和链头组合为只读摘要。
+
+    Args:
+        raw: 精确归档 bytes。
+        scan: 已核相邻链及最后回执。
+        arrays: 四组确定性数组。
+        counts: 精确物理计数。
+        first: 第一条全局序号。
+        root: 本段自排除根。
+    Returns:
+        已与完整输入大小核对的摘要。
+    Raises:
+        HostStoreReceiptArchiveError: byte sum 和实际输入不相等。
+    """
+    _archive_require(len(raw) == counts.archive_bytes, _ARCHIVE_CAPACITY_INVALID)
+    r0, r1, r2, r3 = arrays.roots
+    return _SegmentSummary(
+        scan.segment_id, first, scan.head.ordinal, arrays.counts, (r0.hex(), r1.hex(), r2.hex(), r3.hex()),
+        scan.prior_root.hex(), root.hex(), scan.head.receipt_hash.hex(), sha256(raw).hexdigest(), counts,
+    )
+
+
+def _build_archive(
+    receipts: tuple[HostStoreOperationReceiptV1, ...], prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+) -> HostStoreReceiptArchiveSegmentV1:
+    """根据已经类型化的相邻 receipts 构建完整归档候选。
+
+    Args:
+        receipts: 非空、原顺序的当前段回执。
+        prior: 已对照物理 checkpoint 的历史。
+    Returns:
+        精确候选归档，无自身 SEALED 证明。
+    Raises:
+        HostStoreReceiptArchiveError: 数量、形状、前驱或索引失败。
+    """
+    _archive_require(type(receipts) is tuple and 1 <= len(receipts) <= _MAX_ARCHIVE_RECEIPTS, _ARCHIVE_CAPACITY_INVALID)
+    scan = _scan_from_prior(prior)
+    first = scan.head.ordinal + 1
+    wrappers: list[bytes] = []
+    for local, receipt in enumerate(receipts, start=1):
+        _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
+        wrapper = HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt)
+        scan.append(receipt, local=local, wrapper_size=len(wrapper))
+        scan.require_member_budget()
+        wrappers.append(wrapper)
+    arrays = _archive_arrays(scan, wrappers)
+    counts = _section_counts(scan, arrays)
+    common, digest = _archive_prefix(scan.segment_id, first, scan.head.ordinal, arrays, scan.prior_root)
+    parts = [b"\xac", common, b"\x07", _encode_value(digest)]
+    for key, members in zip(range(8, 12), (wrappers, *scan.groups), strict=True):
+        parts.extend((_head(0, key), _head(4, len(members))))
+        parts.extend(members)
+    raw = b"".join(parts)
+    return _segment_readback(raw, _archive_summary(raw, scan, arrays, counts, first, digest))
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveHeader:
+    """解析后的前八对归档字段。"""
+
+    segment_id: int
+    first: int
+    last: int
+    count: int
+    receipt_root: bytes
+    prior_root: bytes
+    segment_root: bytes
+
+
+def _read_fixed(reader: _Reader, width: int) -> bytes:
+    """消费具有冻结长度的 bstr，不分配调用者声明的大小。
+
+    Args:
+        reader: 当前归档读器。
+        width: 格式规定的固定宽度。
+    Returns:
+        bstr 的值。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 大类、长度或头不规范。
+    """
+    reader.expect(2, width)
+    return reader.take(width)
+
+
+def _read_archive_header(reader: _Reader) -> _ArchiveHeader:
+    """按有限 map 头和固定字段解析外层前缀。
+
+    Args:
+        reader: 已校验总输入大小的归档读器。
+    Returns:
+        严格结构化的前八对。
+    Raises:
+        HostStoreReceiptArchiveError: 头、宽度或数组形状无效。
+    """
+    try:
+        reader.expect(5, 12)
+        reader.expect(0, 0)
+        reader.expect(3, len(_ARCHIVE_TAG))
+        _require(reader.take(len(_ARCHIVE_TAG)) == _ARCHIVE_TAG)
+        fixed: list[int] = []
+        for key, width in ((1, 8), (2, 8), (3, 8), (4, 4)):
+            reader.expect(0, key)
+            fixed.append(int.from_bytes(_read_fixed(reader, width), "big"))
+        reader.expect(0, 5)
+        receipt_root = _read_fixed(reader, 32)
+        reader.expect(0, 6)
+        prior_root = _read_fixed(reader, 32)
+        reader.expect(0, 7)
+        segment_root = _read_fixed(reader, 32)
+    except HostStoreOperationReceiptSchemaError:
+        raise HostStoreReceiptArchiveError(_ARCHIVE_ARRAY_INVALID) from None
+    segment_id, first, last, count = fixed
+    _archive_require(1 <= count <= _MAX_ARCHIVE_RECEIPTS, _ARCHIVE_CAPACITY_INVALID)
+    _archive_require(1 <= segment_id <= _I64_MAX and 1 <= first <= last <= _I64_MAX, _ARCHIVE_CHAIN_INVALID)
+    _archive_require(last == first + count - 1, _ARCHIVE_CHAIN_INVALID)
+    return _ArchiveHeader(segment_id, first, last, count, receipt_root, prior_root, segment_root)
+
+
+def _expect_archive_head(reader: _Reader, major: int, value: int, code: str) -> None:
+    """按预先推导的长度核对一个外层或数组头。
+
+    Args:
+        reader: 原段浏览器。
+        major: 期待的 CBOR 大类。
+        value: 唯一键或项数。
+        code: 此位置允许返回的固定错误。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 头不规范或大小错误。
+    """
+    try:
+        reader.expect(major, value)
+    except HostStoreOperationReceiptSchemaError:
+        raise HostStoreReceiptArchiveError(code) from None
+
+
+def _compare_index_arrays(reader: _Reader, raw_view: memoryview, groups: _IndexGroups) -> None:
+    """比较全部索引原切片与重新生成的规范元素。
+
+    Args:
+        reader: 位于 receipt 数组之后的读器。
+        raw_view: 唯一原段 bytes 的只读视图。
+        groups: 三组已排序的规范 members。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 索引头、元素或顺序不符。
+    """
+    for key, group in enumerate(groups, start=9):
+        _expect_archive_head(reader, 0, key, _ARCHIVE_ARRAY_INVALID)
+        _expect_archive_head(reader, 4, len(group), _ARCHIVE_INDEX_INVALID)
+        for member in group:
+            end = reader.offset + len(member)
+            _archive_require(end <= reader.limit and raw_view[reader.offset:end] == member, _ARCHIVE_INDEX_INVALID)
+            reader.offset = end
+
+
+def _compare_checkpoint(checkpoint: HostStoreReceiptArchiveCheckpointV1, summary: _SegmentSummary) -> None:
+    """与受信物理 SEALED 投影比对全部由归档独立可核的值。
+
+    Args:
+        checkpoint: 上游同一读快照的 SEALED 行。
+        summary: 从 raw bytes 完整重新推导的只读事实。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 时间形态、链、计数或根漂移。
+    """
+    _archive_require(type(checkpoint) is HostStoreReceiptArchiveCheckpointV1, _ARCHIVE_CHAIN_INVALID)
+    _archive_require(
+        type(checkpoint.archive_state) is str and checkpoint.archive_state == "SEALED"
+        and type(checkpoint.sealed_at_utc_us) is int and 1 <= checkpoint.sealed_at_utc_us <= 253_402_300_799_999_999,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    actual_anchor = checkpoint.segment_id, checkpoint.first_receipt_ordinal, checkpoint.last_receipt_ordinal
+    expected_anchor = summary.segment_id, summary.first_receipt_ordinal, summary.last_receipt_ordinal
+    actual_chain_hashes = (
+        checkpoint.prior_segment_sha256, checkpoint.archived_head_receipt_sha256, checkpoint.archive_content_sha256,
+    )
+    expected_chain_hashes = (
+        summary.prior_segment_sha256, summary.archived_head_receipt_sha256, summary.archive_content_sha256,
+    )
+    _archive_require(
+        all(type(value) is int for value in actual_anchor) and actual_anchor == expected_anchor
+        and all(type(value) is str for value in actual_chain_hashes) and actual_chain_hashes == expected_chain_hashes,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    counts = summary.byte_counts
+    actual_counts = (
+        checkpoint.receipt_count, checkpoint.canonical_receipt_byte_count,
+        checkpoint.canonical_archive_index_byte_count, checkpoint.canonical_archive_envelope_byte_count,
+        checkpoint.archive_byte_count,
+    )
+    expected_counts = (
+        summary.array_counts[0], counts.receipt_member_bytes, counts.index_member_bytes, counts.envelope_bytes, counts.archive_bytes,
+    )
+    _archive_require(
+        all(type(value) is int for value in actual_counts) and actual_counts == expected_counts, _ARCHIVE_CAPACITY_INVALID,
+    )
+    actual_roots = checkpoint.receipt_array_root_sha256, checkpoint.segment_sha256
+    _archive_require(
+        all(type(value) is str for value in actual_roots) and actual_roots == (summary.array_roots[0], summary.segment_sha256),
+        _ARCHIVE_ARRAY_INVALID,
+    )
+
+
+def _verify_archive(
+    raw: bytes, checkpoint: HostStoreReceiptArchiveCheckpointV1, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+) -> HostStoreReceiptArchiveSegmentV1:
+    """验证 raw archive 而不构造第二份完整归档。
+
+    Args:
+        raw: 唯一不可变输入缓冲区。
+        checkpoint: 同一证据范围的 SEALED 行。
+        prior: 已验证的连续历史。
+    Returns:
+        带有 SEALED 核验证据和受证 BEGIN 原跨度的段。
+    Raises:
+        HostStoreReceiptArchiveError: 归档链、字节、索引或 proof 不成立。
+        HostStoreOperationReceiptSchemaError: 某个单回执未通过 A0。
+    """
+    _archive_require(type(raw) is bytes and _ARCHIVE_FIXED_BYTES + 4 <= len(raw), _ARCHIVE_ARRAY_INVALID)
+    _archive_require(len(raw) <= _MAX_INDEX_BYTES, _ARCHIVE_CAPACITY_INVALID)
+    _archive_require(type(checkpoint) is HostStoreReceiptArchiveCheckpointV1, _ARCHIVE_CHAIN_INVALID)
+    scan = _scan_from_prior(prior)
+    reader = _Reader(raw)
+    header = _read_archive_header(reader)
+    _archive_require(
+        (header.segment_id, header.first, header.prior_root) == (scan.segment_id, scan.head.ordinal + 1, scan.prior_root),
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    _expect_archive_head(reader, 0, 8, _ARCHIVE_ARRAY_INVALID)
+    array_start = reader.offset
+    _expect_archive_head(reader, 4, header.count, _ARCHIVE_ARRAY_INVALID)
+    _archive_require(header.count <= (reader.limit - reader.offset) // _MIN_RECEIPT_BYTES, _ARCHIVE_ARRAY_INVALID)
+    for local in range(1, header.count + 1):
+        start = reader.offset
+        receipt = _read_receipt(reader)
+        end = reader.offset
+        scan.append(receipt, local=local, wrapper_size=end - start, source=_HistoricalBegin(raw, _ReceiptSpan(start, end)))
+        scan.require_member_budget()
+
+    raw_view = memoryview(raw)
+    arrays = _archive_arrays(scan, raw_view[array_start:reader.offset])
+    _compare_index_arrays(reader, raw_view, scan.groups)
+    _archive_require(reader.offset == reader.limit, _ARCHIVE_ARRAY_INVALID)
+    counts = _section_counts(scan, arrays)
+    _, root = _archive_prefix(header.segment_id, header.first, header.last, arrays, scan.prior_root)
+    _archive_require(header.receipt_root == arrays.roots[0] and header.segment_root == root, _ARCHIVE_ARRAY_INVALID)
+    summary = _archive_summary(raw, scan, arrays, counts, header.first, root)
+    _compare_checkpoint(checkpoint, summary)
+    proof = _ArchiveProof(raw, summary, scan.head.boot_id, tuple(scan.own_begins), frozenset(scan.own_keys))
+    return _segment_readback(raw, summary, proof)
+
+
+def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1) -> _ChainHead:
+    """从有界 typed OPEN 汇总提取当前真实前驱。
+
+    Args:
+        state: 当前归档段与已持久前驱的同一快照。
+    Returns:
+        下一候选所需的前一条头。
+    Raises:
+        HostStoreReceiptArchiveError: 计数、规范整数或前驱摘要越界。
+    """
+    _archive_require(type(state) is HostStoreReceiptArchiveOpenStateV1, _ARCHIVE_CAPACITY_INVALID)
+    _archive_outer_bytes(state.receipt_count, state.operation_member_count, state.status_member_count)
+    counts = state.receipt_count, state.canonical_receipt_byte_count, state.canonical_archive_index_byte_count
+    _archive_require(
+        all(type(value) is int for value in counts)
+        and state.receipt_count < _MAX_ARCHIVE_RECEIPTS
+        and _MIN_RECEIPT_BYTES * state.receipt_count <= state.canonical_receipt_byte_count
+        <= min(_MAX_INDEX_BYTES, _MAX_RECEIPT_BYTES * state.receipt_count)
+        and state.receipt_count <= state.canonical_archive_index_byte_count <= _MAX_INDEX_BYTES
+        and (
+            state.receipt_count != 0
+            or state.canonical_receipt_byte_count == state.canonical_archive_index_byte_count == 0
+        ),
+        _ARCHIVE_CAPACITY_INVALID,
+    )
+    _archive_require(
+        type(state.segment_id) is int and 1 <= state.segment_id <= _I64_MAX
+        and type(state.first_receipt_ordinal) is int and 1 <= state.first_receipt_ordinal <= _I64_MAX
+        and state.first_receipt_ordinal + state.receipt_count <= _I64_MAX
+        and type(state.prior_boot_id) is bytes and len(state.prior_boot_id) == 16
+        and type(state.prior_receipt_sha256) is str and _LOWER_HEX64.fullmatch(state.prior_receipt_sha256) is not None,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    head = _ChainHead(
+        state.first_receipt_ordinal + state.receipt_count - 1, bytes.fromhex(state.prior_receipt_sha256), state.prior_boot_id,
+    )
+    if head.ordinal == 0:
+        _archive_require(state.segment_id == 1 and head == _GENESIS_HEAD, _ARCHIVE_CHAIN_INVALID)
+    return head
+
+
+def _projection_scan(
+    state: HostStoreReceiptArchiveOpenStateV1, head: _ChainHead,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None,
+) -> _SegmentScan:
+    """将精确 OPEN 回执与已核历史绑定到同一容量快照。
+
+    Args:
+        state: 已校验的 OPEN 汇总。
+        head: 由 state 选出的末条回执事实。
+        prior: 连续已核的 SEALED 前段。
+        open_receipts: 同一快照的当前段原回执，或无历史证明的汇总模式。
+    Returns:
+        实际验证过的有序扫描，或只有当前汇总的扫描。
+    Raises:
+        HostStoreReceiptArchiveError: 前驱、实际计数或 BEGIN 证据缺失。
+    """
+    if open_receipts is None:
+        _archive_require(type(prior) is tuple and not prior, _ARCHIVE_LINEAGE_INVALID)
+        return _SegmentScan(
+            state.segment_id, _ZERO_HASH, head, wrapper_bytes=state.canonical_receipt_byte_count,
+            index_bytes=state.canonical_archive_index_byte_count,
+        )
+    _archive_require(type(open_receipts) is tuple and len(open_receipts) == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
+    scan = _scan_from_prior(prior)
+    _archive_require(
+        scan.segment_id == state.segment_id and scan.head.ordinal + 1 == state.first_receipt_ordinal,
+        _ARCHIVE_CHAIN_INVALID,
+    )
+    for local, receipt in enumerate(open_receipts, 1):
+        _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
+        wrapper_size = len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
+        scan.append(receipt, local=local, wrapper_size=wrapper_size)
+        scan.require_member_budget()
+    _archive_require(scan.head == head, _ARCHIVE_CHAIN_INVALID)
+    _, operations, statuses = scan.groups
+    _archive_require(
+        (
+            scan.wrapper_bytes, scan.index_bytes, len(operations), len(statuses),
+        ) == (
+            state.canonical_receipt_byte_count, state.canonical_archive_index_byte_count,
+            state.operation_member_count, state.status_member_count,
+        ),
+        _ARCHIVE_CAPACITY_INVALID,
+    )
+    return scan
+
+
+def _project_archive_capacity(
+    state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+    prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None,
+) -> HostStoreReceiptArchiveCapacityProjectionV1:
+    """用实际 wrapper、index、前驱和 PREPARE 测量每个前缀。
+
+    Args:
+        state: 已选 OPEN 汇总。
+        candidates: 依次与当前实际前驱相连的候选。
+        prepare_after_prefix: 各前缀各自的准确 PREPARE。
+        prior: 可用于证明较早 BEGIN 的完整已核 SEALED 历史。
+        open_receipts: 可用于证明历史和本段 BEGIN 的完整真实 OPEN 前缀。
+    Returns:
+        每个投影以及真正可容纳的最大前缀。
+    Raises:
+        HostStoreReceiptArchiveError: 溢出计数、PREPARE 形态或前驱错误。
+        HostStoreOperationReceiptSchemaError: 候选 wrapper 或 BEGIN 无法规范化。
+    """
+    head = _open_archive_head(state)
+    _archive_require(
+        type(candidates) is tuple and type(prepare_after_prefix) is tuple
+        and len(prepare_after_prefix) == len(candidates) + 1
+        and len(candidates) <= _MAX_ARCHIVE_RECEIPTS - state.receipt_count - 1,
+        _ARCHIVE_CAPACITY_INVALID,
+    )
+    scan = _projection_scan(state, head, prior, open_receipts)
+    base_operations = state.operation_member_count if open_receipts is None else 0
+    base_statuses = state.status_member_count if open_receipts is None else 0
+    _, operations, statuses = scan.groups
+    projections: list[int] = []
+    best: int | None = None
+    for k, prepare in enumerate(prepare_after_prefix):
+        local = state.receipt_count + k
+        if k:
+            candidate = candidates[k - 1]
+            _archive_require(type(candidate) is HostStoreReceiptArchiveCandidateV1, _ARCHIVE_CAPACITY_INVALID)
+            receipt = candidate.receipt
+            _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
+            wrapper_size = len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
+            scan.append(receipt, local=local, wrapper_size=wrapper_size, asserted_begin=candidate.begin)
+
+        _archive_require(type(prepare) is HostStoreOperationReceiptV1, _ARCHIVE_CAPACITY_INVALID)
+        fields = prepare.body.fields
+        _archive_require(
+            fields[_Key.OPERATION_ID] == _PREPARE_ROTATION and fields[_Key.OPERATION_CLASS] == "INTERNAL"
+            and fields[_Key.RESULT_CODE] == "ROTATION_PREPARED",
+            _ARCHIVE_CAPACITY_INVALID,
+        )
+        _advance_head(scan.head, prepare, state.segment_id, local + 1)
+        members = HostStoreReceiptArchiveSerializerV1.index_members(prepare)
+        _archive_require(members.operation is None and members.status is None, _ARCHIVE_CAPACITY_INVALID)
+        projected = (
+            scan.wrapper_bytes + scan.index_bytes + len(HostStoreReceiptArchiveSerializerV1.encode_receipt(prepare))
+            + len(members.identity) + _archive_outer_bytes(
+                local + 1, base_operations + len(operations), base_statuses + len(statuses),
+            )
+        )
+        projections.append(projected)
+        if projected <= _MAX_INDEX_BYTES:
+            best = k
+    return HostStoreReceiptArchiveCapacityProjectionV1(best, tuple(projections))
