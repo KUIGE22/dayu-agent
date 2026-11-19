@@ -6,8 +6,9 @@ import sys
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 from struct import pack
-from typing import Callable, Iterator, Literal, TypeVar, cast
+from typing import Callable, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
 from dayu.host.host_store_schema import (
@@ -18,6 +19,8 @@ from dayu.host.host_store_schema import (
 )
 from dayu.host.host_store_v3_operation_contracts import (
     HOST_STORE_WRITER_STATE_COLUMNS_V1,
+    HostStoreAdminInitializeRequestV1,
+    HostStoreAdminInitializedResultV1,
     HostStoreConcurrencyReadRequestV1,
     HostStoreConcurrencyReadResponseV1,
     HostStoreOneLaneRequestV1,
@@ -63,6 +66,11 @@ from dayu.host.host_store_v3_operation_contracts import (
     _RUN_ERROR_CAP,
     _RUN_PENDING,
     _bounded_text,
+    _encode_scalar,
+    _header,
+    _is_bytes,
+    _obs_scalar,
+    _run_map,
     _in_range,
     _pack_pending_turn_list_v1,
     _pack_run_observation_v1,
@@ -72,7 +80,10 @@ from dayu.host.host_store_v3_operation_contracts import (
     _schema_require,
     _validate_observation_time,
     _writer_record_from_sqlite,
+    decode_host_store_admin_initialize_request_v1,
+    decode_host_store_admin_initialized_result_v1,
     decode_host_store_run_cancel_first_result_v1,
+    encode_host_store_admin_initialize_request_v1,
     encode_host_store_concurrency_read_request_v1,
     encode_host_store_concurrency_read_response_v1,
     encode_host_store_pending_turn_list_request_v1,
@@ -1249,3 +1260,816 @@ def _check_host_store_writer_clock_v1(
             raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
     elif sample.boot_id in chain_boot_ids:
         raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+
+
+_ADMIN_OPERATION = "ADMIN_INITIALIZE_OR_VERIFY_V3"
+_ADMIN_PEER = "CUTOVER_ADMIN"
+_ADMIN_UNIT = "CUTOVER_ADMIN_CLIENT"
+_ADMIN_PURPOSE = "HOST_STORE_INITIALIZE"
+_ADMIN_CAPABILITY = "ADMIN_INITIALIZE"
+_ADMIN_BODY_DOMAIN = b"DAYU_HOST_STORE_ADMIN_CAPABILITY_BODY_V2\0"
+_ADMIN_RECORD_DOMAIN = b"DAYU_HOST_STORE_ADMIN_CAPABILITY_RECORD_V2\0"
+_ADMIN_SEMANTIC_DOMAIN = b"HOST_STORE_ADMIN_ONE_SHOT_V2\0"
+_ADMIN_WINDOW_CAP_US = 300_000_000
+_ADMIN_SCHEMA = 2
+_ADMIN_ORDINAL = 1
+_ADMIN_FIRST = 1
+_ADMIN_VERIFY = 2
+_ADMIN_HASH_KEY = 21
+_ADMIN_REQUEST_WIDTH = 130
+_ADMIN_READBACK = "ALREADY_APPLIED_READBACK"
+_ADMIN_INVALID = "HOST_STORE_ADMIN_CONNECTION_CAPABILITY_INVALID"
+_ADMIN_SEQUENCE = "HOST_STORE_CUTOVER_EXECUTION_SEQUENCE_INVALID"
+_ADMIN_ZERO_SHA = bytes(32)
+_ADMIN_ZERO_ID = bytes(16)
+_AdminCode = Literal[
+    "HOST_STORE_ADMIN_CONNECTION_CAPABILITY_INVALID", "HOST_STORE_CUTOVER_EXECUTION_SEQUENCE_INVALID",
+]
+_AdminPhase = Literal["AWAITING", "ISSUED", "IN_FLIGHT", "COMMIT_ASSOCIATED", "SETTLED", "UNKNOWN", "INVALIDATED"]
+_AdminScalar = int | bytes | str | bool
+
+
+class _CutoverAdminGuardError(RuntimeError):
+    """父端能力和顺序边界的固定错误，不包含原值。"""
+
+    def __init__(self, code: _AdminCode) -> None:
+        """保存固定诊断。
+
+        Args:
+            code: 本边界允许的两个错误之一。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class HostStoreAdminOneShotCapabilityV2:
+    """ordinal 1 签发记录的完整不可变字节前像。"""
+
+    schema: Literal[2]
+    cutover_execution_id: bytes
+    broker_boot_id: bytes
+    endpoint_generation: int
+    connection_id: bytes
+    authenticated_peer_class: Literal["CUTOVER_ADMIN"]
+    unit_label: Literal["CUTOVER_ADMIN_CLIENT"]
+    unit_build_sha256: bytes
+    admin_sequence_ordinal: Literal[1]
+    operation_id: Literal["ADMIN_INITIALIZE_OR_VERIFY_V3"]
+    purpose_code: Literal["HOST_STORE_INITIALIZE"]
+    capability_code: Literal["ADMIN_INITIALIZE"]
+    prior_stage_result_sha256: bytes
+    prior_receipt_ordinal: int
+    prior_receipt_sha256: bytes
+    prior_transform_bitmap: int
+    expected_post_transform_bitmap: int
+    pre_static_activation_sha256: bytes
+    post_static_activation_sha256: bytes
+    canonical_request_sha256: bytes
+    capability_id: bytes
+    capability_sha256: bytes
+    nonce_sha256: bytes
+    issued_monotonic_us: int
+    expires_monotonic_us: int
+    consumed: Literal[False]
+
+
+def _admin_require(condition: bool, code: _AdminCode = _ADMIN_INVALID) -> None:
+    """执行固定失败映射。
+
+    Args:
+        condition: 需要成立的内部不变量。
+        code: 固定无原值错误。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 内部不变量不成立。
+    """
+    if not condition:
+        raise _CutoverAdminGuardError(code)
+
+
+def _admin_nonzero_sha(value: bytes) -> bool:
+    """校验摘要宽度、精确类型和非哨兵状态。
+
+    Args:
+        value: 候选规范摘要。
+    Returns:
+        类型、宽度和非零检查结果。
+    Raises:
+        无。
+    """
+    return _is_bytes(value, 32) and value != _ADMIN_ZERO_SHA
+
+
+def _admin_record_context(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_AdminScalar, ...]:
+    """给规范记录和父端独立比对使用相同 keys 1..19。
+
+    Args:
+        record: 当前待验证能力记录。
+    Returns:
+        原字段顺序的业务和连接属性。
+    Raises:
+        无。
+    """
+    return (
+        record.cutover_execution_id, record.broker_boot_id, record.endpoint_generation, record.connection_id,
+        record.authenticated_peer_class, record.unit_label, record.unit_build_sha256, record.admin_sequence_ordinal,
+        record.operation_id, record.purpose_code, record.capability_code, record.prior_stage_result_sha256,
+        record.prior_receipt_ordinal, record.prior_receipt_sha256, record.prior_transform_bitmap,
+        record.expected_post_transform_bitmap, record.pre_static_activation_sha256, record.post_static_activation_sha256,
+        record.canonical_request_sha256,
+    )
+
+
+def _admin_record_values(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_AdminScalar, ...]:
+    """检查完整标量形状和首办/重启组，并给出规范次序。
+
+    Args:
+        record: 当前待验证的 immutable record。
+    Returns:
+        26个闭合 CBOR 标量。
+    Raises:
+        _CutoverAdminGuardError: 类型、范围或相邻阶段属性失配。
+    """
+    _admin_require(type(record) is HostStoreAdminOneShotCapabilityV2)
+    _admin_require(
+        _in_range(record.schema, _ADMIN_SCHEMA, _ADMIN_SCHEMA)
+        and _in_range(record.admin_sequence_ordinal, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and all(
+            type(value) is str and value == expected
+            for value, expected in (
+                (record.authenticated_peer_class, _ADMIN_PEER), (record.unit_label, _ADMIN_UNIT),
+                (record.operation_id, _ADMIN_OPERATION), (record.purpose_code, _ADMIN_PURPOSE),
+                (record.capability_code, _ADMIN_CAPABILITY),
+            )
+        )
+        and record.consumed is False
+        and all(_is_bytes(value, 16) and value != _ADMIN_ZERO_ID for value in (
+            record.cutover_execution_id, record.broker_boot_id, record.connection_id, record.capability_id,
+        ))
+        and _in_range(record.endpoint_generation, 1, _I64_MAX)
+        and _in_range(record.prior_receipt_ordinal, 0, _I64_MAX)
+        and _in_range(record.prior_transform_bitmap, 0, 3)
+        and _in_range(record.expected_post_transform_bitmap, 0, 3)
+        and all(_admin_nonzero_sha(value) for value in (
+            record.unit_build_sha256, record.pre_static_activation_sha256, record.post_static_activation_sha256,
+            record.canonical_request_sha256, record.nonce_sha256,
+        ))
+        and _is_bytes(record.capability_sha256, 32)
+        and _in_range(record.issued_monotonic_us, 0, _I64_MAX)
+        and _in_range(record.expires_monotonic_us, record.issued_monotonic_us + 1, _I64_MAX)
+        and record.expires_monotonic_us - record.issued_monotonic_us <= _ADMIN_WINDOW_CAP_US
+    )
+    if record.prior_receipt_ordinal == 0:
+        _admin_require(
+            _is_bytes(record.prior_stage_result_sha256, 32) and record.prior_stage_result_sha256 == _ADMIN_ZERO_SHA
+            and _is_bytes(record.prior_receipt_sha256, 32) and record.prior_receipt_sha256 == _ADMIN_ZERO_SHA
+            and record.prior_transform_bitmap == 0
+            and (record.expected_post_transform_bitmap != 0
+                 or record.pre_static_activation_sha256 == record.post_static_activation_sha256)
+        )
+    else:
+        _admin_require(
+            _admin_nonzero_sha(record.prior_stage_result_sha256) and _admin_nonzero_sha(record.prior_receipt_sha256)
+            and record.prior_transform_bitmap == record.expected_post_transform_bitmap
+            and record.pre_static_activation_sha256 == record.post_static_activation_sha256
+        )
+    return (
+        record.schema, *_admin_record_context(record), record.capability_id, record.capability_sha256, record.nonce_sha256,
+        record.issued_monotonic_us, record.expires_monotonic_us, record.consumed,
+    )
+
+
+def _admin_digest(domain: bytes, raw: bytes) -> bytes:
+    """散列受限规范字节和其长度。
+
+    Args:
+        domain: 已包含末尾 NUL 的固定域。
+        raw: 对应规范前像。
+    Returns:
+        32字节摘要。
+    Raises:
+        无。
+    """
+    return sha256(domain + pack(">Q", len(raw)) + raw).digest()
+
+
+def _admin_record_map(values: tuple[_AdminScalar, ...], *, omit_hash: bool) -> bytes:
+    """按原键序编码完整记录或自排除的 Body。
+
+    Args:
+        values: 已验的26个原值。
+        omit_hash: Body 编码仅移除原 key21，不重新编号。
+    Returns:
+        25或26对的规范 CBOR map。
+    Raises:
+        无。
+    """
+    return _header(5, len(values) - int(omit_hash)) + b"".join(
+        _header(0, key) + (_encode_scalar(value) if isinstance(value, bytes) else _obs_scalar(value))
+        for key, value in enumerate(values) if not omit_hash or key != _ADMIN_HASH_KEY
+    )
+
+
+def _encode_host_store_admin_capability_body_v2(record: HostStoreAdminOneShotCapabilityV2) -> bytes:
+    """验证原标量，把自含摘要的值仅作为占位宽度检查。
+
+    Args:
+        record: 原完整记录。
+    Returns:
+        排除原 key21 的 Body。
+    Raises:
+        _CutoverAdminGuardError: 原字段类型或阶段不成立。
+    """
+    return _admin_record_map(_admin_record_values(record), omit_hash=True)
+
+
+def _encode_host_store_admin_capability_record_v2(record: HostStoreAdminOneShotCapabilityV2) -> bytes:
+    """重算 self-excluding SHA 后编码完整原记录。
+
+    Args:
+        record: 含原 key21 的完整待核记录。
+    Returns:
+        26个键按顺序的规范 CBOR。
+    Raises:
+        _CutoverAdminGuardError: 标量或摘要不成立。
+    """
+    values = _admin_record_values(record)
+    body = _admin_record_map(values, omit_hash=True)
+    _admin_require(record.capability_sha256 == _admin_digest(_ADMIN_BODY_DOMAIN, body))
+    return _admin_record_map(values, omit_hash=False)
+
+
+def _host_store_admin_capability_record_sha256_v2(record: HostStoreAdminOneShotCapabilityV2) -> bytes:
+    """散列通过原摘要校验后的完整规范 record。
+
+    Args:
+        record: 待验证的全部签发属性。
+    Returns:
+        完整记录的域分隔 SHA。
+    Raises:
+        _CutoverAdminGuardError: record 形状或原 key21 摘要不成立。
+    """
+    return _admin_digest(_ADMIN_RECORD_DOMAIN, _encode_host_store_admin_capability_record_v2(record))
+
+
+def _admin_semantic_key(record: HostStoreAdminOneShotCapabilityV2, record_sha256: bytes) -> bytes:
+    """用已经核过的记录摘要编码原语义键。
+
+    Args:
+        record: 已验证的记录。
+        record_sha256: 由原完整记录刚核出的独立摘要。
+    Returns:
+        六输入的原语义键。
+    Raises:
+        无。
+    """
+    raw = _run_map((
+        1, record.cutover_execution_id, record.admin_sequence_ordinal, record_sha256,
+        record.nonce_sha256, record.operation_id, record.canonical_request_sha256,
+    ))
+    return _admin_digest(_ADMIN_SEMANTIC_DOMAIN, raw)
+
+
+def _host_store_admin_one_shot_semantic_key_v2(record: HostStoreAdminOneShotCapabilityV2) -> bytes:
+    """从受检原能力恢复 ordinal 1 的六输入语义键。
+
+    Args:
+        record: 待验证的完整能力记录。
+    Returns:
+        操作 ID 与其原请求的语义键。
+    Raises:
+        _CutoverAdminGuardError: 能力形状或摘要失配。
+    """
+    return _admin_semantic_key(record, _host_store_admin_capability_record_sha256_v2(record))
+
+
+class _CutoverAdminConnectionIdentityV2:
+    """仅供同一父端状态按实例比较的私有连接标识。"""
+
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _CutoverAdminOrdinal1ExpectedV2:
+    """由将来的已准入父端独立提供的原连接、请求和历史期待。"""
+
+    cutover_execution_id: bytes
+    broker_boot_id: bytes
+    endpoint_generation: int
+    connection_id: bytes
+    unit_build_sha256: bytes
+    prior_stage_result_sha256: bytes
+    prior_receipt_ordinal: int
+    prior_receipt_sha256: bytes
+    prior_transform_bitmap: int
+    expected_post_transform_bitmap: int
+    pre_static_activation_sha256: bytes
+    post_static_activation_sha256: bytes
+    canonical_request_sha256: bytes
+    defining_receipt_segment_id: int
+    connection: _CutoverAdminConnectionIdentityV2
+    established_scope_sha256: bytes
+    accepted_prepared_record_sha256: bytes
+    original_predecessor_root: bytes
+    original_receipt_sha256: bytes | None
+    original_result_sha256: bytes | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _CutoverAdminOrdinal1CommitAssociationV2:
+    """首次真实 COMMIT 前必须冻结的 typed 结果和收据关联。"""
+
+    capability_record_sha256: bytes
+    semantic_key_sha256: bytes
+    canonical_request_sha256: bytes
+    canonical_result_sha256: bytes
+    post_transform_bitmap: int
+    post_static_activation_sha256: bytes
+    defining_receipt_segment_id: int
+    defining_receipt_ordinal: int
+    defining_receipt_sha256: bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _CutoverAdminOrdinal1AlreadyAppliedReadbackV2:
+    """重启只读证明，分别保留当前定义收据和历史初始化收据。"""
+
+    code: Literal["ALREADY_APPLIED_READBACK"]
+    current_capability_record_sha256: bytes
+    current_request_sha256: bytes
+    current_defining_segment_id: int
+    current_defining_ordinal: int
+    current_defining_receipt_sha256: bytes
+    current_defining_result_sha256: bytes
+    current_transform_bitmap: int
+    current_static_activation_sha256: bytes
+    original_receipt_segment_id: int
+    original_receipt_ordinal: int
+    original_receipt_sha256: bytes
+    original_result_sha256: bytes
+
+
+_AdminSettlement = _CutoverAdminOrdinal1CommitAssociationV2 | _CutoverAdminOrdinal1AlreadyAppliedReadbackV2
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CutoverAdminOrdinal1BindingV2:
+    """完成本地检查后为当前一次 reserve 保留的输入。"""
+
+    record: HostStoreAdminOneShotCapabilityV2
+    expected: _CutoverAdminOrdinal1ExpectedV2
+    connection: _CutoverAdminConnectionIdentityV2
+    request_bytes: bytes
+    record_sha256: bytes
+    semantic_key_sha256: bytes
+
+
+def _admin_live_window(record: HostStoreAdminOneShotCapabilityV2, now_us: int) -> None:
+    """要求当前父端单调读数位于原含首不含尾的窗口。
+
+    Args:
+        record: 已验证的签发窗口。
+        now_us: 当前父端的独立单调读数。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 未到签发、已过期或类型错误。
+    """
+    _admin_require(_in_range(now_us, record.issued_monotonic_us, record.expires_monotonic_us - 1))
+
+
+def _admin_expected_context(
+    record: HostStoreAdminOneShotCapabilityV2, expected: _CutoverAdminOrdinal1ExpectedV2,
+) -> Literal[1, 2]:
+    """将全部可变 record 字段同父端的独立期待匹配。
+
+    Args:
+        record: 已验证字节合同的原能力记录。
+        expected: 未来父端从独立可信事实得到的期待投影。
+    Returns:
+        原状态确定的唯一 INITIALIZE 或 VERIFY action。
+    Raises:
+        _CutoverAdminGuardError: 类型、当前 defining 或原历史期待不匹配。
+    """
+    parent_projection = (
+        expected.cutover_execution_id, expected.broker_boot_id, expected.endpoint_generation, expected.connection_id,
+        _ADMIN_PEER, _ADMIN_UNIT, expected.unit_build_sha256, _ADMIN_ORDINAL,
+        _ADMIN_OPERATION, _ADMIN_PURPOSE, _ADMIN_CAPABILITY, expected.prior_stage_result_sha256,
+        expected.prior_receipt_ordinal, expected.prior_receipt_sha256, expected.prior_transform_bitmap,
+        expected.expected_post_transform_bitmap, expected.pre_static_activation_sha256, expected.post_static_activation_sha256,
+        expected.canonical_request_sha256,
+    )
+    _admin_require(all(
+        type(actual) is type(parent) and actual == parent
+        for actual, parent in zip(_admin_record_context(record), parent_projection, strict=True)
+    ))
+    historical_sha = expected.original_receipt_sha256
+    historical_result = expected.original_result_sha256
+    if record.prior_receipt_ordinal == 0:
+        _admin_require(
+            _in_range(expected.defining_receipt_segment_id, 0, 0)
+            and expected.expected_post_transform_bitmap == 0 and historical_sha is None and historical_result is None,
+        )
+        return _ADMIN_FIRST
+    _admin_require(
+        _in_range(expected.defining_receipt_segment_id, 1, _I64_MAX)
+        and historical_sha is not None and _admin_nonzero_sha(historical_sha)
+        and historical_result is not None and _admin_nonzero_sha(historical_result),
+    )
+    # 当前 defining 仍为原初始化时，物理位置及两个摘要应一起相等。
+    if record.prior_receipt_ordinal == _ADMIN_ORDINAL:
+        _admin_require(
+            expected.defining_receipt_segment_id == _ADMIN_ORDINAL
+            and record.prior_transform_bitmap == 0
+            and record.prior_receipt_sha256 == historical_sha
+            and record.prior_stage_result_sha256 == historical_result,
+        )
+    else:
+        _admin_require(record.prior_receipt_sha256 != historical_sha and record.prior_stage_result_sha256 != historical_result)
+    return _ADMIN_VERIFY
+
+
+def _admin_match_requests(
+    record: HostStoreAdminOneShotCapabilityV2, expected: _CutoverAdminOrdinal1ExpectedV2,
+    expected_request_bytes: bytes, received_request_bytes: bytes, action: Literal[1, 2],
+) -> None:
+    """用唯一 B1a codec 核验两个独立来源的 130B 请求。
+
+    Args:
+        record: 当前已验证的原能力记录。
+        expected: 父端独立冻结的原请求和现况。
+        expected_request_bytes: 父端已从独立投影生成的原请求。
+        received_request_bytes: 同一实际连接上接收的原业务字节。
+        action: 由原收据分支而定的 INITIALIZE 或 VERIFY。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 任一来源的字节、字段、动作或哈希不符。
+    """
+    _admin_require(all(
+        _is_bytes(value, _ADMIN_REQUEST_WIDTH) for value in (expected_request_bytes, received_request_bytes)
+    ))
+    try:
+        parent = decode_host_store_admin_initialize_request_v1(expected_request_bytes)
+        received = decode_host_store_admin_initialize_request_v1(received_request_bytes)
+        independent = HostStoreAdminInitializeRequestV1(
+            expected.cutover_execution_id, action, expected.established_scope_sha256,
+            expected.accepted_prepared_record_sha256, expected.original_predecessor_root,
+        )
+        canonical = encode_host_store_admin_initialize_request_v1(independent)
+    except HostStoreOperationReadError:
+        raise _CutoverAdminGuardError(_ADMIN_INVALID) from None
+    _admin_require(
+        parent == independent and received == independent and expected_request_bytes == canonical == received_request_bytes
+        and sha256(canonical).digest() == record.canonical_request_sha256
+    )
+
+
+def _admin_match_commit_association(
+    association: _CutoverAdminOrdinal1CommitAssociationV2, binding: _CutoverAdminOrdinal1BindingV2,
+) -> None:
+    """检查首次分支的 exact 预提交关联。
+
+    Args:
+        association: 未来同一真实写事务在 COMMIT 前构造的收据事实。
+        binding: 当前保留的一次性请求。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 阶段、语义键或结果身份不符。
+    """
+    record = binding.record
+    _admin_require(
+        type(association) is _CutoverAdminOrdinal1CommitAssociationV2 and record.prior_receipt_ordinal == 0
+        and _in_range(association.post_transform_bitmap, 0, 0)
+        and _in_range(association.defining_receipt_segment_id, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and _in_range(association.defining_receipt_ordinal, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and all(_admin_nonzero_sha(value) for value in (
+            association.capability_record_sha256, association.semantic_key_sha256, association.canonical_request_sha256,
+            association.canonical_result_sha256, association.post_static_activation_sha256, association.defining_receipt_sha256,
+        ))
+        and association.capability_record_sha256 == binding.record_sha256
+        and association.semantic_key_sha256 == binding.semantic_key_sha256
+        and association.canonical_request_sha256 == record.canonical_request_sha256
+        and association.post_static_activation_sha256 == record.post_static_activation_sha256,
+        _ADMIN_SEQUENCE,
+    )
+
+
+def _admin_match_readback(
+    readback: _CutoverAdminOrdinal1AlreadyAppliedReadbackV2, binding: _CutoverAdminOrdinal1BindingV2,
+) -> None:
+    """检查重启只读结算的两个不同时间位置的回执。
+
+    Args:
+        readback: 未来只读验证者返回的 typed 当前和历史事实。
+        binding: 当前保留的一次性 VERIFY 请求。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 当前或原历史证据不符。
+    """
+    record, expected = binding.record, binding.expected
+    _admin_require(
+        type(readback) is _CutoverAdminOrdinal1AlreadyAppliedReadbackV2 and record.prior_receipt_ordinal > 0
+        and type(readback.code) is str and readback.code == _ADMIN_READBACK
+        and _in_range(readback.current_defining_segment_id, expected.defining_receipt_segment_id, expected.defining_receipt_segment_id)
+        and _in_range(readback.current_defining_ordinal, record.prior_receipt_ordinal, record.prior_receipt_ordinal)
+        and _in_range(readback.current_transform_bitmap, record.prior_transform_bitmap, record.prior_transform_bitmap)
+        and _in_range(readback.original_receipt_segment_id, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and _in_range(readback.original_receipt_ordinal, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and all(_admin_nonzero_sha(value) and value == expected_value for value, expected_value in (
+            (readback.current_capability_record_sha256, binding.record_sha256),
+            (readback.current_request_sha256, record.canonical_request_sha256),
+            (readback.current_defining_receipt_sha256, record.prior_receipt_sha256),
+            (readback.current_defining_result_sha256, record.prior_stage_result_sha256),
+            (readback.current_static_activation_sha256, record.post_static_activation_sha256),
+            (readback.original_receipt_sha256, expected.original_receipt_sha256),
+            (readback.original_result_sha256, expected.original_result_sha256),
+        )),
+        _ADMIN_SEQUENCE,
+    )
+
+
+def _admin_match_initialized_result(
+    raw: bytes, digest: bytes, binding: _CutoverAdminOrdinal1BindingV2,
+) -> HostStoreAdminInitializedResultV1:
+    """读取 exact INITIALIZED 内容，仅返回本地结算校验材料。
+
+    Args:
+        raw: 来自原持久记录的完整业务结果字节。
+        digest: 从已选原收据核过的裸 SHA。
+        binding: 此次同连接保留的原 execution、P 与 PREPARED。
+    Returns:
+        由单一 B1a codec 严格验证后的原结果。
+    Raises:
+        _CutoverAdminGuardError: 原业务记录或摘要失配。
+    """
+    try:
+        result = decode_host_store_admin_initialized_result_v1(raw)
+    except HostStoreOperationReadError:
+        raise _CutoverAdminGuardError(_ADMIN_SEQUENCE) from None
+    expected = binding.expected
+    _admin_require(
+        sha256(raw).digest() == digest and result.cutover_execution_id == expected.cutover_execution_id
+        and result.original_predecessor_root == expected.original_predecessor_root
+        and result.prepared_record_sha256 == expected.accepted_prepared_record_sha256,
+        _ADMIN_SEQUENCE,
+    )
+    return result
+
+
+class _CutoverAdminOrdinal1ConnectionStateV2:
+    """一份父端本地能力状态。没有安装、认证、业务派发或帧发送入口。"""
+
+    __slots__ = ("_phase", "_binding", "_commit", "_settlement")
+
+    def __init__(self) -> None:
+        """建立未绑定的本地守卫。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self._phase: _AdminPhase = "AWAITING"
+        self._binding: _CutoverAdminOrdinal1BindingV2 | None = None
+        self._commit: _CutoverAdminOrdinal1CommitAssociationV2 | None = None
+        self._settlement: _AdminSettlement | None = None
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        """禁止复制、持久化和跨进程恢复这份连接内存状态。
+
+        Args:
+            protocol: Python 复制协议版本。本对象不支持任何版本。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 请求导出本地状态。
+        """
+        raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+
+    @property
+    def phase(self) -> _AdminPhase:
+        """读取父端本地的固定状态。
+
+        Args:
+            无。
+        Returns:
+            当前状态标签。
+        Raises:
+            无。
+        """
+        return self._phase
+
+    @property
+    def settlement(self) -> _AdminSettlement | None:
+        """读取本地结算事实，留给未来独立的帧所有者。
+
+        Args:
+            无。
+        Returns:
+            已核对的 typed 事实，不包含业务结果原字节。
+        Raises:
+            无。
+        """
+        return self._settlement
+
+    def admit_record(
+        self, record: HostStoreAdminOneShotCapabilityV2, expected: _CutoverAdminOrdinal1ExpectedV2,
+        connection: _CutoverAdminConnectionIdentityV2, expected_request_bytes: bytes, received_request_bytes: bytes,
+        now_us: int,
+    ) -> None:
+        """绑定一份已准备好的候选，不签发现场能力。
+
+        Args:
+            record: 父端选中的待核 immutable record。
+            expected: 从独立原事实得到的严格期待。
+            connection: 同一父进程私有连接身份实例。
+            expected_request_bytes: 父端独立构造的字节。
+            received_request_bytes: 从该连接收到的另外一份原字节。
+            now_us: 父端当前单调读数。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 顺序、记录、时间、身份或字节不成立。
+        """
+        _admin_require(self._phase == "AWAITING", _ADMIN_SEQUENCE)
+        _admin_require(
+            type(expected) is _CutoverAdminOrdinal1ExpectedV2
+            and type(connection) is _CutoverAdminConnectionIdentityV2 and connection is expected.connection,
+        )
+        record_sha256 = _host_store_admin_capability_record_sha256_v2(record)
+        action = _admin_expected_context(record, expected)
+        _admin_live_window(record, now_us)
+        _admin_match_requests(record, expected, expected_request_bytes, received_request_bytes, action)
+        self._binding = _CutoverAdminOrdinal1BindingV2(
+            record, expected, connection, expected_request_bytes, record_sha256, _admin_semantic_key(record, record_sha256),
+        )
+        self._phase = "ISSUED"
+
+    def _binding_for(self, connection: _CutoverAdminConnectionIdentityV2) -> _CutoverAdminOrdinal1BindingV2:
+        """给现有合法步骤取得同一连接上保留的原事实。
+
+        Args:
+            connection: 当前调用的原连接实例。
+        Returns:
+            仅本次的原绑定。
+        Raises:
+            _CutoverAdminGuardError: 尚未绑定或连接实例不符。
+        """
+        binding = self._binding
+        if binding is None:
+            raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+        _admin_require(connection is binding.connection)
+        return binding
+
+    def reserve(
+        self, record: HostStoreAdminOneShotCapabilityV2, connection: _CutoverAdminConnectionIdentityV2,
+        request_bytes: bytes, now_us: int,
+    ) -> Literal["DISPATCH_ONCE", "IN_FLIGHT"]:
+        """至多产生一次可派发指示，完全匹配的在途重复仅返回在途。
+
+        Args:
+            record: 当前调用方持有的同一记录实例。
+            connection: 原连接实例。
+            request_bytes: 同一请求原字节。
+            now_us: 当前父端单调读数。
+        Returns:
+            一次派发或已在途的内部标签。
+        Raises:
+            _CutoverAdminGuardError: 顺序、身份、窗口或请求不符。
+        """
+        _admin_require(self._phase in ("ISSUED", "IN_FLIGHT", "COMMIT_ASSOCIATED"), _ADMIN_SEQUENCE)
+        binding = self._binding_for(connection)
+        _admin_require(record is binding.record and type(request_bytes) is bytes and request_bytes == binding.request_bytes)
+        _admin_live_window(record, now_us)
+        if self._phase == "ISSUED":
+            self._phase = "IN_FLIGHT"
+            return "DISPATCH_ONCE"
+        return "IN_FLIGHT"
+
+    def associate_commit(
+        self, association: _CutoverAdminOrdinal1CommitAssociationV2, connection: _CutoverAdminConnectionIdentityV2, now_us: int,
+    ) -> None:
+        """在真实 COMMIT 前固定首次分支的 typed 关联。
+
+        Args:
+            association: 同事务候选结果、回执和身份锚点。
+            connection: 处于可用窗口内的原连接。
+            now_us: 父端当前单调读数。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 不可关联，或绑定已经不再有效。
+        """
+        _admin_require(self._phase == "IN_FLIGHT", _ADMIN_SEQUENCE)
+        binding = self._binding_for(connection)
+        _admin_live_window(binding.record, now_us)
+        _admin_match_commit_association(association, binding)
+        self._commit, self._phase = association, "COMMIT_ASSOCIATED"
+
+    def _settle(self, settlement: _AdminSettlement) -> None:
+        """消费原记录并仅保留已核对的本地证据。
+
+        Args:
+            settlement: 通过当前分支完全核验的 typed 结算。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self._binding = None
+        self._commit = None
+        self._settlement, self._phase = settlement, "SETTLED"
+
+    def complete_committed(
+        self, association: _CutoverAdminOrdinal1CommitAssociationV2, persisted_result_bytes: bytes,
+        connection: _CutoverAdminConnectionIdentityV2,
+    ) -> None:
+        """绑定已提交的原 INITIALIZED 事实，有持久证据的父端才能调用。
+
+        Args:
+            association: 原 COMMIT association 的精确读回。
+            persisted_result_bytes: 原持久 Body 的完整业务结果。
+            connection: 保留的原连接实例。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 提交顺序、身份或读回不符。
+        """
+        _admin_require(self._phase == "COMMIT_ASSOCIATED", _ADMIN_SEQUENCE)
+        binding = self._binding_for(connection)
+        _admin_match_commit_association(association, binding)
+        _admin_require(association == self._commit, _ADMIN_SEQUENCE)
+        result = _admin_match_initialized_result(persisted_result_bytes, association.canonical_result_sha256, binding)
+        _admin_require(
+            result.post_activation_manifest_sha256 == association.post_static_activation_sha256
+            and result.original_capability_record_sha256 == binding.record_sha256
+            and result.original_nonce_sha256 == binding.record.nonce_sha256,
+            _ADMIN_SEQUENCE,
+        )
+        self._settle(association)
+
+    def complete_verified_readback(
+        self, readback: _CutoverAdminOrdinal1AlreadyAppliedReadbackV2, original_persisted_result_bytes: bytes,
+        connection: _CutoverAdminConnectionIdentityV2, now_us: int,
+    ) -> None:
+        """结算真实先前记录的只读证据，消费当前 VERIFY 能力。
+
+        Args:
+            readback: 已独立验证的当前 defining 和当初 INITIALIZED。
+            original_persisted_result_bytes: 当初原持久结果，供本地比对。
+            connection: 今次原连接实例。
+            now_us: 当前父端的独立单调读数。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 类型、历史、阶段或原业务结果不符。
+        """
+        _admin_require(self._phase == "IN_FLIGHT", _ADMIN_SEQUENCE)
+        binding = self._binding_for(connection)
+        _admin_live_window(binding.record, now_us)
+        _admin_match_readback(readback, binding)
+        result = _admin_match_initialized_result(
+            original_persisted_result_bytes, readback.original_result_sha256, binding,
+        )
+        if binding.record.prior_receipt_ordinal == _ADMIN_ORDINAL:
+            _admin_require(
+                result.post_activation_manifest_sha256 == binding.record.post_static_activation_sha256, _ADMIN_SEQUENCE,
+            )
+        self._settle(readback)
+
+    def mark_commit_unknown(self, connection: _CutoverAdminConnectionIdentityV2) -> None:
+        """确切结算未知时停止本次阶段，保留待判关联。
+
+        Args:
+            connection: 已有关联的原连接实例。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 尚无原关联或连接不符。
+        """
+        _admin_require(self._phase == "COMMIT_ASSOCIATED", _ADMIN_SEQUENCE)
+        self._binding_for(connection)
+        self._binding, self._phase = None, "UNKNOWN"
+
+    def invalidate(self) -> None:
+        """撤销本地连接状态并释放所有本地输入引用。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self._binding = self._commit = self._settlement = None
+        self._phase = "INVALIDATED"
