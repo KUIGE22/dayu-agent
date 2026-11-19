@@ -322,6 +322,7 @@
   - `test_b0_f0_predecessor_backfill.py` 在原 0008 的独占 PG16.14 上核对原记录与触发器、初始授权投影、写后回读及失败原子性。`test_b0_f0_slot_fingerprint.py` 逐字核对 12 个冻结向量的规范字节、前像和摘要。
   - `test_b0_f0_correlation_schema.py` 在独占 PG16.14 上核对 F0 的父键、原记录回填、14 个新增列、21 条约束、活动槽索引和迟发故障回滚。
   - `test_b0_f0_correlation_guard.py` 验证原守卫就地替换、首次完整签发、签发字段冻结、已消费或已关闭状态无法重新打开、独立观察更新及回滚。
+  - `test_b0_b1_typed_reserve_pilot.py` 在独占 PG16.14 中用合成数据和真实受限 app 验证 `JobService → PostgresJobStore → reserve v2`。覆盖真实提交 ACK 丢失、历史零时钟回读、父锁时限和并发、物理错接及原数据目录重启。签发前核对完整策略、表/列权限和 ARC 物理定义，并验证作用域放宽或列授权漂移被拒。实际回调覆盖错误角色、观察标记、后端身份和名称恢复失配。后继领取保持原活动 slot。试点只准入 enqueue、claim 和 reserve，未启用正式 F0。独立运行 `python -m pytest --no-cov tests/integration/investment/test_b0_b1_typed_reserve_pilot.py`。
   - `test_b0_f0_correlation_v2.py` 在原 0008 的独占 PG16.14 上安装封存 B1 四函数和 ARC 权限切换，通过独立 app/audit 登录验证完整 26 列、租户隔离、原始写入拒绝及安装前目录漂移拒绝。
   - `test_b0_f0_outcome_schema.py` 在原 0008 的独占 PG16.14 上核对 Q01 的列、约束、五条外键的父索引、RLS、审计读取和不可变守卫，并验证安装事务回滚。
   - `test_b0_f0_parent_security.py` 在独占 PG16.14 验证 F0 五表租户策略和四表列级授权、实际租户过滤、目录偏离拒绝及回滚。

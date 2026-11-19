@@ -24,8 +24,9 @@ from __future__ import annotations
 import hashlib
 import secrets
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Never, TypeAlias, TypeGuard
+from typing import Literal, Never, TypeAlias, TypeGuard, TypeVar, cast
 from uuid import UUID, uuid4
 
 from psycopg import Connection as PsycopgConnection
@@ -37,6 +38,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from dayu.investment.domain.agent_jobs import validate_agent_run_outcome_wire_v1
 from dayu.investment.domain.identifiers import TenantId, TenantScope
+from dayu.investment.domain.invocation_authority_slot import (
+    InvocationAuthoritySlotV1,
+    invocation_authority_slot_fingerprint_v1,
+)
 from dayu.investment.domain.jobs import (
     SHADOW_EXECUTION_JOB_DESCRIPTOR,
     SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
@@ -53,6 +58,7 @@ from dayu.investment.domain.jobs import (
     AgentRunStartAuthorizationDecision,
     AgentRunTerminalReconciliationAction,
     AgentRunTerminalReconciliationDecision,
+    AgentSendAuthorityStateV1,
     AttemptReceiptOutcome,
     AttemptState,
     CanonicalJobDocument,
@@ -84,12 +90,14 @@ from dayu.investment.domain.jobs import (
     JobState,
     JobStateConflictError,
     LeaseReleaseReason,
+    PersistedAgentCorrelationV1,
     SafeJobErrorCode,
     build_agent_run_terminal_receipt,
     build_generic_attempt_receipt,
     job_enqueue_request_fingerprint,
     parse_canonical_document,
 )
+from dayu.investment.storage._b1_reserve_pilot import _B1ReservePilotAdmission, _B1ReservePilotOperation
 from dayu.investment.storage.db import PLATFORM_SCHEMA_NAME, TENANT_CONTEXT_SETTING
 from dayu.investment.storage.postgres_agent_outcomes import (
     commit_agent_run_outcome_on_session,
@@ -222,6 +230,39 @@ _CORRELATION_COLS = (
     "id, tenant_id, job_run_id, attempt_id, idempotency_key, reserved_host_run_id, "
     "state, observed_at, last_observation_sha256, created_at, updated_at, version"
 )
+_B1_RESERVE_COLUMNS = (
+    *_CORRELATION_COLS.split(", "),
+    "original_invocation_attempt_id", "original_invocation_attempt_fence",
+    "original_invocation_attempt_token_sha256", "send_authority_id", "send_authority_fence",
+    "send_authority_issued_at", "send_authority_expires_at", "send_authority_request_fingerprint",
+    "send_authority_state", "send_authority_fingerprint", "sink_key_sha256", "start_dispatch_version",
+    "invocation_authority_slot_active", "invocation_authority_slot_fingerprint",
+    "result_kind", "transaction_now", "database_now",
+)
+_B1_RESERVE_ENTRY = text(f"""
+    SELECT (r.correlation).*, r.result_kind, r.transaction_now, r.database_now
+    FROM {_SCHEMA}.reserve_agent_run_correlation_v2(
+        CAST(:tenant_id AS uuid), CAST(:job_run_id AS uuid), CAST(:attempt_id AS uuid),
+        CAST(:fence AS bigint), CAST(:token_sha256 AS text)
+    ) AS r
+""")
+_B1_RESERVE_ERRORS = {
+    "JOB_NOT_FOUND": JobLeaseLostError,
+    "JOB_LEASE_LOST": JobLeaseLostError,
+    "JOB_STATE_CONFLICT": JobStateConflictError,
+    "JOB_DEADLINE_EXCEEDED": JobDeadlineExceededError,
+    "AGENT_CORRELATION_INPUT_INVALID": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_JOB_ATTEMPT_LINEAGE_INVALID": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_ACTIVE_AUTHORITY_AMBIGUOUS": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_ACTIVE_SLOT_OWNED_BY_HISTORY": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_SLOT_LIFECYCLE_UNBOUND": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_CAS_MISMATCH": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_OBSERVATION_CONFLICT": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_VERSION_EXHAUSTED": JobCorrelationInvariantError,
+    "AGENT_CORRELATION_TENANT_CONTEXT_MISMATCH": JobRepositoryFailureError,
+    "JOB_REPOSITORY_FAILURE": JobRepositoryFailureError,
+}
+_B1_CORRELATION_VERSION_MAX = (1 << 31) - 1
 
 
 
@@ -700,6 +741,151 @@ def _row_correlation(row: _RowLike) -> AgentRunCorrelation:
     return correlation
 
 
+_B1Native = TypeVar("_B1Native", bound=str | int | bool | UUID | datetime)
+
+
+def _b1_native(value: _RowValue, expected: type[_B1Native]) -> _B1Native:
+    """以 PostgreSQL ABI 的原生类型读取字段。
+
+    Args:
+        value: PostgreSQL 驱动返回的字段。
+        expected: 允许的精确类型。
+    Returns:
+        已验证的同一个值。
+    Raises:
+        JobRepositoryFailureError: 类型漂移。
+    """
+    if type(value) is not expected:
+        raise JobRepositoryFailureError()
+    return cast(_B1Native, value)
+
+
+def _b1_optional(value: _RowValue, expected: type[_B1Native]) -> _B1Native | None:
+    """读取原生可空字段。
+
+    Args:
+        value: PostgreSQL 驱动返回的字段。
+        expected: 非空时允许的精确类型。
+    Returns:
+        原空值或已验证的原生值。
+    Raises:
+        JobRepositoryFailureError: 非空值类型漂移。
+    """
+    return None if value is None else _b1_native(value, expected)
+
+
+@dataclass(frozen=True, slots=True)
+class _B1ReserveResult:
+    """保留分支、完整 correlation 及两种原 PostgreSQL 时钟。"""
+
+    persisted: PersistedAgentCorrelationV1
+    result_kind: Literal["CREATED", "EXACT_REPLAY"]
+    transaction_now: datetime | None
+    database_now: datetime | None
+
+    @property
+    def correlation(self) -> AgentRunCorrelation:
+        """读取旧公开方法的 correlation 投影。
+
+        Args:
+            无。
+        Returns:
+            同一持久保留事实的十二字段投影。
+        Raises:
+            无。
+        """
+        return self.persisted.correlation
+
+
+def _decode_b1_reserve_row(
+    row: RowMapping, tenant_id: TenantId, lease: JobLeaseHandle, token_sha256: str,
+) -> _B1ReserveResult:
+    """在提交前校验 B1 原生结果及与原持有租约的关系。
+
+    Args:
+        row: 唯一 lower SELECT 的有序 29 列。
+        tenant_id: 通过现有组织根隔离的租户。
+        lease: 原始领取句柄，历史重放不需要它当前仍有效。
+        token_sha256: 原凭据的摘要。
+    Returns:
+        已核实的完整保留事实及原分支。
+    Raises:
+        JobRepositoryFailureError: 原生列、作用域、状态或分支时钟不匹配。
+    """
+    if tuple(row.keys()) != _B1_RESERVE_COLUMNS:
+        raise JobRepositoryFailureError()
+    tenant = UUID(tenant_id.value)
+    if _b1_native(row["tenant_id"], UUID) != tenant:
+        raise JobRepositoryFailureError()
+    try:
+        correlation = AgentRunCorrelation(
+            id=_b1_native(row["id"], UUID),
+            tenant_id=tenant_id,
+            job_id=_b1_native(row["job_run_id"], UUID),
+            attempt_id=_b1_native(row["attempt_id"], UUID),
+            idempotency_key=_b1_native(row["idempotency_key"], str),
+            reserved_host_run_id=_b1_native(row["reserved_host_run_id"], str),
+            state=CorrelationState(_b1_native(row["state"], str)),
+            observed_at=_b1_optional(row["observed_at"], datetime),
+            last_observation_sha256=_b1_optional(row["last_observation_sha256"], str),
+            created_at=_b1_native(row["created_at"], datetime),
+            updated_at=_b1_native(row["updated_at"], datetime),
+            version=_b1_native(row["version"], int),
+        )
+        persisted = PersistedAgentCorrelationV1(
+            correlation=correlation,
+            original_invocation_attempt_id=_b1_native(row["original_invocation_attempt_id"], UUID),
+            original_invocation_attempt_fence=_b1_native(row["original_invocation_attempt_fence"], int),
+            original_invocation_attempt_token_sha256=_b1_native(row["original_invocation_attempt_token_sha256"], str),
+            send_authority_id=_b1_optional(row["send_authority_id"], UUID),
+            send_authority_fence=_b1_optional(row["send_authority_fence"], int),
+            send_authority_issued_at=_b1_optional(row["send_authority_issued_at"], datetime),
+            send_authority_expires_at=_b1_optional(row["send_authority_expires_at"], datetime),
+            send_authority_request_fingerprint=_b1_optional(row["send_authority_request_fingerprint"], str),
+            send_authority_state=AgentSendAuthorityStateV1(_b1_native(row["send_authority_state"], str)),
+            send_authority_fingerprint=_b1_optional(row["send_authority_fingerprint"], str),
+            sink_key_sha256=_b1_optional(row["sink_key_sha256"], str),
+            start_dispatch_version=_b1_native(row["start_dispatch_version"], int),
+            invocation_authority_slot_active=_b1_native(row["invocation_authority_slot_active"], bool),
+            invocation_authority_slot_fingerprint=_b1_optional(row["invocation_authority_slot_fingerprint"], str),
+        )
+        if persisted.invocation_authority_slot_active:
+            slot = InvocationAuthoritySlotV1(
+                schema_version=1, tenant_id=tenant, job_run_id=correlation.job_id,
+                correlation_id=correlation.id, reserved_host_run_id=correlation.reserved_host_run_id,
+                original_invocation_attempt_id=persisted.original_invocation_attempt_id,
+                original_invocation_attempt_fence=persisted.original_invocation_attempt_fence,
+                original_invocation_attempt_token_sha256=persisted.original_invocation_attempt_token_sha256,
+            )
+            if invocation_authority_slot_fingerprint_v1(slot) != persisted.invocation_authority_slot_fingerprint:
+                raise JobRepositoryFailureError()
+    except ValueError:
+        raise JobRepositoryFailureError() from None
+    if (
+        correlation.job_id != lease.job_id or correlation.attempt_id != lease.attempt_id
+        or persisted.original_invocation_attempt_id != lease.attempt_id
+        or persisted.original_invocation_attempt_fence != lease.fence
+        or persisted.original_invocation_attempt_token_sha256 != token_sha256
+        or correlation.version > _B1_CORRELATION_VERSION_MAX or "\x00" in correlation.idempotency_key
+    ):
+        raise JobRepositoryFailureError()
+    kind = _b1_native(row["result_kind"], str)
+    transaction_now = _b1_optional(row["transaction_now"], datetime)
+    database_now = _b1_optional(row["database_now"], datetime)
+    if kind == "EXACT_REPLAY" and transaction_now is None and database_now is None:
+        return _B1ReserveResult(persisted, "EXACT_REPLAY", None, None)
+    if (
+        kind == "CREATED" and transaction_now is not None and database_now is not None
+        and transaction_now.utcoffset() == timedelta(0) and database_now.utcoffset() == timedelta(0)
+        and correlation.created_at == correlation.updated_at == transaction_now <= database_now
+        and correlation.version == 1 and correlation.state is CorrelationState.RESERVED
+        and correlation.observed_at is None and persisted.send_authority_state is AgentSendAuthorityStateV1.UNISSUED
+        and persisted.invocation_authority_slot_active
+    ):
+        return _B1ReserveResult(persisted, "CREATED", transaction_now, database_now)
+    raise JobRepositoryFailureError()
+
+
 class _LockedJobAttempt:
     """一个已锁定的 job+attempt+lease 组合的工作状态。
 
@@ -761,6 +947,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         settlement_only: bool = False,
         shadow_execution_only: bool = False,
         research_continuation_only: bool = False,
+        _b1_reserve_pilot: _B1ReservePilotAdmission | None = None,
     ) -> None:
         """初始化仓储及固定的领取与批量收敛范围。
 
@@ -769,18 +956,27 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             settlement_only: 仅领取和批量收敛结算工作。
             shadow_execution_only: 仅领取和批量收敛原 v6 影子工作。
             research_continuation_only: 仅领取和治理已提交研究结果的续接 Job。
+            _b1_reserve_pilot: 私有组合根为当次隔离试点提供的准入。
 
         Returns:
             无。
 
         Raises:
             JobInputError: 队列范围参数类型非法。
+            JobRepositoryFailureError: 试点准入、作用域或工厂不匹配。
         """
 
         if any(type(flag) is not bool for flag in (settlement_only, shadow_execution_only, research_continuation_only)):
             raise JobInputError("专用工作队列范围必须是 bool")
         if (settlement_only and shadow_execution_only) or (research_continuation_only and (settlement_only or shadow_execution_only)):
             raise JobInputError("每个仓储只接收一个工作队列")
+        if _b1_reserve_pilot is not None:
+            if type(_b1_reserve_pilot) is not _B1ReservePilotAdmission or (
+                settlement_only or shadow_execution_only or research_continuation_only
+            ):
+                raise JobRepositoryFailureError()
+            _b1_reserve_pilot.require_live(session_factory)
+        self._b1_reserve_pilot = _b1_reserve_pilot
         self._session_factory = session_factory
 
         self._settlement_only = settlement_only
@@ -806,12 +1002,32 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
     # 基础事务与 event 基础设施
     # ------------------------------------------------------------------
 
-    def _session(self, scope: TenantScope, *, require_owned_transaction: bool = False) -> tuple[Session, TenantId]:
+    def _reject_during_b1_pilot(self) -> None:
+        """拒绝试点未获准且在打开会话前还有独立校验的入口。
+
+        Args:
+            无。
+        Returns:
+            无，普通仓储继续既有校验与事务路径。
+        Raises:
+            JobRepositoryFailureError: 本仓储持有 B1 隔离试点准入。
+        """
+        if self._b1_reserve_pilot is not None:
+            raise JobRepositoryFailureError()
+
+    def _session(
+        self,
+        scope: TenantScope,
+        *,
+        require_owned_transaction: bool = False,
+        pilot_operation: _B1ReservePilotOperation | None = None,
+    ) -> tuple[Session, TenantId]:
         """开启租户隔离事务并验证租户根组织后移交会话。
 
         Args:
             scope: 租户范围。
             require_owned_transaction: 拒绝调用方连接、已有会话事务或自动提交。签发等写入必须能提交根事务。
+            pilot_operation: 调用方法所属的受限试点操作。
 
         Returns:
             ``(session, tenant_id)`` 二元组。
@@ -821,6 +1037,12 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobRepositoryFailureError: 会话初始化、租户上下文确认或根组织验证失败时抛出。
         """
 
+        pilot = self._b1_reserve_pilot
+        if pilot is not None:
+            if type(pilot_operation) is not _B1ReservePilotOperation:
+                raise JobRepositoryFailureError()
+            pilot.require_live(self._session_factory)
+            require_owned_transaction = True
         tenant_id = _validate_scope(scope)
         session: Session | None = None
         try:
@@ -830,15 +1052,21 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                     # 已有事务不属于本次调用，异常清理也不能操作它。
                     session = None
                     raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
-                if not isinstance(session.get_bind(), Engine) or type(session).get_bind is not Session.get_bind:
+                bind = session.get_bind()
+                if not isinstance(bind, Engine) or type(session).get_bind is not Session.get_bind:
                     raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
+                if pilot is not None and bind is not pilot.engine:
+                    raise JobRepositoryFailureError()
             session.begin()
             if require_owned_transaction:
-                driver = session.connection().connection.driver_connection
+                connection = session.connection()
+                driver = connection.connection.driver_connection
                 if not isinstance(driver, PsycopgConnection) or driver.autocommit:
                     raise JobRepositoryFailureError("JOB_OWNED_TRANSACTION_REQUIRED")
-            if (self._settlement_only or self._shadow_execution_only or self._research_continuation_only
-                    or require_owned_transaction):
+                connection.exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
+                if pilot is not None:
+                    pilot.attest_checkout(connection)
+            elif self._settlement_only or self._shadow_execution_only or self._research_continuation_only:
                 session.connection().exec_driver_sql("SET LOCAL ROLE dayu_platform_app")
             _set_tenant_local(session, tenant_id)
             root_result: Result[tuple[str]] = session.execute(
@@ -868,7 +1096,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 raise
             if cleanup_control_flow is not None:
                 raise cleanup_control_flow from None
-            if require_owned_transaction and isinstance(error, JobRepositoryFailureError):
+            if require_owned_transaction and pilot is None and isinstance(error, JobRepositoryFailureError):
                 raise error from None
             raise JobRepositoryFailureError() from None
 
@@ -1094,6 +1322,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
                 canonical 形态、schema、SHA、fingerprint 或时间损坏时抛出。
         """
 
+        self._reject_during_b1_pilot()
         if not isinstance(descriptor, JobHandlerDescriptor):
             raise JobInputError("descriptor 必须是 JobHandlerDescriptor")
         if (
@@ -1218,7 +1447,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         """
 
         validated_payload = _validate_new_enqueue_payload(request)
-        session, tenant_id = self._session(scope)
+        session, tenant_id = self._session(scope, pilot_operation=_B1ReservePilotOperation.ENQUEUE)
         try:
             receipt = self._enqueue_in_session(session, tenant_id, request, validated_payload)
             self._commit_and_close(session)
@@ -1515,7 +1744,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
         """
 
         _canonical_worker_id(worker_id)
-        session, tenant_id = self._session(scope)
+        session, tenant_id = self._session(scope, pilot_operation=_B1ReservePilotOperation.CLAIM)
         try:
             transaction_now, clock_now = _clock(session)
             tenant_value = _canonical_uuid(tenant_id.value, "租户标识")
@@ -2485,6 +2714,8 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobCorrelationInvariantError: 已存在 correlation 身份不一致时抛出。
         """
 
+        if self._b1_reserve_pilot is not None:
+            return self._reserve_agent_run_correlation_v2(scope, lease)
         session, tenant_id = self._session(scope)
         try:
             transaction_now, clock_now = _clock(session)
@@ -2623,6 +2854,70 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             raise
         return correlation
 
+    def _reserve_agent_run_correlation_v2(self, scope: TenantScope, lease: JobLeaseHandle) -> AgentRunCorrelation:
+        """以原样持有的领取凭据执行一次 B1 owning reserve。
+
+        Args:
+            scope: 原请求租户范围。
+            lease: 原始 Job 领取句柄。
+        Returns:
+            提交并关闭后返回持久 correlation，保留事实与 START 授权独立。
+        Raises:
+            JobInputError: 原调用形状不合法。
+            JobLeaseLostError: 跨租户、原 Job 不存在或 lower 拒绝原领取凭据。
+            JobStateConflictError: lower 拒绝当前 Job 状态。
+            JobDeadlineExceededError: lower 判定首次保留已超过截止时间。
+            JobCorrelationInvariantError: lower 判定身份或历史完整性冲突。
+            JobRepositoryFailureError: 准入、查询、结果、提交或清理失败。
+        """
+        if self._b1_reserve_pilot is None:
+            raise JobRepositoryFailureError() from None
+        try:
+            if (
+                type(scope) is not TenantScope or type(scope.tenant_id) is not TenantId
+                or type(scope.tenant_id.value) is not str
+                or type(lease) is not JobLeaseHandle or type(lease.tenant_id) is not TenantId
+                or type(lease.tenant_id.value) is not str
+                or type(lease.job_id) is not UUID or lease.job_id.int == 0
+                or type(lease.attempt_id) is not UUID or lease.attempt_id.int == 0
+                or type(lease.fence) is not int or not 1 <= lease.fence <= _AGENT_OUTCOME_MAX_FENCE
+                or type(lease.raw_token) is not str
+                or type(lease.acquired_at) is not datetime or type(lease.expires_at) is not datetime
+            ):
+                raise JobInputError("JOB_CORRELATION_RESERVE_INPUT_INVALID")
+            tenant_id = _validate_scope(scope)
+            _canonical_uuid(lease.tenant_id.value, "租户标识")
+            # 仅验证原句柄形状。实际时钟和是否可首次写入由 lower 在锁后决定。
+            lease.__post_init__()
+        except (AttributeError, TypeError, ValueError):
+            raise JobInputError("JOB_CORRELATION_RESERVE_INPUT_INVALID") from None
+        if lease.tenant_id != tenant_id:
+            raise JobLeaseLostError() from None
+        token_sha256 = _hash_token(lease.raw_token)
+        session, tenant_id = self._session(
+            scope, require_owned_transaction=True, pilot_operation=_B1ReservePilotOperation.RESERVE,
+        )
+        try:
+            row = session.execute(_B1_RESERVE_ENTRY, {
+                "tenant_id": tenant_id.value,
+                "job_run_id": lease.job_id,
+                "attempt_id": lease.attempt_id,
+                "fence": lease.fence,
+                "token_sha256": token_sha256,
+            }).mappings().one()
+            result = _decode_b1_reserve_row(row, tenant_id, lease, token_sha256)
+        except DBAPIError as error:
+            original = error.orig
+            if isinstance(original, PsycopgError) and original.sqlstate == "P0001":
+                error_type = _B1_RESERVE_ERRORS.get(original.diag.message_primary or "")
+                if error_type is not None:
+                    self._abort_agent_outcome(session, error_type())
+            self._abort_agent_outcome(session, JobRepositoryFailureError())
+        except BaseException as error:
+            self._abort_agent_outcome(session, JobRepositoryFailureError() if isinstance(error, Exception) else error)
+        self._finish_agent_outcome(session)
+        return result.correlation
+
     def get_agent_run_correlation(
         self,
         scope: TenantScope,
@@ -2751,6 +3046,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobInputError: limit 不是正整数时抛出。
         """
 
+        self._reject_during_b1_pilot()
         if type(limit) is not int or limit <= 0:
             raise JobInputError("limit 必须是正整数")
         if cursor is not None and not isinstance(cursor, AgentRunGovernanceCursor):
@@ -3423,6 +3719,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobStateConflictError: 原状态不准许发行。
             JobRepositoryFailureError: 查询、持久结果或提交/清理失败。
         """
+        self._reject_during_b1_pilot()
         request_fingerprint = verify_bound_agent_send_authority_request_fingerprint_v1(scope, lease, request)
         session, tenant = self._session(scope, require_owned_transaction=True)
         try:
@@ -3551,6 +3848,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobRepositoryFailureError: 仓储/提交/清理失败，COMMIT 可能未知。
             BaseException: 原进程级控制流或首个清理控制流继续传播。
         """
+        self._reject_during_b1_pilot()
         tenant_id = _validate_scope(scope)
         if type(request) is not AgentRunOutcomeCommitRequestV1:
             raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
@@ -3602,6 +3900,7 @@ class PostgresJobStore(JobStoreProtocol, AgentRunOutcomeStoreProtocol):
             JobRepositoryFailureError: 查询、持久行、提交或清理失败；即使已读到结果也保守失败。
             BaseException: 原进程级控制流或首个清理控制流继续传播。
         """
+        self._reject_during_b1_pilot()
         tenant_id = _validate_scope(scope)
         if type(key) is not AgentRunOutcomeCommitKeyV1:
             raise JobInputError("AGENT_OUTCOME_INPUT_INVALID")
