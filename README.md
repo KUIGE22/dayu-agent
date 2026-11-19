@@ -409,6 +409,21 @@ export DAYU_SHADOW_RESEARCH_SYSTEM_DSN='<受限 SYSTEM 登录 DSN>'
 dayu-cli platform worker --queue shadow-research --tenant-id "$SHADOW_TENANT_ID"
 ```
 
+#### 安装 O16 前置发布
+
+在已运行 `utils.install_shadow_research_staging` 的专用 PostgreSQL 16.14 库中，使用该库的独立
+安装登录和相同原 SQL 归档父目录。该命令安装 Genesis8、原 W01/QP 发布与 C13 前置守卫。
+
+```bash
+export DAYU_SHADOW_O16_PREREQUISITE_INSTALL_DSN='<同一专用库的安装 DSN>'
+python -B -m utils.install_shadow_o16_prerequisites \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root"
+unset DAYU_SHADOW_O16_PREREQUISITE_INSTALL_DSN
+```
+
+通过后输出有序安装 SQL 的 SHA-256。同一完整安装可按同命令只读复核。发布合成 W01 和 QP
+仍由原独立审批登录及 SYSTEM 例程完成。此安装只负责前置组件，首次 R21 审批与三臂 O16 发布需另行接入。
+
 #### 运行隔离影子结算
 
 使用同一隔离库的 `DAYU_PLATFORM_ENABLED=1`、`DAYU_PLATFORM_PROFILE=integration` 和
