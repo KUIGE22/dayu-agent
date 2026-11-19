@@ -1,15 +1,24 @@
 """Host V3 操作回执、归档段的确定性 CBOR 与物理证据校验。"""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from hashlib import sha256
 from re import compile as compile_pattern
+from typing import cast
 
 HostStoreReceiptScalarV1 = int | str | bytes | None
 _I64_MAX = (1 << 63) - 1
 _MIN_RECEIPT_BYTES = 602
 _MAX_RECEIPT_BYTES = 131_072
+_RECEIPT_WRAPPER_OVERHEAD = 37
+_MAX_RESULT_BYTES = 65_536
+_RUN_CANCEL_APPLIED_VERSION = 1
+_MAX_CANCEL_APPLIED_RESULT_BYTES = 33_688_579
+_MAX_CANCEL_APPLIED_RECEIPT_BYTES = 33_722_544
+_CANCEL_APPLIED_EXTENDED_PREFIX = b"\xa5\x00\x02"
+_WRAPPER_START = b"\xa2\x00"
+_WRAPPER_DIGEST_START = b"\x01\x58\x20"
 _MAX_INDEX_BYTES = 1_073_741_824
 _BODY_DOMAIN = b"DAYU_HOST_STORE_OPERATION_RECEIPT_BODY_V1\0"
 _LOWER_HEX32 = compile_pattern(r"[0-9a-f]{32}")
@@ -70,7 +79,7 @@ _FIELDS = (
     _Field("post_business_root_sha256", _Kind.DIGEST, 32, 32),
     _Field("result_code", _Kind.TEXT, 1, 96),
     _Field("result_sha256", _Kind.DIGEST, 32, 32),
-    _Field("canonical_result_bytes", _Kind.BYTES, 1, 65536),
+    _Field("canonical_result_bytes", _Kind.BYTES, 1, _MAX_RESULT_BYTES),
     _Field("post_activation_manifest_sha256", _Kind.DIGEST, 32, 32),
     _Field("transform_id", _Kind.TEXT, 1, 96, True),
     _Field("transform_version", _Kind.UINT, 1, _I64_MAX, True),
@@ -374,6 +383,73 @@ def _validate_scalar(value: HostStoreReceiptScalarV1, spec: _Field) -> None:
     raise HostStoreOperationReceiptSchemaError()
 
 
+def _cancel_applied_scope(fields: Sequence[HostStoreReceiptScalarV1]) -> bool:
+    """确认已校验前缀是否对应唯一允许扩容的回执分支。
+
+    Args:
+        fields: 至少已严格校验至 result_code 的有序原字段。
+    Returns:
+        精确 RUN_CANCEL_REQUEST_V1/1/MUTATION/APPLIED 时为真。
+    Raises:
+        无。调用方确保索引完整。
+    """
+    return (
+        fields[_Key.OPERATION_ID] == _RUN_CANCEL
+        and fields[_Key.OPERATION_VERSION] == _RUN_CANCEL_APPLIED_VERSION
+        and fields[_Key.OPERATION_CLASS] == "MUTATION"
+        and fields[_Key.RESULT_CODE] == "APPLIED"
+    )
+
+
+def _has_extended_result(fields: Sequence[HostStoreReceiptScalarV1]) -> bool:
+    """识别必须采用新容量合同的已验证结果。
+
+    Args:
+        fields: 含原 canonical_result_bytes 的完整回执字段。
+    Returns:
+        原结果大于旧 cap 时为真。
+    Raises:
+        无。
+    """
+    result = fields[_Key.CANONICAL_RESULT_BYTES]
+    return type(result) is bytes and len(result) > _MAX_RESULT_BYTES
+
+
+def _validate_result(fields: tuple[HostStoreReceiptScalarV1, ...]) -> None:
+    """验证小结果原合同或唯一扩容分支的有界原字节与摘要。
+
+    Args:
+        fields: 原 Body，扩容授权前缀字段已做标量校验。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 长度、分支或扩容摘要失配。
+    """
+    result = fields[_Key.CANONICAL_RESULT_BYTES]
+    if type(result) is bytes and len(result) > _MAX_RESULT_BYTES:
+        _require(
+            _cancel_applied_scope(fields)
+            and len(result) <= _MAX_CANCEL_APPLIED_RESULT_BYTES
+            and result.startswith(_CANCEL_APPLIED_EXTENDED_PREFIX)
+            and sha256(result).digest() == fields[_Key.RESULT_SHA256],
+        )
+        return
+    _validate_scalar(result, _FIELDS[_Key.CANONICAL_RESULT_BYTES])
+
+
+def _receipt_cap(fields: tuple[HostStoreReceiptScalarV1, ...]) -> int:
+    """返回已验 Body 的实际物理 wrapper 上界。
+
+    Args:
+        fields: 严格验证过的完整 Body。
+    Returns:
+        该分支唯一适用的旧或扩容上界。
+    Raises:
+        无。
+    """
+    return _MAX_CANCEL_APPLIED_RECEIPT_BYTES if _has_extended_result(fields) else _MAX_RECEIPT_BYTES
+
+
 def _match_presence(
     fields: tuple[HostStoreReceiptScalarV1, ...], first: _Key, last: _Key,
     required: tuple[_Key, ...], optional: tuple[_Key, ...] = (),
@@ -605,39 +681,66 @@ def _head(major: int, value: int) -> bytes:
     raise OverflowError
 
 
-def _encode_value(value: HostStoreReceiptScalarV1) -> bytes:
-    """编码通过源字段类型校验的一个标量。
+def _value_parts(value: HostStoreReceiptScalarV1) -> tuple[bytes, ...]:
+    """返回规范单个标量的短头和原 payload。
 
     Args:
-        value: uint、tstr、bstr 或 null。
+        value: 已校验标量。
     Returns:
-        最短规范标量字节。
+        不复制原 BLOB 的确定性 CBOR 片段。
     Raises:
-        UnicodeError: 内部文本绕过 UTF-8 检查。
+        无。
     """
     if value is None:
-        return b"\xf6"
-    if isinstance(value, int):
-        return _head(0, value)
-    if isinstance(value, str):
-        raw = value.encode("utf-8")
-        return _head(3, len(raw)) + raw
-    return _head(2, len(value)) + value
+        return (b"\xf6",)
+    if type(value) is int:
+        return (_head(0, value),)
+    if type(value) is bytes:
+        return (_head(2, len(value)), value)
+    raw = cast(str, value).encode("utf-8")
+    return _head(3, len(raw)), raw
+
+
+def _encode_value(value: HostStoreReceiptScalarV1) -> bytes:
+    """编码一个已核验的确定性 CBOR 标量。
+
+    Args:
+        value: 已校验标量。
+    Returns:
+        实际规范 CBOR 字节。
+    Raises:
+        无。
+    """
+    return b"".join(_value_parts(value))
+
+
+def _map_parts(values: tuple[HostStoreReceiptScalarV1, ...]) -> Iterator[bytes]:
+    """依次生成显式整数键 map 的规范片段。
+
+    Args:
+        values: 按冻结键序排列的原值。
+    Yields:
+        顺序 CBOR 头、键和原值片段。
+    Raises:
+        无。
+    """
+    yield _head(5, len(values))
+    for index, value in enumerate(values):
+        yield _head(0, index)
+        yield from _value_parts(value)
 
 
 def _encode_map(values: tuple[HostStoreReceiptScalarV1, ...]) -> bytes:
-    """以唯一的连续整数键顺序编码一个平面 map。
+    """统一编码 Body、索引成员和其它原有位置整数键 map。
 
     Args:
-        values: 从键0开始的完整已验证值。
+        values: 对应原有整数键次序的已校验字段。
     Returns:
-        规范整数键 map 原字节。
+        完整确定性 CBOR map。
     Raises:
-        UnicodeError 或 OverflowError: 内部值绕过校验。
+        无。
     """
-    return _head(5, len(values)) + b"".join(
-        _head(0, index) + _encode_value(value) for index, value in enumerate(values)
-    )
+    return b"".join(_map_parts(values))
 
 
 class _Reader:
@@ -708,26 +811,37 @@ class _Reader:
         initial = self.take(1)[0]
         _require(initial >> 5 == major and self.argument(initial) == value)
 
-    def scalar(self) -> HostStoreReceiptScalarV1:
-        """读取一个原样保留的 Body 标量。
+    def scalar(self, spec: _Field, *, extend_result: bool = False) -> HostStoreReceiptScalarV1:
+        """先验证字面类型/大小及扩容前缀，才读取有界标量。
 
         Args:
-            无。
+            spec: 当前原字段的固定类型和长度。
+            extend_result: 仅已验证 RUN_CANCEL APPLIED 的结果字段为真。
         Returns:
             原 uint、tstr、bstr 或 null。
         Raises:
-            HostStoreOperationReceiptSchemaError: 类型、长度或 UTF-8 无效。
+            HostStoreOperationReceiptSchemaError: 声明长度、类型、范围或 UTF-8 非法。
         """
         initial = self.take(1)[0]
         if initial == 0xF6:
+            _require(spec.nullable)
             return None
-        major = initial >> 5
-        _require(major in (0, 2, 3))
-        argument = self.argument(initial)
-        if major == 0:
-            return argument
-        raw = self.take(argument)
-        if major == 2:
+        expected_major = 0
+        if spec.kind in (_Kind.BYTES, _Kind.DIGEST):
+            expected_major = 2
+        elif spec.kind in (_Kind.TEXT, _Kind.REVISION):
+            expected_major = 3
+        _require(initial >> 5 == expected_major)
+        size = self.argument(initial)
+        cap = _MAX_CANCEL_APPLIED_RESULT_BYTES if extend_result else spec.maximum
+        _require(spec.minimum <= size <= cap)
+        if expected_major == 0:
+            return size
+        if size > spec.maximum:
+            end = self.offset + size
+            _require(end <= self.limit and self.raw.startswith(_CANCEL_APPLIED_EXTENDED_PREFIX, self.offset, end))
+        raw = self.take(size)
+        if expected_major == 2:
             return raw
         try:
             return raw.decode("utf-8")
@@ -752,22 +866,50 @@ class HostStoreOperationReceiptBodyV1:
             HostStoreOperationReceiptSchemaError: 违反回执结构或原 DDL 分支。
         """
         _require(type(self.fields) is tuple and len(self.fields) == len(_FIELDS))
-        for value, spec in zip(self.fields, _FIELDS, strict=True):
-            _validate_scalar(value, spec)
+        for key, (value, spec) in enumerate(zip(self.fields, _FIELDS, strict=True)):
+            if key == _Key.CANONICAL_RESULT_BYTES:
+                _validate_result(self.fields)
+            else:
+                _validate_scalar(value, spec)
         _validate_branches(self.fields)
 
 
-def _hash_body(raw: bytes) -> str:
-    """对已编码的 Body 计算唯一域隔离摘要。
+def _hash_body(fields: tuple[HostStoreReceiptScalarV1, ...]) -> str:
+    """从不复制原 BLOB 的规范片段重算原 Body 摘要。
 
     Args:
-        raw: 精确 canonical Body 原字节。
+        fields: 已严格校验且采用 canonical key 顺序的 Body。
     Returns:
-        小写 SHA-256。
+        原域小写 SHA-256。
     Raises:
-        OverflowError: 内部未作容量限制。
+        HostStoreOperationReceiptSchemaError: 该回执结构长度越界。
     """
-    return sha256(_BODY_DOMAIN + len(raw).to_bytes(8, "big") + raw).hexdigest()
+    parts = tuple(_map_parts(fields))
+    size = _measured_wrapper_size(fields, parts) - _RECEIPT_WRAPPER_OVERHEAD
+    digest = sha256(_BODY_DOMAIN)
+    digest.update(size.to_bytes(8, "big"))
+    for part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def _measured_wrapper_size(
+    fields: tuple[HostStoreReceiptScalarV1, ...], parts: Iterable[bytes] | None = None,
+) -> int:
+    """从实际编码片段度量完整 wrapper，无需构建第二份大结果。
+
+    Args:
+        fields: 已验证完整 Body。
+        parts: 本次已生成的相同 canonical Body 片段，缺省时直接度量。
+    Returns:
+        实际规范 wrapper 的完整字节数。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 实测字节越界。
+    """
+    actual_parts = _map_parts(fields) if parts is None else parts
+    size = sum(map(len, actual_parts)) + _RECEIPT_WRAPPER_OVERHEAD
+    _require(_MIN_RECEIPT_BYTES <= size <= _receipt_cap(fields))
+    return size
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,7 +932,7 @@ class HostStoreOperationReceiptV1:
         _require(type(self.body) is HostStoreOperationReceiptBodyV1)
         _require(
             type(self.receipt_sha256) is str
-            and self.receipt_sha256 == _hash_body(_encode_map(self.body.fields))
+            and self.receipt_sha256 == _hash_body(self.body.fields)
         )
 
 
@@ -815,9 +957,10 @@ def _read_body(reader: _Reader) -> HostStoreOperationReceiptBodyV1:
     """
     reader.expect(5, len(_FIELDS))
     values: list[HostStoreReceiptScalarV1] = []
-    for ordinal in range(len(_FIELDS)):
+    for ordinal, spec in enumerate(_FIELDS):
         reader.expect(0, ordinal)
-        values.append(reader.scalar())
+        extend_result = ordinal == _Key.CANONICAL_RESULT_BYTES and _cancel_applied_scope(values)
+        values.append(reader.scalar(spec, extend_result=extend_result))
     return HostStoreOperationReceiptBodyV1(tuple(values))
 
 
@@ -833,16 +976,15 @@ def _read_receipt(reader: _Reader) -> HostStoreOperationReceiptV1:
     """
     start = reader.offset
     limit = reader.limit
-    reader.limit = min(limit, start + _MAX_RECEIPT_BYTES)
+    reader.limit = min(limit, start + _MAX_CANCEL_APPLIED_RECEIPT_BYTES)
     try:
         reader.expect(5, 2)
         reader.expect(0, 0)
         body = _read_body(reader)
         reader.expect(0, 1)
-        digest = reader.scalar()
-        _require(_MIN_RECEIPT_BYTES <= reader.offset - start)
-        if type(digest) is not bytes or len(digest) != 32:
-            raise HostStoreOperationReceiptSchemaError()
+        reader.expect(2, 32)
+        digest = reader.take(32)
+        _require(_MIN_RECEIPT_BYTES <= reader.offset - start <= _receipt_cap(body.fields))
         return HostStoreOperationReceiptV1(body, digest.hex())
     finally:
         reader.limit = limit
@@ -1072,6 +1214,14 @@ class HostStoreReceiptArchiveCapacityProjectionV1:
     projected_totals: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class HostStoreReceiptArchiveVerifiedCapacityProjectionV1:
+    """完整 OPEN 序列验证后的继任容量计算。"""
+
+    actual_max_fit: int | None
+    projected_totals: tuple[int, ...]
+
+
 class HostStoreReceiptArchiveSerializerV1:
     """共享的回执字节、索引成员和物理 readback 验证器。"""
 
@@ -1087,7 +1237,9 @@ class HostStoreReceiptArchiveSerializerV1:
             HostStoreOperationReceiptSchemaError: 非精确 Body 类型。
         """
         _require(type(body) is HostStoreOperationReceiptBodyV1)
-        return _encode_map(body.fields)
+        parts = tuple(_map_parts(body.fields))
+        _measured_wrapper_size(body.fields, parts)
+        return b"".join(parts)
 
     @staticmethod
     def decode_body(raw: bytes) -> HostStoreOperationReceiptBodyV1:
@@ -1100,10 +1252,14 @@ class HostStoreReceiptArchiveSerializerV1:
         Raises:
             HostStoreOperationReceiptSchemaError: 非规范、类型、范围或尾部字节错误。
         """
-        _require(type(raw) is bytes and 565 <= len(raw) <= _MAX_RECEIPT_BYTES - 37)
+        _require(
+            type(raw) is bytes
+            and _MIN_RECEIPT_BYTES - _RECEIPT_WRAPPER_OVERHEAD <= len(raw)
+            <= _MAX_CANCEL_APPLIED_RECEIPT_BYTES - _RECEIPT_WRAPPER_OVERHEAD,
+        )
         reader = _Reader(raw)
         body = _read_body(reader)
-        _require(reader.offset == len(raw))
+        _require(reader.offset == len(raw) <= _receipt_cap(body.fields) - _RECEIPT_WRAPPER_OVERHEAD)
         return body
 
     @staticmethod
@@ -1117,8 +1273,8 @@ class HostStoreReceiptArchiveSerializerV1:
         Raises:
             HostStoreOperationReceiptSchemaError: Body 类型失配。
         """
-        raw = HostStoreReceiptArchiveSerializerV1.encode_body(body)
-        return HostStoreOperationReceiptV1(body, _hash_body(raw))
+        _require(type(body) is HostStoreOperationReceiptBodyV1)
+        return HostStoreOperationReceiptV1(body, _hash_body(body.fields))
 
     @staticmethod
     def encode_receipt(receipt: HostStoreOperationReceiptV1) -> bytes:
@@ -1132,9 +1288,9 @@ class HostStoreReceiptArchiveSerializerV1:
             HostStoreOperationReceiptSchemaError: 非精确回执类型或长度超界。
         """
         _require(type(receipt) is HostStoreOperationReceiptV1)
-        raw = b"\xa2\x00" + _encode_map(receipt.body.fields) + b"\x01\x58\x20" + bytes.fromhex(receipt.receipt_sha256)
-        _require(_MIN_RECEIPT_BYTES <= len(raw) <= _MAX_RECEIPT_BYTES)
-        return raw
+        parts = tuple(_map_parts(receipt.body.fields))
+        _measured_wrapper_size(receipt.body.fields, parts)
+        return b"".join((_WRAPPER_START, *parts, _WRAPPER_DIGEST_START, bytes.fromhex(receipt.receipt_sha256)))
 
     @staticmethod
     def decode_receipt(raw: bytes) -> HostStoreOperationReceiptV1:
@@ -1147,7 +1303,7 @@ class HostStoreReceiptArchiveSerializerV1:
         Raises:
             HostStoreOperationReceiptSchemaError: framing、值、hash 或尾部字节失配。
         """
-        _require(type(raw) is bytes and _MIN_RECEIPT_BYTES <= len(raw) <= _MAX_RECEIPT_BYTES)
+        _require(type(raw) is bytes and _MIN_RECEIPT_BYTES <= len(raw) <= _MAX_CANCEL_APPLIED_RECEIPT_BYTES)
         reader = _Reader(raw)
         receipt = _read_receipt(reader)
         _require(reader.offset == len(raw))
@@ -1225,7 +1381,7 @@ class HostStoreReceiptArchiveSerializerV1:
             raise HostStoreOperationReceiptSchemaError()
         receipt = HostStoreOperationReceiptV1(HostStoreOperationReceiptBodyV1(tuple(fields)), digest)
         count, index_count = row[_RECEIPT_COUNT], row[_INDEX_COUNT]
-        _require(type(count) is int and count == len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt)))
+        _require(type(count) is int and count == _measured_wrapper_size(receipt.body.fields))
         _require(type(index_count) is int and index_count == HostStoreReceiptArchiveSerializerV1.measure_index_bytes(
             receipt, begin=begin,
         ))
@@ -1291,7 +1447,7 @@ class HostStoreReceiptArchiveSerializerV1:
         prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
         open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None = None,
     ) -> HostStoreReceiptArchiveCapacityProjectionV1:
-        """按各前缀具体编码与对应 PREPARE 测量剩余容量。
+        """计算原短回执的诊断容量。后继 owning path 使用严格入口。
 
         Args:
             state: 同一 OPEN 状态的前驱与实际汇总。
@@ -1304,7 +1460,37 @@ class HostStoreReceiptArchiveSerializerV1:
         Raises:
             HostStoreReceiptArchiveError: 范围、时序、前驱或留位证据不成立。
         """
-        return _project_archive_capacity(state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts)
+        projection = _project_archive_capacity(
+            state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts, verified_open=False,
+        )
+        return HostStoreReceiptArchiveCapacityProjectionV1(*projection)
+
+    @staticmethod
+    def project_verified_open_capacity(
+        state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
+        prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *,
+        prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+        open_receipts: Iterable[HostStoreOperationReceiptV1],
+    ) -> HostStoreReceiptArchiveVerifiedCapacityProjectionV1:
+        """只以同一已锁 writer 视图中的实际 OPEN 前缀量容量。
+
+        Args:
+            state: 当前 writer/range 的原持久事实。
+            candidates: 已生成的闭合有序候选。
+            prepare_after_prefix: 对每个候选前缀的精确 PREPARE。
+            prior: 同物理存储已经逐段校验的连续 SEALED 证据。
+            open_receipts: 当前快照下已按完整物理行读回的单遍有序输入。
+        Returns:
+            严格验证后的实测序列总量和最大前缀。
+        Raises:
+            HostStoreReceiptArchiveError: 无确证前缀、容量或留位不可验证。
+            HostStoreOperationReceiptSchemaError: 已提供回执的实际字节不闭合。
+        """
+        _archive_require(isinstance(open_receipts, Iterable), _ARCHIVE_CAPACITY_INVALID)
+        projection = _project_archive_capacity(
+            state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts, verified_open=True,
+        )
+        return HostStoreReceiptArchiveVerifiedCapacityProjectionV1(*projection)
 
 
 def _archive_require(condition: bool, code: str) -> None:
@@ -1962,6 +2148,7 @@ def _verify_archive(
         end = reader.offset
         scan.append(receipt, local=local, wrapper_size=end - start, source=_HistoricalBegin(raw, _ReceiptSpan(start, end)))
         scan.require_member_budget()
+        del receipt
 
     raw_view = memoryview(raw)
     arrays = _archive_arrays(scan, raw_view[array_start:reader.offset])
@@ -1976,11 +2163,12 @@ def _verify_archive(
     return _segment_readback(raw, summary, proof)
 
 
-def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1) -> _ChainHead:
+def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1, *, verified_open: bool) -> _ChainHead:
     """从有界 typed OPEN 汇总提取当前真实前驱。
 
     Args:
         state: 当前归档段与已持久前驱的同一快照。
+        verified_open: 严格路径必读真实回执流。
     Returns:
         下一候选所需的前一条头。
     Raises:
@@ -1989,11 +2177,12 @@ def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1) -> _ChainHead:
     _archive_require(type(state) is HostStoreReceiptArchiveOpenStateV1, _ARCHIVE_CAPACITY_INVALID)
     _archive_outer_bytes(state.receipt_count, state.operation_member_count, state.status_member_count)
     counts = state.receipt_count, state.canonical_receipt_byte_count, state.canonical_archive_index_byte_count
+    wrapper_cap = _MAX_CANCEL_APPLIED_RECEIPT_BYTES if verified_open else _MAX_RECEIPT_BYTES
     _archive_require(
         all(type(value) is int for value in counts)
         and state.receipt_count < _MAX_ARCHIVE_RECEIPTS
         and _MIN_RECEIPT_BYTES * state.receipt_count <= state.canonical_receipt_byte_count
-        <= min(_MAX_INDEX_BYTES, _MAX_RECEIPT_BYTES * state.receipt_count)
+        <= min(_MAX_INDEX_BYTES, wrapper_cap * state.receipt_count)
         and state.receipt_count <= state.canonical_archive_index_byte_count <= _MAX_INDEX_BYTES
         and (
             state.receipt_count != 0
@@ -2019,7 +2208,8 @@ def _open_archive_head(state: HostStoreReceiptArchiveOpenStateV1) -> _ChainHead:
 
 def _projection_scan(
     state: HostStoreReceiptArchiveOpenStateV1, head: _ChainHead,
-    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+    open_receipts: Iterable[HostStoreOperationReceiptV1] | None, *, verified_open: bool,
 ) -> _SegmentScan:
     """将精确 OPEN 回执与已核历史绑定到同一容量快照。
 
@@ -2028,28 +2218,37 @@ def _projection_scan(
         head: 由 state 选出的末条回执事实。
         prior: 连续已核的 SEALED 前段。
         open_receipts: 同一快照的当前段原回执，或无历史证明的汇总模式。
+        verified_open: 严格入口要求完整流。
     Returns:
         实际验证过的有序扫描，或只有当前汇总的扫描。
     Raises:
         HostStoreReceiptArchiveError: 前驱、实际计数或 BEGIN 证据缺失。
     """
     if open_receipts is None:
-        _archive_require(type(prior) is tuple and not prior, _ARCHIVE_LINEAGE_INVALID)
+        _archive_require(not verified_open and type(prior) is tuple and not prior, _ARCHIVE_LINEAGE_INVALID)
         return _SegmentScan(
             state.segment_id, _ZERO_HASH, head, wrapper_bytes=state.canonical_receipt_byte_count,
             index_bytes=state.canonical_archive_index_byte_count,
         )
-    _archive_require(type(open_receipts) is tuple and len(open_receipts) == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
+    stream: Iterable[HostStoreOperationReceiptV1] = open_receipts
+    if not verified_open:
+        _archive_require(type(open_receipts) is tuple and len(open_receipts) == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
     scan = _scan_from_prior(prior)
     _archive_require(
         scan.segment_id == state.segment_id and scan.head.ordinal + 1 == state.first_receipt_ordinal,
         _ARCHIVE_CHAIN_INVALID,
     )
-    for local, receipt in enumerate(open_receipts, 1):
-        _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
-        wrapper_size = len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
-        scan.append(receipt, local=local, wrapper_size=wrapper_size)
+    seen = 0
+    # enumerate 会在拉取下一条前继续持有上一条的缓存元组。
+    for receipt in stream:
+        seen += 1
+        _archive_require(seen <= state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
+        _check_capacity_receipt(receipt, verified_open=verified_open)
+        wrapper_size = _measured_wrapper_size(receipt.body.fields)
+        scan.append(receipt, local=seen, wrapper_size=wrapper_size)
         scan.require_member_budget()
+        del receipt
+    _archive_require(seen == state.receipt_count, _ARCHIVE_CAPACITY_INVALID)
     _archive_require(scan.head == head, _ARCHIVE_CHAIN_INVALID)
     _, operations, statuses = scan.groups
     _archive_require(
@@ -2064,11 +2263,27 @@ def _projection_scan(
     return scan
 
 
+def _check_capacity_receipt(receipt: HostStoreOperationReceiptV1, *, verified_open: bool) -> None:
+    """拒绝未查证路径中明确出现的新格式或错误回执形状。
+
+    Args:
+        receipt: 已解码的当前 OPEN 成员或业务候选。
+        verified_open: 当前路径必查真实 OPEN。
+    Returns:
+        无。
+    Raises:
+        HostStoreReceiptArchiveError: 扩容越过诊断边界或回执类型不合法。
+    """
+    _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
+    _archive_require(verified_open or not _has_extended_result(receipt.body.fields), _ARCHIVE_CAPACITY_INVALID)
+
+
 def _project_archive_capacity(
     state: HostStoreReceiptArchiveOpenStateV1, candidates: tuple[HostStoreReceiptArchiveCandidateV1, ...],
     prepare_after_prefix: tuple[HostStoreOperationReceiptV1, ...], *,
-    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: tuple[HostStoreOperationReceiptV1, ...] | None,
-) -> HostStoreReceiptArchiveCapacityProjectionV1:
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+    open_receipts: Iterable[HostStoreOperationReceiptV1] | None, verified_open: bool,
+) -> tuple[int | None, tuple[int, ...]]:
     """用实际 wrapper、index、前驱和 PREPARE 测量每个前缀。
 
     Args:
@@ -2077,20 +2292,21 @@ def _project_archive_capacity(
         prepare_after_prefix: 各前缀各自的准确 PREPARE。
         prior: 可用于证明较早 BEGIN 的完整已核 SEALED 历史。
         open_receipts: 可用于证明历史和本段 BEGIN 的完整真实 OPEN 前缀。
+        verified_open: 严格路径必须验证完整流。
     Returns:
         每个投影以及真正可容纳的最大前缀。
     Raises:
         HostStoreReceiptArchiveError: 溢出计数、PREPARE 形态或前驱错误。
         HostStoreOperationReceiptSchemaError: 候选 wrapper 或 BEGIN 无法规范化。
     """
-    head = _open_archive_head(state)
+    head = _open_archive_head(state, verified_open=verified_open)
     _archive_require(
         type(candidates) is tuple and type(prepare_after_prefix) is tuple
         and len(prepare_after_prefix) == len(candidates) + 1
         and len(candidates) <= _MAX_ARCHIVE_RECEIPTS - state.receipt_count - 1,
         _ARCHIVE_CAPACITY_INVALID,
     )
-    scan = _projection_scan(state, head, prior, open_receipts)
+    scan = _projection_scan(state, head, prior, open_receipts, verified_open=verified_open)
     base_operations = state.operation_member_count if open_receipts is None else 0
     base_statuses = state.status_member_count if open_receipts is None else 0
     _, operations, statuses = scan.groups
@@ -2102,8 +2318,8 @@ def _project_archive_capacity(
             candidate = candidates[k - 1]
             _archive_require(type(candidate) is HostStoreReceiptArchiveCandidateV1, _ARCHIVE_CAPACITY_INVALID)
             receipt = candidate.receipt
-            _archive_require(type(receipt) is HostStoreOperationReceiptV1, _ARCHIVE_RECEIPT_INCOMPLETE)
-            wrapper_size = len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
+            _check_capacity_receipt(receipt, verified_open=verified_open)
+            wrapper_size = _measured_wrapper_size(receipt.body.fields)
             scan.append(receipt, local=local, wrapper_size=wrapper_size, asserted_begin=candidate.begin)
 
         _archive_require(type(prepare) is HostStoreOperationReceiptV1, _ARCHIVE_CAPACITY_INVALID)
@@ -2117,7 +2333,7 @@ def _project_archive_capacity(
         members = HostStoreReceiptArchiveSerializerV1.index_members(prepare)
         _archive_require(members.operation is None and members.status is None, _ARCHIVE_CAPACITY_INVALID)
         projected = (
-            scan.wrapper_bytes + scan.index_bytes + len(HostStoreReceiptArchiveSerializerV1.encode_receipt(prepare))
+            scan.wrapper_bytes + scan.index_bytes + _measured_wrapper_size(prepare.body.fields)
             + len(members.identity) + _archive_outer_bytes(
                 local + 1, base_operations + len(operations), base_statuses + len(statuses),
             )
@@ -2125,4 +2341,4 @@ def _project_archive_capacity(
         projections.append(projected)
         if projected <= _MAX_INDEX_BYTES:
             best = k
-    return HostStoreReceiptArchiveCapacityProjectionV1(best, tuple(projections))
+    return best, tuple(projections)

@@ -237,6 +237,7 @@ _STAMP = "2026-01-02T03:04:05Z"
 _VISIBILITY_TRANSITION_INVALID = "^HOST_STORE_RUN_VISIBILITY_TRANSITION_INVALID$"
 _OLD_V3_CATALOG_SHA256 = "da0047f565e8daa3906af65ed78120ec39e7ca7bb0e31385e901ec0ea42988d1"
 _VISIBILITY_V3_CATALOG_SHA256 = "c07bd62f895316d65bce8341c9cdd61ffe299a1c0e51ea0b78c1706a555db750"
+_CURRENT_V3_CATALOG_SHA256 = "b7f5cb376bf3a3aab0b6395fbfeeed85437c79a95254ca7c46ff7364060ca626"
 _CATALOG = "SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name"
 _INSERT_RUN = "INSERT INTO main.runs(run_id,service_type,created_at,owner_pid) VALUES(?,'shadow',?,1)"
 _INSERT_VISIBILITY = (
@@ -294,7 +295,7 @@ def test_run_visibility_native_facts_and_preactivation_seed(staging: sqlite3.Con
         AssertionError: 物理目录、默认值、隐藏标识或只读投影漂移。
     """
     _visibility_stage(staging)
-    assert _catalog_sha256(staging) == _VISIBILITY_V3_CATALOG_SHA256
+    assert _catalog_sha256(staging) == _CURRENT_V3_CATALOG_SHA256
     assert len(staging.execute(_CATALOG).fetchall()) == 59
     columns = staging.execute("PRAGMA main.table_xinfo(runs)").fetchall()
     assert len(columns) == 20 and columns[-1] == (19, "run_visibility", "TEXT", 1, "'ORDINARY'", 0, 0)
@@ -323,7 +324,7 @@ def test_run_visibility_native_facts_and_preactivation_seed(staging: sqlite3.Con
     staging.execute("PRAGMA query_only=ON")
     staging.execute("BEGIN")
     result = _verify_schema_v3(staging, HostStoreSchemaVerifyRequestV3())
-    assert result.catalog_sha256.hex() == _VISIBILITY_V3_CATALOG_SHA256
+    assert result.catalog_sha256.hex() == _CURRENT_V3_CATALOG_SHA256
     staging.rollback()
 
 
@@ -412,32 +413,86 @@ def test_run_visibility_native_parent_fk_and_one_way_transition(staging: sqlite3
     assert staging.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
 
 
-def test_old_preactivation_v3_exact_catalog_is_rejected_without_change(tmp_path: Path) -> None:
+_EXPANDED_RECEIPT_CHECKS = """    canonical_result_bytes BLOB NOT NULL CHECK (
+        typeof(canonical_result_bytes)='blob' AND
+        (length(canonical_result_bytes) BETWEEN 1 AND 65536 OR
+         (operation_id='RUN_CANCEL_REQUEST_V1' COLLATE BINARY AND operation_version=1 AND
+          operation_class='MUTATION' COLLATE BINARY AND result_code='APPLIED' COLLATE BINARY AND
+          length(canonical_result_bytes) BETWEEN 65537 AND 33688579 AND
+          substr(canonical_result_bytes,1,3)=X'A50002'))
+    ),
+    canonical_receipt_byte_count INTEGER NOT NULL CHECK (
+        typeof(canonical_receipt_byte_count)='integer' AND
+        ((length(canonical_result_bytes)<=65536 AND canonical_receipt_byte_count BETWEEN 602 AND 131072) OR
+         (length(canonical_result_bytes)>65536 AND
+          canonical_receipt_byte_count BETWEEN length(canonical_result_bytes)+1 AND 33722544))
+    ),"""
+_LEGACY_RECEIPT_CHECKS = """    canonical_result_bytes BLOB NOT NULL CHECK (typeof(canonical_result_bytes)='blob' AND length(canonical_result_bytes) BETWEEN 1 AND 65536),
+    canonical_receipt_byte_count INTEGER NOT NULL CHECK (typeof(canonical_receipt_byte_count)='integer' AND canonical_receipt_byte_count BETWEEN 602 AND 131072),"""
+
+
+def _old_visibility_final_ddl() -> str:
+    """仅反演完整的两条已核扩容约束，恢复 c07 精确文本。
+
+    Args:
+        无。
+    Returns:
+        保留原 visibility guard 的物理 DDL。
+    Raises:
+        AssertionError: 继任的两个原 CHECK 块漂移或重复。
+    """
+    assert _HOST_STORE_V3_FINAL_DDL.count(_EXPANDED_RECEIPT_CHECKS) == 1
+    return _HOST_STORE_V3_FINAL_DDL.replace(_EXPANDED_RECEIPT_CHECKS, _LEGACY_RECEIPT_CHECKS)
+
+
+@pytest.mark.parametrize("visibility", (True, False), ids=("c07", "da0047"))
+def test_old_preactivation_v3_exact_catalog_is_rejected_without_change(tmp_path: Path, visibility: bool) -> None:
     """同一 user_version 的旧实际目录不适用当前 staging 或升级确认。
 
     Args:
         tmp_path: 测试专有合成 SQLite 及维护证据目录。
+        visibility: 选择准确的 c07 或 c07 以前的 da0047。
     Returns:
         无。
     Raises:
         AssertionError: 原字节未精确复原、旧V3被准入或其内容变化。
     """
     old_file = tmp_path / "old-v3.sqlite"
-    prefix, separator, rest = _HOST_STORE_V3_LEGACY_TABLES_DDL.partition("    run_visibility TEXT ")
-    assert separator
-    old_cancel_check = rest[rest.index("    CHECK ((cancel_request_lineage="):]
-    old_tables = prefix + old_cancel_check
-    final_prefix, separator, _ = _HOST_STORE_V3_FINAL_DDL.partition("CREATE TRIGGER runs_visibility_no_direct_publish")
-    assert separator
-    old_final = final_prefix + "PRAGMA user_version = 3;\n"
+    visibility_final = _old_visibility_final_ddl()
+    tables = _HOST_STORE_V3_LEGACY_TABLES_DDL
+    final = visibility_final
+    expected = _VISIBILITY_V3_CATALOG_SHA256
+    expected_count = 59
+    if not visibility:
+        prefix, separator, rest = tables.partition("    run_visibility TEXT ")
+        assert separator
+        old_cancel_check = rest[rest.index("    CHECK ((cancel_request_lineage="):]
+        tables = prefix + old_cancel_check
+        final_prefix, separator, _ = visibility_final.partition("CREATE TRIGGER runs_visibility_no_direct_publish")
+        assert separator
+        final = final_prefix + "PRAGMA user_version = 3;\n"
+        expected = _OLD_V3_CATALOG_SHA256
+        expected_count = 57
     with closing(sqlite3.connect(old_file)) as writer:
-        writer.executescript(old_tables + old_final)
-        assert _catalog_sha256(writer) == _OLD_V3_CATALOG_SHA256
+        writer.executescript(tables + final)
+        assert _catalog_sha256(writer) == expected
         assert writer.execute("PRAGMA main.user_version").fetchone() == (3,)
         verify_shape = writer.execute(_CATALOG).fetchall()
-        assert len(verify_shape) == 57
+        assert len(verify_shape) == expected_count
         writer.execute(_INSERT_RUN, ("legacy-staged", _STAMP))
         writer.commit()
+        original_rows = tuple(writer.iterdump())
+    with closing(sqlite3.connect(":memory:")) as anchor:
+        anchor.executescript(
+            _HOST_STORE_V3_LEGACY_TABLES_DDL + (_HOST_STORE_V3_FINAL_DDL if visibility else visibility_final),
+        )
+        assert _catalog_sha256(anchor) == (_CURRENT_V3_CATALOG_SHA256 if visibility else _VISIBILITY_V3_CATALOG_SHA256)
+        old = {(kind, name): (table, sql) for kind, name, table, sql in verify_shape}
+        new = {(kind, name): (table, sql) for kind, name, table, sql in anchor.execute(_CATALOG)}
+        changed = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)}
+        assert changed == ({("table", "host_store_operation_receipts")} if visibility else {
+            ("table", "runs"), ("trigger", "runs_visibility_no_direct_publish"), ("trigger", "runs_visibility_promote_only"),
+        })
     maintenance = tmp_path / "lock"
     maintenance.touch()
     st = maintenance.stat()
@@ -453,11 +508,15 @@ def test_old_preactivation_v3_exact_catalog_is_rejected_without_change(tmp_path:
             _verify_schema_v3(reader, HostStoreSchemaVerifyRequestV3())
         with pytest.raises(HostStoreSchemaError, match="^HOST_STORE_MIGRATION_CONFLICT$"):
             verify_legacy_host_store_v3_upgrade(reader, tmp_path / "absent-backup", scope)
+        assert reader.execute("PRAGMA main.user_version").fetchone() == (3,)
         assert reader.execute(_CATALOG).fetchall() == verify_shape
+        assert tuple(reader.iterdump()) == original_rows
         assert reader.execute("SELECT run_id,state,row_version FROM main.runs").fetchall() == [("legacy-staged", "created", 0)]
     with closing(sqlite3.connect(old_file)) as rebound:
         rebound.execute("PRAGMA foreign_keys=ON")
         rebound.execute("BEGIN IMMEDIATE")
+        with pytest.raises(HostStoreSchemaError, match="^HOST_STORE_MIGRATION_CONFLICT$"):
+            initialize_host_store_v3_staging(rebound)
         with pytest.raises(HostStoreSchemaError, match="^HOST_STORE_MIGRATION_CONFLICT$"):
             prepare_legacy_host_store_v3_upgrade(rebound, tmp_path / "absent-backup", scope)
         rebound.rollback()
@@ -499,7 +558,7 @@ def test_run_visibility_catalog_drift_rejected_with_same_header(staging: sqlite3
         ]
         assert len(provider_run_keys) == 1 and provider_run_keys[0][3:7] == ("run_id", "run_id", "NO ACTION", "RESTRICT")
     assert staging.execute("PRAGMA main.user_version").fetchone() == (3,)
-    assert _catalog_sha256(staging) != _VISIBILITY_V3_CATALOG_SHA256
+    assert _catalog_sha256(staging) != _CURRENT_V3_CATALOG_SHA256
     with pytest.raises(HostStoreSchemaError, match="^HOST_STORE_MIGRATION_CONFLICT$"):
         verify_host_store_v3_catalog(staging)
     staging.execute("PRAGMA query_only=ON")

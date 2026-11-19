@@ -403,8 +403,9 @@ def test_static_stub_graph_and_empty_package_files() -> None:
     assert tuple(
         ast.unparse(node) for node in ast.walk(codec) if isinstance(node, (ast.Import, ast.ImportFrom))
     ) == (
-        "from collections.abc import Mapping", "from dataclasses import dataclass, field",
+        "from collections.abc import Iterable, Iterator, Mapping, Sequence", "from dataclasses import dataclass, field",
         "from enum import Enum, IntEnum", "from hashlib import sha256", "from re import compile as compile_pattern",
+        "from typing import cast",
     )
     forbidden = {
         "__import__", "open", "exec", "eval", "connect", "socket", "read_bytes", "read_text",

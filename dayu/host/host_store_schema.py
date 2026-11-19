@@ -10,7 +10,7 @@ from enum import StrEnum
 HOST_STORE_USER_VERSION = 3
 _LEGACY_USER_VERSION = 0
 _CATALOG_SQL = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name"
-_V3_CATALOG_SHA256 = "c07bd62f895316d65bce8341c9cdd61ffe299a1c0e51ea0b78c1706a555db750"
+_V3_CATALOG_SHA256 = "b7f5cb376bf3a3aab0b6395fbfeeed85437c79a95254ca7c46ff7364060ca626"
 _ZERO_SHA256 = "0" * 64
 _SEED_WRITER_ROW = (
     1, 0, bytes(16), 0, 0, _ZERO_SHA256, _ZERO_SHA256, 0, None, None, None,
@@ -400,8 +400,20 @@ CREATE TABLE host_store_operation_receipts (
     post_business_root_sha256 TEXT NOT NULL CHECK (length(post_business_root_sha256)=64 AND post_business_root_sha256 NOT GLOB '*[^0-9a-f]*'),
     result_code TEXT NOT NULL CHECK (result_code IN ('APPLIED','IDEMPOTENT','NO_ROW_CHANGED','RECOVERY_PENDING','FAILED_RECOVERABLE','REPAIR_RESUMED','TRANSFORM_APPLIED','TRANSFORM_NOOP','INITIALIZED','ROTATION_PREPARED','ROTATION_FINALIZED')),
     result_sha256 TEXT NOT NULL CHECK (length(result_sha256)=64 AND result_sha256 NOT GLOB '*[^0-9a-f]*'),
-    canonical_result_bytes BLOB NOT NULL CHECK (typeof(canonical_result_bytes)='blob' AND length(canonical_result_bytes) BETWEEN 1 AND 65536),
-    canonical_receipt_byte_count INTEGER NOT NULL CHECK (typeof(canonical_receipt_byte_count)='integer' AND canonical_receipt_byte_count BETWEEN 602 AND 131072),
+    canonical_result_bytes BLOB NOT NULL CHECK (
+        typeof(canonical_result_bytes)='blob' AND
+        (length(canonical_result_bytes) BETWEEN 1 AND 65536 OR
+         (operation_id='RUN_CANCEL_REQUEST_V1' COLLATE BINARY AND operation_version=1 AND
+          operation_class='MUTATION' COLLATE BINARY AND result_code='APPLIED' COLLATE BINARY AND
+          length(canonical_result_bytes) BETWEEN 65537 AND 33688579 AND
+          substr(canonical_result_bytes,1,3)=X'A50002'))
+    ),
+    canonical_receipt_byte_count INTEGER NOT NULL CHECK (
+        typeof(canonical_receipt_byte_count)='integer' AND
+        ((length(canonical_result_bytes)<=65536 AND canonical_receipt_byte_count BETWEEN 602 AND 131072) OR
+         (length(canonical_result_bytes)>65536 AND
+          canonical_receipt_byte_count BETWEEN length(canonical_result_bytes)+1 AND 33722544))
+    ),
     canonical_archive_index_byte_count INTEGER NOT NULL CHECK (typeof(canonical_archive_index_byte_count)='integer' AND canonical_archive_index_byte_count BETWEEN 1 AND 1073741824),
     post_activation_manifest_sha256 TEXT NOT NULL CHECK (length(post_activation_manifest_sha256)=64 AND post_activation_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
     transform_id TEXT,
