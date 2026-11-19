@@ -87,9 +87,9 @@ def prepare_native_buy_assessed_peers(
         assert dict(reader.execute(settlement._OBLIGATION, claim).mappings().one()) == obligation
     insert = phase._insert
 
-    def installed(existing: Engine) -> None:
-        """参数为旧夹具管理引擎。复用本测试已经安装的同一数据库，连接失配时抛断言。"""
-        assert existing is admin
+    def installed(existing: Engine, *, research_installed: bool = False) -> None:
+        """复用已装配的数据库。引擎失配或请求 CLI 装配时抛断言。"""
+        assert existing is admin and not research_installed
 
     def read_committed_buy(existing: Engine, restricted: Engine, patch: pytest.MonkeyPatch) -> tuple[Row, Row]:
         """参数为旧夹具引擎及替换范围。返回已提交的同一 BUY 键；重复接线或引擎失配时抛断言。"""

@@ -79,6 +79,7 @@ _PUBLICATION_ROLE_GRANTS = {
     "_authorize_human_action_v1": (
         "dayu_published_brief_ack_owner=X/dayu_platform_function_owner",
         "dayu_published_brief_read_owner=X/dayu_platform_function_owner",
+        "dayu_synthetic_brief_session_owner=X/dayu_platform_function_owner",
     ),
     "record_human_decision_action_v1": ("dayu_published_brief_ack_owner=X/dayu_platform_function_owner",),
 }
