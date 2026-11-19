@@ -29,6 +29,9 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreRunListFilteredRequestV1,
     HostStoreRunListRequestV1,
     HostStoreRunReadRequestV1,
+    HostStoreRunCancelFirstResultV1,
+    HostStoreRunCancelIdentityError,
+    HostStoreRunVisibilityV1,
     HostStoreSessionListRequestV1,
     HostStoreSessionReadRequestV1,
     HostStoreSessionReadResponseV1,
@@ -48,6 +51,11 @@ from dayu.host.host_store_v3_operation_contracts import (
     _OBSERVATION_LONG_TEXT_CAP,
     _OBSERVATION_SHORT_TEXT_CAP,
     _RUN_ACTIVE_STATES,
+    _RUN_CANCEL_OPERATION,
+    _RunCancelFirstCandidateV1,
+    _RunCancelOriginalRequiredV1,
+    _classify_sessionless_run_cancel_v1,
+    _plan_run_cancel_first_v1,
     _RUN_CANCEL_ID_CAP,
     _RUN_ERROR_CAP,
     _RUN_PENDING,
@@ -61,6 +69,7 @@ from dayu.host.host_store_v3_operation_contracts import (
     _schema_require,
     _validate_observation_time,
     _writer_record_from_sqlite,
+    decode_host_store_run_cancel_first_result_v1,
     encode_host_store_concurrency_read_request_v1,
     encode_host_store_concurrency_read_response_v1,
     encode_host_store_pending_turn_list_request_v1,
@@ -73,6 +82,11 @@ from dayu.host.host_store_v3_operation_contracts import (
     encode_host_store_session_read_response_v1,
 )
 
+from dayu.packaging.host_store_v3.receipt_archive import (
+    HostStoreOperationReceiptSchemaError,
+    HostStoreReceiptArchiveSerializerV1,
+    _Key as _ReceiptKey,
+)
 from dayu.process_liveness import OwnerIdentity
 
 _WRITER_SQL = (
@@ -696,7 +710,6 @@ _RUN_NUMBER_FIELDS = (
     ", typeof(r.owner_pid), r.owner_pid, typeof(r.owner_process_start_time), r.owner_process_start_time,"
     " typeof(r.row_version), r.row_version"
 )
-HostStoreRunVisibilityV1 = Literal["ORDINARY", "PREPARATION", "OUTCOME_VISIBLE"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,3 +1044,82 @@ def _open_cutover_private_socket_pair_v1() -> Iterator[tuple[socket.socket, sock
         except (AttributeError, ImportError, OSError):
             raise _CutoverPrivateSocketPlatformError() from None
         yield server, child
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchedRunCancelReceiptV1:
+    """只包含已比对的字节材料，实际 live/SEALED 来源须由 owner 验证。"""
+
+    result: HostStoreRunCancelFirstResultV1
+    expected_operation_member: bytes
+    receipt_ordinal: int
+    receipt_sha256: str
+
+
+def _match_run_cancel_original_receipt_v1(
+    original: _RunCancelOriginalRequiredV1, raw: bytes, build_sha256: bytes,
+) -> _MatchedRunCancelReceiptV1:
+    """比对原回执结构与完整首办语义，不接触实际 SQLite 或归档来源。
+
+    Args:
+        original: 同 key 的当前普通原行和原申请。
+        raw: 从待独立验证来源取得的 exact 原 wrapper bytes。
+        build_sha256: 原请求附录待比对的 build 字节，不授予权限。
+    Returns:
+        原前后像及预期 kind3 成员，供 owner 比对实际索引。
+    Raises:
+        HostStoreRunCancelIdentityError: 结构、原行、业务或请求身份不合。
+    """
+    failure = "RUN_CANCEL_FIRST_REQUEST_IDENTITY_INVALID"
+    if type(original) is not _RunCancelOriginalRequiredV1:
+        raise HostStoreRunCancelIdentityError(failure)
+    request, current = original.request, original.current
+    serializer = HostStoreReceiptArchiveSerializerV1
+    try:
+        if _classify_sessionless_run_cancel_v1(request, current, original.visibility) != original:
+            raise HostStoreRunCancelIdentityError(failure)
+        receipt = serializer.decode_receipt(raw)
+        fields = receipt.body.fields
+        result_bytes = fields[_ReceiptKey.CANONICAL_RESULT_BYTES]
+        clock = fields[_ReceiptKey.COMMITTED_AT_UTC_US]
+        ordinal = fields[_ReceiptKey.RECEIPT_ORDINAL]
+        if type(result_bytes) is not bytes or type(clock) is not int or type(ordinal) is not int:
+            raise HostStoreRunCancelIdentityError(failure)
+        result = decode_host_store_run_cancel_first_result_v1(result_bytes)
+        origin = _classify_sessionless_run_cancel_v1(request, result.before, "ORDINARY")
+        if not isinstance(origin, _RunCancelFirstCandidateV1):
+            raise HostStoreRunCancelIdentityError(failure)
+        plan = _plan_run_cancel_first_v1(origin, clock, build_sha256)
+        post = result.after
+        expected = {
+            _ReceiptKey.OPERATION_ID: _RUN_CANCEL_OPERATION,
+            _ReceiptKey.OPERATION_VERSION: 1,
+            _ReceiptKey.OPERATION_CLASS: "MUTATION",
+            _ReceiptKey.RESULT_CODE: "APPLIED",
+            _ReceiptKey.CANONICAL_REQUEST_BYTES: plan.canonical_request_bytes,
+            _ReceiptKey.REQUEST_SHA256: plan.request_sha256,
+            _ReceiptKey.SEMANTIC_KEY_SHA256: plan.semantic_key_sha256,
+            _ReceiptKey.RESULT_SHA256: plan.result_sha256,
+            _ReceiptKey.PRE_BUSINESS_ROOT_SHA256: plan.pre_business_root_sha256,
+            _ReceiptKey.POST_BUSINESS_ROOT_SHA256: plan.post_business_root_sha256,
+            _ReceiptKey.RUN_CANCEL_RUN_ID: request.run_id,
+            _ReceiptKey.RUN_CANCEL_REQUEST_ID: request.request_id,
+            _ReceiptKey.RUN_CANCEL_FIRST_REQUEST_ID: request.request_id,
+            _ReceiptKey.RUN_CANCEL_ROW_VERSION_AFTER: post.row_version,
+        }
+        if (
+            any(fields[key] != value for key, value in expected.items())
+            or result_bytes != plan.canonical_result_bytes
+            or current.first_cancel_request_id != post.first_cancel_request_id
+            or current.cancel_requested_reason != post.cancel_requested_reason
+            or current.cancel_requested_at != post.cancel_requested_at
+            or current.row_version < post.row_version
+            or (current.row_version == post.row_version and current != post)
+        ):
+            raise HostStoreRunCancelIdentityError(failure)
+        member = serializer.index_members(receipt).operation
+        if member is None:
+            raise HostStoreRunCancelIdentityError(failure)
+        return _MatchedRunCancelReceiptV1(result, member, ordinal, receipt.receipt_sha256)
+    except (HostStoreOperationReadError, HostStoreOperationReceiptSchemaError, HostStoreRunCancelIdentityError):
+        raise HostStoreRunCancelIdentityError(failure) from None

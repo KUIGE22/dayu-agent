@@ -1,7 +1,7 @@
-"""Host V3 固定操作目录与私有只读投影的字节合同。"""
+"""Host V3 固定操作目录、私有读投影与取消计划的字节合同。"""
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -1902,7 +1902,8 @@ _RUN_ACTIVE_FOR_OWNER = "ACTIVE_FOR_OWNER"
 _RUN_PENDING = "outcome_pending_commit"
 _RUN_ACTIVE_STATES = ("created", "queued", "running")
 _RUN_TERMINAL_STATES = ("succeeded", "failed", "cancelled", "unsettled")
-_RUN_STATES = (*_RUN_ACTIVE_STATES, *_RUN_TERMINAL_STATES, _RUN_PENDING)
+_RUN_ORDINARY_STATES = (*_RUN_ACTIVE_STATES, *_RUN_TERMINAL_STATES)
+_RUN_STATES = (*_RUN_ORDINARY_STATES, _RUN_PENDING)
 _RUN_CANCEL_REASONS = ("user_cancelled", "timeout")
 _RUN_CANCEL_LINEAGES = ("NONE", "V1", "LEGACY_TERMINAL")
 _RUN_CANCEL_ID_CAP = 128
@@ -1911,6 +1912,7 @@ _RUN_START_WIDTH = 8
 _RUN_ROOT_WIDTH = 32
 _RUN_ROWS_DOMAIN = b"DAYU_HOST_STORE_RUN_PUBLIC_ROWS_V1\0"
 _RunScalar = str | int | bytes | None
+HostStoreRunVisibilityV1 = Literal["ORDINARY", "PREPARATION", "OUTCOME_VISIBLE"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2477,3 +2479,412 @@ def decode_host_store_run_list_response_v1(raw: bytes) -> HostStoreRunListRespon
         HostStoreOperationReadError: 规范形状、根或上线不合。
     """
     return HostStoreRunListResponseV1(*_decode_run_observation_v1(raw, _OBSERVATION_LIST_CAP))
+
+
+_RUN_CANCEL_OPERATION = "RUN_CANCEL_REQUEST_V1"
+_RUN_CANCEL_PEER = "HOST_RUNTIME"
+_RUN_CANCEL_PURPOSE = "RUN_CANCEL"
+_RUN_CANCEL_CAPABILITY = "RUN_CANCEL_REQUEST"
+_RUN_CANCEL_KEY_DOMAIN = b"DAYU_HOST_STORE_RUN_CANCEL_SEMANTIC_KEY_V1\0"
+_RUN_PHYSICAL_ROWS_DOMAIN = b"DAYU_HOST_STORE_RUN_PHYSICAL_ROWS_V1\0"
+_RUN_CANCEL_INLINE_CAP = 65_536
+_RUN_CANCEL_RESULT_CAP = 33_688_579
+_RUN_CANCEL_FIRST_TAG = "FIRST_REQUEST_APPLIED"
+_RUN_CANCEL_RESULT_HEADER = b"\xa5\x00"
+_RUN_CANCEL_RESULT_MIDDLE = b"\x01" + _obs_scalar(_RUN_CANCEL_FIRST_TAG) + b"\x02\xf5\x03"
+_RUN_CANCEL_POST_KEY = b"\x04"
+_RUN_PHYSICAL_ORDINARY_FIELD = b"\x13" + _obs_scalar("ORDINARY")
+_RUN_CANCEL_CLOCK_MAX = 253_402_300_799_999_999
+_RUN_CANCEL_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_RUN_CANCEL_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+_RunCancelObservation = Literal["TERMINAL_OBSERVED", "ALREADY_REQUESTED_SAME_REASON", "RUN_CANCEL_REQUEST_CONFLICT"]
+
+
+class HostStoreRunCancelIdentityError(ValueError):
+    """表示预期前驱冲突或原首办回执匹配失败。"""
+
+    def __init__(self, code: Literal["IDENTITY_CONFLICT", "RUN_CANCEL_FIRST_REQUEST_IDENTITY_INVALID"]) -> None:
+        """只暴露闭合诊断值。
+
+        Args:
+            code: 本操作的固定失败分类。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunCancelRequestV1:
+    """原取消申请的五项业务字段，无调用者授权数据。"""
+
+    run_id: str
+    expected_state: str
+    expected_row_version: int
+    request_id: str
+    first_cancel_reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RunCancelUnavailableV1:
+    """同一内部不可用结果，无原行或存在证明。"""
+
+    kind: Literal["UNAVAILABLE"] = field(default="UNAVAILABLE", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _RunCancelObservationV1:
+    """无需新持久化的当前普通行观察。"""
+
+    kind: _RunCancelObservation
+    current: RunRecordV1 = field(repr=False)
+    row_root_sha256: bytes
+    applied: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _RunCancelOriginalRequiredV1:
+    """仅标识需要查验原回执的请求与当前普通行。"""
+
+    request: HostStoreRunCancelRequestV1
+    current: RunRecordV1 = field(repr=False)
+    visibility: HostStoreRunVisibilityV1
+    kind: Literal["REQUIRE_ORIGINAL_RECEIPT"] = field(default="REQUIRE_ORIGINAL_RECEIPT", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _RunCancelFirstCandidateV1:
+    """通过纯业务前驱判断、尚未提交的普通行候选。"""
+
+    request: HostStoreRunCancelRequestV1
+    before: RunRecordV1 = field(repr=False)
+    visibility: HostStoreRunVisibilityV1
+    kind: Literal["FIRST_CANDIDATE"] = field(default="FIRST_CANDIDATE", init=False)
+
+
+_RunCancelDecisionV1 = (
+    _RunCancelUnavailableV1 | _RunCancelObservationV1 | _RunCancelOriginalRequiredV1 | _RunCancelFirstCandidateV1
+)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunCancelFirstResultV1:
+    """首办完整的相邻两条公开 RUN 像。"""
+
+    before: RunRecordV1 = field(repr=False)
+    after: RunRecordV1 = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _RunCancelFirstPlanV1:
+    """交中央 owner 验证的业务材料，无回执序号、epoch 或提交身份。"""
+
+    result: HostStoreRunCancelFirstResultV1
+    canonical_request_bytes: bytes = field(repr=False)
+    request_sha256: bytes
+    semantic_key_sha256: bytes
+    canonical_result_bytes: bytes = field(repr=False)
+    result_sha256: bytes
+    pre_business_root_sha256: bytes
+    post_business_root_sha256: bytes
+    committed_at_utc_us: int
+
+
+def _run_cancel_request_values(request: HostStoreRunCancelRequestV1) -> tuple[_RunScalar, ...]:
+    """校验客户端原申请并投影规范键序。
+
+    Args:
+        request: 客户端五字段取消请求。
+    Returns:
+        含 schema 版本的六项规范值。
+    Raises:
+        HostStoreOperationReadError: 字段类型、枚举或长度无效。
+    """
+    _request_require(type(request) is HostStoreRunCancelRequestV1)
+    _request_id(request.run_id)
+    _bounded_text(request.request_id, _RUN_CANCEL_ID_CAP, identifier=True, error_code="INVALID_REQUEST")
+    _request_require(type(request.expected_state) is str and request.expected_state in _RUN_ORDINARY_STATES)
+    _request_require(_in_range(request.expected_row_version, 0, _I64_MAX))
+    _request_require(type(request.first_cancel_reason) is str and request.first_cancel_reason in _RUN_CANCEL_REASONS)
+    return (1, request.run_id, request.expected_state, request.expected_row_version, request.request_id, request.first_cancel_reason)
+
+
+def encode_host_store_run_cancel_request_v1(request: HostStoreRunCancelRequestV1) -> bytes:
+    """编码无授权附录的原取消申请。
+
+    Args:
+        request: 五项原业务字段。
+    Returns:
+        有界规范 CBOR。
+    Raises:
+        HostStoreOperationReadError: 请求形状或字段无效。
+    """
+    return _run_map(_run_cancel_request_values(request))
+
+
+def _read_run_cancel_request(reader: _RunReader, count: int) -> HostStoreRunCancelRequestV1:
+    """读取两种取消请求共享的六键前缀。
+
+    Args:
+        reader: 已校验包大小的 RUN 读取器。
+        count: 当前操作的总键数。
+    Returns:
+        已验证原业务字段。
+    Raises:
+        HostStoreOperationReadError: 键或请求语义无效。
+    """
+    reader.require(reader.count(5, count) == count)
+    version = reader.scalar(0)
+    reader.require(type(version) is int and version == 1)
+    request = HostStoreRunCancelRequestV1(
+        cast(str, reader.scalar(1)), cast(str, reader.scalar(2, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(int, reader.scalar(3)), cast(str, reader.scalar(4, text_cap=_RUN_CANCEL_ID_CAP)),
+        cast(str, reader.scalar(5, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+    )
+    _run_cancel_request_values(request)
+    return request
+
+
+def decode_host_store_run_cancel_request_v1(raw: bytes) -> HostStoreRunCancelRequestV1:
+    """从完整规范客户端申请恢复五个业务字段。
+
+    Args:
+        raw: 有界原 CBOR 申请。
+    Returns:
+        已验证的取消申请。
+    Raises:
+        HostStoreOperationReadError: 长度、字段或规范形状失效。
+    """
+    _request_require(type(raw) is bytes and len(raw) <= _OBSERVATION_REQUEST_CAP)
+    reader = _RunReader(raw, error_code="INVALID_REQUEST")
+    request = _read_run_cancel_request(reader, 6)
+    reader.finish()
+    return request
+
+
+def _encode_run_cancel_request_context(request: HostStoreRunCancelRequestV1, build_sha256: bytes) -> bytes:
+    """编码纯首办请求字节和固定运行方附录。
+
+    Args:
+        request: 已核的五字段申请。
+        build_sha256: 上游传入的32字节 build 值，本函数不赋予授权。
+    Returns:
+        供比较和散列的十键原请求。
+    Raises:
+        HostStoreOperationReadError: 请求或附录形状无效。
+    """
+    _request_require(_is_bytes(build_sha256, _RUN_ROOT_WIDTH))
+    return _run_map((*_run_cancel_request_values(request), _RUN_CANCEL_PEER, build_sha256, _RUN_CANCEL_PURPOSE, _RUN_CANCEL_CAPABILITY))
+
+
+def _decode_run_cancel_request_context(raw: bytes) -> tuple[HostStoreRunCancelRequestV1, bytes]:
+    """严格恢复十键纯请求材料。
+
+    Args:
+        raw: 限定范围的原规范请求字节。
+    Returns:
+        原申请与 build 字节，不携带权限。
+    Raises:
+        HostStoreOperationReadError: 类型、附录或末尾有漂移。
+    """
+    _request_require(type(raw) is bytes and len(raw) <= _OBSERVATION_REQUEST_CAP)
+    reader = _RunReader(raw, error_code="INVALID_REQUEST")
+    request = _read_run_cancel_request(reader, 10)
+    reader.require(reader.scalar(6) == _RUN_CANCEL_PEER)
+    build = cast(bytes, reader.fixed_bytes(7, _RUN_ROOT_WIDTH))
+    reader.require(reader.scalar(8) == _RUN_CANCEL_PURPOSE and reader.scalar(9) == _RUN_CANCEL_CAPABILITY)
+    reader.finish()
+    return request, build
+
+
+def _run_cancel_semantic_key(request: HostStoreRunCancelRequestV1) -> bytes:
+    """计算同一 run 与 request ID 的固定查找身份。
+
+    Args:
+        request: 先验的原取消请求。
+    Returns:
+        frame 的32字节 SHA-256。
+    Raises:
+        HostStoreOperationReadError: 请求形状无效。
+    """
+    _run_cancel_request_values(request)
+    body = _run_map((1, _RUN_CANCEL_OPERATION, request.run_id, request.request_id))
+    return sha256(_RUN_CANCEL_KEY_DOMAIN + len(body).to_bytes(8, "big") + body).digest()
+
+
+def _classify_sessionless_run_cancel_v1(
+    request: HostStoreRunCancelRequestV1, current: RunRecordV1 | None, visibility: HostStoreRunVisibilityV1 | None,
+) -> _RunCancelDecisionV1:
+    """用纯前驱判定执行原取消分支优先级。
+
+    Args:
+        request: 原客户端申请。
+        current: 调用方限定快照中的原行或空。
+        visibility: 与原行成对的私有可见性。
+    Returns:
+        仅用于 owner 后续处理的判定材料。
+    Raises:
+        HostStoreOperationReadError: 请求或原行有漂移。
+        HostStoreRunCancelIdentityError: 活跃前驱与申请不匹配。
+    """
+    _run_cancel_request_values(request)
+    if current is None:
+        _schema_require(visibility is None)
+        return _RunCancelUnavailableV1()
+    _schema_require(type(current) is RunRecordV1 and type(visibility) is str
+                    and visibility in ("ORDINARY", "PREPARATION", "OUTCOME_VISIBLE"))
+    if visibility != "ORDINARY" or current.session_id is not None:
+        return _RunCancelUnavailableV1()
+    _validate_run_row(current)
+    _schema_require(current.run_id == request.run_id and current.state != _RUN_PENDING)
+    if current.cancel_request_lineage == "V1" and current.first_cancel_request_id == request.request_id:
+        return _RunCancelOriginalRequiredV1(request, current, visibility)
+    if current.state in _RUN_TERMINAL_STATES:
+        kind: _RunCancelObservation = "TERMINAL_OBSERVED"
+    elif current.cancel_request_lineage == "V1":
+        kind = (
+            "ALREADY_REQUESTED_SAME_REASON" if current.cancel_requested_reason == request.first_cancel_reason
+            else "RUN_CANCEL_REQUEST_CONFLICT"
+        )
+    else:
+        if (current.state, current.row_version) != (request.expected_state, request.expected_row_version) or current.row_version == _I64_MAX:
+            raise HostStoreRunCancelIdentityError("IDENTITY_CONFLICT")
+        return _RunCancelFirstCandidateV1(request, current, visibility)
+    encoded = b"\x81" + _encode_run_row(current)
+    return _RunCancelObservationV1(kind, current, _run_rows_root(1, memoryview(encoded)))
+
+
+def _run_cancel_timestamp(utc_us: int) -> str:
+    """从精确的整数样本生成唯一首次取消时间字面值。
+
+    Args:
+        utc_us: 自 Unix epoch 起的正 UTC 微秒。
+    Returns:
+        固定27字节 UTC Z 文本。
+    Raises:
+        HostStoreOperationReadError: 时间样本不在合法范围。
+    """
+    _schema_require(_in_range(utc_us, 1, _RUN_CANCEL_CLOCK_MAX))
+    return (_RUN_CANCEL_EPOCH + timedelta(microseconds=utc_us)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _validate_run_cancel_first_result(result: HostStoreRunCancelFirstResultV1) -> None:
+    """核验完整相邻行只按原首次取消规则改变。
+
+    Args:
+        result: 前后完整十九列。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 形状、原值、时间或业务关系无效。
+    """
+    _schema_require(type(result) is HostStoreRunCancelFirstResultV1)
+    before, after = result.before, result.after
+    _validate_run_row(before)
+    _validate_run_row(after)
+    timestamp = after.cancel_requested_at
+    _schema_require(
+        before.state in _RUN_ACTIVE_STATES and before.cancel_request_lineage == "NONE"
+        and after.cancel_request_lineage == "V1" and timestamp is not None
+        and _RUN_CANCEL_UTC.fullmatch(timestamp) is not None and timestamp > "1970-01-01T00:00:00.000000Z"
+        and after == replace(
+            before, cancel_requested_at=timestamp, cancel_requested_reason=after.cancel_requested_reason,
+            first_cancel_request_id=after.first_cancel_request_id, cancel_request_lineage="V1", row_version=before.row_version + 1,
+        )
+    )
+
+
+def encode_host_store_run_cancel_first_result_v1(result: HostStoreRunCancelFirstResultV1) -> bytes:
+    """编码首办两个完整 RUN 像，版本随最终字节宽度唯一确定。
+
+    Args:
+        result: 完整、相邻且没有丢字段的前后像。
+    Returns:
+        精确完整逻辑结果字节。
+    Raises:
+        HostStoreOperationReadError: 前后业务关系或大小不成立。
+    """
+    _validate_run_cancel_first_result(result)
+    before, after = _encode_run_row(result.before), _encode_run_row(result.after)
+    size = (len(_RUN_CANCEL_RESULT_HEADER) + 1 + len(_RUN_CANCEL_RESULT_MIDDLE)
+            + len(before) + len(_RUN_CANCEL_POST_KEY) + len(after))
+    _schema_require(size <= _RUN_CANCEL_RESULT_CAP)
+    discriminator = b"\x01" if size <= _RUN_CANCEL_INLINE_CAP else b"\x02"
+    return b"".join((_RUN_CANCEL_RESULT_HEADER, discriminator, _RUN_CANCEL_RESULT_MIDDLE, before, _RUN_CANCEL_POST_KEY, after))
+
+
+def decode_host_store_run_cancel_first_result_v1(raw: bytes) -> HostStoreRunCancelFirstResultV1:
+    """恢复完整两行，按总长验证唯一逻辑版本。
+
+    Args:
+        raw: 有界确定性结果字节。
+    Returns:
+        无授权含义的不可变前后像。
+    Raises:
+        HostStoreOperationReadError: 格式、版本、长度或业务关系无效。
+    """
+    _schema_require(type(raw) is bytes and len(raw) <= _RUN_CANCEL_RESULT_CAP)
+    discriminator = b"\x01" if len(raw) <= _RUN_CANCEL_INLINE_CAP else b"\x02"
+    prefix = _RUN_CANCEL_RESULT_HEADER + discriminator + _RUN_CANCEL_RESULT_MIDDLE
+    _schema_require(raw.startswith(prefix))
+    reader = _RunReader(raw, offset=len(prefix))
+    before = _read_run_row(reader)
+    reader.key(4)
+    after = _read_run_row(reader)
+    reader.finish()
+    result = HostStoreRunCancelFirstResultV1(before, after)
+    _validate_run_cancel_first_result(result)
+    return result
+
+
+def _run_cancel_physical_root(row: RunRecordV1) -> bytes:
+    """计算单条完整二十键 ORDINARY 前后像根。
+
+    Args:
+        row: 一条合法的公开十九列原行。
+    Returns:
+        独立域下的物理行根摘要。
+    Raises:
+        HostStoreOperationReadError: 原行不合规范。
+    """
+    raw = _encode_run_row(row)
+    array_size = 1 + len(raw) + len(_RUN_PHYSICAL_ORDINARY_FIELD)
+    digest = sha256(_RUN_PHYSICAL_ROWS_DOMAIN + (1).to_bytes(8, "big") + array_size.to_bytes(8, "big"))
+    digest.update(b"\x81\xb4")
+    digest.update(memoryview(raw)[1:])
+    digest.update(_RUN_PHYSICAL_ORDINARY_FIELD)
+    return digest.digest()
+
+
+def _plan_run_cancel_first_v1(
+    candidate: _RunCancelFirstCandidateV1, utc_us: int, build_sha256: bytes,
+) -> _RunCancelFirstPlanV1:
+    """从纯候选和给定时间构造完整原子写入所需的材料。
+
+    Args:
+        candidate: 无 session 的正常前驱，不提供写权限。
+        utc_us: 调用方已取得的单一时间样本。
+        build_sha256: 原请求附录的固定32字节。
+    Returns:
+        业务 before/after 和完整规范 bytes/hash，尚未提交。
+    Raises:
+        HostStoreOperationReadError: 原行、时间或附录不合法。
+        HostStoreRunCancelIdentityError: 原请求与 fresh 前驱不相容。
+    """
+    _schema_require(type(candidate) is _RunCancelFirstCandidateV1)
+    request, before = candidate.request, candidate.before
+    _schema_require(type(_classify_sessionless_run_cancel_v1(request, before, candidate.visibility)) is _RunCancelFirstCandidateV1)
+    request_bytes = _encode_run_cancel_request_context(request, build_sha256)
+    after = replace(
+        before, cancel_requested_at=_run_cancel_timestamp(utc_us), cancel_requested_reason=request.first_cancel_reason,
+        first_cancel_request_id=request.request_id, cancel_request_lineage="V1", row_version=before.row_version + 1,
+    )
+    result = HostStoreRunCancelFirstResultV1(before, after)
+    result_bytes = encode_host_store_run_cancel_first_result_v1(result)
+    return _RunCancelFirstPlanV1(
+        result, request_bytes, sha256(request_bytes).digest(), _run_cancel_semantic_key(request), result_bytes,
+        sha256(result_bytes).digest(), _run_cancel_physical_root(before), _run_cancel_physical_root(after), utc_us,
+    )
