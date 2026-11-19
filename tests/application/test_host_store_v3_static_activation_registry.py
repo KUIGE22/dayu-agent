@@ -400,8 +400,8 @@ def test_partial_current_checkout_has_no_usable_deployment_identity() -> None:
         AssertionError: 阶段文件集合漂移，或不完整部署前像被接受。
     """
     checkout = Path(__file__).resolve().parents[2]
-    assert all((checkout / path).is_file() for _, _, path, _, _ in _GOLDEN_LEAVES[:6])
-    assert not any((checkout / path).exists() for _, _, path, _, _ in _GOLDEN_LEAVES[6:])
+    assert all((checkout / path).is_file() for _, _, path, _, _ in _GOLDEN_LEAVES[:7])
+    assert not any((checkout / path).exists() for _, _, path, _, _ in _GOLDEN_LEAVES[7:])
     with pytest.raises(registry.HostStoreStaticDeploymentRegistryError, match=_DEPLOYMENT_ERROR):
         registry.measure_installed_static_deployment_registry_v1(
             _sample_identity(checkout), expected_deployment_sha256=_DEPLOYMENT_SHA,
