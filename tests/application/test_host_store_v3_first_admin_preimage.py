@@ -7,6 +7,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
@@ -1372,3 +1373,490 @@ def test_admin_atomic_denied_savepoint_unwind_requires_discard(
         verify_host_store_v3_seed(cold)
         assert _writer(cold) == before
         assert cold.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+
+
+_ROTATION_ID = "INTERNAL_PREPARE_RECEIPT_SEGMENT_ROTATION_V1"
+_RECEIPT_SCHEMA_INVALID = "^HOST_STORE_OPERATION_RECEIPT_SCHEMA_INVALID$"
+_PREPARE_BOOT = b"b" * 16
+_PREPARE_UTC = 1_700_000_000_000_001
+_PREPARE_KEY_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_KEY_V1"
+_PREPARE_STATE_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_STATE_V1"
+_A0_DOMAIN = b"DAYU_HOST_STORE_OPERATION_RECEIPT_BODY_V1"
+
+
+def _prepare_wire_head(major: int, value: int) -> bytes:
+    """独立编码有界 CBOR 头，避免使用被验的产品编码。
+
+    Args:
+        major: CBOR 原类型。
+        value: 该值或长度。
+    Returns:
+        最短合法 CBOR 头。
+    Raises:
+        AssertionError: 测试超出本整数域。
+    """
+    if value < 24:
+        return bytes(((major << 5) + value,))
+    for width, minor in ((1, 24), (2, 25), (4, 26), (8, 27)):
+        if value < (1 << (8 * width)):
+            return bytes(((major << 5) + minor,)) + value.to_bytes(width, "big")
+    raise AssertionError("超出测试 CBOR 的整数域")
+
+
+def _prepare_wire_map(values: tuple[archive.HostStoreReceiptScalarV1, ...]) -> bytes:
+    """编码本测试持有的固定整数键和业务标量。
+
+    Args:
+        values: 从键 0 起连续排列的测试原值。
+    Returns:
+        CBOR map 的独立精确字节。
+    Raises:
+        AssertionError: 测试值超出 CBOR 范围。
+    """
+    fields = bytearray(_prepare_wire_head(5, len(values)))
+    for index, value in enumerate(values):
+        fields.extend(_prepare_wire_head(0, index))
+        if value is None:
+            fields.extend(b"\xf6")
+        elif isinstance(value, int):
+            fields.extend(_prepare_wire_head(0, value))
+        else:
+            raw = value.encode("ascii") if isinstance(value, str) else value
+            fields.extend(_prepare_wire_head(3 if isinstance(value, str) else 2, len(raw)))
+            fields.extend(raw)
+    return bytes(fields)
+
+
+def _independent_prepare_wire(
+    before: contract.WriterRecordV1, sample: broker.HostStoreClockSampleV1, *, oi: int = 0, ti: int = 0,
+) -> tuple[bytes, bytes, bytes]:
+    """从具名事实独立创建冻结 request、result 和 A0 wrapper 字节。
+
+    Args:
+        before: 固定种子或测试已核 writer。
+        sample: 用于预测的明确合成样本。
+        oi: 原操作索引项。
+        ti: 原状态索引项。
+    Returns:
+        两个业务 map 和完整 A0。
+    Raises:
+        AssertionError: 无法表达测试原值。
+    """
+    segment, first, epoch, count = (
+        before.active_segment_id, before.active_segment_first_receipt_ordinal,
+        before.writer_epoch, before.active_segment_receipt_count,
+    )
+    request_wire = _prepare_wire_map((
+        1, segment, first, epoch, before.receipt_chain_head_sha256, before.active_segment_canonical_byte_count,
+        before.active_segment_archive_index_byte_count, oi, ti, before.receipt_archive_root_sha256,
+        before.activation_manifest_sha256, before.boot_id,
+    ))
+    request_sha = sha256(request_wire).digest()
+    result_wire = _prepare_wire_map((1, request_sha, segment, first, epoch + 1, count + 1, 2))
+    semantic = _golden_digest(_PREPARE_KEY_DOMAIN, _prepare_wire_map((1, segment)))
+    pre_root = _golden_digest(_PREPARE_STATE_DOMAIN, _prepare_wire_map((1, request_sha, 1, epoch, count)))
+    post_root = _golden_digest(_PREPARE_STATE_DOMAIN, _prepare_wire_map((1, request_sha, 2, epoch + 1, count + 1)))
+    body = _prepare_wire_map((
+        epoch + 1, segment, count + 1, _ROTATION_ID, 1, "INTERNAL",
+        request_sha, request_wire, semantic, epoch, epoch + 1, pre_root, post_root,
+        "ROTATION_PREPARED", sha256(result_wire).digest(), result_wire,
+        before.activation_manifest_sha256, *((None,) * 82),
+        before.boot_id, sample.boot_id, sample.utc_us, before.receipt_chain_head_sha256,
+    ))
+    return request_wire, result_wire, b"\xa2\x00" + body + b"\x01\x58\x20" + _golden_digest(_A0_DOMAIN, body)
+
+
+def _prepare_active_prefix() -> contract.WriterRecordV1:
+    """构造冻结后的 active 字节向量，没有安装或运行身份。
+
+    Args:
+        无。
+    Returns:
+        一个第一段已有 INIT 的纯向量。
+    Raises:
+        HostStoreOperationReadError: 固定或原 writer 约束漂移。
+    """
+    head, manifest = b"\xa1" * 32, b"\xa2" * 32
+    return replace(
+        _expected_admin_seed(), writer_epoch=1, boot_id=_PREPARE_BOOT,
+        last_committed_utc_us=1, last_clock_monotonic_us=7, last_transaction_sha256=b"\xa3" * 32,
+        activation_manifest_sha256=manifest, defining_receipt_segment_id=1, defining_receipt_ordinal=1,
+        defining_receipt_sha256=head, active_segment_receipt_count=1, active_segment_canonical_byte_count=1094,
+        active_segment_archive_index_byte_count=146, receipt_chain_head_sha256=head,
+    )
+
+
+def test_rotation_prepare_wire_golden_and_body_field_linkage() -> None:
+    """比较短 canonical 业务值和整个 sealed A0，拒重封后的影子字段。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 字节、摘要、索引或业务关联漂移。
+    """
+    prefix = _prepare_active_prefix()
+    sample = broker.HostStoreClockSampleV1(_PREPARE_BOOT, _PREPARE_UTC, prefix.last_clock_monotonic_us)
+    request, result, wrapper = _independent_prepare_wire(prefix, sample)
+    receipt = broker._seal_active_rotation_prepare_v1(
+        prefix, operation_member_count=0, status_member_count=0, sample=sample,
+        chain_boot_ids=frozenset((_PREPARE_BOOT,)),
+    )
+    parsed_request, parsed_result = broker._validate_rotation_prepare_receipt_v1(receipt)
+    assert broker._encode_host_store_receipt_rotation_prepare_request_v1(parsed_request) == request
+    assert broker._encode_host_store_receipt_rotation_prepared_result_v1(parsed_result) == result
+    assert broker._decode_host_store_receipt_rotation_prepare_request_v1(request) == parsed_request
+    assert broker._decode_host_store_receipt_rotation_prepared_result_v1(result) == parsed_result
+    assert (len(request), len(result), len(wrapper)) == (143, 48, 858)
+    assert _CODEC.encode_receipt(receipt) == wrapper
+    assert sha256(request).hexdigest() == "596fcd02b432aae43530d7f3059ec984156e0ed15aa1ef310613eee615a8cde7"
+    assert sha256(result).hexdigest() == "5f2861c9e164964180376459775973f515a41b225fb055320e5de00f11cc9144"
+    assert receipt.body.fields[8] == bytes.fromhex("cd8de259a1dc7cc5063b6e0469780914b3108ba73e7cf66697c2499a35244e1a")
+    assert receipt.receipt_sha256 == "d8ccc6f1a481e8456462562b68b31f6a6faa65e3a46acb349cddd861d749653c"
+    members = _CODEC.index_members(receipt)
+    assert len(members.identity) == 161 and members.operation is None and members.status is None
+    for key, value in (
+        (4, 2), (6, b"x" * 32), (8, b"x" * 32), (11, b"x" * 32), (12, b"x" * 32),
+        (14, b"x" * 32), (16, b"x" * 32), (99, b"x" * 16), (102, b"x" * 32),
+    ):
+        changed = list(receipt.body.fields)
+        changed[key] = value
+        resealed = _CODEC.seal(archive.HostStoreOperationReceiptBodyV1(tuple(changed)))
+        with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+            broker._validate_rotation_prepare_receipt_v1(resealed)
+
+
+@pytest.mark.parametrize(("utc", "utc_width"), ((1, 1), (23, 1), (24, 2), (255, 2), (256, 3), (65535, 3),
+                                                  (65536, 5), (2**32 - 1, 5), (2**32, 9), (253402300799999999, 9)))
+def test_rotation_prepare_uses_minimal_actual_utc(utc: int, utc_width: int) -> None:
+    """确保 PREPARE 原 UTC 跨过边界时，整个 A0 只改变实际的宽度。
+
+    Args:
+        utc: 可提交合成 UTC 样本。
+        utc_width: 对应原 CBOR 整数宽度。
+    Returns:
+        无。
+    Raises:
+        AssertionError: UTC 被钳制、整数非最短或长度不协调。
+    """
+    prefix = _prepare_active_prefix()
+    sample = broker.HostStoreClockSampleV1(_PREPARE_BOOT, utc, prefix.last_clock_monotonic_us)
+    receipt = broker._seal_active_rotation_prepare_v1(
+        prefix, operation_member_count=0, status_member_count=0, sample=sample, chain_boot_ids=frozenset((_PREPARE_BOOT,)),
+    )
+    wrapper = _CODEC.encode_receipt(receipt)
+    assert receipt.body.fields[101] == utc
+    assert wrapper == _independent_prepare_wire(prefix, sample)[2]
+    assert len(wrapper) == 849 + utc_width
+
+
+def test_rotation_prepare_rejects_noncanonical_or_unrealizable_payload(golden: archive_fixture._Fixture) -> None:
+    """业务文法拒绝 A0 结构仍允许的旧一字节值及不合范围的语义。
+
+    Args:
+        golden: 原独立 A0 结构向量。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 形状、几何或真假业务载荷产生混淆。
+    """
+    prefix = _prepare_active_prefix()
+    sample = broker.HostStoreClockSampleV1(_PREPARE_BOOT, _PREPARE_UTC, prefix.last_clock_monotonic_us)
+    request, result, _ = _independent_prepare_wire(prefix, sample)
+    request_decode = broker._decode_host_store_receipt_rotation_prepare_request_v1
+    result_decode = broker._decode_host_store_receipt_rotation_prepared_result_v1
+    for decode, raw, last in ((request_decode, request, 11), (result_decode, result, 6)):
+        for malformed in (
+            b"\x00", raw + b"\x00", bytes((raw[0] - 1,)) + raw[1:], b"\xbf" + raw[1:] + b"\xff",
+            raw[:2] + b"\x18\x01" + raw[3:], raw[:2] + b"\xf5" + raw[3:],
+            raw[:3] + b"\x00" + raw[4:], raw[:1] + bytes((last,)) + raw[2:],
+        ):
+            with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+                decode(malformed)
+
+    request_values: tuple[archive.HostStoreReceiptScalarV1, ...] = (
+        1, 1, 1, 1, b"\xa1" * 32, 1094, 146, 0, 0, bytes(32), b"\xa2" * 32, _PREPARE_BOOT,
+    )
+    for key, value in (
+        (1, 2), (2, 0), (3, 2**63 - 1), (4, b"x" * 31), (5, 601), (6, 0),
+        (5, 2**30), (8, 1), (9, b"x" * 32), (10, bytes(32)), (11, bytes(16)),
+    ):
+        changed = request_values[:key] + (value,) + request_values[key + 1:]
+        with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+            request_decode(_prepare_wire_map(changed))
+    result_values: tuple[archive.HostStoreReceiptScalarV1, ...] = (1, sha256(request).digest(), 1, 1, 2, 2, 2)
+    for key, value in ((1, b"x" * 31), (2, 0), (3, 3), (4, 2**63), (5, 3), (6, 1), (6, None)):
+        changed = result_values[:key] + (value,) + result_values[key + 1:]
+        with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+            result_decode(_prepare_wire_map(changed))
+
+    placeholder = next(vector for vector in golden["vectors"] if vector["id"] == "internal-rotate")
+    structurally_valid = archive_fixture._decode_golden(placeholder)
+    assert len(_CODEC.encode_receipt(structurally_valid)) == 659
+    with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+        broker._validate_rotation_prepare_receipt_v1(structurally_valid)
+
+
+def test_rotation_prepare_active_clock_and_final_local_slot() -> None:
+    """核合格 OPEN、跨 boot 规则和 65535→65536 的最大真实 wire 宽度。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: boot/段/epoch 边界或最大字段宽度漂移。
+    """
+    prefix = replace(
+        _prepare_active_prefix(), active_segment_id=2**63 - 65538, active_segment_first_receipt_ordinal=2**63 - 65536,
+        writer_epoch=2**63 - 2, active_segment_receipt_count=65535, active_segment_canonical_byte_count=1_000_000_000,
+        active_segment_archive_index_byte_count=20_000_000, receipt_archive_root_sha256=b"r" * 32,
+        last_committed_utc_us=100,
+    )
+    current = broker.HostStoreClockSampleV1(b"n" * 16, _PREPARE_UTC, 0)
+    history = frozenset((_PREPARE_BOOT, b"h" * 16))
+    receipt = broker._seal_active_rotation_prepare_v1(
+        prefix, operation_member_count=65535, status_member_count=65535, sample=current, chain_boot_ids=history,
+    )
+    request, result, wrapper = _independent_prepare_wire(prefix, current, oi=65535, ti=65535)
+    assert (len(request), len(result)) == (176, 76)
+    assert _CODEC.encode_receipt(receipt) == wrapper
+    assert (receipt.body.fields[0], receipt.body.fields[2]) == (2**63 - 1, 65536)
+    for false_source in (
+        _expected_admin_seed(), replace(prefix, receipt_rotation_state="ROTATING"),
+        replace(prefix, writer_epoch=2**63 - 1, active_segment_receipt_count=65536),
+    ):
+        with pytest.raises(archive.HostStoreOperationReceiptSchemaError, match=_RECEIPT_SCHEMA_INVALID):
+            broker._seal_active_rotation_prepare_v1(
+                false_source, operation_member_count=0, status_member_count=0, sample=current,
+                chain_boot_ids=history if false_source.writer_epoch else frozenset(),
+            )
+    for wrong_sample in (
+        broker.HostStoreClockSampleV1(_PREPARE_BOOT, _PREPARE_UTC, 6),
+        broker.HostStoreClockSampleV1(current.boot_id, 0, 0),
+        broker.HostStoreClockSampleV1(current.boot_id, 99, 0),
+        broker.HostStoreClockSampleV1(b"h" * 16, _PREPARE_UTC, 0),
+    ):
+        with pytest.raises(broker.HostStoreWriterClockError):
+            broker._seal_active_rotation_prepare_v1(
+                prefix, operation_member_count=65535, status_member_count=65535, sample=wrong_sample, chain_boot_ids=history,
+            )
+
+
+@pytest.mark.parametrize("inject_failure", (False, True), ids=("measured-commit", "injected-no-write"))
+def test_admin_atomic_requires_actual_prepare_capacity_before_savepoint(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, inject_failure: bool,
+) -> None:
+    """用真实 SQLite、原 C 和独立段 bytes 核强制容量路径及顺序。
+
+    Args:
+        legacy: 原 CURRENT_FIVE 合成独立库以及自有旧 scope。
+        golden: 独立 A0 字段规范。
+        tmp_path: 本次 isolated SQLite 文件父目录。
+        monkeypatch: 只观察真实 serializer 并注入单一受控失败。
+        inject_failure: 原物理紧凑 INIT 未超限，用此控制只核拒绝 wiring。
+    Returns:
+        无。
+    Raises:
+        AssertionError: A0 wire、真物理计数、预留调用顺序或事务持久性漂移。
+    """
+    _, directory, scope = legacy
+    source = tmp_path / "legacy.sqlite"
+    events: list[str] = []
+    original = _CODEC.project_verified_writer_open_capacity
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        roots, backup, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        assert before == _expected_admin_seed()
+        assert writer.execute("SELECT receipt_ordinal FROM main.host_store_operation_receipts").fetchall() == []
+        assert writer.execute("SELECT segment_id FROM main.host_store_receipt_segments").fetchall() == []
+        projection = _physical_append_projection(before, receipt)
+        after = projection.after
+        sample = broker.HostStoreClockSampleV1(after.boot_id, after.last_committed_utc_us, after.last_clock_monotonic_us)
+        independent = (_independent_prepare_wire(before, sample), _independent_prepare_wire(after, sample))
+        admin_request, admin_result = receipt.body.fields[7], receipt.body.fields[15]
+        assert isinstance(admin_request, bytes) and isinstance(admin_result, bytes)
+        assert (len(admin_request), len(admin_result)) == (130, 320)
+        assert (len(_CODEC.encode_receipt(receipt)), _CODEC.measure_index_bytes(receipt)) == (1094, 146)
+        preflight = broker._project_first_admin_open_capacity_v1(projection, sample, prior=(), open_receipts=iter(()))
+        assert preflight.lineage == archive.HostStoreReceiptArchiveWriterBootLineageV1(0, bytes(32), bytes(16), 0, frozenset())
+        assert preflight.capacity.actual_max_fit == 1 and preflight.capacity.projected_totals == (1198, 2441)
+
+        def observe(
+            state: archive.HostStoreReceiptArchiveOpenStateV1,
+            candidates: tuple[archive.HostStoreReceiptArchiveCandidateV1, ...],
+            prepare_after_prefix: tuple[archive.HostStoreOperationReceiptV1, ...], *,
+            prior: tuple[archive.HostStoreReceiptArchiveSegmentV1, ...],
+            open_receipts: Iterable[archive.HostStoreOperationReceiptV1], writer_last_committed_utc_us: int,
+        ) -> archive.HostStoreReceiptArchiveVerifiedWriterOpenV1:
+            """观察同一原 native transaction 的真实联合容量调用。
+
+            Args:
+                state: 来自当前 SQLite 的起点状态。
+                candidates: 原真实 B1a 业务回执。
+                prepare_after_prefix: 两个精确非写入还原的 PREPARE。
+                prior: 本次实际 empty SEALED 事实。
+                open_receipts: 本次实际 empty live 流。
+                writer_last_committed_utc_us: 原 seed UTC。
+            Returns:
+                原真实联合计算结果。
+            Raises:
+                HostStoreReceiptArchiveError: 有意注入以测试失败前没有写。
+            """
+            events.append("capacity-entered")
+            assert writer.in_transaction and state.receipt_count == 0 and writer_last_committed_utc_us == 0
+            assert candidates == (archive.HostStoreReceiptArchiveCandidateV1(receipt),) and prior == ()
+            assert tuple(_CODEC.encode_receipt(value) for value in prepare_after_prefix) == tuple(
+                wire for _, _, wire in independent
+            )
+            first, second = prepare_after_prefix
+            expected = (_CODEC.build_segment((first,)).byte_counts.archive_bytes,
+                        _CODEC.build_segment((receipt, second)).byte_counts.archive_bytes)
+            assert (len(independent[0][0]), len(independent[0][1])) == (140, 48)
+            assert first.receipt_sha256 == "0d477bcb19adf974b3c64c62d019bb90b1c7736b91b3fdbc7887aa21021be68a"
+            assert expected == (1198, 2441)
+            observed = original(
+                state, candidates, prepare_after_prefix, prior=prior, open_receipts=open_receipts,
+                writer_last_committed_utc_us=writer_last_committed_utc_us,
+            )
+            assert observed == preflight and observed.capacity.projected_totals == expected
+            if inject_failure:
+                raise archive.HostStoreReceiptArchiveError("HOST_STORE_RECEIPT_SEGMENT_BYTE_CAPACITY_INVALID")
+            events.append("capacity-finished")
+            return observed
+
+        monkeypatch.setattr(_CODEC, "project_verified_writer_open_capacity", staticmethod(observe))
+        writer.set_trace_callback(events.append)
+        try:
+            if inject_failure:
+                with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                    broker._persist_host_store_open_append_v1(writer, projection)
+                assert writer.in_transaction and _writer(writer) == before
+                assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+                writer.rollback()
+            else:
+                broker._persist_host_store_open_append_v1(writer, projection)
+                assert _writer(writer) == after
+                writer.commit()
+        finally:
+            writer.set_trace_callback(None)
+
+    savepoints = [index for index, sql in enumerate(events) if _normalized_sql(sql).startswith("savepoint ")]
+    inserts = [index for index, sql in enumerate(events) if _is_receipt_insert(sql)]
+    updates = [index for index, sql in enumerate(events) if _is_writer_update(sql)]
+    assert events.count("capacity-entered") == 1
+    if inject_failure:
+        assert not savepoints and not inserts and not updates and "capacity-finished" not in events
+    else:
+        assert len(savepoints) == len(inserts) == len(updates) == 1
+        assert events.index("capacity-finished") < savepoints[0] < inserts[0] < updates[0]
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        _start_read(cold)
+        if inject_failure:
+            assert cold.execute("PRAGMA main.user_version").fetchone() == (0,)
+            assert rebuild._observe_first_admin_legacy_predecessor_v1(cold) == roots
+        else:
+            assert rebuild._observe_first_admin_legacy_projection_v1(cold, directory, scope) == (backup, roots)
+            assert _load_scoped_receipt(cold, _synthetic_expected_manifest()) == receipt and _writer(cold) == after
+            assert cold.execute("SELECT operation_id FROM main.host_store_operation_receipts").fetchall() == [
+                ("ADMIN_INITIALIZE_OR_VERIFY_V3",),
+            ]
+            assert cold.execute("SELECT segment_id FROM main.host_store_receipt_segments").fetchall() == []
+
+
+def test_admin_capacity_rejects_candidate_clock_and_source_drift(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path,
+) -> None:
+    """拒绝假的 INIT after、sample、live/SEALED，不改变原 SQLite 根。
+
+    Args:
+        legacy: 本次实际 CURRENT_FIVE 和合成 scope。
+        golden: 原 A0 结构模板。
+        tmp_path: 隔离合成 SQLite 父目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 丢失物理源、候选、时钟的核对。
+    """
+    _, directory, scope = legacy
+    with closing(sqlite3.connect(tmp_path / "legacy.sqlite", isolation_level=None)) as writer:
+        _, _, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        projection = _physical_append_projection(before, receipt)
+        after = projection.after
+        sample = broker.HostStoreClockSampleV1(after.boot_id, after.last_committed_utc_us, after.last_clock_monotonic_us)
+        mismatched = replace(projection, after=replace(
+            after, active_segment_canonical_byte_count=after.active_segment_canonical_byte_count + 1,
+        ))
+        project = broker._project_first_admin_open_capacity_v1
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+            project(mismatched, sample, prior=(), open_receipts=())
+        with pytest.raises(broker.HostStoreWriterClockError):
+            project(projection, replace(sample, monotonic_us=sample.monotonic_us + 1), prior=(), open_receipts=())
+        with pytest.raises(archive.HostStoreReceiptArchiveError):
+            project(projection, sample, prior=(), open_receipts=iter((receipt,)))
+        # 这种纯构建段拥有字节而没有实际 SEALED checkpoint，不能作为历史。
+        with pytest.raises(archive.HostStoreReceiptArchiveError):
+            project(projection, sample, prior=(_CODEC.build_segment((receipt,)),), open_receipts=())
+        assert writer.in_transaction and _writer(writer) == before
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        writer.rollback()
+
+
+class _UnexpectedWriterComparison:
+    """错误型 before 值的反射比较，一旦执行就暴露边界错误。"""
+
+
+def _deny_writer_comparison(sentinel: _UnexpectedWriterComparison, compared: contract.WriterRecordV1) -> bool:
+    """在受保护原 writer 到达错误类型时立即使测试失败。
+
+    Args:
+        sentinel: 仅用于注入的错误型 before 值。
+        compared: 仅本故障注入中的原 writer 实例。
+    Returns:
+        无比较结果。
+    Raises:
+        AssertionError: 错误值跨越了名义类型校验。
+    """
+    raise AssertionError(f"{type(sentinel).__name__} 反射比较读取真实 writer epoch {compared.writer_epoch}")
+
+
+def test_admin_append_rejects_wrong_before_type_before_sql_or_comparison(
+    legacy: _Legacy, golden: archive_fixture._Fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """保证错误型 before 对象不触发反射比较或任何 SQLite 原语。
+
+    Args:
+        legacy: 合成原五表和真实旧 scope。
+        golden: 原 A0 字段向量。
+        tmp_path: 隔离 SQLite 根目录。
+        monkeypatch: 将受控反射比较限制在此测试。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 比较、SQL 或原状态发生非预期变化。
+    """
+    monkeypatch.setattr(_UnexpectedWriterComparison, "__eq__", _deny_writer_comparison)
+    _, directory, scope = legacy
+    with closing(sqlite3.connect(tmp_path / "legacy.sqlite", isolation_level=None)) as writer:
+        _, _, receipt = _cached_native_source(writer, directory, scope, golden)
+        before = _writer(writer)
+        valid = _physical_append_projection(before, receipt)
+        sentinel = cast(contract.WriterRecordV1, _UnexpectedWriterComparison())
+        with pytest.raises(AssertionError, match="反射比较读取真实 writer epoch 0"):
+            _ = before != sentinel
+        wrong = replace(valid, before=sentinel)
+        trace: list[str] = []
+        writer.set_trace_callback(trace.append)
+        try:
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_APPEND_INVALID):
+                broker._persist_host_store_open_append_v1(writer, wrong)
+        finally:
+            writer.set_trace_callback(None)
+        assert trace == []
+        assert writer.in_transaction and _writer(writer) == before
+        assert writer.execute("SELECT count(*) FROM main.host_store_operation_receipts").fetchone() == (0,)
+        writer.rollback()

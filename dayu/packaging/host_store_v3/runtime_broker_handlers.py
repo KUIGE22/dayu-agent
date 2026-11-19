@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from collections.abc import Iterable
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -84,7 +85,9 @@ from dayu.host.host_store_v3_operation_contracts import (
     _RUN_CANCEL_ID_CAP,
     _RUN_ERROR_CAP,
     _RUN_PENDING,
+    _SEED,
     _WRITER_HASH_KEYS,
+    _RunReader,
     _bounded_text,
     _encode_scalar,
     _header,
@@ -119,10 +122,20 @@ from dayu.host.host_store_v3_operation_contracts import (
 
 from dayu.packaging.host_store_v3.receipt_archive import (
     HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1,
+    HostStoreOperationReceiptBodyV1,
     HostStoreOperationReceiptSchemaError,
     HostStoreOperationReceiptV1,
+    HostStoreReceiptArchiveCandidateV1,
+    HostStoreReceiptArchiveError,
+    HostStoreReceiptArchiveOpenStateV1,
+    HostStoreReceiptArchiveSegmentV1,
     HostStoreReceiptArchiveSerializerV1,
+    HostStoreReceiptArchiveVerifiedWriterOpenV1,
     HostStoreReceiptScalarV1,
+    _MAX_ARCHIVE_RECEIPTS,
+    _MAX_INDEX_BYTES,
+    _MIN_RECEIPT_BYTES,
+    _PREPARE_ROTATION,
     _Key as _ReceiptKey,
 )
 from dayu.process_liveness import OwnerIdentity
@@ -2846,12 +2859,11 @@ def _open_append_first_admin_result(receipt: HostStoreOperationReceiptV1) -> Hos
 
 
 def _open_append_prepare_projection(
-    cursor: sqlite3.Cursor, projection: _HostStoreOpenAppendProjectionV1,
+    projection: _HostStoreOpenAppendProjectionV1,
 ) -> tuple[HostStoreReceiptScalarV1, ...]:
-    """完整比对真实 seed 到一次 INIT 的所有物理状态，尚未触发写入。
+    """纯校验 exact seed 到一次 INIT 的物理投影。
 
     Args:
-        cursor: 当前根事务已验原 seed 的同一实际游标。
         projection: 本次现有 canonical 回执及 before/after 事实。
     Returns:
         已核的 106 物理绑定列。
@@ -2860,9 +2872,16 @@ def _open_append_prepare_projection(
         HostStoreOperationReadError: 原 writer 或业务 wire 不符。
         HostStoreOperationReceiptSchemaError: 原 A0 无法物理投影。
     """
-    actual_before = _open_append_read_writer(cursor)
+    if (
+        type(projection) is not _HostStoreOpenAppendProjectionV1
+        or type(projection.before) is not WriterRecordV1 or type(projection.after) is not WriterRecordV1
+        or type(projection.receipt) is not HostStoreOperationReceiptV1
+    ):
+        raise _HostStoreOpenAppendError()
     before, after, receipt = projection.before, projection.after, projection.receipt
-    if actual_before != before or before.writer_epoch != 0 or projection.begin is not None:
+    before.__post_init__()
+    after.__post_init__()
+    if before._values() != _SEED or projection.begin is not None:
         raise _HostStoreOpenAppendError()
     result = _open_append_first_admin_result(receipt)
     fields = receipt.body.fields
@@ -2976,6 +2995,409 @@ def _open_append_unwind(connection: sqlite3.Connection, cursor: sqlite3.Cursor) 
         raise _HostStoreOpenAppendConnectionUnusableError()
 
 
+_ROTATION_PREPARE_VERSION = 1
+_ROTATION_OPEN = 1
+_ROTATION_ROTATING = 2
+_ROTATION_PREPARED = "ROTATION_PREPARED"
+_ROTATION_PREPARE_REQUEST_CAP = 176
+_ROTATION_PREPARED_RESULT_CAP = 76
+_ROTATION_PREPARE_KEY_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_KEY_V1\0"
+_ROTATION_PREPARE_STATE_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_STATE_V1\0"
+_ROTATION_ZERO_HASH = bytes(32)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _HostStoreReceiptRotationPrepareRequestV1:
+    """按同一 writer 前置事实编排的私有 PREPARE 请求。"""
+
+    segment_id: int
+    first_receipt_ordinal: int
+    pre_writer_epoch: int
+    prior_receipt_sha256: bytes
+    prior_canonical_receipt_byte_count: int
+    prior_canonical_archive_index_byte_count: int
+    prior_operation_member_count: int
+    prior_status_member_count: int
+    prior_archive_root_sha256: bytes
+    current_activation_manifest_sha256: bytes
+    prior_boot_id: bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _HostStoreReceiptRotationPreparedResultV1:
+    """原有段加入 PREPARE 后的逻辑 ROTATING 结果。"""
+
+    request_sha256: bytes
+    segment_id: int
+    first_receipt_ordinal: int
+    last_receipt_ordinal: int
+    receipt_count: int
+
+
+def _rotation_prepare_require(condition: bool) -> None:
+    """使用原 A0 的固定错误拒绝无效私有前像。
+
+    Args:
+        condition: 待校验的闭合关系。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 关系不成立。
+    """
+    if not condition:
+        raise HostStoreOperationReceiptSchemaError()
+
+
+def _encode_host_store_receipt_rotation_prepare_request_v1(
+    request: _HostStoreReceiptRotationPrepareRequestV1,
+) -> bytes:
+    """编码 exact PREPARE 请求，并核对当前段的规范范围。
+
+    Args:
+        request: 原前置段、计数和摘要值。
+    Returns:
+        至多 176 字节的 canonical CBOR。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 类型、字节或段几何失配。
+    """
+    _rotation_prepare_require(type(request) is _HostStoreReceiptRotationPrepareRequestV1)
+    segment, first, epoch = request.segment_id, request.first_receipt_ordinal, request.pre_writer_epoch
+    receipts, indexes = request.prior_canonical_receipt_byte_count, request.prior_canonical_archive_index_byte_count
+    operations, statuses = request.prior_operation_member_count, request.prior_status_member_count
+    head = request.prior_receipt_sha256
+    archive = request.prior_archive_root_sha256
+    manifest = request.current_activation_manifest_sha256
+    boot = request.prior_boot_id
+    _rotation_prepare_require(
+        _in_range(segment, 1, _I64_MAX) and _in_range(first, 1, _I64_MAX)
+        and _in_range(epoch, 0, _I64_MAX - 1)
+        and _in_range(receipts, 0, _MAX_INDEX_BYTES) and _in_range(indexes, 0, _MAX_INDEX_BYTES)
+        and _in_range(operations, 0, _MAX_ARCHIVE_RECEIPTS - 1)
+        and _in_range(statuses, 0, _MAX_ARCHIVE_RECEIPTS - 1)
+        and _is_bytes(head, 32) and _is_bytes(archive, 32) and _is_bytes(manifest, 32) and _is_bytes(boot, 16)
+    )
+    count = epoch - first + 1
+    _rotation_prepare_require(
+        segment <= first and (segment == 1) == (first == 1)
+        and 0 <= statuses <= operations <= count < _MAX_ARCHIVE_RECEIPTS
+        and receipts + indexes + HostStoreReceiptArchiveSerializerV1.outer_byte_count(count, operations, statuses)
+        <= _MAX_INDEX_BYTES
+    )
+    if count == 0:
+        _rotation_prepare_require(
+            segment == first == 1 and epoch == receipts == indexes == 0
+            and head == archive == manifest == _ROTATION_ZERO_HASH and boot == _ZERO_WRITER_BOOT
+        )
+    else:
+        _rotation_prepare_require(
+            receipts >= _MIN_RECEIPT_BYTES * count and indexes >= count
+            and head != _ROTATION_ZERO_HASH and manifest != _ROTATION_ZERO_HASH and boot != _ZERO_WRITER_BOOT
+            and (archive == _ROTATION_ZERO_HASH) == (segment == 1)
+        )
+    return _run_map((
+        _ROTATION_PREPARE_VERSION, segment, first, epoch, head, receipts, indexes, operations, statuses,
+        archive, manifest, boot,
+    ))
+
+
+def _rotation_prepare_read_uint(reader: _RunReader, key: int) -> int:
+    """读取指定键的真整数，供共享的编码约束检查其值域。
+
+    Args:
+        reader: 已限制输入长度的 CBOR 读器。
+        key: 当前唯一的整数键。
+    Returns:
+        原 uint。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 标量并非精确整数。
+        HostStoreOperationReadError: CBOR 键或整数不规范。
+    """
+    value = reader.scalar(key)
+    if type(value) is not int:
+        raise HostStoreOperationReceiptSchemaError()
+    return value
+
+
+def _decode_host_store_receipt_rotation_prepare_request_v1(
+    raw: bytes,
+) -> _HostStoreReceiptRotationPrepareRequestV1:
+    """从有界字节读取唯一的 PREPARE 请求。
+
+    Args:
+        raw: 完整 canonical CBOR。
+    Returns:
+        校验过的原请求字段。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 请求形状、值域或原字节失配。
+    """
+    _rotation_prepare_require(type(raw) is bytes and len(raw) <= _ROTATION_PREPARE_REQUEST_CAP)
+    try:
+        reader = _RunReader(raw)
+        _rotation_prepare_require(reader.count(5, 12) == 12)
+        _rotation_prepare_require(_rotation_prepare_read_uint(reader, 0) == _ROTATION_PREPARE_VERSION)
+        request = _HostStoreReceiptRotationPrepareRequestV1(
+            segment_id=_rotation_prepare_read_uint(reader, 1),
+            first_receipt_ordinal=_rotation_prepare_read_uint(reader, 2),
+            pre_writer_epoch=_rotation_prepare_read_uint(reader, 3),
+            prior_receipt_sha256=cast(bytes, reader.fixed_bytes(4, 32)),
+            prior_canonical_receipt_byte_count=_rotation_prepare_read_uint(reader, 5),
+            prior_canonical_archive_index_byte_count=_rotation_prepare_read_uint(reader, 6),
+            prior_operation_member_count=_rotation_prepare_read_uint(reader, 7),
+            prior_status_member_count=_rotation_prepare_read_uint(reader, 8),
+            prior_archive_root_sha256=cast(bytes, reader.fixed_bytes(9, 32)),
+            current_activation_manifest_sha256=cast(bytes, reader.fixed_bytes(10, 32)),
+            prior_boot_id=cast(bytes, reader.fixed_bytes(11, 16)),
+        )
+        reader.finish()
+    except HostStoreOperationReadError:
+        raise HostStoreOperationReceiptSchemaError() from None
+    _rotation_prepare_require(_encode_host_store_receipt_rotation_prepare_request_v1(request) == raw)
+    return request
+
+
+def _encode_host_store_receipt_rotation_prepared_result_v1(
+    result: _HostStoreReceiptRotationPreparedResultV1,
+) -> bytes:
+    """编码精确的逻辑 ROTATING 结果。
+
+    Args:
+        result: 当前段写入 PREPARE 后的区间和原请求摘要。
+    Returns:
+        至多 76 字节的 canonical CBOR。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 类型、区间或结果关联非法。
+    """
+    _rotation_prepare_require(type(result) is _HostStoreReceiptRotationPreparedResultV1)
+    segment, first, last, count = (
+        result.segment_id, result.first_receipt_ordinal, result.last_receipt_ordinal, result.receipt_count,
+    )
+    _rotation_prepare_require(
+        _is_bytes(result.request_sha256, 32)
+        and _in_range(segment, 1, _I64_MAX) and _in_range(first, 1, _I64_MAX)
+        and _in_range(last, 1, _I64_MAX) and _in_range(count, 1, _MAX_ARCHIVE_RECEIPTS)
+        and segment <= first and (segment == 1) == (first == 1) and last == first + count - 1
+    )
+    return _run_map((_ROTATION_PREPARE_VERSION, result.request_sha256, segment, first, last, count, _ROTATION_ROTATING))
+
+
+def _decode_host_store_receipt_rotation_prepared_result_v1(
+    raw: bytes,
+) -> _HostStoreReceiptRotationPreparedResultV1:
+    """读取并复核规范的 ROTATING 结果。
+
+    Args:
+        raw: 完整 canonical CBOR。
+    Returns:
+        校验过的原结果字段。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 结果形状、值域或原字节失配。
+    """
+    _rotation_prepare_require(type(raw) is bytes and len(raw) <= _ROTATION_PREPARED_RESULT_CAP)
+    try:
+        reader = _RunReader(raw)
+        _rotation_prepare_require(reader.count(5, 7) == 7)
+        _rotation_prepare_require(_rotation_prepare_read_uint(reader, 0) == _ROTATION_PREPARE_VERSION)
+        result = _HostStoreReceiptRotationPreparedResultV1(
+            request_sha256=cast(bytes, reader.fixed_bytes(1, 32)),
+            segment_id=_rotation_prepare_read_uint(reader, 2),
+            first_receipt_ordinal=_rotation_prepare_read_uint(reader, 3),
+            last_receipt_ordinal=_rotation_prepare_read_uint(reader, 4),
+            receipt_count=_rotation_prepare_read_uint(reader, 5),
+        )
+        _rotation_prepare_require(_rotation_prepare_read_uint(reader, 6) == _ROTATION_ROTATING)
+        reader.finish()
+    except HostStoreOperationReadError:
+        raise HostStoreOperationReceiptSchemaError() from None
+    _rotation_prepare_require(_encode_host_store_receipt_rotation_prepared_result_v1(result) == raw)
+    return result
+
+
+def _rotation_prepare_body_v1(
+    request: _HostStoreReceiptRotationPrepareRequestV1, post_boot: bytes, utc_us: int,
+) -> HostStoreOperationReceiptBodyV1:
+    """由规范请求和给定时钟事实派生完整的原 A0 Body。
+
+    Args:
+        request: 段的完整 PREPARE 前置投影。
+        post_boot: 本次样本的真实形状 UUID16。
+        utc_us: 本次样本的提交 UTC 微秒。
+    Returns:
+        依照原 A0 校验的 103 项 Body。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 前置几何、时钟形状或原 A0 字段不符。
+    """
+    _rotation_prepare_require(_valid_writer_boot_id(post_boot) and _in_range(utc_us, 1, _MAX_UTC_US))
+    request_raw = _encode_host_store_receipt_rotation_prepare_request_v1(request)
+    request_sha = sha256(request_raw).digest()
+    next_epoch = request.pre_writer_epoch + 1
+    next_count = next_epoch - request.first_receipt_ordinal + 1
+    result = _HostStoreReceiptRotationPreparedResultV1(
+        request_sha256=request_sha, segment_id=request.segment_id, first_receipt_ordinal=request.first_receipt_ordinal,
+        last_receipt_ordinal=next_epoch, receipt_count=next_count,
+    )
+    result_raw = _encode_host_store_receipt_rotation_prepared_result_v1(result)
+    semantic = _admin_digest(_ROTATION_PREPARE_KEY_DOMAIN, _run_map((_ROTATION_PREPARE_VERSION, request.segment_id)))
+    pre_root = _admin_digest(_ROTATION_PREPARE_STATE_DOMAIN, _run_map((
+        _ROTATION_PREPARE_VERSION, request_sha, _ROTATION_OPEN, request.pre_writer_epoch, next_count - 1,
+    )))
+    post_root = _admin_digest(_ROTATION_PREPARE_STATE_DOMAIN, _run_map((
+        _ROTATION_PREPARE_VERSION, request_sha, _ROTATION_ROTATING, next_epoch, next_count,
+    )))
+    return HostStoreOperationReceiptBodyV1((
+        next_epoch, request.segment_id, next_count, _PREPARE_ROTATION, _ROTATION_PREPARE_VERSION, "INTERNAL",
+        request_sha, request_raw, semantic, request.pre_writer_epoch, next_epoch, pre_root, post_root,
+        _ROTATION_PREPARED, sha256(result_raw).digest(), result_raw, request.current_activation_manifest_sha256,
+        *(None,) * (_ReceiptKey.PRIOR_BOOT_ID - _ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256 - 1),
+        request.prior_boot_id, post_boot, utc_us, request.prior_receipt_sha256,
+    ))
+
+
+def _validate_rotation_prepare_receipt_v1(
+    receipt: HostStoreOperationReceiptV1,
+) -> tuple[_HostStoreReceiptRotationPrepareRequestV1, _HostStoreReceiptRotationPreparedResultV1]:
+    """比对 PREPARE 封存字节及其前后逻辑关联。
+
+    Args:
+        receipt: 原 A0 结构下的预报或持久回执。
+    Returns:
+        与整个 Body 精确关联的请求、结果。该结论只涉及字节和关联。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 摘要、业务 bytes 或任一 A0 关联漂移。
+    """
+    _rotation_prepare_require(type(receipt) is HostStoreOperationReceiptV1)
+    fields = receipt.body.fields
+    request = _decode_host_store_receipt_rotation_prepare_request_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]))
+    result = _decode_host_store_receipt_rotation_prepared_result_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_RESULT_BYTES]))
+    expected = HostStoreReceiptArchiveSerializerV1.seal(_rotation_prepare_body_v1(
+        request, cast(bytes, fields[_ReceiptKey.POST_BOOT_ID]), cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US]),
+    ))
+    _rotation_prepare_require(receipt == expected)
+    return request, result
+
+
+def _seal_rotation_prepare_from_writer_v1(
+    before: WriterRecordV1, operation_member_count: int, status_member_count: int, sample: HostStoreClockSampleV1,
+) -> HostStoreOperationReceiptV1:
+    """从已核 writer 与样本产生一条规范 PREPARE 草案。
+
+    Args:
+        before: 本次 OPEN 的原十九列。
+        operation_member_count: 同一活段实测的业务索引成员数。
+        status_member_count: 同一活段实测的状态索引成员数。
+        sample: 前置核验通过的时钟样本。
+    Returns:
+        原 A0 serializer 封存的 PREPARE 预测。
+    Raises:
+        HostStoreOperationReceiptSchemaError: 请求、结果或原 Body 不合。
+    """
+    request = _HostStoreReceiptRotationPrepareRequestV1(
+        segment_id=before.active_segment_id, first_receipt_ordinal=before.active_segment_first_receipt_ordinal,
+        pre_writer_epoch=before.writer_epoch, prior_receipt_sha256=before.receipt_chain_head_sha256,
+        prior_canonical_receipt_byte_count=before.active_segment_canonical_byte_count,
+        prior_canonical_archive_index_byte_count=before.active_segment_archive_index_byte_count,
+        prior_operation_member_count=operation_member_count, prior_status_member_count=status_member_count,
+        prior_archive_root_sha256=before.receipt_archive_root_sha256,
+        current_activation_manifest_sha256=before.activation_manifest_sha256, prior_boot_id=before.boot_id,
+    )
+    return HostStoreReceiptArchiveSerializerV1.seal(_rotation_prepare_body_v1(request, sample.boot_id, sample.utc_us))
+
+
+def _seal_active_rotation_prepare_v1(
+    before: WriterRecordV1, *, operation_member_count: int, status_member_count: int,
+    sample: HostStoreClockSampleV1, chain_boot_ids: frozenset[bytes],
+) -> HostStoreOperationReceiptV1:
+    """按已给的 active OPEN 状态和同次时钟，产生精确 PREPARE 字节。
+
+    Args:
+        before: 来自同一 writer 作用域的 active OPEN 原状态。
+        operation_member_count: 实测的当前活段业务索引成员数。
+        status_member_count: 实测的当前活段状态索引成员数。
+        sample: 本次给定的时钟样本。
+        chain_boot_ids: 已核持久历史中的全部 boot。
+    Returns:
+        原 A0 的规范 PREPARE 候选，供实际 owner 核验。
+    Raises:
+        HostStoreOperationReceiptSchemaError: PREPARE 前置 writer 或投影不合法。
+        HostStoreWriterClockError: 当前样本不满足时钟连续性。
+    """
+    _rotation_prepare_require(
+        type(before) is WriterRecordV1 and before.writer_epoch > 0
+        and before.receipt_rotation_state == _OPEN_APPEND_OPEN
+    )
+    _check_host_store_writer_clock_v1(before, sample, chain_boot_ids=chain_boot_ids)
+    return _seal_rotation_prepare_from_writer_v1(before, operation_member_count, status_member_count, sample)
+
+
+def _measure_checked_first_admin_open_capacity_v1(
+    projection: _HostStoreOpenAppendProjectionV1, sample: HostStoreClockSampleV1, *,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: Iterable[HostStoreOperationReceiptV1],
+) -> HostStoreReceiptArchiveVerifiedWriterOpenV1:
+    """在已核 exact INIT 投影上运行同一个严格容量与 lineage 扫描。
+
+    Args:
+        projection: 已经完成首办 B1a/106 列校验的提案。
+        sample: 与拟提交 INIT 完全一致的原时钟值。
+        prior: 同一作用域已核原封档。
+        open_receipts: 同一作用域的完整原 OPEN 流。
+    Returns:
+        原联合 scanner 的持久 seed lineage 和 k0/k1 两个精确总量。
+    Raises:
+        _HostStoreOpenAppendError: 正常业务前缀未能容纳 INIT 和精确 PREPARE。
+        HostStoreWriterClockError: 样本与提案不符或无法通过 seed 时钟规则。
+        HostStoreOperationReceiptSchemaError: PREPARE 不能形成规范字节。
+        HostStoreReceiptArchiveError: 已持久流、归档前驱或候选关联不成立。
+    """
+    before, after = projection.before, projection.after
+    if type(sample) is not HostStoreClockSampleV1 or (
+        sample.boot_id, sample.utc_us, sample.monotonic_us,
+    ) != (after.boot_id, after.last_committed_utc_us, after.last_clock_monotonic_us):
+        raise HostStoreWriterClockError(_CLOCK_CONTINUITY_INVALID)
+    _check_host_store_writer_clock_v1(before, sample, chain_boot_ids=frozenset())
+    seed_prepare = _seal_rotation_prepare_from_writer_v1(before, 0, 0, sample)
+    active_prepare = _seal_active_rotation_prepare_v1(
+        after, operation_member_count=0, status_member_count=0, sample=sample, chain_boot_ids=frozenset({sample.boot_id}),
+    )
+    state = HostStoreReceiptArchiveOpenStateV1(
+        segment_id=before.active_segment_id, first_receipt_ordinal=before.active_segment_first_receipt_ordinal,
+        receipt_count=before.active_segment_receipt_count,
+        canonical_receipt_byte_count=before.active_segment_canonical_byte_count,
+        canonical_archive_index_byte_count=before.active_segment_archive_index_byte_count,
+        operation_member_count=0, status_member_count=0,
+        prior_receipt_sha256=before.receipt_chain_head_sha256.hex(), prior_boot_id=before.boot_id,
+    )
+    measured = HostStoreReceiptArchiveSerializerV1.project_verified_writer_open_capacity(
+        state, (HostStoreReceiptArchiveCandidateV1(receipt=projection.receipt),), (seed_prepare, active_prepare),
+        prior=prior, open_receipts=open_receipts, writer_last_committed_utc_us=before.last_committed_utc_us,
+    )
+    if measured.capacity.actual_max_fit != 1:
+        raise _HostStoreOpenAppendError()
+    return measured
+
+
+def _project_first_admin_open_capacity_v1(
+    projection: _HostStoreOpenAppendProjectionV1, sample: HostStoreClockSampleV1, *,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...], open_receipts: Iterable[HostStoreOperationReceiptV1],
+) -> HostStoreReceiptArchiveVerifiedWriterOpenV1:
+    """供唯一首办 owner 在目标 DDL 前完成精确容量预检。
+
+    Args:
+        projection: 已计划的 exact seed、INIT A0 及后置十九列。
+        sample: owner 为这次计划取得的原时钟样本。
+        prior: 同一个原作用域的已核封档。
+        open_receipts: 同一次原作用域的完整活跃回执流。
+    Returns:
+        k0/k1 实测值及仅含持久 seed 的 lineage。
+    Raises:
+        _HostStoreOpenAppendError: seed/INIT 投影或可容纳前缀不合。
+        HostStoreOperationReadError: 原 writer/B1a 失败。
+        HostStoreOperationReceiptSchemaError: 原 A0 或 PREPARE 字节不合。
+        HostStoreWriterClockError: 样本无法对应这次原提案。
+        HostStoreReceiptArchiveError: 原持久历史或容量校验失败。
+    """
+    _open_append_prepare_projection(projection)
+    return _measure_checked_first_admin_open_capacity_v1(projection, sample, prior=prior, open_receipts=open_receipts)
+
+
 def _persist_host_store_open_append_v1(connection: sqlite3.Connection, projection: _HostStoreOpenAppendProjectionV1) -> None:
     """在已持真实根事务内一次写入回执和 seed CAS，成功前完整读回。
 
@@ -2996,10 +3418,19 @@ def _persist_host_store_open_append_v1(connection: sqlite3.Connection, projectio
         raise _HostStoreOpenAppendError()
     try:
         cursor = _open_append_seed_cursor(connection)
-        physical = _open_append_prepare_projection(cursor, projection)
+        if _open_append_read_writer(cursor) != projection.before:
+            raise _HostStoreOpenAppendError()
+        physical = _open_append_prepare_projection(projection)
+        sample = HostStoreClockSampleV1(
+            projection.after.boot_id, projection.after.last_committed_utc_us, projection.after.last_clock_monotonic_us,
+        )
+        _measure_checked_first_admin_open_capacity_v1(projection, sample, prior=(), open_receipts=())
         before = _open_append_writer_values(projection.before)
         after = _open_append_writer_values(projection.after)
-    except (sqlite3.Error, HostStoreSchemaError, HostStoreOperationReadError, HostStoreOperationReceiptSchemaError):
+    except (
+        sqlite3.Error, HostStoreSchemaError, HostStoreOperationReadError,
+        HostStoreOperationReceiptSchemaError, HostStoreReceiptArchiveError, HostStoreWriterClockError,
+    ):
         raise _HostStoreOpenAppendError() from None
 
     entered = False
