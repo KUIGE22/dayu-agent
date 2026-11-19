@@ -1,7 +1,9 @@
-"""Host V3 中心 broker 已编译的私有只读处理单元。"""
+"""Host V3 中心 broker 的私有读取和切换传输原语。"""
 
+import socket
 import sqlite3
-from contextlib import closing
+import sys
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from struct import pack
@@ -938,3 +940,94 @@ def _list_runs_v1(connection: sqlite3.Connection, request: HostStoreRunListReque
             filters.append(_RUN_OWNER_FILTER)
             bindings = (request.owner_pid, start, start, request.owner_boot, request.owner_boot)
     return _pack_run_read_snapshot(connection, " AND ".join(filters), bindings, maximum=_OBSERVATION_LIST_CAP, owner=owner)
+
+
+_CUTOVER_SOCKET_INVALID = "HOST_STORE_CUTOVER_PRIVATE_SOCKET_PLATFORM_INVALID"
+_CUTOVER_SOCKET_MIN_FD = 3
+
+
+class _CutoverPrivateSocketPlatformError(RuntimeError):
+    """表示当前父端无法建立合规的唯一私有 socketpair。"""
+
+    def __init__(self) -> None:
+        """建立不包含底层路径或 FD 的固定错误。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        super().__init__(_CUTOVER_SOCKET_INVALID)
+
+
+def _close_cutover_endpoint(endpoint: socket.socket) -> None:
+    """关闭父端尚持有的描述符并使系统错误保持固定分类。
+
+    Args:
+        endpoint: 仅属于本次 pair 的端点。
+    Returns:
+        无。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 底层关闭失败。
+    """
+    try:
+        if endpoint.fileno() >= 0:
+            endpoint.close()
+    except OSError:
+        raise _CutoverPrivateSocketPlatformError() from None
+
+
+@contextmanager
+def _open_cutover_private_socket_pair_v1() -> Iterator[tuple[socket.socket, socket.socket]]:
+    """创建并核对父进程持有的私有顺序包通道。
+
+    Args:
+        无。
+    Yields:
+        依次为归属本次上下文的 server 和待子进程继承的端点。
+    Raises:
+        _CutoverPrivateSocketPlatformError: 平台、创建、核查或清理不成立。
+    """
+    platform_name = sys.platform
+    if platform_name not in ("linux", "darwin"):
+        raise _CutoverPrivateSocketPlatformError()
+    with ExitStack() as owned:
+        try:
+            # 在实际选定 POSIX 平台后加载，缺少原生能力时直接拒绝。
+            import fcntl
+
+            kind = socket.SOCK_SEQPACKET
+            create_kind: int = kind
+            if platform_name == "linux":
+                # 该原生常量在 Darwin 的 socket 模块中不存在。
+                atomic_cloexec = getattr(socket, "SOCK_CLOEXEC", None)
+                if not isinstance(atomic_cloexec, int) or atomic_cloexec <= 0:
+                    raise _CutoverPrivateSocketPlatformError()
+                create_kind |= atomic_cloexec
+            server, child = socket.socketpair(socket.AF_UNIX, create_kind, 0)
+            owned.callback(_close_cutover_endpoint, server)
+            owned.callback(_close_cutover_endpoint, child)
+
+            if server.fileno() == child.fileno():
+                raise _CutoverPrivateSocketPlatformError()
+            for endpoint in (server, child):
+                fd = endpoint.fileno()
+                if fd < _CUTOVER_SOCKET_MIN_FD:
+                    raise _CutoverPrivateSocketPlatformError()
+                if platform_name == "darwin":
+                    original = fcntl.fcntl(fd, fcntl.F_GETFD)
+                    fcntl.fcntl(fd, fcntl.F_SETFD, original | fcntl.FD_CLOEXEC)
+                flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+                # getsockname 根据内核原 sockaddr family 生成 Python 值。
+                name = endpoint.getsockname()
+                if (
+                    not ((type(name) is str and name == "") or (type(name) is bytes and name == b""))
+                    or endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != kind
+                    or not flags & fcntl.FD_CLOEXEC
+                ):
+                    raise _CutoverPrivateSocketPlatformError()
+        except (AttributeError, ImportError, OSError):
+            raise _CutoverPrivateSocketPlatformError() from None
+        yield server, child

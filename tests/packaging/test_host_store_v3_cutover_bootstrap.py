@@ -1,0 +1,314 @@
+"""验证 Host V3 私有传输父端、真实继承及单叶离线打包证明。"""
+
+import errno
+import os
+import socket
+import sys
+from contextlib import ExitStack
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+import pytest
+
+from dayu.packaging.host_store_v3 import runtime_broker_handlers as handlers
+from tests.cli.workspace_migrations.test_host_store_v3_cutover_client import _assert_direct_child
+from test_host_store_v3_package_distribution import (
+    _TOOL,
+    _copy_source,
+    _environment,
+    _hold_source,
+    _outside_forbidden,
+    _read_fd,
+    _recipe,
+    _record,
+    _run_stage,
+    _tool_audit,
+)
+
+_PLATFORM_INVALID = "^HOST_STORE_CUTOVER_PRIVATE_SOCKET_PLATFORM_INVALID$"
+_NATIVE_UNSUPPORTED = (errno.EPROTONOSUPPORT, errno.EPROTOTYPE, errno.EAFNOSUPPORT, errno.ENOSYS)
+_TEST_LINUX_ATOMIC_FLAG = 0x80000
+_CHILD_LEAF = "dayu/cli/workspace_migrations/host_store_v3_cutover_client.py"
+_SOURCE_PARENT = Path("/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp")
+_TRANSPORT_WORKTREES = (
+    _SOURCE_PARENT / "Primary-Host-V3-Private-Transport-worktree-20261120",
+    _SOURCE_PARENT / "Primary-Host-V3-Runtime-Slot-worktree-20261119",
+)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="requires native POSIX sockets")
+def test_native_platform_matches_literal_socketpair_matrix() -> None:
+    """比较真正内核矩阵与父端实现。Darwin 不支持时只验拒绝。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 内核矩阵与实现不一致或描述符泄漏。
+    """
+    import fcntl
+
+    if sys.platform == "darwin":
+        try:
+            native_pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET, 0)
+        except OSError as error:
+            assert error.errno in _NATIVE_UNSUPPORTED
+            with pytest.raises(handlers._CutoverPrivateSocketPlatformError, match=_PLATFORM_INVALID):
+                with handlers._open_cutover_private_socket_pair_v1():
+                    pytest.fail("unsupported Darwin socket unexpectedly yielded")
+            return
+        for endpoint in native_pair:
+            endpoint.close()
+    with handlers._open_cutover_private_socket_pair_v1() as (server, child):
+        assert server.fileno() != child.fileno()
+        for endpoint in (server, child):
+            fd = endpoint.fileno()
+            assert fd >= 3 and endpoint.getsockname() in ("", b"")
+            assert endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET
+            assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+    assert server.fileno() == child.fileno() == -1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux SEQPACKET")
+def test_linux_direct_child_closes_exact_live_fd_without_application_imports() -> None:
+    """在真实 Linux 仅传送实际 child 端，核实 parent 仍持原 server。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 真实继承读回、CLOEXEC、退出或清理失败。
+    """
+    with handlers._open_cutover_private_socket_pair_v1() as (server, child):
+        before = os.fstat(server.fileno())
+        assert before.st_ino != os.fstat(child.fileno()).st_ino
+        _assert_direct_child(child, child.fileno(), branch="accept_without_ctypes", peer=server)
+        after = os.fstat(server.fileno())
+        assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+        assert not os.get_inheritable(server.fileno())
+    assert server.fileno() == child.fileno() == -1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux SEQPACKET")
+def test_linux_live_attempt_refuses_both_endpoints_and_wrong_post_bit() -> None:
+    """实证双端误继承和未恢复 CLOEXEC 均提前清理。
+
+    Args:
+        无。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 失败时仍活子未关闭选中 FD 或更改其它端。
+    """
+    with handlers._open_cutover_private_socket_pair_v1() as (server, child):
+        _assert_direct_child(child, child.fileno(), branch="reject", extra_fd=server.fileno(), peer=server)
+    with handlers._open_cutover_private_socket_pair_v1() as (server, child):
+        _assert_direct_child(child, child.fileno(), branch="wrong_post", peer=server)
+
+
+def test_linux_atomic_flags_and_no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """受控观测确认 Linux 传入原子创建参数和仅一次 syscall。
+
+    Args:
+        monkeypatch: 只用于本次调用观察。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 参数不精确或失败后尝试退回其它传输。
+    """
+    calls: list[tuple[int, int, int]] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "linux")
+        patch.setattr(socket, "SOCK_CLOEXEC", _TEST_LINUX_ATOMIC_FLAG, raising=False)
+
+        def reject(family: int, kind: int, protocol: int) -> tuple[socket.socket, socket.socket]:
+            """记录主动失败前的精确原生参数。
+
+            Args:
+                family: socket family。
+                kind: socket type 及 flags。
+                protocol: 协议号。
+            Returns:
+                无。固定注入创建失败。
+            Raises:
+                OSError: 合成平台拒绝。
+            """
+            calls.append((family, kind, protocol))
+            raise OSError(errno.EPROTONOSUPPORT, "synthetic native matrix failure")
+
+        patch.setattr(socket, "socketpair", reject)
+        with pytest.raises(handlers._CutoverPrivateSocketPlatformError, match=_PLATFORM_INVALID) as found:
+            with handlers._open_cutover_private_socket_pair_v1():
+                pytest.fail("invalid atomic platform yielded")
+        assert found.value.__cause__ is None
+    assert calls == [(socket.AF_UNIX, socket.SOCK_SEQPACKET | _TEST_LINUX_ATOMIC_FLAG, 0)]
+
+
+def test_platform_missing_cloexec_and_unknown_platform_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """保持未知系统和缺少原子 flags 的固定诊断。
+
+    Args:
+        monkeypatch: 单测范围的平台信息替换。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 未知或能力不完整的系统未停止。
+    """
+    for platform in ("dayu-unsupported-synthetic", "linux"):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", platform)
+            patch.delattr(socket, "SOCK_CLOEXEC", raising=False)
+            with pytest.raises(handlers._CutoverPrivateSocketPlatformError, match=_PLATFORM_INVALID):
+                with handlers._open_cutover_private_socket_pair_v1():
+                    pytest.fail("missing required kernel support")
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="requires native POSIX fcntl")
+def test_darwin_flag_sequence_attempts_both_closes_after_second_end_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """用真实受持测试 FD 检查逐端 flags 顺序及异常归责。
+
+    Args:
+        monkeypatch: 仅控制此处测试的调用观察和注入故障。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 调用顺序、第二端核查或两端清理不符。
+    """
+    import fcntl
+
+    server, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    server_fd, child_fd = server.fileno(), child.fileno()
+    calls: list[tuple[int, int]] = []
+    closed: list[int] = []
+    original_fcntl, original_close = fcntl.fcntl, socket.socket.close
+    with ExitStack() as owners:
+        owners.callback(original_close, server)
+        owners.callback(original_close, child)
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", "darwin")
+            # 只验证调用顺序与失败清理。内核对 stream 的成功不是 SEQPACKET 证据。
+            patch.setattr(socket, "SOCK_SEQPACKET", socket.SOCK_STREAM)
+
+            def captured_pair(family: int, kind: int, protocol: int) -> tuple[socket.socket, socket.socket]:
+                """将真实测试 FD 对交由故障路径管理。
+
+                Args:
+                    family: 应等于 AF_UNIX。
+                    kind: 此处仅用于控制调用顺序的受控映射。
+                    protocol: 原协议号。
+                Returns:
+                    独立合成的真实 socketpair。
+                Raises:
+                    AssertionError: 测试宿主调用抽象不成立。
+                """
+                assert (family, kind, protocol) == (socket.AF_UNIX, socket.SOCK_STREAM, 0)
+                return server, child
+
+            def observed_fcntl(fd: int, command: int, flags: int = 0) -> int:
+                """执行实际 fcntl，并让第二端第二次读取失败。
+
+                Args:
+                    fd: 当前被观察端。
+                    command: 本次实际 fcntl 命令。
+                    flags: 设置命令值或查询默认值。
+                Returns:
+                    真正的 fcntl 结果。
+                Raises:
+                    OSError: 模拟第二端 post-readback 失败。
+                """
+                calls.append((fd, command))
+                if fd == child_fd and command == fcntl.F_GETFD and calls.count((fd, command)) == 2:
+                    raise OSError(errno.EIO, "synthetic second endpoint refusal")
+                return original_fcntl(fd, command, flags)
+
+            def observed_close(endpoint: socket.socket) -> None:
+                """实际关闭各端，第一端返回故障以验证后续 close。
+
+                Args:
+                    endpoint: 当前返回到 close 路径的唯一合成端点。
+                Returns:
+                    无。
+                Raises:
+                    OSError: 测试第一 close 的错误返回。
+                """
+                fd = endpoint.fileno()
+                closed.append(fd)
+                original_close(endpoint)
+                if fd == child_fd:
+                    raise OSError(errno.EIO, "synthetic close fault")
+
+            patch.setattr(socket, "socketpair", captured_pair)
+            patch.setattr(fcntl, "fcntl", observed_fcntl)
+            patch.setattr(socket.socket, "close", observed_close)
+            with pytest.raises(handlers._CutoverPrivateSocketPlatformError, match=_PLATFORM_INVALID):
+                with handlers._open_cutover_private_socket_pair_v1():
+                    pytest.fail("invalid second endpoint yielded")
+    expected = (fcntl.F_GETFD, fcntl.F_SETFD, fcntl.F_GETFD)
+    assert calls == [(fd, command) for fd in (server_fd, child_fd) for command in expected]
+    assert closed == [child_fd, server_fd]
+    for fd in (server_fd, child_fd):
+        with pytest.raises(OSError) as captured:
+            os.fstat(fd)
+        assert captured.value.errno == errno.EBADF
+
+
+@pytest.mark.integration
+def test_exact_cutover_leaf_independent_offline_wheel(tmp_path: Path) -> None:
+    """对真候选单独构建 wheel，精确核对安装后的新叶和未激活 console。
+
+    Args:
+        tmp_path: pytest 独占的本轮离线构建父目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 源、wheel、安装叶、工具或未激活回执不一致。
+        OSError: 隔离构建树创建或读写失败。
+    """
+    root = Path(__file__).absolute().parents[2]
+    assert root in _TRANSPORT_WORKTREES and root.resolve() == root
+    _outside_forbidden(tmp_path)
+    _tool_audit()
+    with TemporaryDirectory(prefix="cutover-leaf-wheel-", dir=tmp_path) as directory:
+        stage = Path(directory)
+        _outside_forbidden(stage)
+        for name in ("source", "wheel", "venv", "home", "tmp", "xdg-cache", "pip-cache", "pip-build-tracker"):
+            (stage / name).mkdir(mode=0o700)
+        source_dir, wheel_dir, venv = stage / "source", stage / "wheel", stage / "venv"
+        with _hold_source(root) as original:
+            leaf = _read_fd(original.files[_CHILD_LEAF])
+            pin = sha256(leaf).hexdigest()
+            assert [row.sha256 for row in original.rows if row.path == _CHILD_LEAF] == [pin]
+            _copy_source(original, source_dir)
+            with _hold_source(root) as second:
+                assert second.rows == original.rows
+            environment = _environment(stage)
+            try:
+                _run_stage((str(_TOOL), "-I", "-B", "-m", "venv", str(venv)), environment)
+                _run_stage((
+                    str(_TOOL), "-I", "-B", "-m", "pip", "wheel", "--no-deps", "--no-index",
+                    "--no-build-isolation", "--disable-pip-version-check", "--no-cache-dir",
+                    "--wheel-dir", str(wheel_dir), str(source_dir),
+                ), environment)
+                wheels = list(wheel_dir.glob("*.whl"))
+                assert len(wheels) == 1
+                with ZipFile(wheels[0]) as archive:
+                    assert archive.namelist().count(_CHILD_LEAF) == 1
+                    assert archive.read(_CHILD_LEAF) == leaf
+                _run_stage((
+                    str(venv / "bin/python"), "-I", "-B", "-m", "pip", "install", "--no-deps", "--no-index",
+                    "--disable-pip-version-check", "--no-cache-dir", "--no-compile", str(wheels[0]),
+                ), environment)
+                installed = list((venv / "lib").glob("python*/site-packages/" + _CHILD_LEAF))
+                assert len(installed) == 1 and not installed[0].is_symlink()
+                assert installed[0].read_bytes() == leaf and sha256(installed[0].read_bytes()).hexdigest() == pin
+                console = _record(_run_stage((str(venv / "bin/dayu-host-store-v3"),), environment))
+                assert console["stdout"] == _recipe()["runtime_success_stdout"].replace("\\n", "\n")
+                assert console["stderr"] == ""
+            finally:
+                with _hold_source(root) as postflight:
+                    assert postflight.rows == original.rows
+    assert not stage.exists()
