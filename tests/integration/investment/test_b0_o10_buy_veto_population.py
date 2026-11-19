@@ -1,6 +1,7 @@
 """验证 BUY、双 VETO、真实费用和原生同截点账本。"""
 
 from datetime import datetime
+from hashlib import sha256
 from json import loads
 from uuid import UUID
 
@@ -9,6 +10,9 @@ from sqlalchemy import Connection, Engine, PoolProxiedConnection, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from dayu.investment.storage.postgres_published_briefs import BriefDecisionAction
+from tests.integration.investment import held_buy_veto_o42_fixture as o42
+from tests.integration.investment import test_b0_buy_fill_settlement_chain as settlement
 from tests.integration.investment import test_b0_common_forward_missing as forward_owner
 from tests.integration.investment import test_b0_common_outcome_cut as native_cut
 from tests.integration.investment import test_b0_common_outcome_final as final_owner
@@ -17,8 +21,11 @@ from tests.integration.investment import test_b0_common_outcome_pairs as pairs
 from tests.integration.investment import test_b0_cut_sealed_metrics_persistence as metrics
 from tests.integration.investment import test_b0_experiment_cas_storage_guards as cas
 from tests.integration.investment import test_b0_experiment_population_guards as population
+from tests.integration.investment import test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5 as coinstall
 from tests.integration.investment import test_b0_native_cost_population as native_cost
+from tests.integration.investment import test_b0_o15_replay_runtime as o15
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
+from tests.integration.investment import test_b0_o44_replay as o44
 from tests.integration.investment import test_b0_o11_buy_veto_batch as o11
 from tests.integration.investment import test_b0_outcome_ledger_cut_readback as ledger
 from tests.integration.investment import test_b0_p09_o15_terminal_integration as p09_terminal
@@ -61,6 +68,10 @@ from tests.integration.investment.o10_stage_install import install_o10_buy_veto_
 from tests.integration.investment.o11_buy_veto_fixture import O11BuyVetoFixture, prepare_o11_buy_veto_fixture
 from tests.integration.investment.o11_stage_install import install_o11_buy_veto_fixture
 from tests.integration.investment.o28_research_parent import Row
+from tests.integration.investment.test_b0_shadow_research_continuation_worker import (
+    empty_research_pg as empty_research_pg,
+    installed_research_pg as installed_research_pg,
+)
 from tests.integration.investment.test_b0_shadow_execution_v6_boundary import (
     shadow_v6_candidate_pg as shadow_v6_candidate_pg,
 )
@@ -92,6 +103,39 @@ _Q53 = text("""
     SELECT s.* FROM dayu_platform.common_outcome_snapshots s
     WHERE (s.tenant_id,s.outcome_snapshot_id,s.outcome_snapshot_version,s.outcome_snapshot_sha256)
         =(:tenant_id,:outcome_snapshot_id,:outcome_snapshot_version,:outcome_snapshot_sha256)
+""")
+_EVALUATION_SCOPE = (*(name for name, _ in population._EXPERIMENT_FIELDS), "evaluation_version")
+_OUTCOME_KEY = ("outcome_snapshot_id", "outcome_snapshot_version", "outcome_snapshot_sha256")
+_BRIEF_INPUT_KEY = ("brief_input_id", "brief_input_version", "brief_input_sha256")
+_BRIEF_KEY = ("brief_id", "brief_version", "brief_sha256")
+_OUTCOME_TABLES = (
+    ("common_outcome_snapshots", _OUTCOME_KEY),
+    ("human_decision_brief_inputs", _BRIEF_INPUT_KEY),
+    ("human_decision_briefs", _BRIEF_KEY),
+)
+_Q68_SCOPE = (*o42._SCOPE, *_BRIEF_INPUT_KEY)
+_Q69_SCOPE = (*_Q68_SCOPE, *_BRIEF_KEY)
+_PUBLISHED_ACKS = text(f"""
+    SELECT a.operation_id,a.actor_id,x.token_id,sa.session_id,p.claim_sha256,
+           proof.approval_id,proof.issuer_id,proof.issuer_login_oid::bigint,
+           revoked.revoked_at,decision.action_code AS decision
+    FROM dayu_platform.common_outcome_snapshots AS snapshot
+    JOIN dayu_platform.human_decision_brief_inputs AS input USING ({",".join(o42._SCOPE)})
+    JOIN dayu_platform.human_decision_briefs AS brief USING ({",".join(_Q68_SCOPE)})
+    JOIN dayu_shadow_execution.published_brief_acknowledgements_v1 AS a USING ({",".join(_Q69_SCOPE)})
+    JOIN dayu_shadow_execution.human_review_actions AS x USING ({",".join(_Q68_SCOPE)},actor_id,operation_id)
+    LEFT JOIN dayu_shadow_execution.synthetic_brief_session_acks_v1 AS sa USING (tenant_id,actor_id,operation_id)
+    LEFT JOIN dayu_shadow_execution.synthetic_brief_sessions_v1 AS p
+        ON (p.tenant_id,p.session_id,p.actor_id,p.operation_id)=(sa.tenant_id,sa.session_id,sa.actor_id,sa.operation_id)
+       AND (p.brief_id,p.brief_version,p.brief_sha256)=(a.brief_id,a.brief_version,a.brief_sha256)
+    LEFT JOIN dayu_shadow_execution.synthetic_brief_subjects_v1 AS proof
+        ON (proof.tenant_id,proof.approval_id,proof.actor_id)=(p.tenant_id,p.approval_id,p.actor_id)
+    LEFT JOIN dayu_shadow_execution.synthetic_brief_session_revocations_v1 AS revoked
+        ON (revoked.tenant_id,revoked.session_id)=(p.tenant_id,p.session_id)
+    LEFT JOIN dayu_shadow_execution.synthetic_brief_decisions_v1 AS decision
+        ON (decision.tenant_id,decision.session_id,decision.actor_id,decision.operation_id)
+         =(p.tenant_id,p.session_id,p.actor_id,p.operation_id)
+    WHERE {" AND ".join(f"a.{key}=:{key}" for key in _Q69_SCOPE)}
 """)
 _Q85_XMINS = text("""
     SELECT xmin::text::bigint FROM dayu_platform.common_outcome_ledger_cuts
@@ -387,8 +431,8 @@ def _assert_checkpoint_receipts(
 
 def _seal_assessed_common_cut(
     admin: Engine, app: Engine, fixture: O11BuyVetoFixture, frozen: Row, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """将实际 O43 成本和原生 O09 人口绑定到 Q53，原子生成组合及检查点，再计算单位结果。"""
+) -> tuple[Row, Row]:
+    """将实际 O43 成本和原生 O09 人口绑定到 Q53，再返回共同范围和已发布简报。"""
     assessed = seal_o10_buy_veto_assessed_cost(admin, fixture.unit, monkeypatch, evaluation_version=1)
     actual, cost, cut = assessed.resolution, assessed.cost, assessed.cut
     assert (actual["cost_resolution_version"], actual["billing_status"], actual["effective_cost_basis"],
@@ -549,19 +593,21 @@ def _seal_assessed_common_cut(
     )
     assert incident_and_proof is not None
     incident, proof = incident_and_proof
-    publish_and_ack_held_buy_veto_brief_fixture(admin, app, keys, brief, publication_review, incident, proof, monkeypatch)
+    written = publish_and_ack_held_buy_veto_brief_fixture(
+        admin, app, keys, brief, publication_review, incident, proof, monkeypatch,
+    )
+    return keys, written
 
 
-def test_o10_o09_buy_veto_population_replays_one_actual_commit(
-    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """在真实结算和 VETO 后推进 O10/O09，验证先决拒绝、外层原子性及独立重放。"""
-    admin, app = shadow_v6_candidate_pg
+def _verify_o10_o09_buy_veto_population(
+    admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, research_installed: bool,
+) -> tuple[Row, Row]:
+    """在真实结算和 VETO 后验证 O10/O09 的先决拒绝、外层原子性及独立重放。"""
     with monkeypatch.context() as patch:
         prepare_held_buy_veto_policy_fixture(patch, prepare_brief_policy=prepare_held_buy_veto_o42_policy_fixture)
         fixture = prepare_o11_buy_veto_fixture(
             admin, app, patch, prepare_assessment=prepare_o10_buy_veto_assessed_source,
-            before_settlement=p09_terminal.install_terminal_clock_fixture,
+            before_settlement=p09_terminal.install_terminal_clock_fixture, research_installed=research_installed,
         )
     unit = fixture.unit
     keys = {**unit, **o11._keys(fixture.batch)}
@@ -655,4 +701,162 @@ def test_o10_o09_buy_veto_population_replays_one_actual_commit(
         _assert_frozen(observer, keys, fixture, initial_wire, experiment, first_unit, first_experiment, xmins,
                        began_at, ended_at)
 
-    _seal_assessed_common_cut(admin, app, fixture, first_experiment, monkeypatch)
+    return _seal_assessed_common_cut(admin, app, fixture, first_experiment, monkeypatch)
+
+
+def _assert_cold_recovery_evidence(brief_bytes: bytes, snapshot: Row, sealed_input: Row, event: Row) -> None:
+    """用 Q69 原字节及同次只读的 Q53、Q68、O15 行核对已发布恢复证据。
+
+    无返回值。规范字节、原事件或证据摘要失配时抛断言。
+    """
+    document: JsonValue = loads(brief_bytes)
+    assert isinstance(document, dict) and codec._canonical(document) == brief_bytes
+    evidence = document["p09_recovery_evidence"]
+    assert isinstance(evidence, dict)
+    assert document["p09_recovery_evidence_sha256"] == codec._domain_hash(
+        "DAYU_STAGED_BRIEF_P09_RECOVERY_METRICS_V1", codec._canonical(evidence),
+    )
+    assert (evidence["schema_name"], evidence["schema_version"]) == ("investment.brief-p09-recovery-metrics", 1)
+    assert evidence["scope"] == {
+        "tenant_id": str(snapshot["tenant_id"]), "experiment_id": str(snapshot["experiment_id"]),
+        "experiment_version": snapshot["experiment_version"],
+        "experiment_config_sha256": snapshot["experiment_config_sha256"],
+        "outcome_snapshot_id": str(snapshot["outcome_snapshot_id"]),
+        "outcome_snapshot_version": snapshot["outcome_snapshot_version"],
+        "outcome_snapshot_sha256": snapshot["outcome_snapshot_sha256"],
+    }
+    assert evidence["brief_input"] == {
+        "brief_input_id": str(sealed_input["brief_input_id"]),
+        "brief_input_version": sealed_input["brief_input_version"],
+        "brief_input_sha256": sealed_input["brief_input_sha256"],
+        "item_manifest_root_sha256": sealed_input["item_manifest_root_sha256"],
+        "last_observed_event_manifest_root_sha256": sealed_input["last_observed_event_manifest_root_sha256"],
+    }
+    assert evidence["settlement_cut"] == {key: event[key] for key in (
+        "knowledge_commit_ordinal", "knowledge_manifest_root_sha256", "knowledge_commit_sha256",
+    )}
+    assert evidence["complete_obligation_count"] == 1
+    members = evidence["members"]
+    assert isinstance(members, list)
+    member, = members
+    assert isinstance(member, dict)
+    assert member["obligation_id"] == str(event["obligation_id"]) and member["open_input_item_sha256"] is None
+    for phase in ("first_terminal", "latest"):
+        assert (member[f"{phase}_event_sha256"], member[f"{phase}_event_ordinal"], member[f"{phase}_state"]) == (
+            event["event_sha256"], event["event_ordinal"], "SETTLED",
+        )
+
+
+def _assert_coinstalled_business_chain(conn: Connection, keys: Row, written: Row) -> None:
+    """先按独立评估范围检验三表唯一性，再按原键核对持久结算、费用与签名。"""
+    v6._tenant(conn, keys)
+    scope_where = " AND ".join(f"{key}=:{key}" for key in _EVALUATION_SCOPE)
+    snapshot, sealed_input, published = (
+        conn.execute(text(f"SELECT * FROM dayu_platform.{table} WHERE {scope_where}"), keys).mappings().one()
+        for table, _ in _OUTCOME_TABLES
+    )
+    for record, (_, identity) in zip((snapshot, sealed_input, published), _OUTCOME_TABLES, strict=True):
+        assert all(record[key] == keys[key] for key in o42._SCOPE)
+        assert all(record[key] == written[key] for key in identity)
+    assert all(published[key] == sealed_input[key] for key in _BRIEF_INPUT_KEY)
+    assert snapshot["snapshot_state"] == "SEALED"
+    assert sealed_input["state"] == "SEALED"
+    brief_bytes = published["brief_bytes"]
+    assert isinstance(brief_bytes, bytes) and brief_bytes == written["brief_bytes"]
+
+    event = conn.execute(o42._EVENT, keys).mappings().one()
+    assert event["authenticated"] is True and event["created_at"] == event["business_effective_at"]
+    assert sealed_input["last_observed_event_ordinal"] == event["event_ordinal"]
+    assert all(sealed_input[key] == event[key] for key in (
+        "knowledge_commit_ordinal", "knowledge_manifest_root_sha256", "knowledge_commit_sha256",
+    ))
+    bill = conn.execute(o42._BILL, keys).mappings().one()
+    assert (bill["cost_resolution_version"], bill["effective_cost_basis"], bill["billing_status"],
+            bill["effective_charge_minor"], bill["adjustment_minor"], bill["bill_match_generation"]) == (
+        2, "ACTUAL", "MATCHED", 3, -1, 2,
+    )
+
+    acknowledgements = conn.execute(_PUBLISHED_ACKS, {**keys, **written}).mappings().all()
+    ordinary, = (ack for ack in acknowledgements if ack["session_id"] is None)
+    assert ordinary["claim_sha256"] is None and ordinary["decision"] is None
+    sessions = [ack for ack in acknowledgements if ack["session_id"] is not None]
+    assert len(sessions) == 5
+    assert len({ack["operation_id"] for ack in acknowledgements}) == len(acknowledgements)
+    assert len({ack["session_id"] for ack in sessions}) == len(sessions)
+    assert len({ack["claim_sha256"] for ack in sessions}) == len(sessions)
+    assert all(ack["actor_id"] == ordinary["actor_id"] and ack["token_id"] == ordinary["token_id"]
+               for ack in sessions)
+    assert all(ack["claim_sha256"] and ack["approval_id"] and ack["issuer_id"] and ack["issuer_login_oid"] > 0
+               for ack in sessions)
+    direct_claim = sha256(b"synthetic direct issuer claim").hexdigest()
+    direct, = (ack for ack in sessions if ack["claim_sha256"] == direct_claim)
+    signed, = (ack for ack in sessions if ack["revoked_at"] is not None)
+    assert direct["decision"] is None and direct["revoked_at"] is None
+    assert signed["claim_sha256"] != direct_claim and signed["decision"] is None
+    decisions = [ack for ack in sessions if ack["decision"] is not None]
+    assert {ack["decision"] for ack in decisions} == {action.value for action in BriefDecisionAction}
+
+    _assert_cold_recovery_evidence(brief_bytes, dict(snapshot), dict(sealed_input), dict(event))
+
+
+def test_o10_o09_buy_veto_population_replays_one_actual_commit(
+    shadow_v6_candidate_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在原隔离装配库验证真实结算和 VETO 后的 O10/O09 及下游简报。"""
+    _verify_o10_o09_buy_veto_population(*shadow_v6_candidate_pg, monkeypatch, research_installed=False)
+
+
+def _original_routine_definitions(conn: Connection, o44_source: bytes) -> tuple[tuple[str, str], tuple[str, ...]]:
+    """从只读连接核对 O44 与已固定的 SQL 源。
+
+    返回 O44 定义的前后两段及其余四个完整定义。目录、正文或权限失配时抛断言。
+    """
+    definitions = tuple(conn.execute(settlement._READ_ORIGINAL).scalars())
+    assert len(definitions) == 5
+    o44_definition, *other_definitions = definitions
+    assert o44_definition.startswith(f"CREATE OR REPLACE FUNCTION dayu_platform.{o44._APPEND}(")
+    body, *access = conn.execute(coinstall._ROUTINE, {"signature": o44._APPEND_SIGNATURE}).one()
+    expected_body = coinstall._frozen_body(o44_source.decode("utf-8"), o44._APPEND)
+    assert body and body == expected_body and o44_definition.count(body) == 1
+    assert access == [True, o44._OWNER, False, False, False, False]
+    prefix, _, suffix = o44_definition.partition(body)
+    return (prefix, suffix), tuple(other_definitions)
+
+
+def test_o10_o09_signed_settled_actual_after_research_cli(
+    installed_research_pg: tuple[Engine, Engine], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在同一真实 CLI 数据库保留原结算，并从新只读连接核验同键实付及签名。"""
+    admin, app = installed_research_pg
+    archived_o44 = o44._archived_sql(o15._NATIVE, o15._NATIVE_SHA)
+    accepted_o44 = codec._pinned(codec._SUCCESSOR, codec._SUCCESSOR_SHA)
+    assert coinstall._frozen_body(archived_o44.decode("utf-8"), o44._APPEND) != coinstall._frozen_body(
+        accepted_o44.decode("utf-8"), o44._APPEND,
+    )
+    with admin.begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        database_oid, database, version, admin_pid, _ = conn.execute(coinstall._IDENTITY).one()
+        assert database == admin.url.database == app.url.database and version == "160014"
+        guards = conn.execute(coinstall._GUARDS).all()
+        assert guards == [(name, "w", False, True, "true", "false", True) for name in coinstall._GUARD_TABLES]
+        original = _original_routine_definitions(conn, archived_o44)
+    with app.begin() as conn:
+        app_oid, app_database, app_version, app_pid, _ = conn.execute(coinstall._IDENTITY).one()
+        assert (app_oid, app_database, app_version) == (database_oid, database, version)
+        assert app_pid != admin_pid
+        assert conn.exec_driver_sql("SELECT current_user").scalar_one() == "dayu_platform_app"
+
+    keys, written = _verify_o10_o09_buy_veto_population(admin, app, monkeypatch, research_installed=True)
+
+    app.dispose()
+    admin.dispose()
+    with admin.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+        assert conn.exec_driver_sql("SHOW transaction_isolation").scalar_one() == "repeatable read"
+        cold_oid, cold_database, cold_version, cold_pid, _ = conn.execute(coinstall._IDENTITY).one()
+        assert (cold_oid, cold_database, cold_version) == (database_oid, database, version)
+        assert cold_pid not in (admin_pid, app_pid)
+        assert conn.execute(coinstall._GUARDS).all() == guards
+        assert _original_routine_definitions(conn, accepted_o44) == original
+        _assert_coinstalled_business_chain(conn, keys, written)

@@ -67,6 +67,7 @@ class O11BuyVetoFixture:
 def _prepare_inputs(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch,
     prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment],
+    *, research_installed: bool,
 ) -> tuple[Row, Row, tuple[veto.RetainedPeerProposal, ...]]:
     """参数为隔离引擎和夹具替换器，在首次 Q13 插入绑定两个根，返回实际 BUY 义务、领取与同行提案。"""
     unit_sha = phase._named_digest(f"o11-synthetic-unit:{uuid4()}")
@@ -97,7 +98,7 @@ def _prepare_inputs(
         patch.setattr(phase, "_insert", insert_with_declared_manifests)
         patch.setattr(same_cut.settlement, "_DUE_LEAD", timedelta(seconds=15))
         obligation, claim, _, peers = veto.prepare_peer_no_effect(
-            admin, app, patch, prepare_assessment=prepare_assessment,
+            admin, app, patch, prepare_assessment=prepare_assessment, research_installed=research_installed,
         )
     assert all(obligation[key] == batch[key] for key in phase._BATCH_KEY)
     return obligation, claim, peers
@@ -128,6 +129,7 @@ def prepare_o11_buy_veto_fixture(
     admin: Engine, app: Engine, monkeypatch: pytest.MonkeyPatch, *, defer_last_peer: bool = False,
     prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment] = _PREPARE_ASSESSMENT,
     before_settlement: Callable[[Connection], None] | None = None,
+    research_installed: bool = False,
 ) -> O11BuyVetoFixture:
     """从真实受保护 BUY、应用 O15 和两个原生 VETO 装配 O11 当前正例。
 
@@ -138,6 +140,7 @@ def prepare_o11_buy_veto_fixture(
         defer_last_peer: 保留真正 A2 提案和槽，由调用者在缺失终态的拒绝后执行原生 O28。
         prepare_assessment: 在 Q13 物化期间提交同一单元的 REJECT 评估和首份解析。
         before_settlement: 在首次应用结算前装配本用例批准的终态时钟。
+        research_installed: 已通过研究 CLI 安装共享例程。
 
     Returns:
         三槽已存在、执行仍为 OPEN 的 Q13 和当前已提交的各臂终态。
@@ -149,7 +152,9 @@ def prepare_o11_buy_veto_fixture(
     with admin.begin() as conn:
         conn.exec_driver_sql(codec._pinned(batch_guard._SOURCE, batch_guard._SOURCE_SHA256).decode(),
                             execution_options=archive._NO_PARAMETERS)
-    obligation, claim, peers = _prepare_inputs(admin, app, monkeypatch, prepare_assessment)
+    obligation, claim, peers = _prepare_inputs(
+        admin, app, monkeypatch, prepare_assessment, research_installed=research_installed,
+    )
     with admin.begin() as conn:
         batch = _complete_inputs(conn, obligation)
         effect.install_peer_no_effect_fixture(conn)
