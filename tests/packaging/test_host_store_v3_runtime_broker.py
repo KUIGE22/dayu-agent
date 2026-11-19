@@ -367,6 +367,7 @@ def test_stub_does_not_access_runtime_resources(
         isolated.setattr(socket, "socket", _forbidden_runtime_access)
         isolated.setattr(subprocess, "Popen", _forbidden_runtime_access)
         isolated.setattr(os, "umask", _forbidden_runtime_access)
+        isolated.setattr("builtins.__import__", _forbidden_runtime_access)
         assert runtime_broker.main(()) == 0
     assert '"disposition":"NOT_ACTIVATED"' in capsys.readouterr().out
 
@@ -396,6 +397,7 @@ def test_static_stub_graph_and_empty_package_files() -> None:
     assert (source.parent.parent / "__init__.py").read_bytes() == b""
     assert {path.name for path in source.parent.iterdir() if path.name != "__pycache__"} == {
         "__init__.py", "runtime_broker.py", "receipt_archive.py", "static_activation_registry.py",
+        "runtime_broker_handlers.py",
     }
     codec = ast.parse((source.parent / "receipt_archive.py").read_text())
     assert tuple(
@@ -434,6 +436,7 @@ def test_static_stub_graph_and_empty_package_files() -> None:
 @pytest.mark.parametrize("mutation", (
     "import sqlite3\n",
     "from dayu.packaging.host_store_v3.runtime_broker_handlers import run_host_store_v3_runtime_broker_v1\n",
+    "from . import runtime_broker_handlers\nruntime_broker_handlers._verify_schema_v3(None, None)\n",
     "from dayu.packaging.host_store_v3 import receipt_archive\n",
     "from dayu.packaging.host_store_v3 import static_activation_registry\n",
     "import os\nos.umask(63)\n",

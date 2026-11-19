@@ -397,12 +397,11 @@ def test_partial_current_checkout_has_no_usable_deployment_identity() -> None:
     Returns:
         无。
     Raises:
-        AssertionError: 未实现的静态业务 handler 已出现或缺叶也被接受。
+        AssertionError: 阶段文件集合漂移，或不完整部署前像被接受。
     """
     checkout = Path(__file__).resolve().parents[2]
-    assert (checkout / _GOLDEN_LEAVES[0][2]).is_file()
-    assert (checkout / _GOLDEN_LEAVES[3][2]).is_file()
-    assert not (checkout / _GOLDEN_LEAVES[4][2]).exists()
+    assert all((checkout / path).is_file() for _, _, path, _, _ in _GOLDEN_LEAVES[:6])
+    assert not any((checkout / path).exists() for _, _, path, _, _ in _GOLDEN_LEAVES[6:])
     with pytest.raises(registry.HostStoreStaticDeploymentRegistryError, match=_DEPLOYMENT_ERROR):
         registry.measure_installed_static_deployment_registry_v1(
             _sample_identity(checkout), expected_deployment_sha256=_DEPLOYMENT_SHA,

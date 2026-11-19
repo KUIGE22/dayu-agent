@@ -49,7 +49,8 @@ _LEGACY_HOST_MODULES = (
 )
 _RECEIPT_MODULE = "dayu/packaging/host_store_v3/receipt_archive.py"
 _STATIC_MODULE = "dayu/packaging/host_store_v3/static_activation_registry.py"
-_A1_HOST_MODULES = (*_LEGACY_HOST_MODULES, _RECEIPT_MODULE, _STATIC_MODULE)
+_HANDLER_MODULE = "dayu/packaging/host_store_v3/runtime_broker_handlers.py"
+_A1_HOST_MODULES = (*_LEGACY_HOST_MODULES, _RECEIPT_MODULE, _STATIC_MODULE, _HANDLER_MODULE)
 _AUTHORIZED_WORKTREES = {
     _FORBIDDEN[1] / "workspace/tmp/B0-F0-Predecessor-worktree-20261114": _LEGACY_HOST_MODULES,
     _FORBIDDEN[1] / "workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119": _A1_HOST_MODULES,
@@ -1807,6 +1808,7 @@ def _complete_tiny_project(root: Path) -> _Record:
     (package / "runtime_broker.py").write_bytes(b'"""synthetic runtime fixture, never executed."""\n')
     (package / "receipt_archive.py").write_bytes(b'"""synthetic pure receipt module, never executed."""\n')
     (package / "static_activation_registry.py").write_bytes(b'"""synthetic static module, never executed."""\n')
+    (package / "runtime_broker_handlers.py").write_bytes(b'"""synthetic native read handler, never executed."""\n')
     return project
 
 
@@ -2433,9 +2435,16 @@ def test_source_role_pins_legacy_and_a1_paths_independent_of_wheel_members(tmp_p
     with pytest.raises(AssertionError):
         _wheel(path, "1.2.3", dependencies, source, _LEGACY_HOST_MODULES)
     path.unlink()
+    handler = source / _HANDLER_MODULE
+    handler_bytes = handler.read_bytes()
+    handler.unlink()
+    with pytest.raises(AssertionError):
+        _require_host_module_projection(source, _A1_HOST_MODULES)
+    handler.write_bytes(handler_bytes)
     (source / _STATIC_MODULE).unlink()
     with pytest.raises(AssertionError):
         _require_host_module_projection(source, _A1_HOST_MODULES)
+    handler.unlink()
     (source / _RECEIPT_MODULE).unlink()
     _require_host_module_projection(source, _LEGACY_HOST_MODULES)
     _make_wheel(path, source, project, modules=_LEGACY_HOST_MODULES)
