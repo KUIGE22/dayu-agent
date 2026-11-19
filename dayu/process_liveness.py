@@ -2042,7 +2042,7 @@ class _StrictProcessReadBudgetV1:
     remaining_canonical_upper_bytes: int = 64 * _MIB
 
 
-def _strict_argument_checkpoint(controls: _LinuxTaskControls, pid: int) -> None:
+def _strict_argument_checkpoint(controls: _LinuxTaskControls, pid: int | None) -> None:
     """用既有 controls 校验 PID 的取消和时钟，无返回，失败抛固定观察错误。"""
     try:
         controls.check()
@@ -2344,7 +2344,7 @@ class _LinuxMetadataControls:
     """保留 Linux 采样检查时序并使用已验收的进程错误转换。"""
 
     controls: _LinuxTaskControls
-    pid: int
+    pid: int | None
 
     def check(self) -> None:
         """无参数及返回值，控制状态无效时抛固定进程观察错误。"""
@@ -3099,6 +3099,7 @@ class _LinuxMetadataCapture:
         self.controls = controls
         self.budget = budget
         self.parent: _LinuxPidHold | None = None
+        self.prepared_parent: _LinuxTaskRow | None = None
         self.snapshot: _LinuxMetadataRound | None = None
         self.cwd_text: str | None = None
 
@@ -3145,10 +3146,16 @@ class _LinuxMetadataCapture:
                 hold = _linux_hold_pid(self.handles, self.scope.root, ppid, self.controls, code=code)
             _linux_verify_pidfd(self.scope.info, hold.pidfd, ppid, self.controls)
             row = _linux_task_at(hold.directory, ppid, ppid, self.controls)
-        if row.dead or (self.snapshot is not None and row != self.snapshot.parent):
+        expected = self.snapshot.parent if self.snapshot is not None else self.prepared_parent
+        if row.dead or (expected is not None and row != expected):
             raise _LinuxTaskSourceError(code)
         self.parent = hold
         return row
+
+    def prepare_parent(self, leader: _LinuxTaskRow) -> None:
+        """为 self 的 leader 在 A 前登记实际父及完整行，无返回，失证抛固定错误。"""
+        assert self.parent is None and self.snapshot is None
+        self.prepared_parent = self._parent(leader.ppid)
 
     def capture(self, leader: _LinuxTaskRow) -> None:
         """按本轮 leader 取元数据并核对已有轮，失证不保留部分结果。"""
@@ -3177,11 +3184,15 @@ class _LinuxMetadataCapture:
         self.snapshot = current
         self.cwd_text = text
 
-    def finish(self, tasks: _LinuxTaskSample) -> tuple[_LinuxMetadataRound, Path | None]:
-        """对 tasks 完成末次原生验证，返回快照与计费后的路径，失证抛固定错误。"""
+    def finish(
+        self, tasks: _LinuxTaskSample, *, self_held: dict[int, _LinuxSelfTaskHold] | None = None,
+    ) -> tuple[_LinuxMetadataRound, Path | None]:
+        """对 tasks 及可选 self_held 完成末次验证，返回已计费快照和路径，失证抛固定错误。"""
         snapshot = self.snapshot
         parent = self.parent
         assert snapshot is not None and parent is not None
+        if self_held is not None:
+            _linux_verify_self_caller(self.observer, self.controls)
         fresh_root = _linux_fresh_root(self.handles, self.scope, self.controls)
         fresh = _linux_open_metadata_observer(
             self.handles, fresh_root, self.observer.pid, self.controls, before=self.observer,
@@ -3189,13 +3200,16 @@ class _LinuxMetadataCapture:
         target = self.scope.target
         with _linux_reclassify_proc("PROCFS_DRIFT"):
             _linux_verify_pidfd(fresh.info, target.pidfd, target.pid, self.controls)
-            _linux_reopen_pid(self.handles, fresh_root, target, self.controls, code="PROCFS_DRIFT")
+            fresh_pid = _linux_reopen_pid(self.handles, fresh_root, target, self.controls, code="PROCFS_DRIFT")
         row = self._target(snapshot.target)
         with _linux_reclassify_proc("PROCESS_DRIFT", eligible=_LINUX_PID_FAILURES):
             _linux_verify_pidfd(fresh.info, parent.pidfd, parent.pid, self.controls)
             _linux_reopen_pid(self.handles, fresh_root, parent, self.controls, code="PROCESS_DRIFT")
         self._parent(row.ppid)
-        _linux_check_roster(tasks.tasks, partial(_linux_roster, self.scope.tasks, target.pid, self.controls))
+        if self_held is None:
+            _linux_check_roster(tasks.tasks, partial(_linux_roster, self.scope.tasks, target.pid, self.controls))
+        else:
+            _linux_verify_fresh_self_roster(self.handles, fresh_pid, self.scope.tasks, self_held, tasks, self.controls)
         with _linux_holding() as executable:
             _linux_hold_executable(executable, target.directory, self.controls, expected=snapshot.executable_vnode)
         return snapshot, _linux_retain_cwd(self.cwd_text, self.budget)
@@ -3224,6 +3238,14 @@ def _linux_collect_metadata(
             snapshot, cwd = capture.finish(tasks)
     finally:
         budget.available_held_fds += _LINUX_METADATA_HELD_FDS
+    return _linux_finish_metadata_sample(snapshot, cwd, tasks, controls, budget)
+
+
+def _linux_finish_metadata_sample(
+    snapshot: _LinuxMetadataRound, cwd: Path | None, tasks: _LinuxTaskSample,
+    controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+) -> _LinuxProcessMetadataSample:
+    """在原生关闭后以 snapshot、cwd、tasks 构造共享预算内的结果，失证抛固定错误。"""
     controls.check()
     start, credentials, parent = _linux_build_start_identities(snapshot, controls, budget)
     result = _LinuxProcessMetadataSample(snapshot, cwd, tasks, start, credentials, parent)
@@ -3343,36 +3365,57 @@ def _linux_verify_self_task_sources(
                         raise _LinuxTaskSourceError(code)
 
 
-def _linux_finish_self_task_source(
-    handles: list[int], scope: _LinuxTaskScope, observer: _LinuxMetadataObserver,
-    held: dict[int, _LinuxSelfTaskHold], sample: _LinuxTaskSample, controls: _LinuxCheckpoint,
-) -> None:
-    """在 scope 与 held 仍有效时复验实际调用者和 fresh 来源，变化时抛固定错误。"""
+def _linux_verify_self_caller(observer: _LinuxMetadataObserver, controls: _LinuxCheckpoint) -> None:
+    """核对实际 PID/TID 仍等于 observer，无返回，变化时抛 SELF_UNPROVEN。"""
     code = "SELF_UNPROVEN"
     pid = _linux_native(controls, os.getpid, code=code)
     tid = _linux_native(controls, threading.get_native_id, code=code)
     if type(pid) is not int or pid != observer.pid or type(tid) is not int or tid != observer.tid:
         raise _LinuxTaskSourceError(code)
-    fresh_root = _linux_fresh_root(handles, scope, controls)
-    fresh_observer = _linux_open_metadata_observer(handles, fresh_root, pid, controls, before=observer)
-    with _linux_reclassify_proc("PROCFS_DRIFT"):
-        _linux_verify_pidfd(fresh_observer.info, scope.target.pidfd, pid, controls)
-        fresh_pid = _linux_reopen_pid(handles, fresh_root, scope.target, controls, code="PROCFS_DRIFT")
-    with _linux_reclassify_proc("TASK_ROSTER_DRIFT"):
-        fresh_tasks, _ = _linux_open_proc_slot(handles, fresh_pid, "task", controls, directory=True, code="TASK_ROSTER_DRIFT")
-    if _linux_self_proc_identity(scope.tasks, controls) != _linux_self_proc_identity(fresh_tasks, controls):
-        raise _LinuxTaskSourceError("TASK_ROSTER_DRIFT")
+
+
+def _linux_verify_fresh_self_roster(
+    handles: list[int], fresh_pid: int, tasks: int, held: dict[int, _LinuxSelfTaskHold],
+    sample: _LinuxTaskSample, controls: _LinuxCheckpoint,
+) -> None:
+    """以现有 fresh_pid 核对 tasks、held 四源及 sample roster，变化时抛固定错误。"""
+    code = "TASK_ROSTER_DRIFT"
+    with _linux_reclassify_proc(code):
+        fresh_tasks, _ = _linux_open_proc_slot(handles, fresh_pid, "task", controls, directory=True, code=code)
+    if _linux_self_proc_identity(tasks, controls) != _linux_self_proc_identity(fresh_tasks, controls):
+        raise _LinuxTaskSourceError(code)
     _linux_verify_self_task_sources(fresh_tasks, held, controls)
-    _linux_check_roster(sample.tasks, partial(_linux_read_held_self_roster, scope.tasks, held, controls))
+    _linux_check_roster(sample.tasks, partial(_linux_read_held_self_roster, tasks, held, controls))
 
 
-def _read_linux_self_task_source(*, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1) -> _LinuxTaskSample:
-    """见证当前内核调用者的完整 task/FD 双轮，使用共享预算，失证抛固定错误。"""
-    _linux_validate_task_controls(controls)
-    _linux_metadata_profile(controls)
-    pid = _linux_native(controls, os.getpid, code="SELF_UNPROVEN")
+def _linux_finish_self_task_source(
+    handles: list[int], scope: _LinuxTaskScope, observer: _LinuxMetadataObserver,
+    held: dict[int, _LinuxSelfTaskHold], sample: _LinuxTaskSample, controls: _LinuxCheckpoint,
+) -> None:
+    """在 scope 与 held 仍有效时复验实际调用者和 fresh 来源，变化时抛固定错误。"""
+    _linux_verify_self_caller(observer, controls)
+    fresh_root = _linux_fresh_root(handles, scope, controls)
+    fresh_observer = _linux_open_metadata_observer(handles, fresh_root, observer.pid, controls, before=observer)
+    with _linux_reclassify_proc("PROCFS_DRIFT"):
+        _linux_verify_pidfd(fresh_observer.info, scope.target.pidfd, observer.pid, controls)
+        fresh_pid = _linux_reopen_pid(handles, fresh_root, scope.target, controls, code="PROCFS_DRIFT")
+    _linux_verify_fresh_self_roster(handles, fresh_pid, scope.tasks, held, sample, controls)
+
+
+def _linux_self_pid(controls: _LinuxCheckpoint) -> int:
+    """用 controls 取得实际 PID，返回 exact 正 INT31，失证抛 SELF_UNPROVEN。"""
+    code = "SELF_UNPROVEN"
+    pid = _linux_native(controls, os.getpid, code=code)
     if type(pid) is not int or not 1 <= pid <= _LINUX_TASK_MAX_I31:
-        raise _LinuxTaskSourceError("SELF_UNPROVEN")
+        raise _LinuxTaskSourceError(code)
+    return pid
+
+
+@contextmanager
+def _linux_hold_self_scope(
+    pid: int, controls: _LinuxCheckpoint, budget: _StrictProcessReadBudgetV1,
+) -> Iterator[tuple[list[int], _LinuxTaskScope, _LinuxMetadataObserver, dict[int, _LinuxSelfTaskHold]]]:
+    """为已核 pid 预留 budget，持有 scope 及全部线程源，失证时清理并抛固定错误。"""
     if budget.available_held_fds < _LINUX_SELF_BASE_HELD_FDS:
         raise _LinuxTaskSourceError("RESOURCE_LIMIT")
     budget.available_held_fds -= _LINUX_SELF_BASE_HELD_FDS
@@ -3393,12 +3436,49 @@ def _read_linux_self_task_source(*, controls: _LinuxTaskControls, budget: _Stric
             budget.available_held_fds -= task_fds
             reserved_tasks = task_fds
             held = _linux_prepare_self_tasks(handles, scope.tasks, rows, controls)
-            sample = _linux_sample(
-                pid, partial(_linux_read_held_self_roster, scope.tasks, held, controls),
-                partial(_linux_scan_held_self_task, held, controls, budget=budget), controls,
-            )
-            _linux_finish_self_task_source(handles, scope, observer, held, sample, controls)
+            yield handles, scope, observer, held
     finally:
         budget.available_held_fds += _LINUX_SELF_BASE_HELD_FDS + reserved_tasks
+
+
+def _read_linux_self_task_source(*, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1) -> _LinuxTaskSample:
+    """见证当前内核调用者的完整 task/FD 双轮，使用共享预算，失证抛固定错误。"""
+    _linux_validate_task_controls(controls)
+    _linux_metadata_profile(controls)
+    pid = _linux_self_pid(controls)
+    with _linux_hold_self_scope(pid, controls, budget) as (handles, scope, observer, held):
+        sample = _linux_sample(
+            pid, partial(_linux_read_held_self_roster, scope.tasks, held, controls),
+            partial(_linux_scan_held_self_task, held, controls, budget=budget), controls,
+        )
+        _linux_finish_self_task_source(handles, scope, observer, held, sample, controls)
     controls.check()
     return sample
+
+
+def _read_linux_self_metadata_source(
+    *, controls: _LinuxTaskControls, budget: _StrictProcessReadBudgetV1,
+) -> _LinuxProcessMetadataSample:
+    """以 controls 和同一 budget 采集当前进程完整局部元数据，失证抛固定进程观察错误。"""
+    known_pid: int | None = None
+    try:
+        _linux_validate_task_controls(controls)
+        initial = _LinuxMetadataControls(controls, None)
+        _linux_metadata_profile(initial)
+        pid = _linux_self_pid(initial)
+        known_pid = pid
+        checkpoint = _LinuxMetadataControls(controls, pid)
+        with _linux_hold_self_scope(pid, checkpoint, budget) as (handles, scope, _, held):
+            capture = _LinuxMetadataCapture(handles, scope, checkpoint, budget)
+            capture.prepare_parent(held[pid].row)
+            # 原元数据临时句柄只可在每个 raw FD 窗口外生存。
+            tasks = _linux_sample(
+                pid, partial(_linux_read_held_self_roster, scope.tasks, held, checkpoint),
+                partial(_linux_scan_held_self_task, held, checkpoint, budget=budget), checkpoint,
+                capture_metadata=capture.capture, recheck_metadata_view=capture.recheck_view,
+            )
+            snapshot, cwd = capture.finish(tasks, self_held=held)
+        return _linux_finish_metadata_sample(snapshot, cwd, tasks, checkpoint, budget)
+    except _LinuxTaskSourceError as error:
+        code = error.code
+    raise StrictProcessObservationErrorV1(detail_code=code, pid=known_pid, tid=None, fd=None)

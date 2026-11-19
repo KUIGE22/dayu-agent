@@ -1185,6 +1185,21 @@ sudo /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/python
 峰值、关闭以及 worker 复制表随有界退出释放。宿主便携回归也核对预算边界、末次来源
 复验和关闭错误。回执只记录固定结果，验收范围为 Linux 内部 self task/FD 证据。
 
+### F0_CORE P3 Linux 同次 self 元数据
+
+沿用同一隔离客体、只读候选和无特权身份，连续运行三次。
+
+```bash
+sudo /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/python3 -I -B -c "$bootstrap" "$candidate" "$candidate/$fixture" --native-self-metadata
+```
+
+从真实非 leader 调用的两轮内核观测核对实际父的两个持续持有句柄、原始 FD 表、目标和
+父的 BOOT/START 与四元凭据、NFC cwd，以及运行文件的完整 SHA-256 和 ARM64 架构。
+元数据临时句柄均在原始 FD 窗口外回收，窗口中的独立父对照只走预先打开的匿名 socket。
+末次只执行一组 fresh 对照，运行文件仅核 O_PATH。真实 A 完成后切换工作目录的反例要求
+B 仍读取完整运行文件、在访问 B 的原始 FD 槽前拒绝。便携回归核对父准备、两轮和末次
+失证、原费用保留与关闭优先级。验收范围为同一次 Linux 内部 self 元数据。
+
 ### F0_CORE P3 参数缓冲交接
 
 `tests/test_process_liveness.py` 的 S3a 用例向生产接管函数交付固定合成缓冲。
