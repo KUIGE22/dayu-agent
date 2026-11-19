@@ -2,8 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from io import BytesIO
+import json
+from math import isfinite
 import re
+from struct import unpack
 from typing import Callable, Iterable, Literal, TypeVar, cast
 
 HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1: tuple[str, ...] = (
@@ -53,7 +57,7 @@ HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1: tuple[str, ...] = (
     "INTERNAL_FINALIZE_RECEIPT_SEGMENT_ROTATION_V1",
 )
 _COMPILED_READ_IDS = (
-    "SCHEMA_VERIFY_V3", "WRITER_STATE_READ_V1",
+    "SCHEMA_VERIFY_V3", "WRITER_STATE_READ_V1", "RUN_READ_V1", "RUN_LIST_V1",
     "SESSION_READ_V1", "SESSION_LIST_V1", "CONCURRENCY_READ_V1",
     "PENDING_TURN_READ_V1", "PENDING_TURN_LIST_V1",
 )
@@ -644,6 +648,112 @@ class DeliveryContextV1:
     chat_key: str | None = None
     wechat_runtime_identity: str | None = None
     filtered: bool | None = None
+
+
+_DELIVERY_FIELDS = (
+    "delivery_channel", "delivery_target", "delivery_thread_id", "delivery_group_id", "interactive_key",
+    "chat_key", "wechat_runtime_identity", "filtered",
+)
+_DeliveryMetadata = dict[str, str | bool]
+
+
+def _single_json_record(raw: str) -> None:
+    """识别字符串外的结构，避免深度或数组进入 JSON 解码器。
+
+    Args:
+        raw: 已通过严格 UTF-8 上限的物理 metadata。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 不可能是单层 JSON 对象的结构。
+    """
+    in_string = False
+    escaped = False
+    opened = False
+    closed = False
+    separators = 0
+    for char in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            _schema_require(not opened)
+            opened = True
+        elif char == "}":
+            _schema_require(opened and not closed)
+            closed = True
+        elif char == ",":
+            # 没有嵌套容器时，引号外的分隔符限制 decoder 的原始成员分配。
+            separators += 1
+            _schema_require(separators < len(_DELIVERY_FIELDS))
+        elif char in "[]":
+            raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    _schema_require(opened and closed and not in_string)
+
+
+def _reject_json_number(_source: str) -> None:
+    """拒绝数字和 JSON 扩展常量，避免数值解析消耗。
+
+    Args:
+        _source: 标准库找到的原 token，不传播其内容。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 原 metadata 不接受数值。
+    """
+    raise HostStoreOperationReadError("SCHEMA_DRIFT")
+
+
+def _checked_delivery_pairs(values: list[tuple[str, str | bool | None]]) -> _DeliveryMetadata:
+    """按原 JSON 成员验键、去重和严格类型。
+
+    Args:
+        values: 标准库已完成转义解码的单层成员。
+    Returns:
+        所有真实存在且已规范的交付上下文字段。
+    Raises:
+        HostStoreOperationReadError: 未知、重复、错误类型或非规范标量。
+    """
+    _schema_require(len(values) <= len(_DELIVERY_FIELDS))
+    result: _DeliveryMetadata = {}
+    for key, value in values:
+        _schema_require(key in _DELIVERY_FIELDS and key not in result)
+        if key == "filtered":
+            _schema_require(type(value) is bool)
+        else:
+            _bounded_text(value, _OBSERVATION_LONG_TEXT_CAP, trimmed=True)
+        result[key] = cast(str | bool, value)
+    return result
+
+
+def _read_delivery_metadata(raw: str) -> DeliveryContextV1:
+    """从可信列的有界 JSON 拆出八个原观察字段。
+
+    Args:
+        raw: 已验证原物理 TEXT 及严格 UTF-8 cap。
+    Returns:
+        原规范上下文，无任何推测或变形。
+    Raises:
+        HostStoreOperationReadError: JSON、嵌套、字段或语义失配。
+    """
+    _single_json_record(raw)
+    try:
+        values = cast(_DeliveryMetadata, json.loads(
+            raw, object_pairs_hook=_checked_delivery_pairs,
+            parse_int=_reject_json_number, parse_float=_reject_json_number, parse_constant=_reject_json_number,
+        ))
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise HostStoreOperationReadError("SCHEMA_DRIFT") from None
+    return DeliveryContextV1(
+        *[cast(str | None, values.get(name)) for name in _DELIVERY_FIELDS[:-1]],
+        filtered=cast(bool | None, values.get("filtered")),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1783,3 +1893,587 @@ def decode_host_store_concurrency_read_response_v1(raw: bytes) -> HostStoreConcu
     records = _unpack_observation_list(reader, selection, _read_lane_row)
     _validate_lane_selection(selection, len(records))
     return HostStoreConcurrencyReadResponseV1(cast(Literal["ONE_LANE", "ALL_LANES"], selection), records)
+
+
+_RUN_ID_EXACT = "EXACT_ID"
+_RUN_FILTERED = "FILTERED"
+_RUN_ACTIVE = "ACTIVE"
+_RUN_ACTIVE_FOR_OWNER = "ACTIVE_FOR_OWNER"
+_RUN_PENDING = "outcome_pending_commit"
+_RUN_ACTIVE_STATES = ("created", "queued", "running")
+_RUN_TERMINAL_STATES = ("succeeded", "failed", "cancelled", "unsettled")
+_RUN_STATES = (*_RUN_ACTIVE_STATES, *_RUN_TERMINAL_STATES, _RUN_PENDING)
+_RUN_CANCEL_REASONS = ("user_cancelled", "timeout")
+_RUN_CANCEL_LINEAGES = ("NONE", "V1", "LEGACY_TERMINAL")
+_RUN_CANCEL_ID_CAP = 128
+_RUN_ERROR_CAP = 65_536
+_RUN_START_WIDTH = 8
+_RUN_ROOT_WIDTH = 32
+_RUN_ROWS_DOMAIN = b"DAYU_HOST_STORE_RUN_PUBLIC_ROWS_V1\0"
+_RunScalar = str | int | bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunReadRequestV1:
+    """按原运行 ID 精确观察普通可见记录。"""
+
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunListFilteredRequestV1:
+    """各过滤条件独立可空的普通运行列表。"""
+
+    session_id: str | None = None
+    state: str | None = None
+    service_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunListActiveRequestV1:
+    """列出普通可见且满足原 ACTIVE 集的运行。"""
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunListActiveForOwnerRequestV1:
+    """用实际原启动位型及 boot 字符串过滤指定 owner。"""
+
+    owner_pid: int
+    owner_start: bytes | None = None
+    owner_boot: str | None = None
+
+
+HostStoreRunListRequestV1 = (
+    HostStoreRunListFilteredRequestV1 | HostStoreRunListActiveRequestV1 | HostStoreRunListActiveForOwnerRequestV1
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRecordV1:
+    """公开精确十九列运行结果，保留已存原文本和 REAL 位型。"""
+
+    run_id: str
+    session_id: str | None
+    service_type: str
+    scene_name: str | None
+    state: str
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+    error_summary: str | None
+    cancel_requested_at: str | None
+    cancel_requested_reason: str | None
+    first_cancel_request_id: str | None
+    cancel_request_lineage: str
+    cancel_reason: str | None
+    owner_pid: int
+    owner_process_start_time: bytes | None
+    owner_boot_id: str | None
+    metadata_json: str
+    row_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RunObservationResponseV1:
+    """两种操作共用的六字段无授权观察 body。"""
+
+    rows: tuple[RunRecordV1, ...]
+    row_root_sha256: bytes
+    observed_writer_epoch: int
+    observed_writer_root_sha256: bytes
+
+    @property
+    def count(self) -> int:
+        """读取与实际 rows 一致的已测条数。
+
+        Returns:
+            当前按序结果的非负长度。
+        Raises:
+            无。
+        """
+        return len(self.rows)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunReadResponseV1(_RunObservationResponseV1):
+    """按 ID 读回的零或一条公开记录和 writer 观察。"""
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreRunListResponseV1(_RunObservationResponseV1):
+    """在一次快照中按原生顺序读回的完整公开列表。"""
+
+
+class _RunReader(_ObservationReader):
+    """沿用观察键校验，只在 RUN 固定字段支持精确宽度 bstr。"""
+
+    def fixed_bytes(self, key: int, width: int, *, nullable: bool = False) -> bytes | None:
+        """读取 RUN 指定位置的有界 bstr。
+
+        Args:
+            key: 期望的唯一整数键。
+            width: bstr 的字面宽度。
+            nullable: 当前字段允许原 CBOR null。
+        Returns:
+            原 bstr 或 null。
+        Raises:
+            HostStoreOperationReadError: 键、类型、宽度或最短头不符。
+        """
+        self.key(key)
+        if nullable and self.is_null():
+            return None
+        self.require(self.count(2, width) == width)
+        return self._take(width)
+
+
+def _run_map(values: tuple[_RunScalar, ...]) -> bytes:
+    """编码 RUN 固定顺序的有限纯标量 map。
+
+    Args:
+        values: 已验 0 起始的原 RUN wire 字段。
+    Returns:
+        最短规范 map 字节。
+    Raises:
+        无。调用方先限定字段。
+    """
+    return _header(5, len(values)) + b"".join(
+        bytes((i,)) + (_encode_scalar(value) if isinstance(value, bytes) else _obs_scalar(value))
+        for i, value in enumerate(values)
+    )
+
+
+def _run_start_value(value: bytes | None, error_code: HostStoreOperationReadErrorCode) -> float | None:
+    """从 exact big-endian binary64 取得原数值供真实 owner 比较。
+
+    Args:
+        value: RUN 所属的原 bstr8 或合法 null。
+        error_code: 当前请求或物理响应的固定错误。
+    Returns:
+        原数值，保留实际符号零。
+    Raises:
+        HostStoreOperationReadError: 类型、宽度、有限性或非负性不成立。
+    """
+    if value is None:
+        return None
+    if not _is_bytes(value, _RUN_START_WIDTH):
+        raise HostStoreOperationReadError(error_code)
+    result = cast(float, unpack(">d", value)[0])
+    if not isfinite(result) or result < 0:
+        raise HostStoreOperationReadError(error_code)
+    return result
+
+
+def encode_host_store_run_read_request_v1(request: HostStoreRunReadRequestV1) -> bytes:
+    """核对并编码 EXACT_ID 请求。
+
+    Args:
+        request: 精确 RUN_READ 请求。
+    Returns:
+        原规范 CBOR map。
+    Raises:
+        HostStoreOperationReadError: 请求类型或 ID 漂移。
+    """
+    _request_require(type(request) is HostStoreRunReadRequestV1)
+    _request_id(request.run_id)
+    return _run_map((1, _RUN_ID_EXACT, request.run_id))
+
+
+def decode_host_store_run_read_request_v1(raw: bytes) -> HostStoreRunReadRequestV1:
+    """严格解码 EXACT_ID，保留原 ID。
+
+    Args:
+        raw: 有界请求字节。
+    Returns:
+        验过的 EXACT_ID 请求。
+    Raises:
+        HostStoreOperationReadError: 请求字节或标识不合法。
+    """
+    reader = _RunReader(raw, error_code="INVALID_REQUEST")
+    _request_require(type(raw) is bytes and len(raw) <= _OBSERVATION_REQUEST_CAP)
+    _request_require(reader.envelope(3) == (3, _RUN_ID_EXACT))
+    result = HostStoreRunReadRequestV1(cast(str, reader.scalar(2)))
+    reader.finish()
+    encode_host_store_run_read_request_v1(result)
+    return result
+
+
+def encode_host_store_run_list_request_v1(request: HostStoreRunListRequestV1) -> bytes:
+    """核对三个 RUN_LIST 请求分支并按原字段编码。
+
+    Args:
+        request: 闭合列表请求。
+    Returns:
+        原序确定性 CBOR map。
+    Raises:
+        HostStoreOperationReadError: 分支、标识、PID 或 REAL 不合法。
+    """
+    if type(request) is HostStoreRunListActiveRequestV1:
+        return _run_map((1, _RUN_ACTIVE))
+    if type(request) is HostStoreRunListFilteredRequestV1:
+        _request_id(request.session_id, nullable=True)
+        _request_id(request.service_type, nullable=True)
+        _request_require(request.state is None or (type(request.state) is str and request.state in _RUN_STATES))
+        return _run_map((1, _RUN_FILTERED, request.session_id, request.state, request.service_type))
+    if type(request) is not HostStoreRunListActiveForOwnerRequestV1:
+        raise HostStoreOperationReadError("INVALID_REQUEST")
+    _request_require(_in_range(request.owner_pid, 1, _I64_MAX))
+    _run_start_value(request.owner_start, "INVALID_REQUEST")
+    _request_id(request.owner_boot, nullable=True)
+    return _run_map((1, _RUN_ACTIVE_FOR_OWNER, request.owner_pid, request.owner_start, request.owner_boot))
+
+
+def decode_host_store_run_list_request_v1(raw: bytes) -> HostStoreRunListRequestV1:
+    """严格解码三个闭合列表分支。
+
+    Args:
+        raw: 有界请求字节。
+    Returns:
+        验过的固定请求分支。
+    Raises:
+        HostStoreOperationReadError: 非规范原字节或字段。
+    """
+    _request_require(type(raw) is bytes and len(raw) <= _OBSERVATION_REQUEST_CAP)
+    reader = _RunReader(raw, error_code="INVALID_REQUEST")
+    size, kind = reader.envelope(5)
+    result: HostStoreRunListRequestV1
+    if (size, kind) == (2, _RUN_ACTIVE):
+        result = HostStoreRunListActiveRequestV1()
+    elif (size, kind) == (5, _RUN_FILTERED):
+        result = HostStoreRunListFilteredRequestV1(
+            cast(str | None, reader.scalar(2)),
+            cast(str | None, reader.scalar(3, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+            cast(str | None, reader.scalar(4)),
+        )
+    elif (size, kind) == (5, _RUN_ACTIVE_FOR_OWNER):
+        result = HostStoreRunListActiveForOwnerRequestV1(
+            cast(int, reader.scalar(2)), reader.fixed_bytes(3, _RUN_START_WIDTH, nullable=True),
+            cast(str | None, reader.scalar(4)),
+        )
+    else:
+        raise HostStoreOperationReadError("INVALID_REQUEST")
+    reader.finish()
+    encode_host_store_run_list_request_v1(result)
+    return result
+
+
+def _validate_run_times(row: RunRecordV1) -> None:
+    """校验原有区时间和实际状态约束，保持字面值不变。
+
+    Args:
+        row: 原公开十九列。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 状态时间或时序不自洽。
+    """
+    for value in (row.created_at, row.started_at, row.completed_at, row.cancel_requested_at):
+        if value is not None:
+            _validate_observation_time(value)
+    _schema_require(type(row.created_at) is str)
+    _schema_require((row.state in _RUN_TERMINAL_STATES) == (row.completed_at is not None))
+    if row.state in ("running", "failed", _RUN_PENDING):
+        _schema_require(row.started_at is not None)
+    if row.state in ("created", "queued"):
+        _schema_require(row.started_at is None)
+    try:
+        created = datetime.fromisoformat(row.created_at)
+        started = datetime.fromisoformat(row.started_at) if row.started_at is not None else None
+        completed = datetime.fromisoformat(row.completed_at) if row.completed_at is not None else None
+        cancel = datetime.fromisoformat(row.cancel_requested_at) if row.cancel_requested_at is not None else None
+        _schema_require(started is None or started >= created)
+        _schema_require(completed is None or completed >= (started or created))
+        _schema_require(cancel is None or (cancel >= created and (completed is None or cancel <= completed)))
+    except (OverflowError, ValueError) as error:
+        if isinstance(error, HostStoreOperationReadError):
+            raise
+        raise HostStoreOperationReadError("SCHEMA_DRIFT") from None
+
+
+def _validate_run_row(row: RunRecordV1) -> None:
+    """验证完整公开记录的字段及其原 V3 关系。
+
+    Args:
+        row: 已构造的公开 RUN 原行，无内部可见性。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 原类型、状态、取消谱系或 JSON 不成立。
+    """
+    _schema_require(type(row) is RunRecordV1)
+    for value in (row.run_id, row.service_type):
+        _bounded_text(value, _OBSERVATION_ID_CAP, identifier=True)
+    for value in (row.session_id, row.scene_name, row.owner_boot_id):
+        _bounded_text(value, _OBSERVATION_ID_CAP, nullable=True, identifier=True)
+    _bounded_text(row.error_summary, _RUN_ERROR_CAP, nullable=True, allow_empty=True)
+    _bounded_text(row.first_cancel_request_id, _RUN_CANCEL_ID_CAP, nullable=True, identifier=True)
+    _schema_require(type(row.state) is str and row.state in _RUN_STATES)
+    _schema_require(type(row.cancel_request_lineage) is str and row.cancel_request_lineage in _RUN_CANCEL_LINEAGES)
+    for value in (row.cancel_requested_reason, row.cancel_reason):
+        _schema_require(value is None or (type(value) is str and value in _RUN_CANCEL_REASONS))
+    requested = row.cancel_requested_at is not None and row.cancel_requested_reason is not None
+    if row.cancel_request_lineage == "NONE":
+        _schema_require(row.cancel_requested_at is None and row.cancel_requested_reason is None and row.first_cancel_request_id is None)
+    elif row.cancel_request_lineage == "V1":
+        _schema_require(requested and row.first_cancel_request_id is not None)
+    else:
+        _schema_require(requested and row.first_cancel_request_id is None and row.state in _RUN_TERMINAL_STATES)
+    _schema_require(row.state == "cancelled" or row.cancel_reason is None)
+    _schema_require(_in_range(row.owner_pid, 1, _I64_MAX) and _in_range(row.row_version, 0, _I64_MAX))
+    _run_start_value(row.owner_process_start_time, "SCHEMA_DRIFT")
+    _validate_run_times(row)
+    _bounded_text(row.metadata_json, _OBSERVATION_LONG_TEXT_CAP)
+    _read_delivery_metadata(row.metadata_json)
+
+
+def _encode_run_row(row: RunRecordV1) -> bytes:
+    """按原 DDL 顺序验证并编码十九列。
+
+    Args:
+        row: 一个公开运行记录。
+    Returns:
+        精确十九键规范 map。
+    Raises:
+        HostStoreOperationReadError: 原物理投影或 wire 语义错。
+    """
+    _validate_run_row(row)
+    return _run_map((
+        row.run_id, row.session_id, row.service_type, row.scene_name, row.state, row.created_at, row.started_at,
+        row.completed_at, row.error_summary, row.cancel_requested_at, row.cancel_requested_reason,
+        row.first_cancel_request_id, row.cancel_request_lineage, row.cancel_reason, row.owner_pid,
+        row.owner_process_start_time, row.owner_boot_id, row.metadata_json, row.row_version,
+    ))
+
+
+def _read_run_row(reader: _RunReader) -> RunRecordV1:
+    """消费且验证一个有界且严格定序的 RUN 记录。
+
+    Args:
+        reader: 位于下一原行开头的响应读取器。
+    Returns:
+        验过的公开原字段。
+    Raises:
+        HostStoreOperationReadError: 字段不规范或原行不成立。
+    """
+    reader.require(reader.count(5, 19) == 19)
+    row = RunRecordV1(
+        cast(str, reader.scalar(0)), cast(str | None, reader.scalar(1)), cast(str, reader.scalar(2)),
+        cast(str | None, reader.scalar(3)), cast(str, reader.scalar(4, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str, reader.scalar(5, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(6, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(7, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(8, text_cap=_RUN_ERROR_CAP)),
+        cast(str | None, reader.scalar(9, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(10, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(11, text_cap=_RUN_CANCEL_ID_CAP)),
+        cast(str, reader.scalar(12, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(str | None, reader.scalar(13, text_cap=_OBSERVATION_SHORT_TEXT_CAP)),
+        cast(int, reader.scalar(14)), reader.fixed_bytes(15, _RUN_START_WIDTH, nullable=True),
+        cast(str | None, reader.scalar(16)), cast(str, reader.scalar(17, text_cap=_OBSERVATION_LONG_TEXT_CAP)),
+        cast(int, reader.scalar(18)),
+    )
+    _validate_run_row(row)
+    return row
+
+
+def _validate_run_observation(epoch: int, writer_root: bytes) -> None:
+    """验证现有 writer 观测的形状而非激活资格。
+
+    Args:
+        epoch: 同一 read snapshot 的原 writer epoch。
+        writer_root: 同一行的原 receipt-chain head。
+    Returns:
+        无。
+    Raises:
+        HostStoreOperationReadError: 原形状或 epoch0 头有漂移。
+    """
+    _schema_require(_in_range(epoch, 0, _I64_MAX) and _is_bytes(writer_root, _RUN_ROOT_WIDTH))
+    _schema_require(epoch != 0 or writer_root == _ZERO_HASH)
+
+
+def _run_rows_root(count: int, array: memoryview) -> bytes:
+    """以固定域和精确 array 字节计算公开行根。
+
+    Args:
+        count: 已验证的同一 array 条数。
+        array: 唯一 buffer 中的完整规范 array。
+    Returns:
+        32 字节公开根。
+    Raises:
+        无。上游限定大小。
+    """
+    digest = sha256(_RUN_ROWS_DOMAIN + count.to_bytes(8, "big") + len(array).to_bytes(8, "big"))
+    digest.update(array)
+    return digest.digest()
+
+
+def _accept_run_order(seen: set[str], previous: str | None, row: RunRecordV1) -> str:
+    """核对唯一 ID 与公共可验证的日期原文降序。
+
+    Args:
+        seen: 前序已核的唯一行 ID 集。
+        previous: 前一行原 ASCII 日期文本。
+        row: 当前已验证运行记录。
+    Returns:
+        当前日期文本供下次检查。
+    Raises:
+        HostStoreOperationReadError: 日期重排或重复 ID。
+    """
+    _schema_require(row.run_id not in seen and (previous is None or previous >= row.created_at))
+    seen.add(row.run_id)
+    return row.created_at
+
+
+def _pack_run_observation_v1(
+    rows: Iterable[RunRecordV1], count: int, epoch: int, writer_root: bytes,
+    *, maximum: int, expected_root: bytes | None = None,
+) -> bytes:
+    """逐行有界编码真正公开的完整响应并计算根。
+
+    Args:
+        rows: 同一 snapshot 的公开行或已构造的不可变序列。
+        count: 同条件同 snapshot 的有界 count。
+        epoch: 原 writer epoch。
+        writer_root: 原 receipt chain head。
+        maximum: 当前操作的最大条数。
+        expected_root: 调用公开响应 encoder 时必须核对的原根。
+    Returns:
+        未截断且已验证的回复字节。
+    Raises:
+        HostStoreOperationReadError: 形状、顺序、根漂移或结果超限。
+    """
+    if type(count) is int and count > _OBSERVATION_LIST_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    _schema_require(_in_range(count, 0, maximum))
+    _validate_run_observation(epoch, writer_root)
+    footer = b"\x04" + _encode_scalar(epoch) + b"\x05" + _encode_scalar(writer_root)
+    root_prefix = b"\x03" + _header(2, _RUN_ROOT_WIDTH)
+    suffix_size = len(root_prefix) + _RUN_ROOT_WIDTH + len(footer)
+    with BytesIO() as output:
+        output.write(b"\xa6\x00\x01\x01" + _encode_scalar(count) + b"\x02")
+        array_start = output.tell()
+        output.write(_header(4, count))
+        seen: set[str] = set()
+        previous: str | None = None
+        for row in rows:
+            _schema_require(len(seen) < count)
+            encoded = _encode_run_row(row)
+            previous = _accept_run_order(seen, previous, row)
+            if output.tell() + len(encoded) + suffix_size > _OBSERVATION_RESPONSE_CAP:
+                raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+            output.write(encoded)
+            del encoded, row
+        _schema_require(len(seen) == count)
+        with output.getbuffer() as view, view[array_start:] as array:
+            root = _run_rows_root(count, array)
+        _schema_require(expected_root is None or (_is_bytes(expected_root, _RUN_ROOT_WIDTH) and expected_root == root))
+        output.write(root_prefix + root + footer)
+        return output.getvalue()
+
+
+def _decode_run_observation_v1(
+    raw: bytes, maximum: int,
+) -> tuple[tuple[RunRecordV1, ...], bytes, int, bytes]:
+    """解码精确共同 envelope，用原数组跨度重算公开根。
+
+    Args:
+        raw: 唯一有界响应字节。
+        maximum: 当前 operation 的最大条数。
+    Returns:
+        全部实际 rows、根、writer epoch 及 receipt-chain head。
+    Raises:
+        HostStoreOperationReadError: 结构错、行漂移、根错或资源越界。
+    """
+    _schema_require(type(raw) is bytes)
+    if len(raw) > _OBSERVATION_RESPONSE_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    reader = _RunReader(raw)
+    version_ok = reader.count(5, 6) == 6
+    version = reader.scalar(0)
+    _schema_require(version_ok and type(version) is int and version == 1)
+    count = reader.scalar(1)
+    _schema_require(type(count) is int)
+    count = cast(int, count)
+    if count > _OBSERVATION_LIST_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    _schema_require(0 <= count <= maximum)
+    reader.key(2)
+    array_start = reader.offset
+    _schema_require(reader.count(4, maximum) == count)
+    seen: set[str] = set()
+    previous: str | None = None
+    rows: list[RunRecordV1] = []
+    for _ in range(count):
+        row = _read_run_row(reader)
+        previous = _accept_run_order(seen, previous, row)
+        rows.append(row)
+    array_end = reader.offset
+    root = cast(bytes, reader.fixed_bytes(3, _RUN_ROOT_WIDTH))
+    epoch = cast(int, reader.scalar(4))
+    writer_root = cast(bytes, reader.fixed_bytes(5, _RUN_ROOT_WIDTH))
+    reader.finish()
+    _validate_run_observation(epoch, writer_root)
+    with memoryview(raw) as view, view[array_start:array_end] as array:
+        _schema_require(root == _run_rows_root(count, array))
+    return tuple(rows), root, epoch, writer_root
+
+
+def encode_host_store_run_read_response_v1(response: HostStoreRunReadResponseV1) -> bytes:
+    """核对并编码精确单行读回。
+
+    Args:
+        response: 同快照的不可变 RUN_READ 响应。
+    Returns:
+        规范六键响应。
+    Raises:
+        HostStoreOperationReadError: 类型、根或内容不合。
+    """
+    _schema_require(type(response) is HostStoreRunReadResponseV1 and type(response.rows) is tuple)
+    _schema_require(_is_bytes(response.row_root_sha256, _RUN_ROOT_WIDTH))
+    return _pack_run_observation_v1(
+        response.rows, response.count, response.observed_writer_epoch, response.observed_writer_root_sha256,
+        maximum=1, expected_root=response.row_root_sha256,
+    )
+
+
+def decode_host_store_run_read_response_v1(raw: bytes) -> HostStoreRunReadResponseV1:
+    """从原精确 bytes 解码零或一条记录及 observation。
+
+    Args:
+        raw: 有界 RUN_READ 回复。
+    Returns:
+        已验公开响应。
+    Raises:
+        HostStoreOperationReadError: 行数、元数据或摘要不合。
+    """
+    return HostStoreRunReadResponseV1(*_decode_run_observation_v1(raw, 1))
+
+
+def encode_host_store_run_list_response_v1(response: HostStoreRunListResponseV1) -> bytes:
+    """核对并编码完整 RUN_LIST 回复。
+
+    Args:
+        response: 按 SQLite 原顺序的不可变列表及同快照观察。
+    Returns:
+        不截断的规范六键响应。
+    Raises:
+        HostStoreOperationReadError: 类型、根、内容或容量不合。
+    """
+    _schema_require(type(response) is HostStoreRunListResponseV1 and type(response.rows) is tuple)
+    _schema_require(_is_bytes(response.row_root_sha256, _RUN_ROOT_WIDTH))
+    return _pack_run_observation_v1(
+        response.rows, response.count, response.observed_writer_epoch, response.observed_writer_root_sha256,
+        maximum=_OBSERVATION_LIST_CAP, expected_root=response.row_root_sha256,
+    )
+
+
+def decode_host_store_run_list_response_v1(raw: bytes) -> HostStoreRunListResponseV1:
+    """解码保留完整原顺序及观察的严格 RUN_LIST 回复。
+
+    Args:
+        raw: 有界 RUN_LIST 回复。
+    Returns:
+        已验公开列表。
+    Raises:
+        HostStoreOperationReadError: 规范形状、根或上线不合。
+    """
+    return HostStoreRunListResponseV1(*_decode_run_observation_v1(raw, _OBSERVATION_LIST_CAP))
