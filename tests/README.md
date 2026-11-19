@@ -38,13 +38,13 @@
   - 其中 `tests/fins/test_tool_snapshot_export.py` 负责守住 legacy snapshot 导出入口与当前窄仓储契约的一致性，尤其是快照导出完成后必须能同步回写 processed manifest，避免“文件已落盘但文档不可发现”的测试漂移
 - `tests/integration/`
   - 端到端集成测试
-- `tests/application/test_host_store_v3_schema.py` 使用合成 SQLite 文件核对两种旧库目录、非零空文件头拒绝、v3 事务回滚和独立只读连接读回，并实写验证 escrow 摘要与恢复租约的成组约束。
+- `tests/application/test_host_store_v3_schema.py` 使用合成 SQLite 文件核对两种旧库目录、v3 事务回滚和独立只读连接。覆盖三态物理约束、原 escrow FK 与单向转移，核验早期暂存 V3 仍以原字节拒绝，以及 escrow 摘要和恢复租约的成组约束。
 - `tests/application/test_host_store_v3_schema_fence.py` 使用合成目录和独立 POSIX 进程验证代际锁的首次创建、共享与独占竞争、inode 漂移、进程终止后重新获取、FD 复用及 close-on-exec。
 - `tests/application/test_host_store_legacy_content.py` 用三条独立 SQLite 连接验证源、只读快照和实际备份的内容根，以固定向量校验二进制帧，并覆盖存储类、非规范 UTF-8、非有限 REAL 和中间目录的拒绝路径。
 - `tests/application/test_host_store_legacy_preflight.py` 通过原 writer 生成五表参考行，并用合成坏行覆盖时间、枚举、交付 JSON、恢复快照、租约、旧取消谱系和父链。拒绝前后核对源连接写入计数。
 - `tests/application/test_host_store_legacy_normalization.py` 覆盖补列前后内容证明、SQLite 在线备份独立读回、第二条 DDL 失败回滚和提交前子进程退出的读回。
 - `tests/application/test_host_store_legacy_normalization_receipt.py` 和 `tests/application/test_host_store_legacy_backup.py` 覆盖补列回执先于 SQLite 提交持久化、真实子进程退出后的精确读回、备份清单丢失时停止、A/B/C 快照一致、暂存清理和清单变更拒绝。
-- `tests/application/test_host_store_legacy_rebuild.py` 用同库新建目录核对两种旧库升级，验证首次换表前拒绝复制漂移、交换后故障回滚，以及子进程在实际 SQLite 提交前后退出时的独立读回。
+- `tests/application/test_host_store_legacy_rebuild.py` 对照两种旧库升级、新建目录和原五表逐列值及存储类，验证普通行默认可见、首次换表前拒绝复制及可见性种子漂移、交换后故障回滚，以及实际提交前后子进程退出的独立读回。
 - `tests/application/test_host_store_v3_legacy_admission.py` 用真实 SQLite 验证旧入口拒绝 v3、拒绝仍持有的旧写句柄，并读取尚未 checkpoint 的 WAL 版本。共享启动和工作区 init 的入口测试核对拒绝发生在旧 Host 构造、恢复或配置改写前。
 - `tests/application/test_host_store_v3_maintenance_scope.py` 用冻结向量验证槽位帧和 889 字节维护标记，以真实 POSIX 目录覆盖多字节限额、别名和权限拒绝、跨槽位标记及父目录替换。
 - `tests/application/test_host_store_v3_receipt_archive.py` 用独立 JSON/CBOR 向量核对操作回执的 103 个 Body 键、wrapper 与三类索引，并在临时 SQLite 文件验证原 V3 DDL 物理读回。归档段测试逐字核验四种数组根、索引顺序、完整 SEALED 投影及同段和跨段的 BEGIN 来源，覆盖实际候选与 PREPARE 的 1 GiB 容量边界和计数接缝。运行 `python -m pytest --no-cov tests/application/test_host_store_v3_receipt_archive.py`。

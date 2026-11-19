@@ -10,7 +10,7 @@ from enum import StrEnum
 HOST_STORE_USER_VERSION = 3
 _LEGACY_USER_VERSION = 0
 _CATALOG_SQL = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name"
-_V3_CATALOG_SHA256 = "da0047f565e8daa3906af65ed78120ec39e7ca7bb0e31385e901ec0ea42988d1"
+_V3_CATALOG_SHA256 = "c07bd62f895316d65bce8341c9cdd61ffe299a1c0e51ea0b78c1706a555db750"
 _ZERO_SHA256 = "0" * 64
 _SEED_WRITER_ROW = (
     1, 0, bytes(16), 0, 0, _ZERO_SHA256, _ZERO_SHA256, 0, None, None, None,
@@ -130,6 +130,12 @@ CREATE TABLE "runs" (
     owner_boot_id TEXT CHECK (owner_boot_id IS NULL OR typeof(owner_boot_id)='text'),
     metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (typeof(metadata_json)='text'),
     row_version INTEGER NOT NULL DEFAULT 0 CHECK (typeof(row_version)='integer' AND row_version >= 0),
+    run_visibility TEXT NOT NULL DEFAULT 'ORDINARY' CHECK (
+        typeof(run_visibility)='text' AND run_visibility IN ('ORDINARY','PREPARATION','OUTCOME_VISIBLE')
+    ),
+    CHECK (run_visibility='ORDINARY' OR
+           (run_visibility='PREPARATION' AND state='created' AND row_version=0) OR
+           (run_visibility='OUTCOME_VISIBLE' AND state<>'created' AND row_version>0)),
     CHECK ((cancel_request_lineage='NONE' AND cancel_requested_at IS NULL AND cancel_requested_reason IS NULL AND first_cancel_request_id IS NULL) OR
            (cancel_request_lineage='V1' AND cancel_requested_at IS NOT NULL AND cancel_requested_reason IS NOT NULL AND first_cancel_request_id IS NOT NULL) OR
            (cancel_request_lineage='LEGACY_TERMINAL' AND cancel_requested_at IS NOT NULL AND cancel_requested_reason IS NOT NULL AND first_cancel_request_id IS NULL AND state IN ('succeeded','failed','cancelled','unsettled')))
@@ -677,6 +683,23 @@ INSERT INTO host_store_writer_state(
     '0000000000000000000000000000000000000000000000000000000000000000',
     '0000000000000000000000000000000000000000000000000000000000000000', 'OPEN'
 );
+CREATE TRIGGER runs_visibility_no_direct_publish
+BEFORE INSERT ON main.runs
+WHEN NEW.run_visibility='OUTCOME_VISIBLE'
+BEGIN
+    SELECT RAISE(ABORT,'HOST_STORE_RUN_VISIBILITY_TRANSITION_INVALID');
+END;
+CREATE TRIGGER runs_visibility_promote_only
+BEFORE UPDATE OF run_visibility ON main.runs
+WHEN NEW.run_visibility IS NOT OLD.run_visibility AND NOT (
+    OLD.run_visibility='PREPARATION' AND OLD.state='created' AND OLD.row_version=0 AND
+    NEW.run_visibility='OUTCOME_VISIBLE' AND NEW.state='running' AND NEW.row_version=1 AND
+    NEW.run_id IS OLD.run_id AND
+    EXISTS (SELECT 1 FROM main.run_outcome_escrows AS e WHERE e.run_id=OLD.run_id AND e.state='COLLECTING')
+)
+BEGIN
+    SELECT RAISE(ABORT,'HOST_STORE_RUN_VISIBILITY_TRANSITION_INVALID');
+END;
 PRAGMA user_version = 3;
 """
 
@@ -820,6 +843,7 @@ def verify_host_store_v3_seed(connection: sqlite3.Connection) -> None:
         UNION ALL SELECT 1 FROM main.run_provider_receipts
         UNION ALL SELECT 1 FROM main.host_store_operation_receipts
         UNION ALL SELECT 1 FROM main.host_store_receipt_segments
+        UNION ALL SELECT 1 FROM main.runs WHERE run_visibility <> 'ORDINARY'
         LIMIT 1
         """
     ).fetchone() is not None:
