@@ -1,0 +1,20 @@
+# O16 D.1 补充原生验收终审
+
+**D.1 PASS，开放 H/M/L 为 0/0/0。** 上轮两项必验反例均已补齐。D.2 同一混合 cohort 的实际受保护 BUY、Q21、O15/O44 后推及终态并发冷还原继续待验。 [上一轮报告](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/o16-d1-final-review.md>)
+
+| 核对项 | 实物结果 |
+|---|---|
+| 冻结基线 | HEAD `69ce7ca7199711d7e8db5f98eef5f10ae1b2f9c1`，tree `996d1696dc0f2285c8a5f4eb0873aeb72993f988`。11 个文件与清单一致 |
+| 补测差量 | 上一轮通过版到本轮补测仅改变测试文件，SHA-256 `ba4a4156afbfc6555b7934a196c30d12986ae59211968f78dbc1fa33d814efea`。清单 SHA-256 `567f959479eb10a1fd2636f254a37da59356f050c207246bd8e2e60f8347c2f9` |
+| 原生终态 | 隔离 PostgreSQL 16.14，合成数据，真实节点 1 项在 887.94 秒通过，退出码 0，无跳过。日志 SHA-256 `b10284cfab949c2b3084fb1c591cd54d04423577c1643402580df0c58cf2b630` |
+| 前后核对 | 前后校验日志相同，SHA-256 `e7563a9e61d0a72820ad8f1da820465a43f4e3fdc7f9e30d0ed1a0b3c44c36a2`。运行及独立观察脚本均与清单匹配 |
+| 业务观察 | 独立物理会话依序见三批发布的 Q22/Q23 总量 3/9、6/12、9/18。观察文件 SHA-256 `c745cc891ea8c2bb8806f6e20582f7366245e00beeedb43cc2bfb62f78a331d1` |
+| 静态与清理 | 测试 Ruff、Pyright 和工作树差异检查通过。专有 profile 清理退出 0，前后 profile、默认 context、context 名单相同 |
+
+[原生终态](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/d1-complete-native.tIKrU4/attempt.k5YdCM/pytest.log>) · [运行源码清单](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/d1-complete-native.tIKrU4/attempt.k5YdCM/source.sha256>) · [独立物理观察](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/d1-complete-native.tIKrU4/attempt.k5YdCM/physical-observations.tsv>) · [清理退出记录](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/d1-complete-native.tIKrU4/cleanup.exit>)
+
+- **M1 已关闭。** 实际 O16 写门在同一回滚事务内分别看到半集、错臂 Q02、Q02 全行及 xmin 保留且由原 V2 重算 Q22/Q23 摘要的 BUY→HOLD，及缺 R21 mark 审批，均返回 `CONFLICT`。原物理行在回滚后不变。缺 LOT 则从真正的捕获载体移除对应 Q74 行，按原函数重算行集，在原库执行只读历史开仓与选仓函数，返回 `23514 / O16_BASELINE_SELL_LOT_LINEAGE_REQUIRED`。原 Q74 全行和 xmin 保留。正常公开入口仍读出原冷回执。已持久化的同域坏工件另由公开读写入口均拒绝。 [回滚事务反例](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/tests/integration/investment/test_b0_shadow_o16_cohort_runtime.py:1024>) · [缺 LOT](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/tests/integration/investment/test_b0_shadow_o16_cohort_runtime.py:1077>) · [持久同域孤儿](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/tests/integration/investment/test_b0_shadow_o16_cohort_runtime.py:911>)
+- **M2 已关闭。** 已装阶段的两道 SQL 门均实跑非 RR、读写模式互换、其他实际登录、伪置 GUC 跨租户及 `SET ROLE` 的确切拒绝码。真实写门拒绝缺原来源审批。在真实前驱 R21 和 Q0 分别变更一项固定函数元数据，原生 CLI 对两次均拒绝，业务全行与运行标记保持原状，末尾恢复同一 OID 完整元数据并健康重入。 [运行门](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/tests/integration/investment/test_b0_shadow_o16_cohort_runtime.py:963>) · [前驱目录](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/tests/integration/investment/test_b0_shadow_o16_cohort_runtime.py:1267>)
+- **文档补丁通过。** 补丁 SHA-256 `e6d645fee003bddf32fb54fbf8c2972396b43344ed71e8f22b5a52a31575dfa0`，独立临时副本应用后 README SHA-256 `abcb9672c0a048894fd8ca466200d86c2f5eebcb67d5ff15284d9445d48b45d7`。两段命令通过 Bash 语法检查，选项与现有 CLI 一致。安装回执来源摘要描述与固定 SQL 有序束、原 G02 bridge 及其 quote 变换的组合计算一致。这是原生终态之后的单一 README 修订。 [文档补丁](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/shadow-business-demo.wryKIJ/o16-prereq-native.Rtzbph/p2a-native.uI8Dtx/q0-owner-native.TaXLkQ/runtime-native.VZ10BD/o16-d1-cli-readme.patch>) · [摘要计算](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/utils/shadow_o16_catalog.py:398>)
+
+本次仅核对现有源码和验收结果，并在临时副本复核文档补丁。
