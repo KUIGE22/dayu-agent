@@ -452,7 +452,7 @@ unset DAYU_SHADOW_R21_REVIEW_DSN
 
 审批 Q03 前收盘时，使用 `approve-reference` 及实际 Q03 manifest 摘要。合格单元需要同范围的
 `--decision-slot-id`，原不合格缺价且原覆盖证据完整时省略该参数。成功返回实际已提交的父键、摘要和批准时刻。
-此入口可审批 R21，O16 三臂材料化由后续运行门提供。
+此入口可审批 R21。三臂材料化由同一合成库的 O16 专用运行登录执行。
 
 #### 安装并发布 Q0 成交配置
 
@@ -472,6 +472,37 @@ python -B -m utils.install_shadow_o16_q0_owner install \
 `--source-file` 和 `--inline-sha256`。然后由发行者运行 `activate`。首次激活省略三个
 `--expected-*` 参数，之后传入实际当前规则、配置和行版本。各命令仅返回已提交的安全摘要。
 激活后新原请求会绑定该版本，历史请求继续使用初次绑定的配置。
+
+#### 发布三臂 O16 基线
+
+使用已安装 R21、已启用原 Q0 配置且来源审批完整的专用合成库。
+安装通过原部署管理登录，运行通过 R21 安装时绑定的独立 O16 运行登录。
+
+```bash
+export DAYU_SHADOW_O16_RUNTIME_INSTALL_DSN='<专用合成库部署 DSN>'
+python -B -m utils.install_shadow_o16_runtime \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID"
+unset DAYU_SHADOW_O16_RUNTIME_INSTALL_DSN
+```
+
+成功输出 `SHADOW_O16_RUNTIME_INSTALLED` 及装配来源摘要，覆盖固定 SQL 执行顺序和原 G02 编码变换。同版重入只读复核。
+用已有的已批准实验和 C13 批次执行三臂发布。
+
+```bash
+export DAYU_SHADOW_O16_RUNTIME_DSN='<已绑定的 O16 运行登录 DSN>'
+python -B -m dayu.investment.storage.postgres_shadow_o16 materialize \
+  --database dayu_shadow_research --tenant-id "$SHADOW_TENANT_ID" \
+  --experiment-id "$EXPERIMENT_ID" --experiment-version "$EXPERIMENT_VERSION" \
+  --experiment-config-sha256 "$EXPERIMENT_CONFIG_SHA256" \
+  --decision-batch-id "$DECISION_BATCH_ID" --decision-batch-version "$DECISION_BATCH_VERSION" \
+  --decision-batch-sha256 "$DECISION_BATCH_SHA256"
+unset DAYU_SHADOW_O16_RUNTIME_DSN
+```
+
+成功返回经新物理只读事务核实的 `FOUND` JSON，含原三臂 Q22/Q23 标识、动作和两份 Q02 摘要。
+用相同参数把 `materialize` 换为 `read` 可独立核对已持久结果。读取未发布的合法批次时返回
+`ABSENT`，发现持久完整性冲突时返回 `CONFLICT`。
 
 #### 运行隔离影子结算
 

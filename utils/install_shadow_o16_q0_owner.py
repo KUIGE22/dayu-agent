@@ -17,9 +17,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
-from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock, assert_migration_lock
+from dayu.investment.storage.migrations._migration_lock import (
+    _probe,
+    acquire_migration_lock,
+    assert_migration_lock,
+    require_idle_migration_connection,
+)
 from utils import install_shadow_o16_cohort as r21
 from utils import install_shadow_o16_prerequisites as p1
+from utils import shadow_o16_catalog as runtime_catalog
 from utils.install_shadow_research_staging import (
     _DRIVER,
     _NO_PARAMETERS,
@@ -32,6 +38,8 @@ from utils.install_shadow_research_staging import (
 
 _OWNER_DSN = "DAYU_SHADOW_O16_Q0_OWNER_DSN"
 _PUBLISH_DSN = "DAYU_SHADOW_O16_Q0_PUBLISH_DSN"
+# 同原 P10A xact 锁键。会话锁必须先于审批 RR 快照获得。
+_APPROVAL_FENCE = "SELECT pg_catalog.pg_try_advisory_lock(1145133397::integer,1296648018::integer)"
 _PREFIX = "DAYU_SHADOW_Q0_FILL_OWNER_V1"
 _PUBLISHER = "dayu_shadow_fill_publisher"
 _WRITER = "dayu_shadow_fill_artifact_writer"
@@ -257,7 +265,9 @@ def _verify_groups(conn: Connection, oid: int, *, installed: bool) -> None:
         _fail("Q0 预配账号已有角色成员关系")
 
 
-def _verify_owner_catalog(conn: Connection, routines: dict[tuple[str, str], str]) -> str:
+def _verify_owner_catalog(
+    conn: Connection, routines: dict[tuple[str, str], str], *, runtime: runtime_catalog.RuntimeCatalog | None = None,
+) -> str:
     """独立核对源正文、原角色权限和真实触发器，再计算目录摘要。"""
     qualified = sorted(f"{schema}.{name}" for schema, name in routines)
     rows = tuple(conn.execute(_NEW_ROUTINES, {"routines": qualified}))
@@ -332,19 +342,18 @@ def _verify_owner_catalog(conn: Connection, routines: dict[tuple[str, str], str]
     """).scalar_one() != 1:
         _fail("Q0 原唯一当前配置索引不符")
 
-    digest = conn.execute(p1._CATALOG, {"schemas": list(_CATALOG_SCHEMAS), "roles": [_PUBLISHER, _WRITER]}).scalar_one()
-    if not isinstance(digest, str) or fullmatch("[0-9a-f]{64}", digest) is None:
-        _fail("Q0 实物目录摘要缺失")
-    return digest
+    return runtime_catalog.prior_catalog_digest(conn, _CATALOG_SCHEMAS, (_PUBLISHER, _WRITER), runtime)
 
 
-def _r21_state(conn: Connection, tenant: UUID, *, archive: Path, initial: bool) -> tuple[str, set[int]]:
+def _r21_state(
+    conn: Connection, tenant: UUID, *, archive: Path, initial: bool, runtime: runtime_catalog.RuntimeCatalog | None = None,
+) -> tuple[str, set[int]]:
     scripts, functions = r21._read_sources()
     source = _bundle_sha256(scripts)
     predecessor = p1._load_plan(archive)
     p1_marker = conn.execute(r21._P1_MARKER).scalar_one()
     marker = conn.execute(r21._MARKER).scalar_one()
-    catalog = r21._verify_new_catalog(conn, functions)
+    catalog = r21._verify_new_catalog(conn, functions, runtime=runtime)
     if not isinstance(p1_marker, str) or fullmatch(f"{r21._P1_PREFIX}:{predecessor.digest}:[0-9a-f]{{64}}", p1_marker) is None:
         _fail("缺少原 P1 物理前驱")
     if not isinstance(marker, str) or fullmatch(
@@ -407,7 +416,8 @@ def install_shadow_o16_q0_owner(engine: Engine, database: str, archive_root: Pat
         r21_data = None if reentry else conn.execute(_R21_DATA_HASH, {"tenant": tenant}).scalar_one()
         original = p1._read_protected(conn)
         f0 = r21._f0_predecessor(conn)
-        r21_marker, r21_oids = _r21_state(conn, tenant, archive=archive_root, initial=not reentry)
+        runtime = runtime_catalog.verify_installed_runtime(conn, r21._ASSETS, r21._ORDERED_SHA) if reentry else None
+        r21_marker, r21_oids = _r21_state(conn, tenant, archive=archive_root, initial=not reentry, runtime=runtime)
         login = conn.execute(_ROLE, {"login": publisher}).one_or_none()
         if login is None or login[0] in r21_oids:
             _fail("Q0 需要独立非特权发布账号")
@@ -441,11 +451,11 @@ def install_shadow_o16_q0_owner(engine: Engine, database: str, archive_root: Pat
 
         if p1._read_protected(conn) != original or r21._f0_predecessor(conn) != f0:
             _fail("Q0 安装改变原 F0/O15/O44 受保护原定义")
-        if _r21_state(conn, tenant, archive=archive_root, initial=False) != (r21_marker, r21_oids):
+        if _r21_state(conn, tenant, archive=archive_root, initial=False, runtime=runtime) != (r21_marker, r21_oids):
             _fail("Q0 安装改变原 R21 审批或登录范围")
         if not reentry and conn.execute(_R21_DATA_HASH, {"tenant": tenant}).scalar_one() != r21_data:
             _fail("Q0 安装改变原 R21 物理审批")
-        result = _marker_value(publisher, oid, tenant, r21_marker, _verify_owner_catalog(conn, routines))
+        result = _marker_value(publisher, oid, tenant, r21_marker, _verify_owner_catalog(conn, routines, runtime=runtime))
         if not reentry:
             conn.exec_driver_sql(f"COMMENT ON SCHEMA dayu_fill_control IS '{result}'")
         if conn.execute(_MARKER).scalar_one() != result:
@@ -557,7 +567,8 @@ def _verify_engine(engine: Engine, database: str) -> None:
         _fail("Q0 需要明确的专用 PostgreSQL 目标")
 
 
-def _deployment(conn: Connection, database: str, tenant: UUID, *, source_approval: bool) -> tuple[str, int]:
+def _configure_approval_transaction(conn: Connection, database: str, *, source_approval: bool) -> None:
+    """在 conn 首条业务查询前固定 database、原审批隔离级别及部署身份，不符时拒绝。"""
     if source_approval:
         conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE")
         conn.exec_driver_sql("SET LOCAL search_path=pg_catalog")
@@ -569,6 +580,10 @@ def _deployment(conn: Connection, database: str, tenant: UUID, *, source_approva
             _fail("Q0 来源审批需要真实部署根事务")
     else:
         p1._configure_transaction(conn, database, reentry=False)
+
+
+def _deployment(conn: Connection, tenant: UUID) -> tuple[str, int]:
+    """沿已持迁移锁的审批根 conn 重证 tenant 的目录和实际发布身份，不符时拒绝。"""
     login, oid, marker = _read_marker(conn, tenant)
     _, routines = _source()
     r21_marker = conn.execute(r21._MARKER).scalar_one()
@@ -578,7 +593,9 @@ def _deployment(conn: Connection, database: str, tenant: UUID, *, source_approva
         raise ShadowResearchInstallError("Q0 安装绑定漂移")
     _verify_groups(conn, oid, installed=True)
     _hook_rows(conn, _AFTER)
-    if marker != _marker_value(login, oid, tenant, f"{p1_marker}\n{r21_marker}", _verify_owner_catalog(conn, routines)):
+    runtime = runtime_catalog.verify_installed_runtime(conn, r21._ASSETS, r21._ORDERED_SHA)
+    old_catalog = _verify_owner_catalog(conn, routines, runtime=runtime)
+    if marker != _marker_value(login, oid, tenant, f"{p1_marker}\n{r21_marker}", old_catalog):
         _fail("Q0 owner 当前安装目录漂移")
     if conn.execute(_ACTIVE, {"tenant": tenant}).scalar_one_or_none() is not True:
         _fail("Q0 批准需要活跃的已绑定租户")
@@ -1048,6 +1065,39 @@ def _publish_or_activate(conn: Connection, args: Namespace) -> dict[str, object]
     return result
 
 
+def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, object]:
+    """在同一物理连接先围住迁移，再提交 args 的原 Q0 审批。锁、事务或审批失败时报错。"""
+    if not isinstance(engine.pool, NullPool):
+        _fail("Q0 审批需要独立物理连接")
+    source_approval = args.operation == "approve-source"
+    with engine.connect() as conn:
+        driver = require_idle_migration_connection(conn)
+        # 前置 RC 根只验证原数据库/部署身份与锁，未读取任何审批事实。
+        with conn.begin():
+            p1._configure_transaction(conn, args.database, reentry=False)
+            before, count, exclusive = _probe(conn, driver)
+            if (count, exclusive) != (0, 0) or conn.exec_driver_sql(_APPROVAL_FENCE).scalar_one() is not True:
+                _fail("Q0 审批无法获得原迁移锁")
+            assert_migration_lock(conn, before)
+
+        # 会话排他锁跨根保留。业务根的首个快照一定晚于该锁的获取。
+        with conn.begin():
+            _configure_approval_transaction(conn, args.database, source_approval=source_approval)
+            approval, count, exclusive = _probe(conn, driver)
+            if (
+                (approval.backend_pid, approval.database_oid) != (before.backend_pid, before.database_oid)
+                or approval.top_xid8 == before.top_xid8
+                or (count, exclusive) != (1, 1)
+            ):
+                _fail("Q0 审批物理根事务或锁身份漂移")
+            login, oid = _deployment(conn, args.tenant_id)
+            approve = _approve_source if source_approval else _approve_release
+            result = approve(conn, args, login, oid)
+            assert_migration_lock(conn, approval)
+        # NullPool 在提交后关闭物理连接，异常回滚后也关闭。关闭会话释放该锁。
+        return result
+
+
 def main() -> int:
     """执行明确的安装或原 Q0 操作，仅输出已持久回执。"""
     parser = ArgumentParser(description=__doc__)
@@ -1089,17 +1139,12 @@ def main() -> int:
             if args.operation == "install":
                 source = install_shadow_o16_q0_owner(engine, args.database, args.archive_root, args.tenant_id, args.publisher)
                 output = f"SHADOW_Q0_FILL_OWNER_INSTALLED {source}"
-            else:
+            elif publish:
                 with engine.begin() as conn:
-                    if publish:
-                        result = _publish_or_activate(conn, args)
-                    else:
-                        login, oid = _deployment(
-                            conn, args.database, args.tenant_id, source_approval=args.operation == "approve-source",
-                        )
-                        approve = _approve_release if args.operation == "approve-release" else _approve_source
-                        result = approve(conn, args, login, oid)
+                    result = _publish_or_activate(conn, args)
                 output = _json(result)
+            else:
+                output = _json(_approve_in_locked_root(engine, args))
         finally:
             engine.dispose()
     except ShadowResearchInstallError as error:

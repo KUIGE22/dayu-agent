@@ -28,6 +28,7 @@ from utils.install_shadow_research_staging import (
     _read_sql,
     _verify_protected_routines,
 )
+from utils.shadow_o16_catalog import prior_catalog_digest
 from utils.shadow_o16_genesis8 import (
     GENESIS_VERIFY_SHA256,
     Genesis8Plan,
@@ -211,36 +212,6 @@ _REL_AUTHORIZATION = text("""
     FROM pg_class c WHERE c.relnamespace='dayu_platform'::regnamespace AND c.relname::text=ANY(:tables)
 """)
 
-_CATALOG = text("""
-    WITH ns AS (
-        SELECT n.* FROM pg_namespace n WHERE nspname::text=ANY(:schemas)
-    ), rel AS (
-        SELECT c.* FROM pg_class c JOIN ns n ON n.oid=c.relnamespace
-    ), objects(kind, definition) AS (
-        SELECT 'schema',to_jsonb(n) FROM ns n
-        UNION ALL SELECT 'function',to_jsonb(p) FROM pg_proc p JOIN ns n ON n.oid=p.pronamespace
-        UNION ALL SELECT 'relation',jsonb_build_array(
-            c.oid,c.relname,c.relnamespace,c.reltype,c.reloftype,c.relowner,c.relam,c.relpersistence,c.relkind,
-            c.relnatts,c.relchecks,c.relrowsecurity,c.relforcerowsecurity,c.relreplident,c.relispartition,
-            c.relacl,c.reloptions
-        ) FROM rel c
-        UNION ALL SELECT 'column',to_jsonb(a) FROM pg_attribute a JOIN rel c ON c.oid=a.attrelid
-            WHERE a.attnum > 0
-        UNION ALL SELECT 'default',to_jsonb(a) FROM pg_attrdef a JOIN rel c ON c.oid=a.adrelid
-        UNION ALL SELECT 'type',to_jsonb(t) FROM pg_type t JOIN ns n ON n.oid=t.typnamespace
-        UNION ALL SELECT 'policy',to_jsonb(p) FROM pg_policy p JOIN rel c ON c.oid=p.polrelid
-        UNION ALL SELECT 'trigger',to_jsonb(t) FROM pg_trigger t JOIN rel c ON c.oid=t.tgrelid
-        UNION ALL SELECT 'constraint',to_jsonb(k) FROM pg_constraint k JOIN ns n ON n.oid=k.connamespace
-        UNION ALL SELECT 'index',to_jsonb(i) FROM pg_index i JOIN rel c ON c.oid=i.indrelid
-        UNION ALL SELECT 'principal',jsonb_build_array(r.oid,r.rolname,r.rolsuper,r.rolinherit,r.rolcreaterole,
-            r.rolcreatedb,r.rolcanlogin,r.rolreplication,r.rolbypassrls)
-        FROM pg_roles r WHERE r.rolname::text=ANY(:roles)
-    )
-    SELECT encode(sha256(convert_to(
-        string_agg(kind || ':' || definition::text,chr(10) ORDER BY kind COLLATE "C",definition::text COLLATE "C"),
-        'UTF8'
-    )),'hex') FROM objects
-""")
 _ROLE_SHAPE = text("""
     SELECT rolname::text FROM pg_roles WHERE rolname::text=ANY(:roles)
       AND NOT (rolsuper OR rolinherit OR rolcreaterole OR rolcreatedb OR rolcanlogin OR rolreplication OR rolbypassrls)
@@ -437,10 +408,7 @@ def _verify_installed(conn: Connection, plan: _Plan) -> str:
         "schemas": list(_NEW_SCHEMAS), "tables": sorted({name for _, name in _APPROVAL_TABLES}),
     })) != _APPROVAL_TABLES:
         raise ShadowResearchInstallError("已安装前置 RLS 目录未匹配原输入")
-    digest = conn.execute(_CATALOG, {**names, "roles": [*_CORE_ROLES, *_NEW_ROLES]}).scalar_one()
-    if not isinstance(digest, str) or len(digest) != _SHA_LENGTH:
-        raise ShadowResearchInstallError("无法证明已安装前置目录")
-    return digest
+    return prior_catalog_digest(conn, _SCHEMAS, (*_CORE_ROLES, *_NEW_ROLES), None)
 
 
 def _configure_transaction(conn: Connection, database: str, *, reentry: bool) -> None:

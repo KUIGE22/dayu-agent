@@ -17,7 +17,6 @@ from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._f0_parent_security import _ACL_CATALOG, _ORIGINAL_ACL, _OWNER_ACL, _POLICY_CATALOG
 from dayu.investment.storage.migrations._migration_lock import acquire_migration_lock, assert_migration_lock
 from utils.install_shadow_o16_prerequisites import (
-    _CATALOG,
     _F0_PARENT_LOCK,
     _MARKER as _P1_MARKER,
     _MARKER_PREFIX as _P1_PREFIX,
@@ -30,6 +29,7 @@ from utils.install_shadow_o16_prerequisites import (
     _verify_installed,
     _verify_predecessor_relation_rows,
 )
+from utils.shadow_o16_catalog import RuntimeCatalog, prior_catalog_digest
 from utils.install_shadow_research_staging import (
     _DRIVER,
     _NO_PARAMETERS,
@@ -322,7 +322,9 @@ def _verify_logins(conn: Connection, logins: tuple[int, int], *, installed: bool
         raise ShadowResearchInstallError("O16 审核、运行或私有写角色关系不符")
 
 
-def _verify_new_catalog(conn: Connection, functions: dict[tuple[str, str], str]) -> str:
+def _verify_new_catalog(
+    conn: Connection, functions: dict[tuple[str, str], str], *, runtime: RuntimeCatalog | None = None,
+) -> str:
     """复验已得安装权限和保留目录，返回 P2 自己的目录摘要。"""
     namespace = conn.execute(_SCHEMA_AUTHORITY).one_or_none()
     if namespace is None or namespace[0] != "postgres" or {tuple(entry) for entry in namespace[1]} != {
@@ -331,10 +333,7 @@ def _verify_new_catalog(conn: Connection, functions: dict[tuple[str, str], str])
         raise ShadowResearchInstallError("R21 专用命名空间权属或权限不符")
     _verify_functions(conn, functions)
     _verify_approval_catalog(conn)
-    digest = conn.execute(_CATALOG, {"schemas": [_SCHEMA], "roles": list(_ROLES)}).scalar_one()
-    if not isinstance(digest, str) or len(digest) != 64:
-        raise ShadowResearchInstallError("O16 目录摘要不符")
-    return digest
+    return prior_catalog_digest(conn, (_SCHEMA,), _ROLES, runtime)
 
 
 def install_shadow_o16_cohort(
