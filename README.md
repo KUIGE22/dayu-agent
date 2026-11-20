@@ -454,6 +454,25 @@ unset DAYU_SHADOW_R21_REVIEW_DSN
 `--decision-slot-id`，原不合格缺价且原覆盖证据完整时省略该参数。成功返回实际已提交的父键、摘要和批准时刻。
 此入口可审批 R21，O16 三臂材料化由后续运行门提供。
 
+#### 安装并发布 Q0 成交配置
+
+在同一个专用合成库确有一批持久 R21 审批后，使用原部署管理登录及单独预配的发行者登录。
+初装会启用原请求绑定，须在该库尚无原 v6 请求时运行。安装与审批使用
+`DAYU_SHADOW_O16_Q0_OWNER_DSN`，原发行与激活使用独立的 `DAYU_SHADOW_O16_Q0_PUBLISH_DSN`。
+
+```bash
+python -B -m utils.install_shadow_o16_q0_owner install \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID" --publisher "$Q0_PUBLISHER"
+```
+
+使用同模块的 `approve-release` 和 `publish`，分别以对应的专用登录传入数据库、租户、
+`--artifact-id`、`--artifact-version` 和 `--config-file`。按已发布配置的真实来源闭包，
+以原部署身份运行 `approve-source`，指定 `--rule-version`、`--config-version`、
+`--source-file` 和 `--inline-sha256`。然后由发行者运行 `activate`。首次激活省略三个
+`--expected-*` 参数，之后传入实际当前规则、配置和行版本。各命令仅返回已提交的安全摘要。
+激活后新原请求会绑定该版本，历史请求继续使用初次绑定的配置。
+
 #### 运行隔离影子结算
 
 使用同一隔离库的 `DAYU_PLATFORM_ENABLED=1`、`DAYU_PLATFORM_PROFILE=integration` 和
