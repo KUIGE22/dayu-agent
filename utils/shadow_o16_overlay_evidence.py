@@ -30,10 +30,10 @@ from utils.shadow_o16_mixed_match_rows import (
     require,
 )
 
-OVERLAY_DESCRIPTOR_SHA256 = "1b2b1a8dbccebf797180d3f65b586a7964bbb9f8aed1b0c914dc5732a007150b"
+OVERLAY_DESCRIPTOR_SHA256 = "391df30862b4dce79758823270c4dd030b39281496cf97efe62fbdb33862ad0d"
 _OVERLAY_FORMAT = "DAYU_O16_D2_PORTABLE_OVERLAY_CATALOG_DELTA_V1"
 _OVERLAY_ASSET_SHA256 = {
-    "q0-authority-v1.sql": "1e5a9c5b62d8b73d8d6ad4c4971ae1cc74a12114a87386c17402a721b6ae1f2b",
+    "q0-authority-v1.sql": "5716ed9f5bd1e44f195ab7d4d419fcdf6a2bd1b7d2697ea311319da5812c140c",
     "economic-authority-v1.sql": "1c55d4d3faa7a6d7f55a5ab76fdd4ea17a95626d02d7bb7e023fc1574abb2e04",
 }
 _ADDED = {"column": 27, "constraint": 14, "index": 4, "policy": 3, "relation": 6, "routine": 11,

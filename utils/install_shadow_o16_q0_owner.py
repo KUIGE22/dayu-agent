@@ -58,6 +58,11 @@ _MIXED_PROFILE_BYTES_SHA = "2381799d9987647c108ee63a62bac4d3ab52fbc92754a5747f13
 _MIXED_PROFILE_FILE = (
     _STAGED.parents[1] / "reviews" / "shadow-o16-cohort-20261120" / "o16-d2-mixed-issuer-profile-v1.canonical.json"
 )
+_SELL_BODY_SHA = "c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2"
+_SELL_PROFILE_SHA = "a657f3b4e2eb8ea042a194385c0ead551fb485cf23f505f70ee3686e046b5785"
+_SELL_PROFILE_BYTES_SHA = "9eb05ce200df374aa7a4cdf372f36a7b06b071414a5873e3829a04f2129d2223"
+_SELL_PROFILE_FILE = _MIXED_PROFILE_FILE.with_name("o16-d2-sell-issuer-profile-v1.canonical.json")
+_D2_BODY_SHAS = (_MIXED_BODY_SHA, _SELL_BODY_SHA)
 _ISSUER_PROFILE_DOMAIN = b"DAYU_SHADOW_FILL_ISSUER_PROFILE_V1\0"
 _MIXED_CLOSURE_DOMAIN = b"DAYU_SHADOW_FILL_MIXED_CLOSURE_V1\0"
 _COHORT_KEYS = frozenset((
@@ -272,15 +277,21 @@ def _retained_issuer(body_sha256: str) -> _IssuerProfile:
     """按受保护的 producer 正文返回确切档案对，未知正文或档案漂移时拒绝。"""
     if body_sha256 == _BODY_SHA:
         return _IssuerProfile(_BODY_SHA, _profile_sha())
-    if body_sha256 != _MIXED_BODY_SHA:
+    if body_sha256 == _MIXED_BODY_SHA:
+        file, raw_sha, profile_sha = _MIXED_PROFILE_FILE, _MIXED_PROFILE_BYTES_SHA, _MIXED_PROFILE_SHA
+        invalid = "Q0 mixed 固定发行档案失配"
+    elif body_sha256 == _SELL_BODY_SHA:
+        file, raw_sha, profile_sha = _SELL_PROFILE_FILE, _SELL_PROFILE_BYTES_SHA, _SELL_PROFILE_SHA
+        invalid = "Q0 SELL 固定发行档案失配"
+    else:
         _fail("Q0 原配置 producer 不符")
-    canonical = _read_input(_MIXED_PROFILE_FILE, maximum=948)
+    canonical = _read_input(file, maximum=948)
     if (
-        sha256(canonical).hexdigest() != _MIXED_PROFILE_BYTES_SHA
-        or sha256(_ISSUER_PROFILE_DOMAIN + canonical).hexdigest() != _MIXED_PROFILE_SHA
+        sha256(canonical).hexdigest() != raw_sha
+        or sha256(_ISSUER_PROFILE_DOMAIN + canonical).hexdigest() != profile_sha
     ):
-        _fail("Q0 mixed 固定发行档案失配")
-    return _IssuerProfile(_MIXED_BODY_SHA, _MIXED_PROFILE_SHA)
+        _fail(invalid)
+    return _IssuerProfile(body_sha256, profile_sha)
 
 
 def _hook_rows(conn: Connection, hashes: tuple[str, ...]) -> tuple[tuple, ...]:
@@ -877,8 +888,8 @@ def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDep
     """在已复验安装阶段批准确切发行，返回不可变收据，拒绝新增旧代和阶段失配。"""
     raw = _read_input(args.config_file)
     rule, version, issuer = _release_document(conn, args.tenant_id, raw)
-    mixed = issuer.body_sha256 == _MIXED_BODY_SHA
-    if mixed and deployment.mixed_phase_sha256 is None:
+    d2_body = issuer.body_sha256 in _D2_BODY_SHAS
+    if d2_body and deployment.mixed_phase_sha256 is None:
         _fail("Q0 mixed 发行需要完整安装")
     artifact_version = _version(args.artifact_version)
     config_hash = _config_hash(raw)
@@ -892,7 +903,7 @@ def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDep
     )
     stored = conn.execute(_RELEASE, params).one_or_none()
     if stored is None:
-        if deployment.mixed_phase_sha256 is not None and not mixed:
+        if deployment.mixed_phase_sha256 is not None and not d2_body:
             _fail("Q0 mixed 安装只批准新的 mixed 发行")
         conn.execute(_WRITE_RELEASE, params)
         stored = conn.execute(_RELEASE, params).one()
@@ -1278,7 +1289,7 @@ def _approve_cohort_sources(
     }
     doc, roster, config_hash = _published(conn, scope, tenant, deployment.login, deployment.oid)
     phase = deployment.mixed_phase_sha256
-    if _object(doc["producer"])["body_sha256"] != _MIXED_BODY_SHA or phase is None:
+    if _object(doc["producer"])["body_sha256"] not in _D2_BODY_SHAS or phase is None:
         _fail("Q0 cohort 来源审批需要完整 mixed 部署")
     scope["hash"] = config_hash
     cohort = _cohort_input(conn, args.cohort_file, tenant)
@@ -1314,10 +1325,10 @@ def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDepl
     tenant: UUID = args.tenant_id
     scope = {"tenant": tenant, "rule": _version(args.rule_version), "version": _version(args.config_version)}
     doc, roster, config_hash = _published(conn, scope, tenant, deployment.login, deployment.oid)
-    producer = _object(doc["producer"])
-    mixed = producer["body_sha256"] == _MIXED_BODY_SHA
-    phase_sha = deployment.mixed_phase_sha256 if mixed else None
-    if mixed and phase_sha is None:
+    producer_body = _object(doc["producer"])["body_sha256"]
+    d2_body = producer_body in _D2_BODY_SHAS
+    phase_sha = deployment.mixed_phase_sha256 if d2_body else None
+    if d2_body and phase_sha is None:
         _fail("Q0 mixed 来源审批需要完整安装")
     raw_identity = _read_input(args.source_file)
     source = _identity(conn, tenant, conn.execute(_PARSE, {"raw": raw_identity}).scalar_one())
@@ -1349,6 +1360,9 @@ def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDepl
                 return {"tenant_id": str(tenant), "config_hash": config_hash, "artifact_id": source["artifact_id"],
                         "artifact_version": source["artifact_version"], "inline_bytes_sha256": raw_sha,
                         "producer_receipt_sha256": source["producer_receipt_sha256"]}
+    if producer_body == _SELL_BODY_SHA:
+        # SELL 的市场来源必须与完整同批策略一起封存，单项命令仅能重放。
+        _fail("Q0 SELL 来源需要已封同批策略闭包")
     stored = conn.execute(_SOURCE_ROW, params).one_or_none()
     if stored is None:
         conn.execute(_WRITE_SOURCE, params)

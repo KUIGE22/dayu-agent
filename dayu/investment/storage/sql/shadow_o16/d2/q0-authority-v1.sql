@@ -187,6 +187,8 @@ AS $body$
 DECLARE
     approved dayu_fill_source.release_approvals_v1%ROWTYPE;
     invalid constant text:='SHADOW_FILL_D2_MIXED_CONFIG_INVALID';
+    mixed_body constant text:='38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d';
+    sell_body constant text:='c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2';
 BEGIN
     SELECT r.* INTO approved
     FROM dayu_fill_source.release_approvals_v1 AS r
@@ -196,9 +198,13 @@ BEGIN
            p_config.config_artifact_id,p_config.config_artifact_version)
       AND (r.publisher_login,r.publisher_login_oid)=(installed.publisher_login_name,installed.publisher_login_oid)
       AND r.config_body_sha256=p_config.producer_body_sha256
-      AND r.config_body_sha256::text='38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d'
-      AND r.issuer_profile_sha256::text='db7bccb0d30cc56b4777ba087a0d717e8328d305a16264752480a87357668d70';
-    IF NOT FOUND OR dayu_shadow_execution._verify_mixed_buy_deployment_v1() IS DISTINCT FROM approved.config_body_sha256::text
+      AND (r.config_body_sha256::text,r.issuer_profile_sha256::text) IN (
+          (mixed_body,'db7bccb0d30cc56b4777ba087a0d717e8328d305a16264752480a87357668d70'),
+          (sell_body,'a657f3b4e2eb8ea042a194385c0ead551fb485cf23f505f70ee3686e046b5785'));
+    IF NOT FOUND OR (CASE approved.config_body_sha256::text
+        WHEN mixed_body THEN dayu_shadow_execution._verify_mixed_buy_deployment_v1()
+        WHEN sell_body THEN dayu_shadow_execution._verify_sell_t0_deployment_v1()
+       END) IS DISTINCT FROM approved.config_body_sha256::text
        OR dayu_fill_control._verified_fill_config_hash_v1(p_config) IS DISTINCT FROM approved.config_hash THEN
         RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
     END IF;
@@ -593,6 +599,7 @@ DECLARE
     native_cohort record;
     expected_bytes bytea;
     invalid constant text:='SHADOW_FILL_SOURCE_CLOSURE_INVALID';
+    sell_body constant text:='c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2';
 BEGIN
     IF NEW.tenant_id::text IS DISTINCT FROM pg_catalog.current_setting('app.tenant_id',true)
        OR pg_catalog.current_setting('role',true) IS DISTINCT FROM 'none'
@@ -610,6 +617,9 @@ BEGIN
         = (NEW.tenant_id,NEW.producer_rule_version,NEW.config_version,NEW.config_hash);
     approved:=dayu_shadow_o16._d2_mixed_release_for_config_v1(config);
     cohort_policy:=dayu_platform.parse_pg_retained_canonical_document_v1(NEW.closure_bytes)->'cohort_policy';
+    IF config.producer_body_sha256::text=sell_body AND cohort_policy IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE='23514',MESSAGE=invalid;
+    END IF;
     expected_bytes:=CASE WHEN cohort_policy IS NULL
         THEN dayu_shadow_o16._d2_mixed_closure_bytes_v1(NEW.phase_sha256,config,approved)
         ELSE dayu_shadow_o16._d2_mixed_cohort_closure_bytes_v1(NEW.phase_sha256,config,approved,cohort_policy) END;
@@ -660,10 +670,11 @@ DECLARE
     expected_bytes bytea;
     mutable_fields constant text[]:=ARRAY['created_at','is_current','row_version','retired_at'];
     mixed_body constant text:='38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d';
+    sell_body constant text:='c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2';
 BEGIN
     SELECT phase_sha256 INTO phase_sha FROM dayu_shadow_o16.d2_installations_v1 WHERE tenant_id=NEW.tenant_id;
     IF NOT FOUND THEN
-        IF NEW.producer_body_sha256::text=mixed_body THEN
+        IF NEW.producer_body_sha256::text IN (mixed_body,sell_body) THEN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_FILL_D2_MIXED_CONFIG_INVALID';
         END IF;
         RETURN NEW;
@@ -690,6 +701,9 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_FILL_SOURCE_CLOSURE_INVALID';
         END IF;
         cohort_policy:=dayu_platform.parse_pg_retained_canonical_document_v1(receipt.closure_bytes)->'cohort_policy';
+        IF NEW.producer_body_sha256::text=sell_body AND cohort_policy IS NULL THEN
+            RAISE EXCEPTION USING ERRCODE='23514',MESSAGE='SHADOW_FILL_SOURCE_CLOSURE_INVALID';
+        END IF;
         expected_bytes:=CASE WHEN cohort_policy IS NULL
             THEN dayu_shadow_o16._d2_mixed_closure_bytes_v1(phase_sha,NEW,approved)
             ELSE dayu_shadow_o16._d2_mixed_cohort_closure_bytes_v1(phase_sha,NEW,approved,cohort_policy) END;
@@ -725,6 +739,8 @@ DECLARE
     actual_scope jsonb;
     retained_scope jsonb;
     invalid constant text:='SHADOW_FILL_D2_POLICY_SCOPE_INVALID';
+    mixed_body constant text:='38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d';
+    sell_body constant text:='c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2';
 BEGIN
     SELECT installed.phase_sha256 INTO phase_sha FROM dayu_shadow_o16.d2_installations_v1 AS installed
     WHERE installed.tenant_id=NEW.tenant_id;
@@ -736,8 +752,11 @@ BEGIN
     JOIN dayu_fill_control.producer_config_v1 AS c USING (tenant_id,producer_rule_version,config_version,config_hash)
     WHERE (b.tenant_id,b.request_id,b.request_record_sha256,b.binding_kind)
         =(NEW.tenant_id,NEW.request_id,NEW.request_record_sha256,'CONFIG');
-    IF config.producer_body_sha256::text<>'38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d' THEN
+    IF config.producer_body_sha256::text NOT IN (mixed_body,sell_body) THEN
         RETURN NEW;
+    END IF;
+    IF config.producer_body_sha256::text=sell_body THEN
+        PERFORM dayu_shadow_o16._d2_mixed_release_for_config_v1(config);
     END IF;
     SELECT r.* INTO STRICT receipt FROM dayu_fill_source.mixed_closure_receipts_v1 AS r
     WHERE (r.tenant_id,r.producer_rule_version,r.config_version,r.config_hash,r.phase_sha256)
