@@ -389,19 +389,18 @@ def test_installed_registry_ignores_downstream_bytes_and_detects_static_change(
         registry.measure_installed_static_deployment_registry_v1(proof, expected_deployment_sha256=_DEPLOYMENT_SHA)
 
 
-def test_partial_current_checkout_has_no_usable_deployment_identity() -> None:
-    """当前受控源码树没有完整部署前像，合成 expected 也无法补齐。
+def test_current_checkout_has_all_static_inputs_and_rejects_unrelated_golden() -> None:
+    """核对当前十份正式静态输入及不相关黄金身份的拒绝。
 
     Args:
         无。
     Returns:
         无。
     Raises:
-        AssertionError: 阶段文件集合漂移，或不完整部署前像被接受。
+        AssertionError: 正式静态叶缺失，或误接受了合成树摘要。
     """
     checkout = Path(__file__).resolve().parents[2]
-    assert all((checkout / path).is_file() for _, _, path, _, _ in _GOLDEN_LEAVES[:7])
-    assert not any((checkout / path).exists() for _, _, path, _, _ in _GOLDEN_LEAVES[7:])
+    assert all((checkout / path).is_file() for _, _, path, _, _ in _GOLDEN_LEAVES)
     with pytest.raises(registry.HostStoreStaticDeploymentRegistryError, match=_DEPLOYMENT_ERROR):
         registry.measure_installed_static_deployment_registry_v1(
             _sample_identity(checkout), expected_deployment_sha256=_DEPLOYMENT_SHA,

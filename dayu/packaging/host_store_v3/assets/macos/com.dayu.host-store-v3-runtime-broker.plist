@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- X-Dayu-HostStore-V3-Request-Id: @REQUEST_ID@ -->
+<!-- X-Dayu-HostStore-V3-Request-SHA256: @REQUEST_SHA256@ -->
+<!-- X-Dayu-HostStore-V3-Deployment-Authority-SHA256: @DEPLOYMENT_AUTHORITY_SHA256@ -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.dayu.host-store-v3-runtime-broker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PYTHON_EXECUTABLE@</string>
+    <string>-I</string>
+    <string>-m</string>
+    <string>dayu.packaging.host_store_v3.runtime_broker</string>
+    <string>--cutover-bootstrap</string>
+    <string>--workspace-root</string>
+    <string>@WORKSPACE_ROOT@</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+</dict>
+</plist>

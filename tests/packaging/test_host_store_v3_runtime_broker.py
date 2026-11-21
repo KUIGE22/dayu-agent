@@ -397,7 +397,7 @@ def test_static_stub_graph_and_empty_package_files() -> None:
     assert (source.parent.parent / "__init__.py").read_bytes() == b""
     assert {path.name for path in source.parent.iterdir() if path.name != "__pycache__"} == {
         "__init__.py", "runtime_broker.py", "receipt_archive.py", "static_activation_registry.py",
-        "runtime_broker_handlers.py",
+        "runtime_broker_handlers.py", "install_supervisor.py", "assets",
     }
     codec = ast.parse((source.parent / "receipt_archive.py").read_text())
     assert tuple(

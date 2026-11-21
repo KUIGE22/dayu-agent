@@ -161,6 +161,11 @@ exclude = [
     "*.mmd",
 ]
 
+"dayu.packaging.host_store_v3" = [
+    "assets/macos/com.dayu.host-store-v3-runtime-broker.plist",
+    "assets/linux/dayu-host-store-v3-runtime-broker.service",
+]
+
 [tool.pytest.ini_options]
 # 具体 pytest 设置见 pytest.ini（保留为单一事实源）。
 minversion = "7.4"
