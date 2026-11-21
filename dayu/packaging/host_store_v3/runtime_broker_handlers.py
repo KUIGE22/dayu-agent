@@ -7120,7 +7120,7 @@ def _read_host_store_first_segment_rotation_prepare_v1(
         raise _HostStoreOpenAppendError() from None
 
 
-_HISTORY_WORKER_SHA = bytes.fromhex("49d649c0f14f54c00a7633797b67f3cb24a866ebfc50471ad07e90930795f0b6")
+_HISTORY_WORKER_SHA = bytes.fromhex("f059f4e24863e2314c28d1841a82b981723066f4fe7bdf42852f724dc8b5219e")
 # 在当前解释器实物运行固定字面量，不以任意路径重开工作器。
 _HISTORY_WORKER_BOOTSTRAP = f"""
 import hashlib, os, stat, sys
@@ -7524,6 +7524,9 @@ def _hold_host_store_receipt_history_snapshot_v1(
                 except (HostStoreSchemaFenceError, HostStoreMaintenancePersistenceError, OSError):
                     raise _HostStoreReceiptHistoryIntegrityError() from None
 
+    # 原完整清理和代际保留均结束后，才允许发布成功。
+    _receipt_history_remaining_v1(deadline)
+
 
 _HISTORY_FINALIZE = "INTERNAL_FINALIZE_RECEIPT_SEGMENT_ROTATION_V1"
 _HISTORY_FINALIZED = "ROTATION_FINALIZED"
@@ -7904,6 +7907,36 @@ def _history_checkpoint(raw: tuple[HostStoreReceiptScalarV1, ...]) -> HostStoreR
     )
 
 
+def _history_checkpoints(held: _HeldHostStoreReceiptHistorySnapshotV1) -> list[HostStoreReceiptArchiveCheckpointV1]:
+    """从同一 SQLite 快照观察真实完整的 SEALED 物理短投影。
+
+    Args:
+        held: 此次原 SQLite/FD 读取根。
+    Returns:
+        与 W19 几何和根一致的连续 P15；原归档字节另行核验。
+    Raises:
+        ValueError: 原物理链不合或作用域失效。
+        sqlite3.Error: 原查询失败。
+    """
+    writer = held.writer
+    checkpoints: list[HostStoreReceiptArchiveCheckpointV1] = []
+    next_ordinal, prior_root = 1, _ROTATION_ZERO_HASH.hex()
+    with _history_cursor_v1(held) as cursor:
+        for row in cursor.execute(_HISTORY_P15_SQL, (writer.active_segment_id,)):
+            held._verify_lifetime()
+            checkpoint = _history_checkpoint(cast(tuple[HostStoreReceiptScalarV1, ...], row))
+            _history_require(
+                checkpoint.segment_id == len(checkpoints) + 1 < writer.active_segment_id
+                and checkpoint.first_receipt_ordinal == next_ordinal and checkpoint.prior_segment_sha256 == prior_root,
+            )
+            checkpoints.append(checkpoint)
+            next_ordinal, prior_root = checkpoint.last_receipt_ordinal + 1, checkpoint.segment_sha256
+    _history_require(len(checkpoints) + 1 == writer.active_segment_id
+                     and next_ordinal == writer.active_segment_first_receipt_ordinal
+                     and prior_root == writer.receipt_archive_root_sha256.hex())
+    return checkpoints
+
+
 def _history_sealed_segments(
     held: _HeldHostStoreReceiptHistorySnapshotV1, lookups: _HistoryLookupV1, fold: _WriterBootFold,
 ) -> tuple[tuple[HostStoreReceiptArchiveSegmentV1, ...], _SegmentScan]:
@@ -7921,42 +7954,40 @@ def _history_sealed_segments(
     archives: list[HostStoreReceiptArchiveSegmentV1] = []
     scan = _scan_from_prior(())
     writer = held.writer
-    with _history_cursor_v1(held) as cursor:
-        for row in cursor.execute(_HISTORY_P15_SQL, (writer.active_segment_id,)):
+    checkpoints = _history_checkpoints(held)
+    held._inspector.bind_segments(
+        ((row.segment_id, bytes.fromhex(row.segment_sha256), row.archive_byte_count) for row in checkpoints),
+        len(checkpoints),
+    )
+    for checkpoint in checkpoints:
+        held._verify_lifetime()
+        raw = held._inspector.read_segment(
+            checkpoint.segment_id, bytes.fromhex(checkpoint.segment_sha256), checkpoint.archive_byte_count,
+        )
+        verified = _verify_archive_in_scan(raw, checkpoint, scan)
+        proof = verified._proof
+        if proof is None:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        fold.extend(proof.clock_facts)
+        _history_require(checkpoint.receipt_count >= 2)
+        for member in proof.history:
             held._verify_lifetime()
-            checkpoint = _history_checkpoint(cast(tuple[HostStoreReceiptScalarV1, ...], row))
-            _history_require(
-                checkpoint.segment_id == scan.segment_id < writer.active_segment_id
-                and checkpoint.first_receipt_ordinal == scan.head.ordinal + 1
-                and checkpoint.prior_segment_sha256 == scan.prior_root.hex(),
+            lookups.add(
+                member.ref,
+                finalize=checkpoint.segment_id > 1 and member.ref.ordinal == checkpoint.first_receipt_ordinal,
+                prepare=member.ref.ordinal == checkpoint.last_receipt_ordinal,
             )
-            raw = held._inspector.read_segment(
-                checkpoint.segment_id, bytes.fromhex(checkpoint.segment_sha256), checkpoint.archive_byte_count,
-            )
-            verified = _verify_archive_in_scan(raw, checkpoint, scan)
-            proof = verified._proof
-            if proof is None:
-                raise _HostStoreReceiptHistoryIntegrityError()
-            fold.extend(proof.clock_facts)
-            _history_require(checkpoint.receipt_count >= 2)
-            for member in proof.history:
-                held._verify_lifetime()
-                lookups.add(
-                    member.ref,
-                    finalize=checkpoint.segment_id > 1 and member.ref.ordinal == checkpoint.first_receipt_ordinal,
-                    prepare=member.ref.ordinal == checkpoint.last_receipt_ordinal,
-                )
-            last = proof.history[-1]
-            _history_check_prepare(
-                HostStoreReceiptArchiveSerializerV1.decode_receipt(raw[last.span.start:last.span.end]),
-                proof.tail_prefix, segment=checkpoint.segment_id, first=checkpoint.first_receipt_ordinal,
-                prior_root=scan.prior_root, manifest=last.ref.post_manifest_sha256,
-            )
-            archives.append(verified)
-            # 只转移已核祖先身份及键；逐段大字节仅由实际原缓冲持有。
-            scan = _SegmentScan(
-                scan.segment_id + 1, bytes.fromhex(verified.segment_sha256), scan.head, scan.begins, scan.keys,
-            )
+        last = proof.history[-1]
+        _history_check_prepare(
+            HostStoreReceiptArchiveSerializerV1.decode_receipt(raw[last.span.start:last.span.end]),
+            proof.tail_prefix, segment=checkpoint.segment_id, first=checkpoint.first_receipt_ordinal,
+            prior_root=scan.prior_root, manifest=last.ref.post_manifest_sha256,
+        )
+        archives.append(verified)
+        # 只转移已核祖先身份及键；逐段大字节仅由实际原缓冲持有。
+        scan = _SegmentScan(
+            scan.segment_id + 1, bytes.fromhex(verified.segment_sha256), scan.head, scan.begins, scan.keys,
+        )
     _history_require(
         scan.segment_id == writer.active_segment_id
         and scan.head.ordinal + 1 == writer.active_segment_first_receipt_ordinal

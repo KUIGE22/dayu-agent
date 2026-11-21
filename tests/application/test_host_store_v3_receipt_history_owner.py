@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import select
 import sqlite3
 import struct
 import subprocess
@@ -514,14 +515,17 @@ def test_host_store_v3_receipt_history_snapshot_segment_bytes_and_pending(worksp
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(body)
+    locator = ((1, _DIGEST, len(payload)),)
     with _keeper(db):
         with _snapshot(workspace) as held:
+            held._inspector.bind_segments(locator, len(locator))
             assert held._inspector.read_segment(1, _DIGEST, len(payload)) == payload
             held._inspector.recheck_segment(1)
         pending = final.with_suffix(".cbor.pending-v1")
         pending.touch(mode=0o600)
         with pytest.raises(_HostStoreReceiptHistoryPendingError):
             with _snapshot(workspace) as held:
+                held._inspector.bind_segments(locator, len(locator))
                 held._inspector.read_segment(1, _DIGEST, len(payload))
         assert pending.exists() and final.read_bytes() == payload
 
@@ -740,6 +744,7 @@ def test_host_store_v3_receipt_history_snapshot_segment_contention_and_nearest_r
                 with broker._hold_host_store_receipt_history_snapshot_v1(
                     str(workspace), deadline_monotonic_ns=monotonic_ns() + 600_000_000,
                 ) as held:
+                    held._inspector.bind_segments(((1, _DIGEST, len(fixture)),), 1)
                     held._inspector.read_segment(1, _DIGEST, len(fixture))
             assert busy.value.reason in ("LOCK_CONTENDED", "DEADLINE")
             assert _exclusive(db) and _command(owner, "release") == "released"
@@ -759,6 +764,7 @@ def test_host_store_v3_receipt_history_snapshot_segment_contention_and_nearest_r
 
             release = Thread(target=release_nearby)
             with _snapshot(workspace) as held:
+                held._inspector.bind_segments(((1, _DIGEST, len(fixture)),), 1)
                 release.start()
                 try:
                     assert held._inspector.read_segment(1, _DIGEST, len(fixture)) == fixture
@@ -860,12 +866,15 @@ def test_host_store_v3_receipt_history_snapshot_archive_filters_only_actual_targ
             owner = os.geteuid(), os.getegid()
             bound = receipt_worker._bind(stack, host, _ARCHIVE, owner, directory=True)
             worker = receipt_worker._Scope(host, receipt_worker._identity(os.fstat(host), full=False), owner,
-                                          monotonic_ns() + _LIMIT_NS, (), bound, {}, set())
+                                          monotonic_ns() + _LIMIT_NS, (), bound, {})
             worker.check(scan=True)
-            assert worker.names == set()
-            assert worker.archive_names(required=wanted) == wanted
-            assert worker.archive_names(force=True) == wanted
+            assert not worker.names
+            worker.declare_locators(receipt_worker._SEGMENT.pack(1, _DIGEST, len(payload)))
+            worker.bind_locators(1)
+            worker.check_archive_names(force=True)
+            assert worker.names == wanted
         with _snapshot(workspace) as held:
+            held._inspector.bind_segments(((1, _DIGEST, len(payload)),), 1)
             assert held._inspector.read_segment(1, _DIGEST, len(payload)) == payload
             held._inspector.recheck_segment(1)
 
@@ -1475,3 +1484,266 @@ def test_host_store_v3_receipt_history_owner_live_begin_persisted_id(
             assert result.receipt == begin and result.canonical_bytes == _HISTORY_CODEC.encode_receipt(begin)
             assert owner.find_begin_by_token_id(cast(bytes, fields[23])) is None
             assert tuple(owner.iter_clear_intent(cast(str, fields[25]), cast(int, fields[29]) + 1, cast(int, fields[26]))) == ()
+
+
+def _aggregate_segment_files(db: Path, count: int) -> tuple[Path, bytes, tuple[tuple[int, bytes, int], ...]]:
+    """构造只有原命名的合成对象和段锁，供真实文件协议验证。"""
+    directory = db.parent / _ARCHIVE
+    directory.mkdir(mode=0o700)
+    payload = b"synthetic aggregate native archive"
+    locators = tuple((index, index.to_bytes(32, "big"), len(payload)) for index in range(1, count + 1))
+    for index, digest, _ in locators:
+        (directory / f"segment.{index}.lock-v1").touch(mode=0o600)
+        (directory / (digest.hex() + ".cbor")).write_bytes(payload)
+    return directory, payload, locators
+
+
+@pytest.mark.parametrize("count, unrelated", ((32, False), (64, False), (128, False), (32, True)))
+def test_host_store_v3_receipt_history_snapshot_aggregate_directory_scans(
+    workspace: Path, db: Path, count: int, unrelated: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """计量真实 scandir 和实际原生段重核，并用 fresh exec 验证真实分帧。"""
+    with _keeper(db):
+        directory, payload, locators = _aggregate_segment_files(db, count)
+        with ExitStack() as stack:
+            host = os.open(db.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+            stack.callback(os.close, host)
+            owner = os.geteuid(), os.getegid()
+            bound = receipt_worker._bind(stack, host, _ARCHIVE, owner, directory=True)
+            worker = receipt_worker._Scope(host, receipt_worker._identity(os.fstat(host), full=False), owner,
+                                          monotonic_ns() + _LIMIT_NS, (), bound, {})
+            scans: list[int] = []
+            scandir = os.scandir
+
+            def visits(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+                """在同一次真实遍历中计数目录项。"""
+                for entry in entries:
+                    scans[-1] += 1
+                    yield entry
+
+            @contextmanager
+            def observe(fd: int) -> Iterator[Iterator[os.DirEntry[str]]]:
+                """只对当前实际档目录的 scandir 记录访问计数。"""
+                with scandir(fd) as entries:
+                    if fd == bound.fd:
+                        scans.append(0)
+                        yield visits(entries)
+                    else:
+                        yield entries
+
+            with monkeypatch.context() as counted:
+                counted.setattr(receipt_worker.os, "scandir", observe)
+                worker.check(scan=True)
+                assert not scans
+                per_batch = receipt_worker._CONTROL // receipt_worker._SEGMENT.size
+                for start in range(0, count, per_batch):
+                    worker.declare_locators(b"".join(
+                        receipt_worker._SEGMENT.pack(*locator) for locator in locators[start:start + per_batch]
+                    ))
+                worker.bind_locators(count)
+                if unrelated:
+                    prior_epoch = os.fstat(bound.fd)
+                    (directory / ("f" * 64 + ".cbor")).touch(mode=0o600)
+                    # 原生目录的两个操作可能落在 Linux 同一计时刻度。
+                    os.utime(bound.fd, ns=(prior_epoch.st_atime_ns, prior_epoch.st_mtime_ns + 1_000_000_000))
+                    actual_epoch = os.fstat(bound.fd)
+                    assert (actual_epoch.st_mtime_ns, actual_epoch.st_ctime_ns) != (
+                        prior_epoch.st_mtime_ns, prior_epoch.st_ctime_ns,
+                    )
+                for locator in locators:
+                    with receipt_worker._segment(worker, *locator) as (opened, _):
+                        assert os.read(opened.fd, len(payload)) == payload
+                    receipt_worker._recheck_segment(worker, locator[0])
+                worker.check(scan=True)
+                for locator in locators:
+                    receipt_worker._recheck_segment(worker, locator[0])
+                assert len(worker.names) == 2 * count
+                expected = [2 * count, 2 * count + 1, 2 * count + 1] if unrelated else [2 * count, 2 * count]
+                assert scans == expected
+        with _snapshot(workspace) as held:
+            actual = held._inspector
+            actual.bind_segments(iter(locators), count)
+            assert actual.read_segment(*locators[-1]) == payload
+            assert actual.read_segment(*locators[0]) == payload
+            assert actual.read_segment(*locators[-1]) == payload
+            actual.recheck_segment(count)
+        assert _exclusive(db)
+
+
+@pytest.mark.parametrize("failure", (
+    "no-bind-read", "no-bind-recheck", "partial-finish", "empty-batch", "bad-batch-size", "duplicate-id",
+    "duplicate-final", "wrong-count", "duplicate-bind", "declare-after-bind", "unregistered-read",
+    "wrong-locator", "untouched-recheck", "case-alias", "replacement",
+))
+def test_host_store_v3_receipt_history_snapshot_aggregate_closed_locator_states(
+    workspace: Path, db: Path, failure: str,
+) -> None:
+    """原生 worker 拒非法绑定、异名 inode 与重复 read 的实际物理漂移。"""
+    directory, payload, locators = _aggregate_segment_files(db, 2)
+    with _keeper(db), pytest.raises(_INTEGRITY), _snapshot(workspace) as held:
+        probe = held._inspector
+        first_locator, second_locator = locators
+        first_wire = receipt_files._SEGMENT.pack(*first_locator)
+        if failure == "no-bind-read":
+            probe.read_segment(*first_locator)
+        elif failure == "no-bind-recheck":
+            probe.recheck_segment(1)
+        elif failure == "partial-finish":
+            probe._exchange(receipt_files._LOCATORS, first_wire, receipt_files._LOCATORS_OK, 0)
+        elif failure in ("empty-batch", "bad-batch-size", "duplicate-id", "duplicate-final"):
+            invalid = {
+                "empty-batch": b"", "bad-batch-size": first_wire + b"x", "duplicate-id": first_wire * 2,
+                "duplicate-final": first_wire + receipt_files._SEGMENT.pack(2, first_locator[1], first_locator[2]),
+            }
+            probe._exchange(receipt_files._LOCATORS, invalid[failure], receipt_files._LOCATORS_OK, 0)
+        elif failure == "wrong-count":
+            probe._exchange(receipt_files._LOCATORS, first_wire, receipt_files._LOCATORS_OK, 0)
+            probe._exchange(receipt_files._BIND, receipt_files._U64.pack(2), receipt_files._BIND_OK, 0)
+        else:
+            declared = locators if failure == "untouched-recheck" else (first_locator,)
+            probe.bind_segments(declared, len(declared))
+            if failure == "duplicate-bind":
+                probe.bind_segments((), 0)
+            elif failure == "declare-after-bind":
+                probe._exchange(receipt_files._LOCATORS, first_wire, receipt_files._LOCATORS_OK, 0)
+            elif failure == "unregistered-read":
+                probe.read_segment(*second_locator)
+            elif failure == "wrong-locator":
+                probe.read_segment(1, first_locator[1], first_locator[2] + 1)
+            elif failure == "untouched-recheck":
+                assert probe.read_segment(*first_locator) == payload
+                probe.recheck_segment(2)
+            else:
+                actual = directory / (first_locator[1].hex() + ".cbor")
+                assert probe.read_segment(*first_locator) == payload
+                if failure == "case-alias":
+                    actual.rename(actual.with_suffix(".CBOR"))
+                else:
+                    different = directory / "replacement"
+                    different.write_bytes(payload)
+                    os.replace(different, actual)
+                probe.read_segment(*first_locator)
+    assert _exclusive(db)
+
+
+def test_host_store_v3_receipt_history_snapshot_aggregate_zero_bound(
+    workspace: Path, db: Path,
+) -> None:
+    """零档可显式绑定；S1 物理快照也可不声明档案正常退出。"""
+    with _keeper(db):
+        assert not (db.parent / _ARCHIVE).exists()
+        with _snapshot(workspace) as held:
+            held._inspector.bind_segments((), 0)
+        with _snapshot(workspace) as physical_only:
+            assert physical_only.writer.writer_epoch == 0
+        assert not (db.parent / _ARCHIVE).exists() and _exclusive(db)
+
+
+_HIGH_HISTORY_FDS = """
+import os, resource, sys
+from contextlib import ExitStack
+from time import monotonic_ns
+from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+assert hard == resource.RLIM_INFINITY or hard >= 1232
+if soft != resource.RLIM_INFINITY and soft < 1232:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1232, hard))
+with ExitStack() as stack:
+    fd = 0
+    while fd < 1200:
+        fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+    with broker._hold_host_store_receipt_history_snapshot_v1(
+        sys.argv[1], deadline_monotonic_ns=monotonic_ns()+15000000000,
+    ) as held:
+        inspector = held._inspector
+        assert min(inspector._input, inspector._notify) >= 1024
+        inspector.bind_segments((), 0)
+        held.recheck()
+        print(inspector._input, inspector._notify)
+    assert inspector._proc.returncode == 0
+"""
+
+
+def test_host_store_v3_receipt_history_snapshot_aggregate_native_high_parent_fds(workspace: Path, db: Path) -> None:
+    """在合法高 FD 条件下走真实匿名管道和完整原快照。"""
+    with _keeper(db):
+        child = subprocess.run((sys.executable, "-B", "-c", _HIGH_HISTORY_FDS, str(workspace)),
+                               capture_output=True, check=False, text=True, timeout=20)
+        assert child.returncode == 0, child.stderr
+        handles = tuple(map(int, child.stdout.split()))
+        assert len(handles) == 2 and min(handles) >= 1024
+        assert _exclusive(db)
+
+
+def test_host_store_v3_receipt_history_snapshot_aggregate_pipe_readiness_and_eof() -> None:
+    """可读数据先于关闭处理；实际无效或仅关闭的写端拒绝。"""
+    with ExitStack() as stack:
+        read_end, write_end = os.pipe()
+        stack.callback(os.close, read_end)
+        assert os.write(write_end, b"x") == 1
+        os.close(write_end)
+        large_timeout = (receipt_files._POLL_MAX_MS + 1) * receipt_files._NANOSECONDS_PER_MS
+        receipt_files._wait_parent_pipe(read_end, select.POLLIN, monotonic_ns() + large_timeout)
+        assert os.read(read_end, 1) == b"x" and os.read(read_end, 1) == b""
+        with pytest.raises(_INTEGRITY):
+            receipt_files._wait_parent_pipe(write_end, select.POLLOUT, monotonic_ns() + _LIMIT_NS)
+
+
+@pytest.mark.parametrize("where", ("scope", "release", "original-error"))
+def test_host_store_v3_receipt_history_snapshot_aggregate_final_deadline(
+    workspace: Path, db: Path, where: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """在真实 FINISH 之后越过截止，保留已发生的原错误且完整关闭。"""
+    actual_finish = receipt_files._ReceiptHistoryInspectorV1.finish
+    actual_revalidate = broker._HeldMaintenanceScope.revalidate
+    actual_reserve = broker._reserve_receipt_history_v1
+    deadline = monotonic_ns() + 1_000_000_000
+    completed: list[int] = []
+    late = False
+
+    def finish(inspector: receipt_files._ReceiptHistoryInspectorV1) -> None:
+        """记录原生子 FINISH 已经退出的即时单调坐标。"""
+        actual_finish(inspector)
+        assert inspector._proc.returncode == 0
+        completed.append(monotonic_ns())
+
+    def cross_deadline() -> None:
+        """让测试晚于同一次原绝对截止，不替换生产时钟。"""
+        nonlocal late
+        sleep(max((deadline - monotonic_ns()) / 1_000_000_000, 0) + 0.02)
+        late = True
+
+    def revalidate(scope: broker._HeldMaintenanceScope) -> None:
+        """在原 FINISH 后的真正 scope 核验完成时制造晚退出。"""
+        actual_revalidate(scope)
+        if completed and not late and where == "scope":
+            cross_deadline()
+
+    @contextmanager
+    def reserve(actual_deadline: int) -> Iterator[None]:
+        """在原完整 reservation 和实际 generation 释放后使整个出口晚到。"""
+        try:
+            with actual_reserve(actual_deadline):
+                yield
+        finally:
+            if where != "scope":
+                assert _exclusive(db)
+                cross_deadline()
+
+    monkeypatch.setattr(receipt_files._ReceiptHistoryInspectorV1, "finish", finish)
+    monkeypatch.setattr(broker._HeldMaintenanceScope, "revalidate", revalidate)
+    monkeypatch.setattr(broker, "_reserve_receipt_history_v1", reserve)
+    with _keeper(db):
+        if where == "original-error":
+            with pytest.raises(_HostStoreReceiptHistoryPendingError):
+                with broker._hold_host_store_receipt_history_snapshot_v1(str(workspace), deadline_monotonic_ns=deadline):
+                    raise _HostStoreReceiptHistoryPendingError()
+            assert late and not completed
+        else:
+            with pytest.raises(_HostStoreReceiptHistoryBusyError) as busy:
+                with broker._hold_host_store_receipt_history_snapshot_v1(str(workspace), deadline_monotonic_ns=deadline):
+                    pass
+            assert busy.value.reason == "DEADLINE"
+            assert late and len(completed) == 1 and completed[0] < deadline
+        assert _exclusive(db)

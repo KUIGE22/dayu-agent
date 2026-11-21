@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import fcntl
 import os
@@ -21,6 +21,7 @@ _U64 = struct.Struct(">Q")
 _MAGIC = b"RHS1"
 _VERSION = 1
 _CONTROL = 4096
+_LOCATORS, _BIND, _LOCATORS_OK, _BIND_OK = 6, 7, 135, 136
 _BLOCK = 65536
 _MAX_ARCHIVE = 1 << 30
 _I64_MAX = (1 << 63) - 1
@@ -366,7 +367,9 @@ class _Scope:
     db: tuple[_Binding, ...]
     archive: _Binding | None
     segments: dict[int, _Segment]
-    names: set[str]
+    names: set[str] = field(default_factory=set)
+    locators: list[tuple[bytes, int]] = field(default_factory=list)
+    bound_names: bool = False
     names_time: tuple[int, int] | None = None
     host_names_time: tuple[int, int] | None = None
 
@@ -399,34 +402,66 @@ class _Scope:
             after = os.fstat(self.host)
             _require((after.st_mtime_ns, after.st_ctime_ns) == host_time)
             self.host_names_time = host_time
-        if scan and self.names:
-            self.archive_names(force=True)
+        if scan and self.bound_names:
+            self.check_archive_names(force=True)
 
-    def archive_names(self, *, required: frozenset[str] = frozenset(), force: bool = False) -> set[str]:
-        """按实际目录元数据按需复核规范归档名集合。
+    def declare_locators(self, body: bytes) -> None:
+        """登记本次物理范围的有序定宽定位批。
 
         Args:
-            required: 此次实际请求的确切 final 和 lock。
-            force: 退出时重新流式读取原已选范围。
+            body: 原控制帧中的连续、有界段 locator。
         Returns:
-            规范归档文件及锁的实际名字。
+            无。仅保留同次原定位及其规范名字。
         Raises:
-            _WorkerError: 原目录在读取时变化。
-            OSError: 原目录失败。
+            _WorkerError: 原状态、编码、段序号、重复根或长度不合。
         """
+        _require(not self.bound_names and 0 < len(body) <= _CONTROL and len(body) % _SEGMENT.size == 0)
+        for segment_id, digest, length in _SEGMENT.iter_unpack(body):
+            _remaining(self.deadline)
+            _require(segment_id == len(self.locators) + 1 <= _I64_MAX and 0 < length <= _MAX_ARCHIVE)
+            final = digest.hex() + ".cbor"
+            _require(final not in self.names)
+            self.locators.append((digest, length))
+            self.names.add(final)
+            self.names.add(f"segment.{segment_id}.lock-v1")
+
+    def bind_locators(self, count: int) -> None:
+        """一次性核验完整已声明名字与实际目录拼写。
+
+        Args:
+            count: 父同次精确声明的数量。
+        Returns:
+            无。后续只能选择原声明。
+        Raises:
+            _WorkerError: 已绑定、数目不合、原名字缺失或目录漂移。
+        """
+        _require(not self.bound_names and count == len(self.locators))
+        self.check_archive_names(force=True)
+        self.bound_names = True
+
+    def check_archive_names(self, *, force: bool = False) -> None:
+        """在真实目录首次、末次或目录变化时复核原声明名字。
+
+        Args:
+            force: 物理范围的首次或末次固定复核。
+        Returns:
+            无。稳定目录命中只比较时间，不复制名字集合。
+        Raises:
+            _WorkerError: 原名字不合或扫描中发生目录变化。
+            OSError: 原目录读取失败。
+        """
+        if not self.names:
+            return
         if self.archive is None:
-            return set()
+            raise _WorkerError(_INTEGRITY)
         fd = self.archive.fd
         before = os.fstat(fd)
         timing = (before.st_mtime_ns, before.st_ctime_ns)
-        expected = self.names | required
-        if expected and (force or self.names_time != timing or expected != self.names):
-            found = _scan(fd, self.deadline, expected)
+        if force or self.names_time != timing:
+            found = _scan(fd, self.deadline, self.names)
             after = os.fstat(fd)
-            _require(found == expected and (after.st_mtime_ns, after.st_ctime_ns) == timing)
-            self.names = found
+            _require(found == self.names and (after.st_mtime_ns, after.st_ctime_ns) == timing)
             self.names_time = timing
-        return self.names
 
 
 @contextmanager
@@ -444,15 +479,15 @@ def _segment(scope: _Scope, segment_id: int, digest: bytes, length: int) -> Iter
         _WorkerError: 文件、共享锁、前后身份或 pending 不合。
         OSError: 真实 FD 观察错误。
     """
-    _require(0 < segment_id <= _I64_MAX and 0 < length <= _MAX_ARCHIVE and scope.archive is not None)
+    _require(scope.bound_names and 0 < segment_id <= len(scope.locators)
+             and scope.locators[segment_id - 1] == (digest, length))
     if scope.archive is None:
         raise _WorkerError(_INTEGRITY)
     final_name = digest.hex() + ".cbor"
     lock_name = f"segment.{segment_id}.lock-v1"
     pending_name = final_name + ".pending-v1"
     parent = scope.archive.fd
-    wanted = frozenset((final_name, lock_name))
-    _require(wanted.issubset(scope.archive_names(required=wanted)))
+    scope.check_archive_names()
     with ExitStack() as stack:
         lock = _bind(stack, parent, lock_name, scope.owner, full=True)
         _require(os.fstat(lock.fd).st_size == 0)
@@ -481,7 +516,7 @@ def _segment(scope: _Scope, segment_id: int, digest: bytes, length: int) -> Iter
         lock.verify()
         if _exists(parent, pending_name):
             raise _WorkerError(_PENDING)
-        _require({final_name, lock_name}.issubset(scope.archive_names()))
+        scope.check_archive_names()
         scope.check()
         scope.segments[segment_id] = expected
 
@@ -559,7 +594,7 @@ def _serve(host: int) -> None:
             _require(_HOST_FILES.issubset(names) and not _exists(host, _JOURNAL))
             archive = _bind(stack, host, _ARCHIVE, owner, directory=True) if _ARCHIVE in names else None
             db = tuple(_bind(stack, host, name, owner) for name in sorted(_HOST_FILES))
-            scope = _Scope(host, _identity(root, full=False), owner, deadline, db, archive, {}, set())
+            scope = _Scope(host, _identity(root, full=False), owner, deadline, db, archive, {})
             scope.check(scan=True)
             _reply(129, sequence, _OPEN_REPLY.pack(nonce, os.getpid()), deadline)
             while True:
@@ -574,10 +609,19 @@ def _serve(host: int) -> None:
                 elif opcode == 4 and len(body) == _U64.size:
                     _recheck_segment(scope, _U64.unpack(body)[0])
                     _reply(132, sequence, b"", deadline)
+                elif opcode == _LOCATORS:
+                    scope.declare_locators(body)
+                    _reply(_LOCATORS_OK, sequence, b"", deadline)
+                elif opcode == _BIND and len(body) == _U64.size:
+                    scope.bind_locators(_U64.unpack(body)[0])
+                    _reply(_BIND_OK, sequence, b"", deadline)
                 elif opcode == 5 and not body:
+                    _require(scope.bound_names or not scope.locators)
                     scope.check(scan=True)
-                    for segment_id in sorted(scope.segments):
-                        _recheck_segment(scope, segment_id)
+                    for segment_id in range(1, len(scope.locators) + 1):
+                        _remaining(deadline)
+                        if segment_id in scope.segments:
+                            _recheck_segment(scope, segment_id)
                     break
                 else:
                     raise _WorkerError(_INTEGRITY)

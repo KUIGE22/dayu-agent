@@ -1,6 +1,6 @@
 """Host 回执历史私有 FD 检查进程的父端传输。"""
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import errno
@@ -25,6 +25,10 @@ _U64 = struct.Struct(">Q")
 _MAGIC = b"RHS1"
 _VERSION = 1
 _CONTROL = 4096
+_LOCATORS, _BIND, _LOCATORS_OK, _BIND_OK = 6, 7, 135, 136
+_LOCATOR_BATCH_BYTES = (_CONTROL // _SEGMENT.size) * _SEGMENT.size
+_POLL_MAX_MS = (1 << 31) - 1
+_NANOSECONDS_PER_MS = 1_000_000
 _CODE_CAP = 131072
 _MAX_ARCHIVE = 1 << 30
 _I64_MAX = (1 << 63) - 1
@@ -121,6 +125,54 @@ def _receipt_history_remaining_v1(deadline: int) -> float:
     if remaining <= 0:
         raise _HostStoreReceiptHistoryBusyError("DEADLINE")
     return remaining / 1_000_000_000
+
+
+def _wait_parent_pipe(fd: int, event: int, deadline: int) -> None:
+    """在原绝对截止前等待真实父管道，支持任意合法 FD。
+
+    Args:
+        fd: 同次工人拥有的父端描述符。
+        event: 写入或完成通知所需的原 poll 事件。
+        deadline: 原不可延长的单调纳秒截止。
+    Returns:
+        本次实际可读或可写。可读通知可与 HUP 一起到达。
+    Raises:
+        ValueError: 期限届满，或实际描述符处于不可用状态。
+        OSError: 系统等待失败。
+    """
+    poller = select.poll()
+    poller.register(fd, event)
+    while True:
+        remaining_ns = deadline - monotonic_ns()
+        if remaining_ns <= 0:
+            raise _HostStoreReceiptHistoryBusyError("DEADLINE")
+        timeout_ms = min(_POLL_MAX_MS, (remaining_ns + _NANOSECONDS_PER_MS - 1) // _NANOSECONDS_PER_MS)
+        ready = poller.poll(timeout_ms)
+        _receipt_history_remaining_v1(deadline)
+        if not ready:
+            continue
+        _require(len(ready) == 1)
+        current, flags = ready[0]
+        _require(current == fd and not flags & select.POLLNVAL and bool(flags & event)
+                 and (event == select.POLLIN or not flags & (select.POLLHUP | select.POLLERR)))
+        return
+
+
+def _segment_locator_bytes(segment_id: int, digest: bytes, length: int) -> bytes:
+    """为原有限控制帧编码一组规范 locator。
+
+    Args:
+        segment_id: 原已确认正整数段号。
+        digest: 原 32 字节段根。
+        length: 原单段有界物理长度。
+    Returns:
+        现有 48 字节 locator。
+    Raises:
+        ValueError: 参数形状或范围不合。
+    """
+    _require(type(segment_id) is int and 0 < segment_id <= _I64_MAX and type(digest) is bytes
+             and len(digest) == 32 and type(length) is int and 0 < length <= _MAX_ARCHIVE)
+    return _SEGMENT.pack(segment_id, digest, length)
 
 
 def _os_error(error: OSError) -> ValueError:
@@ -362,9 +414,7 @@ class _ReceiptHistoryInspectorV1:
         wire = _HEADER.pack(_MAGIC, _VERSION, call, self._sequence, len(body)) + body
         sent = 0
         while sent < len(wire):
-            _, ready, _ = select.select([], [self._input], [], _receipt_history_remaining_v1(self._deadline))
-            if not ready:
-                raise _HostStoreReceiptHistoryBusyError("DEADLINE")
+            _wait_parent_pipe(self._input, select.POLLOUT, self._deadline)
             try:
                 count = os.write(self._input, wire[sent:])
             except BlockingIOError:
@@ -372,9 +422,7 @@ class _ReceiptHistoryInspectorV1:
             _require(count > 0)
             sent += count
         self._requests.put(_Read(self._sequence, answer, width, size))
-        ready, _, _ = select.select([self._notify], [], [], _receipt_history_remaining_v1(self._deadline))
-        if not ready:
-            raise _HostStoreReceiptHistoryBusyError("DEADLINE")
+        _wait_parent_pipe(self._notify, select.POLLIN, self._deadline)
         _require(os.read(self._notify, 1) == b"\x01")
         _receipt_history_remaining_v1(self._deadline)
         result = self._completed.get_nowait()
@@ -395,6 +443,32 @@ class _ReceiptHistoryInspectorV1:
         """
         self._exchange(2, b"", 130, 0)
 
+    def bind_segments(self, locators: Iterable[tuple[int, bytes, int]], count: int) -> None:
+        """一次性绑定从同次 P15 快照取得的全部段名字。
+
+        Args:
+            locators: 原升序的短定位流。
+            count: 原已核 checkpoint 数量。
+        Returns:
+            无。子进程成功查证实际目录中的原全部规范名字。
+        Raises:
+            ValueError: 原形状、私有状态、目录或截止不合。
+        """
+        _require(type(count) is int and 0 <= count <= _I64_MAX)
+        batch = bytearray()
+        sent = 0
+        for segment_id, digest, length in locators:
+            sent += 1
+            _require(segment_id == sent <= count)
+            batch.extend(_segment_locator_bytes(segment_id, digest, length))
+            if len(batch) == _LOCATOR_BATCH_BYTES:
+                self._exchange(_LOCATORS, bytes(batch), _LOCATORS_OK, 0)
+                batch.clear()
+        _require(sent == count)
+        if batch:
+            self._exchange(_LOCATORS, bytes(batch), _LOCATORS_OK, 0)
+        self._exchange(_BIND, _U64.pack(count), _BIND_OK, 0)
+
     def read_segment(self, segment_id: int, segment_sha256: bytes, archive_byte_count: int) -> bytes:
         """从固定段 locator 读取原不可变字节。
 
@@ -407,10 +481,7 @@ class _ReceiptHistoryInspectorV1:
         Raises:
             ValueError: 段坐标或物理读取失配。
         """
-        _require(type(segment_id) is int and 0 < segment_id <= _I64_MAX and type(segment_sha256) is bytes
-                 and len(segment_sha256) == 32 and type(archive_byte_count) is int
-                 and 0 < archive_byte_count <= _MAX_ARCHIVE)
-        body = _SEGMENT.pack(segment_id, segment_sha256, archive_byte_count)
+        body = _segment_locator_bytes(segment_id, segment_sha256, archive_byte_count)
         return self._exchange(3, body, 131, _U64.size, size=archive_byte_count)
 
     def recheck_segment(self, segment_id: int) -> None:
