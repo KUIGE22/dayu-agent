@@ -52,11 +52,11 @@ _RECEIPT_SCHEMA = "investment.shadow-fill-simulation-config-receipt"
 _PROFILE_SHA = "474582eca928ed78ba882bf0fdc947686d62616e0740aad7a8d6a5e9e1e55b2f"
 _PROFILE = b'{"approval_relation":"dayu_fill_source.release_approvals_v1","config_reader_sql_sha256":"2ffb7a2c69d220ddf4ff4fdb5fd5e49343abeb7b728cab2e932f820bb2bd0485","config_schema_name":"investment.shadow-fill-simulation-config","config_schema_version":1,"deployment_sql_sha256":"e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989","owner_role":"dayu_platform_function_owner","producer_body_sha256":"7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517","profile_name":"SHADOW_FILL_CONFIG_V1","profile_version":1,"publish_function":"dayu_shadow_execution.publish_shadow_fill_config_v1(uuid,uuid,bigint,bytea)","publish_sql_sha256":"e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c","publisher_role":"dayu_shadow_fill_publisher","receipt_schema_name":"investment.shadow-fill-simulation-config-receipt","receipt_schema_version":1,"release_sql_sha256":"b2a25ac6a2dd772bc9c887ca304ba9713d8b467f0d5cc52563536239f71fdfb3"}'
 _BODY_SHA = "7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517"
-_MIXED_BODY_SHA = "38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d"
-_MIXED_PROFILE_SHA = "db7bccb0d30cc56b4777ba087a0d717e8328d305a16264752480a87357668d70"
-_MIXED_PROFILE_BYTES_SHA = "2381799d9987647c108ee63a62bac4d3ab52fbc92754a5747f13b5451e3ad580"
+_MIXED_BODY_SHA = "8af1d32e73c1feef371aa8e49339bdcef4b71ad6949debc71d5cdfb85476bd16"
+_MIXED_PROFILE_SHA = "5421d0403d3be91ea665165d54f68809403468f43c4d081f90131dac3acafb8c"
+_MIXED_PROFILE_BYTES_SHA = "1f738a6c52a53bbd904835b1f685fb0afc5912dbc39e384c23b6555b32806927"
 _MIXED_PROFILE_FILE = (
-    _STAGED.parents[1] / "reviews" / "shadow-o16-cohort-20261120" / "o16-d2-mixed-issuer-profile-v1.canonical.json"
+    _STAGED.parents[1] / "reviews" / "shadow-o16-cohort-20261120" / "o16-d2-a2-mixed-issuer-profile-v2.canonical.json"
 )
 _SELL_BODY_SHA = "c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2"
 _SELL_PROFILE_SHA = "a657f3b4e2eb8ea042a194385c0ead551fb485cf23f505f70ee3686e046b5785"

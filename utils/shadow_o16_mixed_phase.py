@@ -22,8 +22,8 @@ _PHASE = "DAYU_O16_D2_PHASE_V1"
 _PREIMAGE = "DAYU_O16_D2_HISTORICAL_PREIMAGE_V1"
 _PHASE_MAX_BYTES = 16_384
 _PREIMAGE_MAX_BYTES = 16_777_216
-_SOURCE_MANIFEST_SHA = "9e21abd42e5b152ebe113ff527652f515f8482d8b3a979db81df54b2ea6a8f46"
-_EXECUTABLE_MANIFEST_SHA = "d9383af7a00c2ddf64be8527e0d4a0150bd852394ced5f1f21d3d1c99ad357ab"
+_SOURCE_MANIFEST_SHA = "4f89951be4f2b4cc159e19133fdc4684608d9b85c760a49cfa5222f038a42103"
+_EXECUTABLE_MANIFEST_SHA = "5d5e09837317252e9cf3ed979e5dd552309df39ff48ff338b961ed1515949854"
 _SELL_T0_BODY_SHA = "c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2"
 
 _MARKER_COLUMNS = """
@@ -290,7 +290,7 @@ def _marker_values(
         "q0_marker_sha256": _digest(authorities.q0_marker_sha256),
         "source_manifest_sha256": _SOURCE_MANIFEST_SHA, "executable_manifest_sha256": _EXECUTABLE_MANIFEST_SHA,
         "descriptor_sha256": CATALOGUE_DESCRIPTOR_SHA256, "historical_preimage_sha256": preimage_sha,
-        "q0_authority_sha256": overlay_evidence._OVERLAY_ASSET_SHA256["q0-authority-v1.sql"],
+        "q0_authority_sha256": overlay_evidence._OVERLAY_ASSET_SHA256["q0-authority-a2-v2.sql"],
         "economic_authority_sha256": overlay_evidence._OVERLAY_ASSET_SHA256["economic-authority-v1.sql"],
         "buy_combined_body_sha256": q0._BODY_SHA, "sell_t0_body_sha256": _SELL_T0_BODY_SHA,
         "mixed_buy_body_sha256": q0._MIXED_BODY_SHA, "mixed_issuer_profile_sha256": q0._MIXED_PROFILE_SHA,

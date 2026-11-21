@@ -51,13 +51,34 @@ from utils.shadow_o16_mixed_match_rows import MatchError
 from utils.shadow_o16_mixed_roster import AppLogin
 from utils.shadow_o16_native_fields import read_catalogue_snapshot
 
-_SOURCE_MANIFEST_SHA256 = "9e21abd42e5b152ebe113ff527652f515f8482d8b3a979db81df54b2ea6a8f46"
-_EXECUTABLE_MANIFEST_SHA256 = "d9383af7a00c2ddf64be8527e0d4a0150bd852394ced5f1f21d3d1c99ad357ab"
-_INSTALL_MANIFEST_SHA256 = "2c8954a67951128784f9a234b977e1ed40b12cb56b53c13c9f87c34a2da21b39"
-_INSTALL_MANIFEST = _ROOT / "dayu/investment/storage/sql/shadow_o16/d2/install-assets-v1.json"
+_SOURCE_MANIFEST_SHA256 = "4f89951be4f2b4cc159e19133fdc4684608d9b85c760a49cfa5222f038a42103"
+_EXECUTABLE_MANIFEST_SHA256 = "5d5e09837317252e9cf3ed979e5dd552309df39ff48ff338b961ed1515949854"
+_INSTALL_MANIFEST_SHA256 = "90d7b372cea697ae43afd8b7e10c7686a65c04f7d18dc21eb4c7b24defc02673"
+_INSTALL_MANIFEST = _ROOT / "dayu/investment/storage/sql/shadow_o16/d2/install-assets-a2-v2.json"
 _INSTALL_DSN = "DAYU_SHADOW_O16_MIXED_RUNTIME_INSTALL_DSN"
 _SUCCESS = "SHADOW_O16_MIXED_RUNTIME_INSTALLED"
 _LOCK_RELS = (*original_runtime._STAGED_RELS, q0._REQUESTS)
+_BINDINGS = "dayu_fill_control.request_config_binding_v1"
+_MEMBERS = "dayu_shadow_execution.request_members_v1"
+_FRESH_ONLY = text("""
+    SELECT NOT EXISTS (SELECT FROM dayu_shadow_execution.shadow_execution_requests)
+       AND NOT EXISTS (SELECT FROM dayu_fill_control.request_config_binding_v1)
+       AND NOT EXISTS (
+           SELECT FROM dayu_fill_control.producer_config_v1
+           WHERE (producer_rule_version,config_version,producer_body_sha256)
+                 IS DISTINCT FROM (1,1,:combined_body)
+       )
+       AND NOT EXISTS (
+           SELECT FROM dayu_fill_source.release_approvals_v1
+           WHERE (producer_rule_version,config_version,config_body_sha256,issuer_profile_sha256)
+                 IS DISTINCT FROM (1,1,:combined_body,:combined_profile)
+       )
+       AND EXISTS (
+           SELECT FROM dayu_fill_control.producer_config_v1
+           WHERE tenant_id=:tenant AND is_current AND retired_at IS NULL
+             AND (producer_rule_version,config_version,row_version)=(1,1,1)
+       )
+""")
 _PRELOCK_TENANT = text("""
     SELECT status='active' FROM dayu_platform.organizations WHERE id=:tenant FOR SHARE
 """)
@@ -79,6 +100,7 @@ _TRANSITION_ORDINALS = (
     (86, "g02-native-opening-bridge"),
     (87, "buy-mixed-execution"),
     (89, "staged-o15-buy-t1-fill-proposal"),
+    (90, "staged-o15-mixed-buy-t1-fill-proposal"),
 )
 
 
@@ -216,7 +238,7 @@ def _read_step(value: JsonValue, roots: dict[_AssetRoot, Path]) -> _Step:
 
 
 def _load_steps(archive_root: Path) -> tuple[_Step, ...]:
-    """读取并预验原 89 项资产。
+    """读取并预验候选 90 项资产。
 
     Args:
         archive_root: 原 P1 按显式入参选择的归档父目录。
@@ -236,7 +258,7 @@ def _load_steps(archive_root: Path) -> tuple[_Step, ...]:
             or (manifest["format"], manifest["source_manifest_sha256"], manifest["executable_manifest_sha256"]) != (
                 "dayu-o16-d2-install-assets-v1", _SOURCE_MANIFEST_SHA256, _EXECUTABLE_MANIFEST_SHA256,
             )
-            or not isinstance(manifest["steps"], list) or len(manifest["steps"]) != 89):
+            or not isinstance(manifest["steps"], list) or len(manifest["steps"]) != 90):
         raise ShadowResearchInstallError("O16 D.2 安装清单格式或原清单身份不符")
     try:
         roots = {
@@ -249,7 +271,7 @@ def _load_steps(archive_root: Path) -> tuple[_Step, ...]:
     steps = tuple(_read_step(entry, roots) for entry in manifest["steps"])
     if (len({step.id for step in steps}) != len(steps)
             or Counter((step.root, step.mode) for step in steps) != {
-                (_AssetRoot.REPO, _StepMode.APPLY): 74,
+                (_AssetRoot.REPO, _StepMode.APPLY): 75,
                 (_AssetRoot.REPO, _StepMode.VERIFY): 2,
                 (_AssetRoot.PACKAGE, _StepMode.APPLY): 12,
                 (_AssetRoot.ARCHIVE, _StepMode.VERIFY): 1,
@@ -291,7 +313,7 @@ _ORIGINAL_CAS_ORDER = (
 _VERIFIER_PROFILES = {
     "buy_combined": "7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517",
     "sell_t0": "c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2",
-    "mixed_buy": "38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d",
+    "mixed_buy": "8af1d32e73c1feef371aa8e49339bdcef4b71ad6949debc71d5cdfb85476bd16",
 }
 _ROUTINE = text("""
     SELECT p.oid,p.prosrc,(pg_catalog.to_jsonb(p)-'prosrc')::text
@@ -550,6 +572,32 @@ def _read_descriptor(name: str, expected_sha256: str) -> bytes:
     return raw
 
 
+def _require_fresh_install(connection: Connection, tenant: UUID) -> None:
+    """在原写根和关系锁内排除会被全库例程变更影响的既有请求或配置。
+
+    Args:
+        connection: 已取得原迁移锁和 staged 关系锁的管理员连接。
+        tenant: 目标启用租户。
+
+    Returns:
+        检查通过时返回 None。
+
+    Raises:
+        ShadowResearchInstallError: 全库已有请求或非原 combined 配置时抛出。
+        SQLAlchemyError: 无法取得关系锁或完成实际读回时抛出。
+    """
+    connection.exec_driver_sql(f"LOCK TABLE {_BINDINGS} IN SHARE ROW EXCLUSIVE MODE")
+    # 原前驱在步骤 83 才创建成员表，由同一迁移根持锁至提交。
+    if connection.exec_driver_sql(f"SELECT pg_catalog.to_regclass('{_MEMBERS}') IS NOT NULL").scalar_one() is True:
+        connection.exec_driver_sql(f"LOCK TABLE {_MEMBERS} IN SHARE ROW EXCLUSIVE MODE")
+        if connection.exec_driver_sql(f"SELECT EXISTS (SELECT FROM {_MEMBERS})").scalar_one() is not False:
+            raise ShadowResearchInstallError("O16 D.2 首装需要全库请求成员为空")
+    if connection.execute(_FRESH_ONLY, {
+        "tenant": tenant, "combined_body": q0._BODY_SHA, "combined_profile": q0._PROFILE_SHA,
+    }).scalar_one() is not True:
+        raise ShadowResearchInstallError("O16 D.2 首装需要全库请求为空及原 combined 配置")
+
+
 def _first_install(
     connection: Connection, archive: Path, context: HistoricalInstallContext, authorities: phase.PhaseAuthorities,
 ) -> phase.InstalledPhase:
@@ -557,10 +605,11 @@ def _first_install(
     tenant, lock = context.tenant_id, context.lock
     if connection.execute(_PRELOCK_TENANT, {"tenant": tenant}).scalar_one_or_none() is not True:
         raise ShadowResearchInstallError("O16 D.2 首装需要锁定已启用租户")
+    _require_fresh_install(connection, tenant)
     original = _parent(connection, tenant, archive, require_active=True)
     app = AppLogin(authorities.app.name, authorities.app.oid)
-    descriptor = _read_descriptor("catalogue-descriptor-v1.json", match.CATALOGUE_DESCRIPTOR_SHA256)
-    overlay_descriptor = _read_descriptor("overlay-catalogue-descriptor-v1.json", overlay_evidence.OVERLAY_DESCRIPTOR_SHA256)
+    descriptor = _read_descriptor("catalogue-descriptor-a2-v2.json", match.CATALOGUE_DESCRIPTOR_SHA256)
+    overlay_descriptor = _read_descriptor("overlay-catalogue-descriptor-a2-v2.json", overlay_evidence.OVERLAY_DESCRIPTOR_SHA256)
     prior = read_catalogue_snapshot(connection, "before")
     profiles = _apply_original_steps(connection, archive, lock)
     v2 = read_catalogue_snapshot(connection, "after-uncommitted")

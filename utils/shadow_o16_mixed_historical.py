@@ -93,13 +93,13 @@ _HistoricalResult: TypeAlias = CursorResult[tuple[_SqlCell, ...]]
 _RoutineValues: TypeAlias = tuple[JsonValue, JsonValue, str | None]
 _ReaderOutput = TypeVar("_ReaderOutput")
 
-_DESCRIPTOR_SHA = "8a52e243626bc9609f36178366cfca8d8f97eee5bd2026b811b248699d67707e"
+_DESCRIPTOR_SHA = "bbc03a5071ac693fdc592d664f5485b4f92125067de6552397cafe1ed1585408"
 _CATALOGUE_PATCH_COUNT = 863
 _ACL_KEYS_SHA = "08a54864574f577b9bb214ca20dd7f18f8a2f323594e04ebde803bd3e1151584"
 _MODULE_PINS = (
     (d1, "373c20246bcbc5fff2a953e195a7f4af19d057886a1f81dc30d1e89604e96ede"),
     (p1, "82dcb0b567a53e49f0b5ba1f16101414e62ab780e36f27f532d9faa97f19c290"),
-    (q0, "5433fdc00d144faf590eab3336b14f8398a53b8134eae85529873a370816b7f8"),
+    (q0, "ce0714ef07d0c44a7c80fed0339ebafdacfcab7f513ff5baa16c8613402b6d8a"),
     (r21, "1d92228d934a188dcd21d7165f3580054da94cde372b5cbaf639c0999423eb25"),
     (runtime_cli, "324fdf18df34ae4ce4a074b7af7c4721dc2aeb2a0c1a368f24dbd1eef416c374"),
     (research, "6af89ed6a7a2e146e6f3fc82d72fb379184ce51f3afa85fa72ede8b9647622ba"),
@@ -125,7 +125,7 @@ _BODY_PINS = {
     ),
     "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": (
         "7d5ec4c2abe7164d39ca15f159995f6903ee4a3110ee67bc796cd5afb675b921",
-        "76ee4020ff9e9a1ba28cef785cc5066fbe4a0fd07e9b7376cc0186c52abbc238",
+        "8149f94be239022335409ec71ca72a5eed29f38d67da51add3399c025344fb22",
     ),
     "dayu_shadow_execution._admit_execution_claim_v1(uuid,uuid,uuid,uuid,bigint,text)": (
         "ddc0a6baf2200aa64351c18659a4361492ef9cc772af50c69c75ec3732fd6b5a",

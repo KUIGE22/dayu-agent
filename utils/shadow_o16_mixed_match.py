@@ -35,10 +35,10 @@ from utils.shadow_o16_mixed_match_rows import (
     shared_historical_name,
 )
 
-CATALOGUE_DESCRIPTOR_SHA256 = "8a52e243626bc9609f36178366cfca8d8f97eee5bd2026b811b248699d67707e"
+CATALOGUE_DESCRIPTOR_SHA256 = "bbc03a5071ac693fdc592d664f5485b4f92125067de6552397cafe1ed1585408"
 _FORMAT = "dayu-o16-d2-original-catalog-delta-v1"
 _SERVER_VERSION = "160014"
-_ASSETS_SHA = "d9383af7a00c2ddf64be8527e0d4a0150bd852394ced5f1f21d3d1c99ad357ab"
+_ASSETS_SHA = "5d5e09837317252e9cf3ed979e5dd552309df39ff48ff338b961ed1515949854"
 _TYPED_SCOPE = "POSTGRESQL_NATIVE_READ_ONLY_DIRECT_CATALOG_FIELDS"
 _STAGES = ("before", "after-uncommitted")
 _ROW_COUNT = 926
@@ -155,8 +155,8 @@ _BODIES = {'dayu_platform._append_shadow_projection_receipt_v1_internal(uuid,uui
                                                              '4f0bd33c5d19e90b27b7e524d433acef09fb318ec11b34feb637af3d5ab72d64'),
  'dayu_platform._normal_settlement_effect_plan_v2_internal(dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_settlement_obligation_events,dayu_platform.shadow_position_lots,dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_portfolios,timestamp with time zone,integer)': ('eddf6bb57cd8d187343da1c4b424979174257a0cb1ec2c022dfadcf4369b9425',
                                                                                                                                                                                                                                                                                                                  'a417c5b96ec35d059b1497918c6e0373cd02b700d65c306a23be95bf9cca89d6',
-                                                                                                                                                                                                                                                                                                                 '6556b7b91b10a4a1c4404df48e92acf139a893d4c36c844661a9f84fa37dd6a5',
-                                                                                                                                                                                                                                                                                                                 '68e1682b2ac4de55cdba1ae7808db79934ae04838bbcdf98220f2b080c370b6b'),
+                                                                                                                                                                                                                                                                                                                 'ce999be5477bfb552faaf95c6a7f2096fb7893177e92840364fbde22fd6bb633',
+                                                                                                                                                                                                                                                                                                                 'd2f87fe095ec4127818be5457e08ea7cdf8109619c6183a46ff2ff72d5e0df1f'),
  'dayu_platform.fee_positive_population_exact_v1(dayu_platform.shadow_fee_accruals,dayu_platform.shadow_fills,dayu_platform.shadow_orders,dayu_platform.quant_policy_snapshots)': ('4ed23411f23000f0e68d9fe536d15ecebb9be24e84b7e924cbc6008fe11b8606',
                                                                                                                                                                                    'e5fe5a4ab0fdeb69037d4c27693496528edac6218b535b15917b0f5e6e2db464',
                                                                                                                                                                                    'e3a6bea8c4ac065829c6f8aedb8dc8a8fac320382d0e87418eae559af897152b',
@@ -179,8 +179,8 @@ _BODIES = {'dayu_platform._append_shadow_projection_receipt_v1_internal(uuid,uui
                                                                      'af6cfcb3777fffc1ea235ead1fd6f11f38855e0e8b43c31227c476e43550edf9'),
  'dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)': ('7d5ec4c2abe7164d39ca15f159995f6903ee4a3110ee67bc796cd5afb675b921',
                                                                                '0e0f5dbf13a47581a23d42059b49569f02d030f8b4113537f76dd2f9b7e3599a',
-                                                                               '76ee4020ff9e9a1ba28cef785cc5066fbe4a0fd07e9b7376cc0186c52abbc238',
-                                                                               '10a8785f0be2e293cdc8118c68fd6a5cea886bb27f14f7f9736ae1d9d7753432')}
+                                                                               '8149f94be239022335409ec71ca72a5eed29f38d67da51add3399c025344fb22',
+                                                                               '95c225b76bed3f6ffe463acf62b7115da784e098db2fd96bc4ddf07c6b9bb9d8')}
 _PROTECTED = {'dayu_platform._normal_settlement_append_event_v2_internal(dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_settlement_obligation_events,dayu_platform.settlement_knowledge_heads,dayu_platform.execution_effect_bundles,text,timestamp with time zone)': ('af7a62c5b9ce00963055ad426e48be3ab696acd762c412fee5ce400f22bda0ac',
                                                                                                                                                                                                                                                                                                                         'd1d0123fcd2210bdf3361a7fb8265c6df931c0ad0fb90dfc228bc152fbf279cf'),
  'dayu_platform._normal_settlement_economic_v1_internal(uuid,uuid)': ('75588cb499ba59e468e39df690d1fb583e0b27e219a7aa36bbdb8531cf550d71',
