@@ -30,14 +30,14 @@ from utils.shadow_o16_mixed_match_rows import (
     require,
 )
 
-OVERLAY_DESCRIPTOR_SHA256 = "883a834c3a0c70c8cbe9461c32a6a18512ffbdd5ccbb7ca36c78f7a2bb5dd416"
+OVERLAY_DESCRIPTOR_SHA256 = "1b2b1a8dbccebf797180d3f65b586a7964bbb9f8aed1b0c914dc5732a007150b"
 _OVERLAY_FORMAT = "DAYU_O16_D2_PORTABLE_OVERLAY_CATALOG_DELTA_V1"
 _OVERLAY_ASSET_SHA256 = {
-    "q0-authority-v1.sql": "6b64f074b22b533ee4cebf9db9ddbf9766d6f2675d1fc2701373518dde37f66e",
+    "q0-authority-v1.sql": "1e5a9c5b62d8b73d8d6ad4c4971ae1cc74a12114a87386c17402a721b6ae1f2b",
     "economic-authority-v1.sql": "1c55d4d3faa7a6d7f55a5ab76fdd4ea17a95626d02d7bb7e023fc1574abb2e04",
 }
-_ADDED = {"column": 27, "constraint": 14, "index": 4, "policy": 3, "relation": 6, "routine": 7,
-          "trigger": 21, "type": 4}
+_ADDED = {"column": 27, "constraint": 14, "index": 4, "policy": 3, "relation": 6, "routine": 11,
+          "trigger": 22, "type": 4}
 _CHANGED = {"column": 57, "relation": 1, "policy": 3, "routine": 1}
 _CHANGED_MASKS = {
     "column": ("attacl",), "relation": ("relacl",), "policy": ("polwithcheck", "with_check"),

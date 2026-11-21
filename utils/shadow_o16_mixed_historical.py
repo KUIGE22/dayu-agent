@@ -99,7 +99,7 @@ _ACL_KEYS_SHA = "08a54864574f577b9bb214ca20dd7f18f8a2f323594e04ebde803bd3e115158
 _MODULE_PINS = (
     (d1, "373c20246bcbc5fff2a953e195a7f4af19d057886a1f81dc30d1e89604e96ede"),
     (p1, "82dcb0b567a53e49f0b5ba1f16101414e62ab780e36f27f532d9faa97f19c290"),
-    (q0, "ee5ad18de8bc572379e0e21f26542851007f8373ff9fa9a7e8a7c80019e403bf"),
+    (q0, "b15db918358815b7d9ebc2bf62dd016890313136be58ad8f4baf8fdbe093fc77"),
     (r21, "1d92228d934a188dcd21d7165f3580054da94cde372b5cbaf639c0999423eb25"),
     (runtime_cli, "324fdf18df34ae4ce4a074b7af7c4721dc2aeb2a0c1a368f24dbd1eef416c374"),
     (research, "6af89ed6a7a2e146e6f3fc82d72fb379184ce51f3afa85fa72ede8b9647622ba"),
@@ -240,7 +240,7 @@ _EXPECTED_PARENT_READS = {
     "catalogue": 1, "prior-r21": 1, "prior-q0": 1, "acl": 1, "protected": 1, "hooks": 1, "owner": 1,
 }
 _OVERLAY_PARENT_READS = {"q0-tables": 1, "opening-policies": 1}
-_OVERLAY_PATCH_COUNT = 148
+_OVERLAY_PATCH_COUNT = 153
 _OVERLAY_PATHS = {
     "column": ("attacl",), "relation": ("15",), "policy": ("polwithcheck",), "function": ("prosrc",),
 }

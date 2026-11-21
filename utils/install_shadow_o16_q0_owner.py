@@ -1,7 +1,7 @@
 """装配专用合成 Q0 owner，批准并发布原 PostgreSQL 成交配置。"""
 
 from argparse import ArgumentParser, Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
@@ -9,7 +9,7 @@ from os import environ
 from pathlib import Path
 from re import fullmatch
 from sys import stderr
-from typing import NoReturn, Protocol
+from typing import NoReturn, Protocol, TypeAlias, cast
 from uuid import UUID
 
 from psycopg.sql import Identifier
@@ -18,6 +18,7 @@ from sqlalchemy.engine import Row, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
+from dayu.investment.domain.evidence import JsonValue
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
 from dayu.investment.storage.migrations._migration_lock import (
     _probe,
@@ -59,6 +60,13 @@ _MIXED_PROFILE_FILE = (
 )
 _ISSUER_PROFILE_DOMAIN = b"DAYU_SHADOW_FILL_ISSUER_PROFILE_V1\0"
 _MIXED_CLOSURE_DOMAIN = b"DAYU_SHADOW_FILL_MIXED_CLOSURE_V1\0"
+_COHORT_KEYS = frozenset((
+    "tenant_id", "experiment_id", "experiment_version", "experiment_config_sha256",
+    "decision_batch_id", "decision_batch_version", "decision_batch_sha256",
+))
+_COHORT_POLICY_KEYS = _COHORT_KEYS | {"policy_snapshot_id", "policy_snapshot_version", "policy_snapshot_sha256"}
+_SourcePlan: TypeAlias = dict[bytes, tuple[dict[str, JsonValue], str]]
+_ApprovalParameter: TypeAlias = UUID | str | int
 _ORDERED_SHA = "7cc161b9e25a663c38fa26292c88b6ff62d5182fa1e5a5978bc6a678e06f1944"
 _ASSETS = (
     ("buy-source-population.sql", "ac83c161c6ff94ef7d3101204e793321bb3c584eab34aa6f741bbcdbecc584e8"),
@@ -610,6 +618,26 @@ _BUILD_MIXED_CLOSURE = text("""
     JOIN dayu_shadow_o16.d2_installations_v1 i USING (tenant_id)
     WHERE (c.tenant_id,c.producer_rule_version,c.config_version,c.config_hash)=(:tenant,:rule,:version,:hash)
 """)
+_READ_BASELINE_COHORT = text("""
+    SELECT true FROM dayu_platform._read_o16_baseline_cohort_v1(
+        CAST(:tenant_id AS uuid),CAST(:experiment_id AS uuid),CAST(:experiment_version AS bigint),
+        CAST(:experiment_config_sha256 AS char(64)),CAST(:decision_batch_id AS uuid),
+        CAST(:decision_batch_version AS bigint),CAST(:decision_batch_sha256 AS char(64)),false)
+""")
+_READ_COHORT_POLICY_SOURCES = text("""
+    SELECT s.cohort_policy,s.identity,s.inline_bytes_sha256
+    FROM dayu_fill_control.producer_config_v1 c
+    CROSS JOIN LATERAL dayu_shadow_o16._read_d2_cohort_policy_sources_v1(c,CAST(:cohort AS json)) s
+    WHERE (c.tenant_id,c.producer_rule_version,c.config_version,c.config_hash)=(:tenant,:rule,:version,:hash)
+""")
+_BUILD_MIXED_COHORT_CLOSURE = text("""
+    SELECT i.phase_sha256,dayu_shadow_o16._d2_mixed_cohort_closure_bytes_v1(
+        i.phase_sha256,c,dayu_shadow_o16._d2_mixed_release_for_config_v1(c),CAST(:cohort_policy AS json)
+    )
+    FROM dayu_fill_control.producer_config_v1 c
+    JOIN dayu_shadow_o16.d2_installations_v1 i USING (tenant_id)
+    WHERE (c.tenant_id,c.producer_rule_version,c.config_version,c.config_hash)=(:tenant,:rule,:version,:hash)
+""")
 _MIXED_CLOSURE = text("""
     SELECT phase_sha256,closure_bytes,closure_sha256 FROM dayu_fill_source.mixed_closure_receipts_v1
     WHERE (tenant_id,producer_rule_version,config_version,config_hash)=(:tenant,:rule,:version,:hash)
@@ -845,7 +873,7 @@ def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, 
     return rule, version, issuer
 
 
-def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, object]:
+def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, JsonValue]:
     """在已复验安装阶段批准确切发行，返回不可变收据，拒绝新增旧代和阶段失配。"""
     raw = _read_input(args.config_file)
     rule, version, issuer = _release_document(conn, args.tenant_id, raw)
@@ -877,7 +905,9 @@ def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDep
     }
 
 
-def _published(conn: Connection, scope: dict[str, object], tenant: UUID, login: str, oid: int) -> tuple[dict, list[dict], str]:
+def _published(
+    conn: Connection, scope: Mapping[str, _ApprovalParameter], tenant: UUID, login: str, oid: int,
+) -> tuple[dict, list[dict], str]:
     """读取实际已封存配置的原文、来源与摘要，拒绝持久发行或原 Q02 身份不符。"""
     row = conn.execute(_CFG, scope).one_or_none()
     if row is None:
@@ -1119,7 +1149,167 @@ def _source_closure(conn: Connection, tenant: UUID, doc: dict, roster: list[dict
     return set(closed)
 
 
-def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, object]:
+def _cohort_uuid(value: JsonValue) -> UUID:
+    """校验非空规范 UUID 文本，返回 UUID；参数类型或文本不符时拒绝。"""
+    if not isinstance(value, str):
+        _fail("Q0 cohort UUID 必须是规范文本")
+    result = UUID(value)
+    if result.int == 0 or str(result) != value:
+        _fail("Q0 cohort UUID 为空或不是规范文本")
+    return result
+
+
+def _cohort_input(conn: Connection, path: Path, tenant: UUID) -> dict[str, JsonValue]:
+    """读取严格七键 C13 文件并核对租户，返回 locator；字段、版本或摘要无效时拒绝。"""
+    cohort = cast(dict[str, JsonValue], _object(conn.execute(_PARSE, {"raw": _read_input(path, maximum=1024)}).scalar_one()))
+    if cohort.keys() != _COHORT_KEYS or _cohort_uuid(cohort["tenant_id"]) != tenant:
+        _fail("Q0 cohort 文件范围或字段不符")
+    for key in ("experiment_id", "decision_batch_id"):
+        _cohort_uuid(cohort[key])
+    for key in ("experiment_version", "decision_batch_version"):
+        _version(cohort[key])
+    for key in ("experiment_config_sha256", "decision_batch_sha256"):
+        _hash(cohort[key])
+    return cohort
+
+
+def _cohort_source_plan(
+    conn: Connection, scope: dict[str, _ApprovalParameter], cohort: dict[str, JsonValue],
+) -> tuple[dict[str, JsonValue], _SourcePlan]:
+    """以原 owner 验证完整 C13 并读取 policy 来源，返回十字段 scope 和来源计划；任何漂移时拒绝。"""
+    conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+    if conn.execute(_READ_BASELINE_COHORT, cohort).scalar_one() is not True:
+        _fail("Q0 cohort 原生人口验证失败")
+    rows = conn.execute(_READ_COHORT_POLICY_SOURCES, {**scope, "cohort": _json(cohort)}).all()
+    policy: dict[str, JsonValue] | None = None
+    sources: _SourcePlan = {}
+    for native_policy, native_identity, raw_sha in rows:
+        current = cast(dict[str, JsonValue], _object(native_policy))
+        if current.keys() != _COHORT_POLICY_KEYS or any(current[key] != value for key, value in cohort.items()):
+            _fail("Q0 cohort 原生策略范围不符")
+        if policy is not None and _canonical(current) != _canonical(policy):
+            _fail("Q0 cohort 原生策略范围不唯一")
+        policy = current
+        identity = cast(dict[str, JsonValue], _identity(conn, UUID(str(scope["tenant"])), native_identity))
+        key = _canonical(identity)
+        if key in sources:
+            _fail("Q0 cohort 原生来源重复")
+        sources[key] = (identity, _hash(raw_sha))
+    conn.exec_driver_sql("RESET ROLE")
+    if policy is None or not sources:
+        _fail("Q0 cohort 原生策略来源缺失")
+    return policy, sources
+
+
+def _source_parameters(
+    tenant: UUID, config_hash: str, identity: dict[str, JsonValue], raw_sha: str,
+) -> dict[str, _ApprovalParameter]:
+    """由已验证 identity 构造原 source 行参数，返回完整列值；非法身份字段时拒绝。"""
+    return {
+        "tenant": tenant, "hash": config_hash, "artifact": _cohort_uuid(identity["artifact_id"]),
+        "version": _version(identity["artifact_version"]), "content": _hash(identity["artifact_content_sha256"]),
+        "schema": cast(str, identity["schema_name"]), "schema_version": _version(identity["schema_version"]),
+        "receipt_schema": cast(str, identity["producer_receipt_schema_name"]),
+        "receipt_version": _version(identity["producer_receipt_schema_version"]),
+        "receipt": _hash(identity["producer_receipt_sha256"]), "raw": _hash(raw_sha),
+    }
+
+
+def _approve_cohort_rows(
+    conn: Connection, tenant: UUID, config_hash: str, sources: _SourcePlan, *, replay: bool,
+) -> None:
+    """核对完整来源计划并补齐原审批行；返回无值，重放缺行、已有异行或真实字节漂移时拒绝。"""
+    approved = {_canonical(row) for row in conn.execute(_APPROVED_SOURCE_SET, {
+        "tenant": tenant, "hash": config_hash,
+    }).scalars()}
+    if not approved <= sources.keys() or (replay and approved != sources.keys()):
+        _fail("Q0 cohort 既有来源集合与完整闭包不符")
+    for _, (identity, raw_sha) in sorted(sources.items()):
+        actual, _, _, _ = _artifact(conn, tenant, identity)
+        if sha256(actual).hexdigest() != raw_sha:
+            _fail("Q0 cohort 来源实际字节漂移")
+        params = _source_parameters(tenant, config_hash, identity, raw_sha)
+        expected = tuple(params.values())
+        stored = conn.execute(_SOURCE_ROW, params).one_or_none()
+        if stored is None and not replay:
+            conn.execute(_WRITE_SOURCE, params)
+            stored = conn.execute(_SOURCE_ROW, params).one()
+        if stored != expected:
+            _fail("Q0 cohort 原审批行缺失或漂移")
+
+
+def _cohort_closure(
+    conn: Connection, scope: dict[str, _ApprovalParameter], policy: dict[str, JsonValue], phase: str,
+) -> tuple[str, bytes, str]:
+    """在原 owner 下重算完整 extended 闭包，返回阶段、字节及摘要；来源或阶段漂移时拒绝。"""
+    conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+    for identity in conn.execute(_APPROVED_SOURCE_SET, scope).scalars():
+        conn.execute(_SOURCE_APPROVED, {**scope, "identity": _json(identity)}).scalar_one()
+    native_phase, body = conn.execute(_BUILD_MIXED_COHORT_CLOSURE, {
+        **scope, "cohort_policy": _json(policy),
+    }).one()
+    conn.exec_driver_sql("RESET ROLE")
+    if native_phase != phase or not isinstance(body, bytes) or not body:
+        _fail("Q0 cohort 原生闭包阶段或字节不符")
+    return phase, body, sha256(_MIXED_CLOSURE_DOMAIN + body).hexdigest()
+
+
+def _retained_cohort_policy(conn: Connection, retained: Row) -> dict[str, JsonValue] | None:
+    """解析既有闭包中的十字段 scope；返回 scope 或 legacy 的空值，字段或字节异常时拒绝。"""
+    body = retained[1]
+    if not isinstance(body, bytes) or not body:
+        _fail("Q0 已封闭包字节不符")
+    document = cast(dict[str, JsonValue], _object(conn.execute(_PARSE, {"raw": body}).scalar_one()))
+    if "cohort_policy" not in document:
+        return None
+    policy = cast(dict[str, JsonValue], _object(document["cohort_policy"]))
+    if policy.keys() != _COHORT_POLICY_KEYS:
+        _fail("Q0 已封 cohort 策略范围不符")
+    return policy
+
+
+def _approve_cohort_sources(
+    conn: Connection, args: Namespace, deployment: _ApprovalDeployment,
+) -> dict[str, JsonValue]:
+    """原子批准市场和完整 cohort 策略来源，返回持久闭包收据；legacy WORM、不同范围或来源漂移时回滚。"""
+    tenant: UUID = args.tenant_id
+    scope: dict[str, _ApprovalParameter] = {
+        "tenant": tenant, "rule": _version(args.rule_version), "version": _version(args.config_version),
+    }
+    doc, roster, config_hash = _published(conn, scope, tenant, deployment.login, deployment.oid)
+    phase = deployment.mixed_phase_sha256
+    if _object(doc["producer"])["body_sha256"] != _MIXED_BODY_SHA or phase is None:
+        _fail("Q0 cohort 来源审批需要完整 mixed 部署")
+    scope["hash"] = config_hash
+    cohort = _cohort_input(conn, args.cohort_file, tenant)
+    policy, sources = _cohort_source_plan(conn, scope, cohort)
+    for key in _source_closure(conn, tenant, doc, roster):
+        identity = cast(dict[str, JsonValue], _identity(conn, tenant, conn.execute(_PARSE, {"raw": key}).scalar_one()))
+        actual, _, _, _ = _artifact(conn, tenant, identity)
+        planned = (identity, sha256(actual).hexdigest())
+        if key in sources and sources[key] != planned:
+            _fail("Q0 cohort 市场和策略来源字节矛盾")
+        sources[key] = planned
+    retained = conn.execute(_MIXED_CLOSURE, scope).one_or_none()
+    if retained is not None:
+        prior_policy = _retained_cohort_policy(conn, retained)
+        if prior_policy is None or _canonical(prior_policy) != _canonical(policy):
+            _fail("Q0 已封 legacy 闭包或 cohort 范围不可追加")
+    _approve_cohort_rows(conn, tenant, config_hash, sources, replay=retained is not None)
+    expected = _cohort_closure(conn, scope, policy, phase)
+    if retained is None:
+        native_phase, body, digest = expected
+        conn.execute(_WRITE_MIXED_CLOSURE, {**scope, "phase": native_phase, "bytes": body, "digest": digest})
+        retained = conn.execute(_MIXED_CLOSURE, scope).one()
+    if retained != expected:
+        _fail("Q0 已封 cohort 闭包与完整原生来源不符")
+    return {
+        "tenant_id": str(tenant), "config_hash": config_hash, "cohort_policy": policy,
+        "source_count": len(sources), "phase_sha256": phase, "closure_sha256": expected[2],
+    }
+
+
+def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, JsonValue]:
     """核对并批准原来源，在同一审批根仅为齐全 mixed 闭包封存精确回执。"""
     tenant: UUID = args.tenant_id
     scope = {"tenant": tenant, "rule": _version(args.rule_version), "version": _version(args.config_version)}
@@ -1145,6 +1335,20 @@ def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDepl
               "receipt_schema": source["producer_receipt_schema_name"], "receipt_version": source["producer_receipt_schema_version"],
               "receipt": source["producer_receipt_sha256"], "raw": raw_sha}
     expected = tuple(params.values())
+    if phase_sha is not None:
+        closure_scope = {**scope, "hash": config_hash}
+        retained = conn.execute(_MIXED_CLOSURE, closure_scope).one_or_none()
+        if retained is not None:
+            cohort_policy = _retained_cohort_policy(conn, retained)
+            if cohort_policy is not None:
+                # 旧命令只允许市场成员的完整只读重放，不能向 extended 闭包补写任何来源。
+                if conn.execute(_SOURCE_ROW, params).one_or_none() != expected:
+                    _fail("Q0 cohort 旧市场来源重放缺行或漂移")
+                if retained != _cohort_closure(conn, closure_scope, cohort_policy, phase_sha):
+                    _fail("Q0 cohort 旧市场来源重放闭包漂移")
+                return {"tenant_id": str(tenant), "config_hash": config_hash, "artifact_id": source["artifact_id"],
+                        "artifact_version": source["artifact_version"], "inline_bytes_sha256": raw_sha,
+                        "producer_receipt_sha256": source["producer_receipt_sha256"]}
     stored = conn.execute(_SOURCE_ROW, params).one_or_none()
     if stored is None:
         conn.execute(_WRITE_SOURCE, params)
@@ -1211,11 +1415,11 @@ def _publish_or_activate(conn: Connection, args: Namespace) -> dict[str, object]
     return result
 
 
-def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, object]:
+def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, JsonValue]:
     """在同一物理连接先围住迁移，再提交 args 的原 Q0 审批。锁、事务或审批失败时报错。"""
     if not isinstance(engine.pool, NullPool):
         _fail("Q0 审批需要独立物理连接")
-    source_approval = args.operation == "approve-source"
+    source_approval = args.operation in ("approve-source", "approve-cohort-sources")
     with engine.connect() as conn:
         driver = require_idle_migration_connection(conn)
         # 前置 RC 根只验证原数据库/部署身份与锁，未读取任何审批事实。
@@ -1238,8 +1442,11 @@ def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, object
             ):
                 _fail("Q0 审批物理根事务或锁身份漂移")
             deployment = _deployment(conn, args.tenant_id)
-            approve = _approve_source if source_approval else _approve_release
-            result = approve(conn, args, deployment)
+            if args.operation == "approve-cohort-sources":
+                result = dict(_approve_cohort_sources(conn, args, deployment))
+            else:
+                approve = _approve_source if source_approval else _approve_release
+                result = approve(conn, args, deployment)
             assert_migration_lock(conn, approval)
         # NullPool 在提交后关闭物理连接，异常回滚后也关闭。关闭会话释放该锁。
         return result
@@ -1249,7 +1456,7 @@ def main() -> int:
     """执行明确的安装或原 Q0 操作，仅输出已持久回执。"""
     parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("install", "approve-release", "approve-source", "publish", "activate"):
+    for operation in ("install", "approve-release", "approve-source", "approve-cohort-sources", "publish", "activate"):
         command = commands.add_parser(operation)
         command.add_argument("--database", required=True)
         command.add_argument("--tenant-id", type=UUID, required=True)
@@ -1266,6 +1473,8 @@ def main() -> int:
             if operation == "approve-source":
                 command.add_argument("--source-file", type=Path, required=True)
                 command.add_argument("--inline-sha256", required=True)
+            elif operation == "approve-cohort-sources":
+                command.add_argument("--cohort-file", type=Path, required=True)
             else:
                 command.add_argument("--expected-rule-version", type=int)
                 command.add_argument("--expected-config-version", type=int)
