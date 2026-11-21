@@ -180,6 +180,7 @@ _FUNDING_AUTH_MISSING = (
 _G02_AUTH_SQL = ("g02-funding-source-authority.sql", "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671")
 _G02_BRIDGE_SQL = ("g02-native-opening-bridge.sql", "0435fc993b01d9adb95bb463241b17811dcd11503b7754b9574f8f0325c4a56c")
 _MIXED_BUY_SQL = ("buy-mixed-execution.sql", "0a996e51618e5911722fe607cd5d0737e0662fe9f464b56809077dd87c2c2018")
+_A2_BASELINE_BUY_SQL = ("buy-mixed-execution-a2-baseline-v2.sql", "f60c1e5f9eec996c12e7064ccadc3ac829415276442eebf97762162736d8a863")
 _MIXED_BATCH_SQL = (('settled-checkpoint-sell-evidence.sql', 'd0db46a5f83aa9c403ed5f216129b667af673d7d81e1d1929c6ce0c856c4ed00'), ('staged-o11-mixed-batch.sql', '628cdf4bd46450c95ccae3cb423d43bc933cb4f8952f8a4cf5e8cb10e9288027'))
 _APPROVE_G02 = text("""
     SELECT dayu_g02_funding.approve_funding_v1(
@@ -1120,23 +1121,28 @@ _MixedCohortMode = Literal[
     "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request",
     "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell",
     "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9", "cancelled-buy-batch",
-    "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap",
+    "cancelled-sell-batch", "assessed-buy", "a2-baseline-buy", "fallback-buy", "fallback-a2-buy", "peer-cap",
     "member-sell", "authorized-sell", "fallback-sell",
 ]
 
 
-@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell"))
+@pytest.mark.parametrize("mode", ("plan", "publish", "treatment", "eligible-treatment", "proposal", "fallback-proposal", "cancelled-buy-proposal", "cancelled-sell-proposal", "risk", "member-request", "member-buy", "authorized-buy", "settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy", "peer-cap", "member-sell", "authorized-sell", "fallback-sell", "a2-baseline-buy"))
 def test_o16_assembles_market_evidence_for_complete_mixed_cohort(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     mode: _MixedCohortMode,
 ) -> None:
     """经隔离原生快照验证完整混合批、发布与处理。父链、覆盖或顺序失配时抛异常。"""
-    baseline = "installed_research_pg" if mode in ("citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9") else "shadow_v6_candidate_pg"
+    a2_baseline_buy = mode == "a2-baseline-buy"
+    baseline = (
+        "installed_research_pg"
+        if a2_baseline_buy or mode in ("citation-rejected-buy-outcome", "citation-rejected-buy-outcome-actual-v9")
+        else "shadow_v6_candidate_pg"
+    )
     engines = request.getfixturevalue(baseline)
     assert type(engines) is tuple and len(engines) == 2
     admin, app = engines
     assert isinstance(admin, Engine) and isinstance(app, Engine)
-    verify_mixed_cohort_in_database(admin, app, monkeypatch, tmp_path, mode)
+    verify_mixed_cohort_in_database(admin, app, monkeypatch, tmp_path, mode, research_cli_installed=a2_baseline_buy)
 
 
 def verify_mixed_cohort_in_database(
@@ -1161,6 +1167,10 @@ def verify_mixed_cohort_in_database(
     actual_v9 = mode == "citation-rejected-buy-outcome-actual-v9"
     citation_case = actual_v9 or mode == "citation-rejected-buy-outcome"
     independent_install = research_cli_installed or citation_case
+    a2_baseline_buy = mode == "a2-baseline-buy"
+    if a2_baseline_buy:
+        assert research_cli_installed
+        mode = "assessed-buy"
     native_proof = _read_mixed_native_baseline(admin, app) if actual_v9 else None
     rejected_payload: rejected_assessment.RejectedPayload = "empty"
     if citation_case:
@@ -1354,7 +1364,9 @@ def verify_mixed_cohort_in_database(
             second_decision: AssessmentDecisionV1 | None = (
                 AssessmentDecisionV1.ABSTAIN if mode in ("fallback-sell", "fallback-outcome") else AssessmentDecisionV1.REJECT
             )
-            if mode in ("cancelled-buy-proposal", "cancelled-buy-batch", "rejected-buy-outcome"):
+            if a2_baseline_buy:
+                first_decision = AssessmentDecisionV1.SUPPORT
+            elif mode in ("cancelled-buy-proposal", "cancelled-buy-batch", "rejected-buy-outcome"):
                 first_decision = None
             elif mode in ("cancelled-sell-proposal", "cancelled-sell-batch"):
                 second_decision = None
@@ -1366,7 +1378,7 @@ def verify_mixed_cohort_in_database(
                         mode in ("cancelled-buy-batch", "cancelled-sell-batch") and decision is not None
                     ),
                     rejected_payload=rejected_payload if mode == "rejected-buy-outcome" and decision is None else None,
-                    native_accepted=mode == "rejected-buy-outcome" and decision is not None,
+                    native_accepted=a2_baseline_buy or (mode == "rejected-buy-outcome" and decision is not None),
                     research_cli_workspace=tmp_path / str(security), native_proof=native_proof,
                 )
                 for security, decision in zip(semantic_order[:2], (first_decision, second_decision),
@@ -1382,6 +1394,7 @@ def verify_mixed_cohort_in_database(
                     sibling_sell_market=first_market if mode in ("costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch") else None,
                     settlement_cli_workspace=tmp_path / "settlement" if independent_install else None,
                     native_proof=native_proof, treatments=treatments, original_policy=policy,
+                    a2_baseline_buy=a2_baseline_buy,
                 )
             else:
                 _verify_o29_after_c13_freeze(admin, tenant, scope, treatments)
@@ -1860,6 +1873,7 @@ def _verify_mixed_o26_o27(
     sibling_sell_market: NativeBuyMarket | None = None,
     settlement_cli_workspace: Path | None = None, native_proof: _MixedNativeProof | None = None,
     treatments: list[tuple[Row, list[Row]]] | None = None, original_policy: Row | None = None,
+    a2_baseline_buy: bool = False,
 ) -> None:
     """核对三臂提案构造、原生 Q13 回执与续接。持久身份、摘要或事务失配时抛异常。"""
     actual_v9 = native_proof is not None
@@ -2037,7 +2051,8 @@ def _verify_mixed_o26_o27(
                 actual_v9=actual_v9,
             )
         cancelled_lines = tuple(lines[cancelled_ordinal] for lines in ranges[1:]) if cancelled_ordinal is not None else ()
-        proposal = drafts[{"assessed-buy": 1, "fallback-buy": 1, "fallback-a2-buy": 2}.get(mode, 0)]
+        proposal_arm = 2 if a2_baseline_buy else {"assessed-buy": 1, "fallback-buy": 1, "fallback-a2-buy": 2}.get(mode, 0)
+        proposal = drafts[proposal_arm]
         _verify_mixed_buy(
             admin, app, monkeypatch, tenant, proposal, execution_config,
             authorized=mode!="member-buy", settle=mode in ("settled-buy", "costed-buy", "costed-buy-sell", "fallback-outcome", "fallback-buy-outcome", "rejected-buy-outcome", "cancelled-buy-batch", "cancelled-sell-batch", "assessed-buy", "fallback-buy", "fallback-a2-buy"),
@@ -2048,6 +2063,7 @@ def _verify_mixed_o26_o27(
             job_routines_installed=rejected_buy or bool(cancelled_lines) or settlement_cli_workspace is not None,
             settlement_cli_workspace=settlement_cli_workspace,
             execution_workspace=settlement_cli_workspace.with_name("execution") if settlement_cli_workspace is not None else None,
+            mixed_buy_asset=_A2_BASELINE_BUY_SQL if a2_baseline_buy else None,
             sell_treatment=("FALLBACK", "ABSTAINED") if mode == "fallback-outcome" else ("RISK_REDUCING", "VALIDATED"),
             assessed_treatment=("FALLBACK", "OUTPUT_REJECTED") if rejected_buy else ("FALLBACK", "ABSTAINED") if mode in ("fallback-buy", "fallback-a2-buy", "fallback-buy-outcome", "rejected-buy-outcome") else ("BASELINE", "VALIDATED"),
         )
@@ -2382,9 +2398,9 @@ def _issue_mixed_execution_member(
     return store, scope, claim, params
 
 
-def _install_mixed_buy_profile(admin: Engine, sell_profile: str) -> str:
+def _install_mixed_buy_profile(admin: Engine, sell_profile: str, *, asset: tuple[str, str] | None = None) -> str:
     """在隔离库共装混合 BUY，返回新发行摘要。旧发行或固定安装字节漂移时抛异常。"""
-    name, digest = _MIXED_BUY_SQL
+    name, digest = _MIXED_BUY_SQL if asset is None else asset
     with admin.begin() as installer:
         installer.exec_driver_sql(_pinned(_SQL / name, digest).decode(), execution_options=_NO_PARAMETERS)
         assert installer.exec_driver_sql("SELECT dayu_shadow_execution._verify_sell_t0_deployment_v1()").scalar_one() == sell_profile
@@ -2571,7 +2587,7 @@ def _verify_mixed_buy(
     assessed_treatment: tuple[str, str] = ("BASELINE", "VALIDATED"),
     sell_treatment: tuple[str, str] = ("RISK_REDUCING", "VALIDATED"),
     settlement_cli_workspace: Path | None = None,
-    execution_workspace: Path | None = None,
+    execution_workspace: Path | None = None, mixed_buy_asset: tuple[str, str] | None = None,
 ) -> None:
     """用合成混合提案及目标证券配置调用原 BUY 入口，确认当前阻断位置和持久状态。
 
@@ -2581,7 +2597,7 @@ def _verify_mixed_buy(
     sell_profile: str | None = None
     if authorized:
         sell_profile = _install_mixed_execution_lanes(admin, authorized=True)
-        profile = _install_mixed_buy_profile(admin, sell_profile)
+        profile = _install_mixed_buy_profile(admin, sell_profile, asset=mixed_buy_asset)
         _authorize_mixed_opening(admin, monkeypatch, proposal)
         if cancelled_lines:
             verify_cancelled_checkpoints(admin, app, monkeypatch, tenant, cancelled_lines, _ECONOMIC, guard_installed=True)
@@ -3765,6 +3781,14 @@ def _verify_o29_on_published_o16(
                 )
                 assert row["evidence_sha256"] == binding["evidence_sha256"]
             assert row["closed_reason"] is None
+        elif decision is AssessmentDecisionV1.SUPPORT:
+            assert (row["current_quantity"], row["baseline_target_quantity"]) == (0, 2)
+            expected_target = 2
+            expected_reason = "BASELINE"
+            if arm != "Q0":
+                assert (row["evidence_state"], row["consumption_disposition"], row["assessment_present"],
+                        row["assessment_state"]) == ("VALIDATED", "USABLE", True, "SEALED")
+                assert row["evidence_sha256"] == binding["evidence_sha256"]
         elif decision is AssessmentDecisionV1.CAUTION:
             assert (row["current_quantity"], row["baseline_target_quantity"]) == (0, 2)
             expected_target = (cap // 1_000_000) * 2 if arm == "A2" else 2
