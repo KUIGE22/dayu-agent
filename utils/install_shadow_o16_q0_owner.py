@@ -1,13 +1,15 @@
 """装配专用合成 Q0 owner，批准并发布原 PostgreSQL 成交配置。"""
 
 from argparse import ArgumentParser, Namespace
+from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
 from os import environ
 from pathlib import Path
 from re import fullmatch
 from sys import stderr
-from typing import NoReturn
+from typing import NoReturn, Protocol
 from uuid import UUID
 
 from psycopg.sql import Identifier
@@ -49,6 +51,14 @@ _RECEIPT_SCHEMA = "investment.shadow-fill-simulation-config-receipt"
 _PROFILE_SHA = "474582eca928ed78ba882bf0fdc947686d62616e0740aad7a8d6a5e9e1e55b2f"
 _PROFILE = b'{"approval_relation":"dayu_fill_source.release_approvals_v1","config_reader_sql_sha256":"2ffb7a2c69d220ddf4ff4fdb5fd5e49343abeb7b728cab2e932f820bb2bd0485","config_schema_name":"investment.shadow-fill-simulation-config","config_schema_version":1,"deployment_sql_sha256":"e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989","owner_role":"dayu_platform_function_owner","producer_body_sha256":"7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517","profile_name":"SHADOW_FILL_CONFIG_V1","profile_version":1,"publish_function":"dayu_shadow_execution.publish_shadow_fill_config_v1(uuid,uuid,bigint,bytea)","publish_sql_sha256":"e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c","publisher_role":"dayu_shadow_fill_publisher","receipt_schema_name":"investment.shadow-fill-simulation-config-receipt","receipt_schema_version":1,"release_sql_sha256":"b2a25ac6a2dd772bc9c887ca304ba9713d8b467f0d5cc52563536239f71fdfb3"}'
 _BODY_SHA = "7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517"
+_MIXED_BODY_SHA = "38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d"
+_MIXED_PROFILE_SHA = "db7bccb0d30cc56b4777ba087a0d717e8328d305a16264752480a87357668d70"
+_MIXED_PROFILE_BYTES_SHA = "2381799d9987647c108ee63a62bac4d3ab52fbc92754a5747f13b5451e3ad580"
+_MIXED_PROFILE_FILE = (
+    _STAGED.parents[1] / "reviews" / "shadow-o16-cohort-20261120" / "o16-d2-mixed-issuer-profile-v1.canonical.json"
+)
+_ISSUER_PROFILE_DOMAIN = b"DAYU_SHADOW_FILL_ISSUER_PROFILE_V1\0"
+_MIXED_CLOSURE_DOMAIN = b"DAYU_SHADOW_FILL_MIXED_CLOSURE_V1\0"
 _ORDERED_SHA = "7cc161b9e25a663c38fa26292c88b6ff62d5182fa1e5a5978bc6a678e06f1944"
 _ASSETS = (
     ("buy-source-population.sql", "ac83c161c6ff94ef7d3101204e793321bb3c584eab34aa6f741bbcdbecc584e8"),
@@ -85,6 +95,11 @@ _CATALOG_SCHEMAS = (*p1._SCHEMAS, r21._SCHEMA, *_SCHEMAS)
 _MARKER = text("SELECT obj_description(to_regnamespace('dayu_fill_control'),'pg_namespace')")
 _REQUESTS = "dayu_shadow_execution.shadow_execution_requests"
 _ACTIVE = text("SELECT status='active' FROM dayu_platform.organizations WHERE id=:tenant")
+_HAS_MIXED_STAGE = text("""
+    SELECT to_regclass('dayu_shadow_o16.d2_installations_v1') IS NOT NULL
+        OR to_regclass('dayu_fill_source.mixed_closure_receipts_v1') IS NOT NULL
+        OR to_regprocedure('dayu_shadow_o16._guard_d2_fill_config_v1()') IS NOT NULL
+""")
 _SCHEMA_DEFAULT_ACL = text("""
     SELECT NOT EXISTS (
         SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
@@ -231,10 +246,33 @@ def _source() -> tuple[tuple[str, ...], dict[tuple[str, str], str]]:
 
 
 def _profile_sha() -> str:
-    result = sha256(b"DAYU_SHADOW_FILL_ISSUER_PROFILE_V1\0" + _PROFILE).hexdigest()
+    result = sha256(_ISSUER_PROFILE_DOMAIN + _PROFILE).hexdigest()
     if result != _PROFILE_SHA:
         _fail("Q0 固定发行档案失配")
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class _IssuerProfile:
+    """固定的 producer 正文与 issuer 档案摘要。"""
+
+    body_sha256: str
+    profile_sha256: str
+
+
+def _retained_issuer(body_sha256: str) -> _IssuerProfile:
+    """按受保护的 producer 正文返回确切档案对，未知正文或档案漂移时拒绝。"""
+    if body_sha256 == _BODY_SHA:
+        return _IssuerProfile(_BODY_SHA, _profile_sha())
+    if body_sha256 != _MIXED_BODY_SHA:
+        _fail("Q0 原配置 producer 不符")
+    canonical = _read_input(_MIXED_PROFILE_FILE, maximum=948)
+    if (
+        sha256(canonical).hexdigest() != _MIXED_PROFILE_BYTES_SHA
+        or sha256(_ISSUER_PROFILE_DOMAIN + canonical).hexdigest() != _MIXED_PROFILE_SHA
+    ):
+        _fail("Q0 mixed 固定发行档案失配")
+    return _IssuerProfile(_MIXED_BODY_SHA, _MIXED_PROFILE_SHA)
 
 
 def _hook_rows(conn: Connection, hashes: tuple[str, ...]) -> tuple[tuple, ...]:
@@ -553,6 +591,34 @@ _WRITE_SOURCE = text("""
          producer_receipt_schema_name,producer_receipt_schema_version,producer_receipt_sha256,inline_bytes_sha256)
     VALUES (:tenant,:hash,:artifact,:version,:content,:schema,:schema_version,:receipt_schema,:receipt_version,:receipt,:raw)
 """)
+_APPROVED_SOURCE_SET = text("""
+    SELECT json_build_object(
+        'tenant_id',tenant_id,'artifact_id',artifact_id,'artifact_version',artifact_version,
+        'artifact_content_sha256',artifact_content_sha256::text,'schema_name',schema_name,
+        'schema_version',schema_version,'state',artifact_state,
+        'producer_receipt_schema_name',producer_receipt_schema_name,
+        'producer_receipt_schema_version',producer_receipt_schema_version,
+        'producer_receipt_sha256',producer_receipt_sha256::text
+    )
+    FROM dayu_fill_source.source_approvals_v1 WHERE (tenant_id,config_hash)=(:tenant,:hash)
+""")
+_BUILD_MIXED_CLOSURE = text("""
+    SELECT i.phase_sha256,dayu_shadow_o16._d2_mixed_closure_bytes_v1(
+        i.phase_sha256,c,dayu_shadow_o16._d2_mixed_release_for_config_v1(c)
+    )
+    FROM dayu_fill_control.producer_config_v1 c
+    JOIN dayu_shadow_o16.d2_installations_v1 i USING (tenant_id)
+    WHERE (c.tenant_id,c.producer_rule_version,c.config_version,c.config_hash)=(:tenant,:rule,:version,:hash)
+""")
+_MIXED_CLOSURE = text("""
+    SELECT phase_sha256,closure_bytes,closure_sha256 FROM dayu_fill_source.mixed_closure_receipts_v1
+    WHERE (tenant_id,producer_rule_version,config_version,config_hash)=(:tenant,:rule,:version,:hash)
+""")
+_WRITE_MIXED_CLOSURE = text("""
+    INSERT INTO dayu_fill_source.mixed_closure_receipts_v1
+        (tenant_id,producer_rule_version,config_version,config_hash,phase_sha256,closure_bytes,closure_sha256)
+    VALUES (:tenant,:rule,:version,:hash,:phase,:bytes,:digest)
+""")
 _PUBLISH = text("""
     SELECT c.* FROM dayu_shadow_execution.publish_shadow_fill_config_v1(:tenant,:artifact,:artifact_version,:raw) c
 """)
@@ -582,7 +648,26 @@ def _configure_approval_transaction(conn: Connection, database: str, *, source_a
         p1._configure_transaction(conn, database, reentry=False)
 
 
-def _deployment(conn: Connection, tenant: UUID) -> tuple[str, int]:
+@dataclass(frozen=True, slots=True)
+class _ApprovalDeployment:
+    """已同根复验的 Q0 发布登录及可选的 D.2 安装摘要。"""
+
+    login: str
+    oid: int
+    mixed_phase_sha256: str | None = None
+
+
+class _MixedApprovalVerifier(Protocol):
+    """D.2 装配器在实际同根完成的原读回与新阶段验证。"""
+
+    def __call__(
+        self, conn: Connection, tenant: UUID, *, legacy_check: Callable[[Connection, UUID], tuple[str, int]],
+    ) -> tuple[str, int, str]:
+        """返回该租户验证后的发布角色名称、OID 和阶段摘要，任一事实漂移时拒绝。"""
+        ...
+
+
+def _legacy_deployment(conn: Connection, tenant: UUID) -> tuple[str, int]:
     """沿已持迁移锁的审批根 conn 重证 tenant 的目录和实际发布身份，不符时拒绝。"""
     login, oid, marker = _read_marker(conn, tenant)
     _, routines = _source()
@@ -601,6 +686,21 @@ def _deployment(conn: Connection, tenant: UUID) -> tuple[str, int]:
         _fail("Q0 批准需要活跃的已绑定租户")
     conn.execute(text("SELECT set_config('app.tenant_id',:tenant,true)"), {"tenant": str(tenant)})
     return login, oid
+
+
+def _deployment(conn: Connection, tenant: UUID) -> _ApprovalDeployment:
+    """按实际安装阶段验证当前事务中的 Q0 发行身份，叠加层未完成或漂移时拒绝。"""
+    if conn.execute(_HAS_MIXED_STAGE).scalar_one() is not True:
+        return _ApprovalDeployment(*_legacy_deployment(conn, tenant))
+
+    # D.2 的完整验证包含并调用原 Q0 读栈，避免模块载入环；缺少该验证时拒绝写入。
+    from utils import install_shadow_o16_mixed_runtime as mixed_runtime
+
+    verify: _MixedApprovalVerifier | None = getattr(mixed_runtime, "verify_q0_approval_phase", None)
+    if verify is None:
+        _fail("Q0 mixed 原读栈与安装验证尚未就绪")
+    login, oid, phase_sha256 = verify(conn, tenant, legacy_check=_legacy_deployment)
+    return _ApprovalDeployment(login, oid, _hash(phase_sha256))
 
 
 def _read_input(path: Path, maximum: int = 268_435_456) -> bytes:
@@ -633,15 +733,16 @@ def _hash(value: object) -> str:
 
 def _returned_config(row: Row, tenant: UUID) -> dict[str, object]:
     c = row._mapping
-    if c["tenant_id"] != tenant or c["producer_body_sha256"] != _BODY_SHA:
-        _fail("Q0 原配置作用域或原部署 producer 不符")
+    if c["tenant_id"] != tenant:
+        _fail("Q0 原配置作用域不符")
+    issuer = _retained_issuer(_hash(c["producer_body_sha256"]))
     artifact = c["config_artifact_id"]
     if type(artifact) is not UUID:
         raise ShadowResearchInstallError("Q0 原配置工件键不符")
     version = _version(c["config_artifact_version"])
     content = _hash(c["config_artifact_content_sha256"])
     config_hash = _hash(c["config_hash"])
-    profile = _profile_sha()
+    profile = issuer.profile_sha256
     expected = _canonical({
         "schema": {"schema_name": _RECEIPT_SCHEMA, "schema_version": 1},
         "tenant_id": str(tenant),
@@ -649,7 +750,7 @@ def _returned_config(row: Row, tenant: UUID) -> dict[str, object]:
                     "profile_binding_sha256": profile, "producer_configuration_sha256": config_hash},
         "artifact": {"tenant_id": str(tenant), "artifact_id": str(artifact), "artifact_version": version,
                      "artifact_content_sha256": content, "schema_name": _CONFIG_SCHEMA, "schema_version": 1, "state": "SEALED"},
-        "producer_body_sha256": _BODY_SHA, "config_hash": config_hash,
+        "producer_body_sha256": issuer.body_sha256, "config_hash": config_hash,
     })
     receipt = _hash(c["producer_receipt_sha256"])
     if (
@@ -682,8 +783,8 @@ def _publish_session(conn: Connection, database: str, tenant: UUID) -> None:
     conn.execute(text("SELECT set_config('app.tenant_id',:tenant,true)"), {"tenant": str(tenant)})
 
 
-def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, int]:
-    """在写入 WORM 审批前验证原配置类型、三件直接来源和精确时窗。"""
+def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, int, _IssuerProfile]:
+    """核对原配置类型、三件直接来源和时窗，返回版本及配置正文所属档案，失配时拒绝。"""
     doc = _object(conn.execute(_PARSE, {"raw": raw}).scalar_one())
     schema = {"schema_name": _CONFIG_SCHEMA, "schema_version": 1}
     if (
@@ -702,8 +803,8 @@ def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, 
     }
     if (
         set(producer) != {"rule_version", "body_sha256", "cost_component_sha256", "cost_rule", "simulation_method"}
-        or (producer["body_sha256"], producer["cost_component_sha256"], producer["cost_rule"], producer["simulation_method"]) != (
-            _BODY_SHA, "c375d09cc9e731b92c626c8772b370deba773cbabecaacc93e156771aab99902",
+        or (producer["cost_component_sha256"], producer["cost_rule"], producer["simulation_method"]) != (
+            "c375d09cc9e731b92c626c8772b370deba773cbabecaacc93e156771aab99902",
             "TRADE_PRICE_FEE_EXPENSE_V1", "REFERENCE_PRICE_SHADOW_V1",
         )
         or set(selection) != required or selection["no_quote_behavior"] != "NO_FILL"
@@ -714,7 +815,8 @@ def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, 
         or type(sources.get("declared_count")) is not int or sources["declared_count"] != 3
     ):
         _fail("Q0 待批准原配置条件不符")
-    versions = _version(producer["rule_version"]), _version(doc["config_version"])
+    issuer = _retained_issuer(_hash(producer["body_sha256"]))
+    rule, version = _version(producer["rule_version"]), _version(doc["config_version"])
     window_id = window["execution_window_id"]
     if not isinstance(window_id, str) or UUID(window_id).int == 0 or conn.execute(_RELEASE_TYPES, {
         "age": _json(selection["max_quote_age_us"]), "quantity": _json(selection["max_fill_quantity_per_event"]),
@@ -740,20 +842,30 @@ def _release_document(conn: Connection, tenant: UUID, raw: bytes) -> tuple[int, 
     if _canonical(sources.get("sources")) != _canonical(expected_sources):
         _fail("Q0 待批准原配置来源顺序不符")
     conn.execute(_RELEASE_ROSTER, {"tenant": tenant, "schema": _json(schema), "sources": _json(sources)}).scalar_one()
-    return versions
+    return rule, version, issuer
 
 
-def _approve_release(conn: Connection, args: Namespace, login: str, oid: int) -> dict[str, object]:
+def _approve_release(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, object]:
+    """在已复验安装阶段批准确切发行，返回不可变收据，拒绝新增旧代和阶段失配。"""
     raw = _read_input(args.config_file)
-    rule, version = _release_document(conn, args.tenant_id, raw)
+    rule, version, issuer = _release_document(conn, args.tenant_id, raw)
+    mixed = issuer.body_sha256 == _MIXED_BODY_SHA
+    if mixed and deployment.mixed_phase_sha256 is None:
+        _fail("Q0 mixed 发行需要完整安装")
     artifact_version = _version(args.artifact_version)
     config_hash = _config_hash(raw)
-    profile = _profile_sha()
+    profile = issuer.profile_sha256
+    login, oid = deployment.login, deployment.oid
     params = {"tenant": args.tenant_id, "rule": rule, "version": version, "artifact": args.artifact_id,
-              "artifact_version": artifact_version, "body": _BODY_SHA, "hash": config_hash, "profile": profile, "login": login}
-    expected = (args.tenant_id, rule, version, args.artifact_id, artifact_version, config_hash, profile, login, oid, _BODY_SHA)
+              "artifact_version": artifact_version, "body": issuer.body_sha256, "hash": config_hash,
+              "profile": profile, "login": login}
+    expected = (
+        args.tenant_id, rule, version, args.artifact_id, artifact_version, config_hash, profile, login, oid, issuer.body_sha256,
+    )
     stored = conn.execute(_RELEASE, params).one_or_none()
     if stored is None:
+        if deployment.mixed_phase_sha256 is not None and not mixed:
+            _fail("Q0 mixed 安装只批准新的 mixed 发行")
         conn.execute(_WRITE_RELEASE, params)
         stored = conn.execute(_RELEASE, params).one()
     if stored != expected:
@@ -766,14 +878,17 @@ def _approve_release(conn: Connection, args: Namespace, login: str, oid: int) ->
 
 
 def _published(conn: Connection, scope: dict[str, object], tenant: UUID, login: str, oid: int) -> tuple[dict, list[dict], str]:
+    """读取实际已封存配置的原文、来源与摘要，拒绝持久发行或原 Q02 身份不符。"""
     row = conn.execute(_CFG, scope).one_or_none()
     if row is None:
         raise ShadowResearchInstallError("Q0 未见真正已发布配置")
     cfg = _returned_config(row, tenant)
     hash_ = _hash(cfg["config_hash"])
+    body_sha = _hash(row._mapping["producer_body_sha256"])
+    profile_sha = _hash(cfg["issuer_profile_sha256"])
     expected_release = (
         tenant, cfg["producer_rule_version"], cfg["config_version"], UUID(str(cfg["artifact_id"])), cfg["artifact_version"],
-        hash_, _profile_sha(), login, oid, _BODY_SHA,
+        hash_, profile_sha, login, oid, body_sha,
     )
     if conn.execute(_RELEASE, scope).one_or_none() != expected_release:
         _fail("Q0 发布配置的原许可不符")
@@ -783,7 +898,7 @@ def _published(conn: Connection, scope: dict[str, object], tenant: UUID, login: 
     }).one()
     raw, config_hash, profile, roster = retained
     if (config_hash, profile, _config_hash(raw), sha256(raw).hexdigest()) != (
-        hash_, _PROFILE_SHA, hash_, cfg["config_artifact_content_sha256"],
+        hash_, profile_sha, hash_, cfg["config_artifact_content_sha256"],
     ):
         _fail("Q0 原已发布配置身份或摘要漂移")
     doc = conn.execute(_PARSE, {"raw": raw}).scalar_one()
@@ -1004,14 +1119,21 @@ def _source_closure(conn: Connection, tenant: UUID, doc: dict, roster: list[dict
     return set(closed)
 
 
-def _approve_source(conn: Connection, args: Namespace, login: str, oid: int) -> dict[str, object]:
+def _approve_source(conn: Connection, args: Namespace, deployment: _ApprovalDeployment) -> dict[str, object]:
+    """核对并批准原来源，在同一审批根仅为齐全 mixed 闭包封存精确回执。"""
     tenant: UUID = args.tenant_id
-    doc, roster, config_hash = _published(conn, {
-        "tenant": tenant, "rule": _version(args.rule_version), "version": _version(args.config_version),
-    }, tenant, login, oid)
+    scope = {"tenant": tenant, "rule": _version(args.rule_version), "version": _version(args.config_version)}
+    doc, roster, config_hash = _published(conn, scope, tenant, deployment.login, deployment.oid)
+    producer = _object(doc["producer"])
+    mixed = producer["body_sha256"] == _MIXED_BODY_SHA
+    phase_sha = deployment.mixed_phase_sha256 if mixed else None
+    if mixed and phase_sha is None:
+        _fail("Q0 mixed 来源审批需要完整安装")
     raw_identity = _read_input(args.source_file)
     source = _identity(conn, tenant, conn.execute(_PARSE, {"raw": raw_identity}).scalar_one())
-    if _canonical(source) not in _source_closure(conn, tenant, doc, roster):
+    identity_bytes = _canonical(source)
+    closure = _source_closure(conn, tenant, doc, roster)
+    if identity_bytes not in closure:
         _fail("Q0 原已发布配置没有到达此来源")
     actual, _, _, _ = _artifact(conn, tenant, source)
     raw_sha = _hash(args.inline_sha256)
@@ -1029,9 +1151,33 @@ def _approve_source(conn: Connection, args: Namespace, login: str, oid: int) -> 
         stored = conn.execute(_SOURCE_ROW, params).one()
     if stored != expected:
         _fail("Q0 原已审批来源与当前事实不符")
+
+    approval_params = {"tenant": tenant, "hash": config_hash}
+    approved = {identity_bytes}
+    if phase_sha is not None:
+        approved = {_canonical(row) for row in conn.execute(_APPROVED_SOURCE_SET, approval_params).scalars()}
+        if identity_bytes not in approved or not approved <= closure:
+            _fail("Q0 mixed 已批准集合超出原闭包或缺失本次来源")
+    closure_scope = {**scope, "hash": config_hash}
     conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
-    conn.execute(_SOURCE_APPROVED, {"tenant": tenant, "identity": _json(source), "hash": config_hash}).scalar_one()
+    for approved_identity in sorted(approved):
+        # 原 helper 逐一核对保留 artifact 的真实 inline SHA 和 producer receipt。
+        conn.execute(_SOURCE_APPROVED, {**approval_params, "identity": approved_identity.decode("utf-8")}).scalar_one()
+    mixed_closure = None
+    if phase_sha is not None and approved == closure:
+        native_phase, native_bytes = conn.execute(_BUILD_MIXED_CLOSURE, closure_scope).one()
+        if native_phase != phase_sha or not isinstance(native_bytes, bytes) or not native_bytes:
+            _fail("Q0 mixed 闭包的已部署阶段或原生字节不符")
+        mixed_closure = (phase_sha, native_bytes, sha256(_MIXED_CLOSURE_DOMAIN + native_bytes).hexdigest())
     conn.exec_driver_sql("RESET ROLE")
+    if mixed_closure is not None:
+        retained = conn.execute(_MIXED_CLOSURE, closure_scope).one_or_none()
+        if retained is None:
+            phase, body, digest = mixed_closure
+            conn.execute(_WRITE_MIXED_CLOSURE, {**closure_scope, "phase": phase, "bytes": body, "digest": digest})
+            retained = conn.execute(_MIXED_CLOSURE, closure_scope).one()
+        if retained != mixed_closure:
+            _fail("Q0 mixed 已封闭包与当前原来源及字节不符")
     return {"tenant_id": str(tenant), "config_hash": config_hash, "artifact_id": source["artifact_id"],
             "artifact_version": source["artifact_version"], "inline_bytes_sha256": raw_sha,
             "producer_receipt_sha256": source["producer_receipt_sha256"]}
@@ -1090,9 +1236,9 @@ def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, object
                 or (count, exclusive) != (1, 1)
             ):
                 _fail("Q0 审批物理根事务或锁身份漂移")
-            login, oid = _deployment(conn, args.tenant_id)
+            deployment = _deployment(conn, args.tenant_id)
             approve = _approve_source if source_approval else _approve_release
-            result = approve(conn, args, login, oid)
+            result = approve(conn, args, deployment)
             assert_migration_lock(conn, approval)
         # NullPool 在提交后关闭物理连接，异常回滚后也关闭。关闭会话释放该锁。
         return result
