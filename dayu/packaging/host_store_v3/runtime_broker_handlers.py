@@ -25,6 +25,7 @@ from typing import Callable, Generator, Iterator, Literal, NoReturn, Protocol, S
 from dayu import process_liveness
 from dayu.contracts.agent_execution import (
     ProviderLifecycleStateV1,
+    ProviderObservationAuthorityV1,
     ProviderOperationIdentityStateV1,
     ReceiptEntryV1,
     RunProviderReceiptV1,
@@ -153,6 +154,7 @@ from dayu.host.host_store_v3_operation_contracts import (
     _decode_host_store_admin_transform_readback_v1,
     _decode_host_store_admin_transform_request_v1,
     _decode_host_store_admin_transform_result_v1,
+    _decode_host_store_first_send_intent_request_v1,
     _encode_host_store_admin_transform_readback_v1,
     _encode_host_store_admin_transform_request_v1,
     _encode_host_store_admin_transform_result_v1,
@@ -203,6 +205,7 @@ from dayu.host.host_store_v3_operation_contracts import (
     _validate_observation_time,
     _writer_record_from_sqlite,
     decode_host_store_admin_initialize_request_v1,
+    decode_host_store_runtime_slot_reserve_request_v1,
     decode_host_store_admin_initialized_result_v1,
     decode_host_store_run_cancel_first_result_v1,
     encode_host_store_admin_initialize_request_v1,
@@ -4537,21 +4540,32 @@ def _first_send_source_v1(
         bytes.fromhex(original.receipt_sha256) != request.no_io_receipt_sha256
         or fields[_ReceiptKey.RECEIPT_ORDINAL] != request.no_io_receipt_ordinal
         or fields[_ReceiptKey.SEGMENT_ID] != archive.segment_id
-        or (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
-            fields[_ReceiptKey.OPERATION_CLASS]) != (_RUNTIME_SLOT_OPERATION, 1, "MUTATION")
-        or any(value is not None for value in fields[_ReceiptKey.TRANSFORM_ID:_ReceiptKey.PRIOR_BOOT_ID])
     ):
         raise _HostStoreOpenAppendError()
     owner = OwnerIdentity(cast(int, run[14]), cast(float, run[15]), cast(str, run[16]))
     created = cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US])
     before = _runtime_slot_no_io_rows_v1(no_io, owner, created)
-    wire, result = _runtime_slot_payload_v1(no_io, created, before)
+    _first_send_verify_no_io_v1(no_io, before, run, original)
+    return _FirstSendIntentSourceV1(rows=before, live=rows, request=no_io, receipt=original)
+
+
+def _first_send_verify_no_io_v1(
+    request: HostStoreRuntimeSlotReserveRequestV1, before: _NoIoRows, run: _NoIoRow,
+    receipt: HostStoreOperationReceiptV1,
+) -> None:
+    """按原请求、重建前像、真实 run 和回执核对 NO_IO 字节；失配抛 _HostStoreOpenAppendError。"""
+    fields = receipt.body.fields
+    created = cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+    wire, result = _runtime_slot_payload_v1(request, created, before)
     if (
-        run != before[0] or fields[_ReceiptKey.REQUEST_SHA256:_ReceiptKey.PRE_WRITER_EPOCH] != wire
+        run != before[0]
+        or (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
+            fields[_ReceiptKey.OPERATION_CLASS]) != (_RUNTIME_SLOT_OPERATION, 1, "MUTATION")
+        or any(value is not None for value in fields[_ReceiptKey.TRANSFORM_ID:_ReceiptKey.PRIOR_BOOT_ID])
+        or fields[_ReceiptKey.REQUEST_SHA256:_ReceiptKey.PRE_WRITER_EPOCH] != wire
         or fields[_ReceiptKey.PRE_BUSINESS_ROOT_SHA256:_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256] != result
     ):
         raise _HostStoreOpenAppendError()
-    return _FirstSendIntentSourceV1(rows=before, live=rows, request=no_io, receipt=original)
 
 
 def _first_send_read_leaf_v1(cursor: sqlite3.Cursor, run_id: str) -> _NoIoRow | None:
@@ -4649,12 +4663,19 @@ def _first_send_lookup_v1(
     receipt = _runtime_slot_read_receipt_v1(cursor, matches[0], archive)
     output = _first_send_verify_applied_v1(request, original, leaf, receipt)
     _runtime_slot_verify_suffix_v1(connection, cursor, original.receipt, writer, archive, required=receipt)
-    if output.receipt_ordinal == writer.writer_epoch and writer.last_transaction_sha256 != _admin_digest(
-        _FIRST_SEND_TX_DOMAIN,
-        _run_map((1, bytes.fromhex(output.receipt_sha256), writer.last_clock_monotonic_us)),
+    _first_send_verify_head_v1(receipt, writer)
+    return original, output
+
+
+def _first_send_verify_head_v1(receipt: HostStoreOperationReceiptV1, writer: WriterRecordV1) -> None:
+    """在目标仍是实际 W19 头时核其原 SEND 事务摘要；失配抛 _HostStoreOpenAppendError。"""
+    if receipt.body.fields[_ReceiptKey.RECEIPT_ORDINAL] == writer.writer_epoch and (
+        writer.last_transaction_sha256 != _admin_digest(
+            _FIRST_SEND_TX_DOMAIN,
+            _run_map((1, bytes.fromhex(receipt.receipt_sha256), writer.last_clock_monotonic_us)),
+        )
     ):
         raise _HostStoreOpenAppendError()
-    return original, output
 
 
 @dataclass(slots=True, repr=False)
@@ -8252,6 +8273,419 @@ def _hold_host_store_receipt_history_v1(
             connection.setlimit(limit, original_limit)
     # 对合法 ROTATING 仍执行 S1 正常物理退出与 inspector FINISH 重核。
     raise _HostStoreReceiptHistoryBusyError("ROTATING")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstSendCommitScopeObservationV1:
+    """同一实际数据库和定义链的本地观测，不承载提交或授权。"""
+
+    scope_sha256: bytes
+    slot_sha256: bytes
+    database_observation_sha256: bytes
+    fence_device: int
+    fence_inode: int
+    schema_user_version: int
+    catalog_sha256: bytes
+    activation_manifest_sha256: bytes
+    transform_bitmap: int
+    defining_segment_id: int
+    defining_ordinal: int
+    defining_sha256: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstSendCaptureDefinerV1:
+    """原已核定义 A0 的短定位及当时的 M。"""
+
+    segment_id: int
+    ordinal: int
+    receipt_sha256: bytes
+    operation_id: str
+    post_M: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstSendCaptureA0V1:
+    """一条原 NO_IO 或 SEND A0 的规范包装、定位和业务前像。"""
+
+    source: _HistoryReceiptSource
+    segment_id: int
+    segment_receipt_ordinal: int
+    ordinal: int
+    receipt_sha256: bytes
+    operation_id: str
+    version: int
+    raw_wrapper: bytes
+    request_bytes: bytes
+    request_sha256: bytes
+    result_bytes: bytes
+    result_sha256: bytes
+    post_writer_epoch: int
+    post_business_root_sha256: bytes
+    post_activation_manifest_sha256: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstSendCommitCaptureV1:
+    """从已健康退出的物理只读根提取的本地原提交事实。"""
+
+    scope_observation: _FirstSendCommitScopeObservationV1
+    definition: tuple[_FirstSendCaptureDefinerV1, ...]
+    no_io: _FirstSendCaptureA0V1
+    send: _FirstSendCaptureA0V1
+    authority: ProviderObservationAuthorityV1
+    provider_request_fingerprint: bytes
+    first_leaf_bytes: bytes
+    first_leaf_sha256: str
+    observed_writer_epoch: int
+    observed_chain_head_sha256: bytes
+    observed_archive_root_sha256: bytes
+
+
+def _first_send_commit_scope_v1(
+    scope: _HeldMaintenanceScope, fence: HostStoreSchemaGenerationFence, writer: WriterRecordV1,
+) -> _FirstSendCommitScopeObservationV1:
+    """读取实际 scope、锁 inode 和已查证 W19 的定义。无定义抛原业务错误，物理异常向上传递。"""
+    defining_segment, ordinal, digest = (
+        writer.defining_receipt_segment_id, writer.defining_receipt_ordinal, writer.defining_receipt_sha256,
+    )
+    if defining_segment is None or ordinal not in (1, 2, 3) or digest is None:
+        raise _HostStoreOpenAppendError()
+    if fence._scope != scope.scope:
+        raise _HostStoreReceiptHistoryIntegrityError()
+    scope.revalidate()
+    fence.recheck()
+    identity = os.fstat(fence._lock.fd)
+    fence.recheck()
+    scope.revalidate()
+    physical = scope.scope
+    return _FirstSendCommitScopeObservationV1(
+        bytes.fromhex(physical.scope_sha256), bytes.fromhex(physical.database_slot_identity_sha256),
+        bytes.fromhex(physical.database_observation_identity_sha256), identity.st_dev, identity.st_ino,
+        HOST_STORE_USER_VERSION, bytes.fromhex(_V3_CATALOG_SHA256), writer.activation_manifest_sha256,
+        writer.transform_bitmap, defining_segment, ordinal, digest,
+    )
+
+
+def _observe_host_store_first_send_origin_v1(
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection,
+) -> _FirstSendCommitScopeObservationV1:
+    """从已注册的实际首叶写根取得本地期待，未持原事务或目录漂移抛 _HostStoreOpenAppendError。"""
+    try:
+        held.verify_connection(connection, "rw")
+        with closing(_tuple_cursor(connection)) as cursor:
+            if (
+                not connection.in_transaction or cursor.execute("PRAGMA query_only").fetchone() != (0,)
+                or cursor.execute("PRAGMA main.user_version").fetchone() != (HOST_STORE_USER_VERSION,)
+                or _catalog_sha256(cursor) != _V3_CATALOG_SHA256
+            ):
+                raise _HostStoreOpenAppendError()
+            writer = _open_append_read_writer(cursor)
+        observed = _first_send_commit_scope_v1(held.db, held.fence, writer)
+        held.verify_connection(connection, "rw")
+        return observed
+    except (*_FIRST_SEND_BOUNDARY_ERRORS, _HostStoreReceiptHistoryIntegrityError):
+        raise _HostStoreOpenAppendError() from None
+
+
+_FirstSendCaptureTable = Literal["runs", "run_outcome_escrows", "run_provider_receipts"]
+_FIRST_SEND_CAPTURE_COLUMNS: dict[_FirstSendCaptureTable, tuple[str, ...]] = {
+    "runs": _NO_IO_RUN_COLUMNS,
+    "run_outcome_escrows": _NO_IO_ESCROW_COLUMNS,
+    "run_provider_receipts": _FIRST_SEND_LEAF_COLUMNS,
+}
+_FirstSendCaptureKey = int | str
+_FIRST_SEND_CAPTURE_LEAF = "run_provider_receipts"
+_FIRST_SEND_CAPTURE_META_SQL = {
+    # 错型 ordinal 只返回 NULL 见证，禁止在核 storage type 前把损坏的大键物化到 Python。
+    table: "SELECT " + (
+        "CASE WHEN typeof(request_ordinal)='integer' THEN request_ordinal END AS r, "
+        "CASE WHEN typeof(lifecycle_ordinal)='integer' THEN lifecycle_ordinal END AS l"
+        if table == _FIRST_SEND_CAPTURE_LEAF else "rowid"
+    )
+    + ", " + ", ".join(f"typeof({col})" for col in columns) + f" FROM main.{table} WHERE run_id=? LIMIT 2"
+    for table, columns in _FIRST_SEND_CAPTURE_COLUMNS.items()
+}
+_FIRST_SEND_CAPTURE_KEY_SQL = {
+    "runs": "rowid=?",
+    "run_outcome_escrows": "rowid=?",
+    _FIRST_SEND_CAPTURE_LEAF: "run_id=? AND request_ordinal=0 AND lifecycle_ordinal=0",
+}
+# 固定短结果列名，SQLite 在低限额 prepare 时不会先为长表达式名分配文本。
+_FIRST_SEND_CAPTURE_VALUE_SQL = {
+    (table, col): f"SELECT {col} AS v FROM main.{table} WHERE {_FIRST_SEND_CAPTURE_KEY_SQL[table]}"
+    for table, columns in _FIRST_SEND_CAPTURE_COLUMNS.items() for col in columns
+}
+_FIRST_SEND_CAPTURE_TEXT_SQL = {
+    (table, col): f"SELECT CAST({col} AS BLOB) AS v FROM main.{table} WHERE {_FIRST_SEND_CAPTURE_KEY_SQL[table]}"
+    for table, columns in _FIRST_SEND_CAPTURE_COLUMNS.items() for col in columns
+}
+_FIRST_SEND_CAPTURE_NATIVE_MIN = 32
+_FIRST_SEND_RUN_OWNER_PID = _NO_IO_RUN_COLUMNS.index("owner_pid")
+_FIRST_SEND_RUN_OWNER_BOOT = _NO_IO_RUN_COLUMNS.index("owner_boot_id")
+_FIRST_SEND_CAPTURE_STORAGE = {str: "text", bytes: "blob", int: "integer", float: "real", type(None): "null"}
+
+
+def _first_send_capture_row_meta_v1(
+    cursor: sqlite3.Cursor, table: _FirstSendCaptureTable, run_id: str,
+) -> tuple[_FirstSendCaptureKey, tuple[str, ...]]:
+    """按原 run 读唯一物理键和各列类型，不取正文；形状不合抛原业务错误。"""
+    rows: list[_NoIoRow] = cursor.execute(_FIRST_SEND_CAPTURE_META_SQL[table], (run_id,)).fetchall()
+    if len(rows) != 1:
+        raise _HostStoreOpenAppendError()
+    if table == _FIRST_SEND_CAPTURE_LEAF:
+        # 不在初选集中过滤 ordinal，否则会藏掉同 run 的合法后继叶。
+        request_ordinal, lifecycle_ordinal, *storage = rows[0]
+        if type(request_ordinal) is not int or type(lifecycle_ordinal) is not int or (
+            request_ordinal, lifecycle_ordinal
+        ) != (0, 0):
+            raise _HostStoreOpenAppendError()
+        key: _FirstSendCaptureKey = run_id
+    else:
+        rowid, *storage = rows[0]
+        if type(rowid) is not int or not _in_range(rowid, -_I64_MAX - 1, _I64_MAX):
+            raise _HostStoreOpenAppendError()
+        key = rowid
+    if len(storage) != len(_FIRST_SEND_CAPTURE_COLUMNS[table]) or any(type(kind) is not str for kind in storage):
+        raise _HostStoreOpenAppendError()
+    return key, tuple(cast(list[str], storage))
+
+
+def _first_send_capture_scalar_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor,
+    sql: str, key: _FirstSendCaptureKey, width: int,
+) -> HostStoreReceiptScalarV1 | float:
+    """由登记游标按固定单列和物理键限长取原值并恢复限额，业务超限与原生错误各自传播。"""
+    held._verify_lifetime()
+    connection = held._connection
+    limit = sqlite3.SQLITE_LIMIT_LENGTH
+    previous = connection.getlimit(limit)
+    cap = max(_FIRST_SEND_CAPTURE_NATIVE_MIN, width)
+    effective = min(previous, cap)
+    try:
+        connection.setlimit(limit, effective)
+        if connection.getlimit(limit) != effective:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        try:
+            row: _NoIoRow | None = cursor.execute(sql, (key,)).fetchone()
+        except sqlite3.DataError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_TOOBIG and effective == cap:
+                raise _HostStoreOpenAppendError() from None
+            raise
+    finally:
+        connection.setlimit(limit, previous)
+        if connection.getlimit(limit) != previous:
+            raise _HostStoreReceiptHistoryIntegrityError()
+    if row is None or len(row) != 1:
+        raise _HostStoreOpenAppendError()
+    return row[0]
+
+
+def _first_send_capture_column_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor, table: _FirstSendCaptureTable,
+    key: _FirstSendCaptureKey, encoding: _NativeEncoding, column: str, expected: HostStoreReceiptScalarV1 | float,
+) -> HostStoreReceiptScalarV1 | float:
+    """按已验类型和期望值宽度取一项实际列，值或编码不合抛原业务错误。"""
+    if expected is None:
+        return None
+    text = type(expected) is str
+    expected_value = expected.encode(encoding) if text else expected
+    sql = _FIRST_SEND_CAPTURE_TEXT_SQL if text else _FIRST_SEND_CAPTURE_VALUE_SQL
+    width = len(expected_value) if type(expected_value) is bytes else _FIRST_SEND_CAPTURE_NATIVE_MIN
+    # WITHOUT ROWID 首叶的 TEXT 组合键本身也受本次 native 限额，但数据仍须逐值相等。
+    if type(key) is str:
+        width = max(width, len(key.encode(encoding)))
+    actual = _first_send_capture_scalar_v1(held, cursor, sql[table, column], key, width)
+    if type(actual) is not type(expected_value) or actual != expected_value:
+        raise _HostStoreOpenAppendError()
+    # 比较原编码再解码。REAL 还须保持原 IEEE754 字节。
+    if text and type(actual) is bytes:
+        return actual.decode(encoding)
+    if type(actual) is float and type(expected_value) is float and pack(">d", actual) != pack(">d", expected_value):
+        raise _HostStoreOpenAppendError()
+    return actual
+
+
+def _first_send_capture_row_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor, table: _FirstSendCaptureTable,
+    physical: tuple[_FirstSendCaptureKey, tuple[str, ...]], encoding: _NativeEncoding, expected: _NoIoRow,
+) -> _NoIoRow:
+    """用唯一实际物理键与类型见证逐列取证，保持 NULL 不物化；失配抛原业务错误。"""
+    key, storage = physical
+    if storage != tuple(_FIRST_SEND_CAPTURE_STORAGE[type(item)] for item in expected):
+        raise _HostStoreOpenAppendError()
+    return tuple(
+        _first_send_capture_column_v1(held, cursor, table, key, encoding, column, value)
+        for column, value in zip(_FIRST_SEND_CAPTURE_COLUMNS[table], expected, strict=True)
+    )
+
+
+def _first_send_capture_source_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, request: _HostStoreFirstSendIntentRequestV1,
+    no_io: HostStoreRuntimeSlotReserveRequestV1, original: HostStoreOperationReceiptV1,
+    send: HostStoreOperationReceiptV1,
+) -> tuple[_FirstSendIntentSourceV1, _NoIoRow]:
+    """从同读根取当前实物全列，反证两个操作之间的原物理形状；失配抛原业务错误。"""
+    try:
+        encoding = _reply_outbox_snapshot_encoding(held)
+    except HostStoreOperationReadError:
+        raise _HostStoreOpenAppendError() from None
+    run_id = request.authority[3]
+    with _history_cursor_v1(held) as cursor:
+        run_meta = _first_send_capture_row_meta_v1(cursor, "runs", run_id)
+        escrow_meta = _first_send_capture_row_meta_v1(cursor, "run_outcome_escrows", run_id)
+        leaf_meta = _first_send_capture_row_meta_v1(cursor, "run_provider_receipts", run_id)
+        rowid, run_storage = run_meta
+        pid, start, boot = _FIRST_SEND_RUN_OWNER_PID, _NO_IO_OWNER_START_INDEX, _FIRST_SEND_RUN_OWNER_BOOT
+        if (run_storage[pid], run_storage[start], run_storage[boot]) != ("integer", "real", "text"):
+            raise _HostStoreOpenAppendError()
+        actual_pid = _first_send_capture_scalar_v1(
+            held, cursor, _FIRST_SEND_CAPTURE_VALUE_SQL["runs", _NO_IO_RUN_COLUMNS[pid]], rowid, 8,
+        )
+        actual_start = _first_send_capture_scalar_v1(
+            held, cursor, _FIRST_SEND_CAPTURE_VALUE_SQL["runs", _NO_IO_RUN_COLUMNS[start]], rowid, 8,
+        )
+        boot_column = _NO_IO_RUN_COLUMNS[boot]
+        boot_cap = _native_text_cap(boot_column, _OBSERVATION_ID_CAP, encoding, None)
+        actual_boot = _first_send_capture_scalar_v1(
+            held, cursor, _FIRST_SEND_CAPTURE_TEXT_SQL["runs", boot_column], rowid, boot_cap,
+        )
+        if type(actual_pid) is not int or type(actual_start) is not float or type(actual_boot) is not bytes:
+            raise _HostStoreOpenAppendError()
+        process = OwnerIdentity(actual_pid, actual_start, actual_boot.decode(encoding))
+        created = cast(int, original.body.fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+        now = cast(int, send.body.fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+        before = _runtime_slot_no_io_rows_v1(no_io, process, created)
+        expected_leaf = _first_send_physical_leaf_v1(before[1], _first_send_provider_entry_v1(request, now))
+        run = _first_send_capture_row_v1(held, cursor, "runs", run_meta, encoding, before[0])
+        escrow = _first_send_capture_row_v1(
+            held, cursor, "run_outcome_escrows", escrow_meta, encoding, _first_send_escrow_after_v1(before[1], now),
+        )
+        leaf = _first_send_capture_row_v1(held, cursor, "run_provider_receipts", leaf_meta, encoding, expected_leaf)
+    _first_send_verify_no_io_v1(no_io, before, run, original)
+    return _FirstSendIntentSourceV1(rows=before, live=(run, escrow), request=no_io, receipt=original), leaf
+
+
+def _first_send_capture_receipt_v1(scoped: _ScopedHistoryReceiptV1, operation: str) -> _FirstSendCaptureA0V1:
+    """在同活 scope 提取所选普通 A0 的原字节和坐标；失配抛原业务错误。"""
+    raw = scoped.canonical_bytes
+    fields = scoped.receipt.body.fields
+    request = cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES])
+    result = cast(bytes, fields[_ReceiptKey.CANONICAL_RESULT_BYTES])
+    local = cast(int, fields[_ReceiptKey.SEGMENT_RECEIPT_ORDINAL])
+    epoch = cast(int, fields[_ReceiptKey.POST_WRITER_EPOCH])
+    if (
+        not 1 <= len(raw) <= 131072 or not 1 <= len(request) <= 32768 or not 1 <= len(result) <= 65536
+        or not _in_range(local, 1, 65536) or not _in_range(epoch, 1, _I64_MAX) or scoped.ordinal != epoch
+        or (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
+            fields[_ReceiptKey.OPERATION_CLASS], fields[_ReceiptKey.RESULT_CODE])
+        != (operation, 1, "MUTATION", "APPLIED")
+    ):
+        raise _HostStoreOpenAppendError()
+    return _FirstSendCaptureA0V1(
+        scoped.source, scoped.segment_id, local, scoped.ordinal, scoped.receipt_sha256, operation, 1, raw,
+        request, cast(bytes, fields[_ReceiptKey.REQUEST_SHA256]), result, cast(bytes, fields[_ReceiptKey.RESULT_SHA256]),
+        epoch, cast(bytes, fields[_ReceiptKey.POST_BUSINESS_ROOT_SHA256]),
+        cast(bytes, fields[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256]),
+    )
+
+
+def _first_send_capture_body_v1(
+    owner: _OwnedHostStoreReceiptHistoryV1, scope: _FirstSendCommitScopeObservationV1,
+    request: _HostStoreFirstSendIntentRequestV1, wire: tuple[bytes, bytes, bytes],
+) -> _FirstSendCommitCaptureV1:
+    """从一个全历史 owner 定位两条原 A0 和真实首叶，校验后复制本地事实；失配抛原业务错误。"""
+    # 在已核短索引上区分业务 locator 失配和后续实际 recheck 故障。
+    ordinal, digest = request.no_io_receipt_ordinal, request.no_io_receipt_sha256
+    if ordinal > len(owner._lookups.ordinals) or owner._lookups.ordinals[ordinal - 1].receipt_sha256 != digest:
+        raise _HostStoreOpenAppendError()
+    no_io_scoped = owner.read_ordinal(ordinal, expected_sha256=digest)
+    send_scoped = owner.find_operation(_FIRST_SEND_OPERATION, 1, wire[2])
+    if no_io_scoped is None or send_scoped is None:
+        raise _HostStoreOpenAppendError()
+    no_io_a0 = _first_send_capture_receipt_v1(no_io_scoped, _RUNTIME_SLOT_OPERATION)
+    send_a0 = _first_send_capture_receipt_v1(send_scoped, _FIRST_SEND_OPERATION)
+    if (send_a0.request_bytes, send_a0.request_sha256) != wire[:2] or no_io_a0.ordinal >= send_a0.ordinal:
+        raise _HostStoreOpenAppendError()
+    try:
+        decoded_send = _decode_host_store_first_send_intent_request_v1(send_a0.request_bytes)
+        decoded_no_io = decode_host_store_runtime_slot_reserve_request_v1(no_io_a0.request_bytes)
+        _, _, no_io_semantic = _runtime_slot_request_wire_v1(decoded_no_io)
+    except ValueError:
+        raise _HostStoreOpenAppendError() from None
+    indexed_no_io = owner.find_operation(_RUNTIME_SLOT_OPERATION, 1, no_io_semantic)
+    if (
+        decoded_send != request or decoded_no_io.authority != decoded_send.authority or indexed_no_io is None
+        or (indexed_no_io.ordinal, indexed_no_io.receipt_sha256) != (ordinal, digest)
+    ):
+        raise _HostStoreOpenAppendError()
+    try:
+        original, leaf = _first_send_capture_source_v1(
+            owner._snapshot, decoded_send, decoded_no_io, no_io_scoped.receipt, send_scoped.receipt,
+        )
+        _first_send_verify_applied_v1(decoded_send, original, leaf, send_scoped.receipt)
+    except (UnicodeError, HostStoreOperationReceiptSchemaError, ValueError) as error:
+        # 不把原物理 owner 失效和临时限制无法恢复当作业务失配。
+        if isinstance(error, (_HostStoreReceiptHistoryBusyError, _HostStoreReceiptHistoryIntegrityError,
+                              _HostStoreReceiptHistoryResourceError)):
+            raise
+        raise _HostStoreOpenAppendError() from None
+    writer = owner.writer
+    _first_send_verify_head_v1(send_scoped.receipt, writer)
+    definition: list[_FirstSendCaptureDefinerV1] = []
+    for index in range(1, scope.defining_ordinal + 1):
+        ref = owner.read_ordinal(index)
+        _history_require(ref is not None)
+        assert ref is not None
+        fields = ref.receipt.body.fields
+        definition.append(_FirstSendCaptureDefinerV1(
+            ref.segment_id, ref.ordinal, ref.receipt_sha256, cast(str, fields[_ReceiptKey.OPERATION_ID]),
+            cast(bytes, fields[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256]),
+        ))
+    return _FirstSendCommitCaptureV1(
+        scope, tuple(definition), no_io_a0, send_a0, decoded_send.authority, decoded_send.provider_request_fingerprint,
+        cast(bytes, leaf[18]), cast(str, leaf[19]), writer.writer_epoch,
+        writer.receipt_chain_head_sha256, writer.receipt_archive_root_sha256,
+    )
+
+
+def _capture_host_store_first_send_commit_v1(
+    workspace_root: str, origin: _FirstSendCommitScopeObservationV1, request: _HostStoreFirstSendIntentRequestV1,
+    *, deadline_monotonic_ns: int,
+) -> _FirstSendCommitCaptureV1:
+    """以原写根观察与精确请求冷读同源提交，只在真实退出重核后返回。
+
+    Args:
+        workspace_root: 私有原 broker 规范 workspace。
+        origin: 首写前在实际原写根取得的本地观察。
+        request: 仍持有的原首叶逻辑请求。
+        deadline_monotonic_ns: 包括 SQLite、文件与 fence 退出的绝对截止。
+    Returns:
+        与原 COMMIT 相符的 detached 本地事实，不包含授权。
+    Raises:
+        _HostStoreOpenAppendError: 原请求、观察或业务证据失配。
+        ValueError: 读根、时限、归档或物理清理失效，保留原分类。
+    """
+    if type(origin) is not _FirstSendCommitScopeObservationV1 or type(request) is not _HostStoreFirstSendIntentRequestV1:
+        raise _HostStoreOpenAppendError()
+    try:
+        wire = _first_send_request_wire_v1(request)
+    except ValueError:
+        raise _HostStoreOpenAppendError() from None
+    captured = None
+    with _hold_host_store_receipt_history_v1(workspace_root, deadline_monotonic_ns=deadline_monotonic_ns) as owner:
+        held = owner._snapshot
+        try:
+            current = _first_send_commit_scope_v1(held._scope, held._generation, owner.writer)
+            if current != origin:
+                raise _HostStoreOpenAppendError()
+            captured = _first_send_capture_body_v1(owner, current, request, wire)
+        except _HostStoreOpenAppendError:
+            # 先让同一个 owner 正常验证退出，物理异常始终有优先权。
+            pass
+    if captured is None:
+        raise _HostStoreOpenAppendError()
+    return captured
 
 
 _REPLY_OUTBOX_FROM = " FROM main.reply_outbox"
