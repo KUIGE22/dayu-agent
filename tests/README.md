@@ -69,6 +69,7 @@
   - 依赖边界与架构守护测试
 - `tests/investment/`
   - 投资域架构守护、值对象严格测试与迁移单元契约
+  - `test_q30_dispatch_codec.py` 离线核对已采纳的 Q30 DISPATCHED 黄金字节，覆盖固定完整来源投影、摘要、UTF-8 和非规范输入拒绝。
   - `test_baseline_programme.py` 核对 R21 规范权重承诺、全部持仓的独立估值、待成交和未结算数量，以及原 R20 的现金和单批次卖出约束。覆盖计划外持仓缺估值、合格行缺参考价、零权重零参考价和整数溢出。
   - `tests/investment/test_architecture_boundaries.py` 同时守住三类边界：`dayu.investment` 按**相对路径分组**——pure 集合（根 `__init__.py` / `domain/**` / `config.py` / `composition.py`）不得导入任何上层包或 ORM/Web 框架（含 SQLAlchemy/psycopg/Alembic），infra 集合（`storage/**`）只允许 SQLAlchemy/psycopg/Alembic 与 pure domain，仍禁止 Web / Service / Host / Agent / CLI / Broker SDK，未知新增路径默认按 pure 规则拒绝；不得出现 `Any` / `object` / `cast` / `type: ignore` / `getattr` / `hasattr` 逃逸；所有模块/类/函数必须携带中文 docstring（测试文件自身同样遵守同类约束）
   - 值对象反例覆盖标识、主体/租户范围、金额、数量与 UTC 时间工具：空/空白/首尾空白标识在直接构造与 `make_*` 工厂下同样拒绝、`TenantScope` 禁止公开直接构造、`NaN` / `Infinity` / 负数、`float` / `bool` / `int` 输入、跨货币运算与 naive（含 `tzinfo` 非空但 `utcoffset` 为空）时间一律 fail closed
