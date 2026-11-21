@@ -1,20 +1,43 @@
-"""正式 O16 D.2 混合运行层的固定安装资产预检。"""
+"""在固定 PostgreSQL 目标上安装并复验 O16 D.2 混合运行层。"""
 
+from argparse import ArgumentParser
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 from json import JSONDecodeError, loads
+from os import environ
 from pathlib import Path, PurePosixPath
 from re import fullmatch
+from sys import stderr
 from typing import TypeGuard, cast
+from uuid import UUID
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Engine, TextClause, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
 
 from dayu.investment.domain.evidence import JsonValue
-from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
+from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._migration_lock import (
+    MigrationLockWitness,
+    _probe,
+    _require_driver,
+    acquire_migration_lock,
+    assert_migration_lock,
+)
+from utils import install_shadow_o16_cohort as r21
 from utils import install_shadow_o16_prerequisites as prerequisites
+from utils import install_shadow_o16_q0_owner as q0
+from utils import install_shadow_o16_runtime as original_runtime
 from utils import shadow_o16_catalog as catalogue
+from utils import shadow_o16_mixed_historical as historical
+from utils import shadow_o16_mixed_match as match
+from utils import shadow_o16_mixed_phase as phase
+from utils import shadow_o16_overlay_evidence as overlay_evidence
 from utils.install_shadow_research_staging import (
     _NATIVE,
     _NATIVE_PIN,
@@ -23,11 +46,32 @@ from utils.install_shadow_research_staging import (
     ShadowResearchInstallError,
     _read_sql,
 )
+from utils.shadow_o16_mixed_historical_delta import HistoricalInstallContext, build_live_delta, build_overlay_delta
+from utils.shadow_o16_mixed_match_rows import MatchError
+from utils.shadow_o16_mixed_roster import AppLogin
+from utils.shadow_o16_native_fields import read_catalogue_snapshot
 
 _SOURCE_MANIFEST_SHA256 = "9e21abd42e5b152ebe113ff527652f515f8482d8b3a979db81df54b2ea6a8f46"
 _EXECUTABLE_MANIFEST_SHA256 = "d9383af7a00c2ddf64be8527e0d4a0150bd852394ced5f1f21d3d1c99ad357ab"
 _INSTALL_MANIFEST_SHA256 = "2c8954a67951128784f9a234b977e1ed40b12cb56b53c13c9f87c34a2da21b39"
 _INSTALL_MANIFEST = _ROOT / "dayu/investment/storage/sql/shadow_o16/d2/install-assets-v1.json"
+_INSTALL_DSN = "DAYU_SHADOW_O16_MIXED_RUNTIME_INSTALL_DSN"
+_SUCCESS = "SHADOW_O16_MIXED_RUNTIME_INSTALLED"
+_LOCK_RELS = (*original_runtime._STAGED_RELS, q0._REQUESTS)
+_PRELOCK_TENANT = text("""
+    SELECT status='active' FROM dayu_platform.organizations WHERE id=:tenant FOR SHARE
+""")
+_APP_LOGIN = text("""
+    SELECT oid,rolname::text FROM pg_catalog.pg_roles
+    WHERE rolname=:login AND rolcanlogin
+      AND NOT (rolinherit OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+""")
+_ADMIN_LOGIN = text("""
+    SELECT oid,rolname::text FROM pg_catalog.pg_roles
+    WHERE rolname=SESSION_USER AND SESSION_USER=CURRENT_USER AND rolcanlogin AND rolsuper
+      AND pg_catalog.current_setting('role',true)='none'
+""")
+_APPROVAL_READS = frozenset(("acl", "catalogue", "opening-policies", "hooks", "owner", "prior-q0", "q0-tables"))
 _ARCHIVE_VERIFY_STEP = "archive-original-protection"
 _TRANSITION_ORDINALS = (
     (45, "g02-restore-r5-quote"),
@@ -409,3 +453,264 @@ def _apply_original_steps(
             if not 0 <= append < compare_and_swap:
                 raise ShadowResearchInstallError("O16 D.2 原 O15 的 O44 与 Q15 CAS 顺序失配")
     return _verify_original_profiles(connection)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParentReadback:
+    """原 P1、D.1、Q0 安装证据及首装时实际启用的前驱配置。"""
+
+    p1_marker: str
+    d1_marker: str
+    q0_marker: str
+    publisher: phase.LoginBinding
+    active_config_hash: str | None
+
+
+def _login(connection: Connection, statement: TextClause, parameters: dict[str, str]) -> phase.LoginBinding:
+    """依据 statement 读取唯一实际登录，身份缺失或 OID 非法时拒绝。"""
+    row = connection.execute(statement, parameters).one_or_none()
+    if (row is None or type(row[0]) is not int or not 0 < row[0] < 2**32 or not isinstance(row[1], str)
+            or fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", row[1]) is None):
+        raise ShadowResearchInstallError("O16 D.2 实际登录身份失配")
+    return phase.LoginBinding(row[1], row[0])
+
+
+def _authorities(connection: Connection, tenant: UUID, app: phase.LoginBinding) -> phase.PhaseAuthorities:
+    """以同根实际登录和原标记复算 tenant 的安装绑定，缺失或成员名称失配时拒绝。"""
+    real_app = _login(connection, _APP_LOGIN, {"login": app.name})
+    admin = _login(connection, _ADMIN_LOGIN, {})
+    publisher, publisher_oid, q0_marker = q0._read_marker(connection, tenant)
+    p1_marker = connection.execute(r21._P1_MARKER).scalar_one()
+    d1_marker = catalogue.read_runtime_marker(connection)
+    if real_app != app or not isinstance(p1_marker, str) or not isinstance(d1_marker, str):
+        raise ShadowResearchInstallError("O16 D.2 原安装绑定缺失或漂移")
+    return phase.PhaseAuthorities(
+        phase.LoginBinding(publisher, publisher_oid), real_app, admin,
+        sha256(p1_marker.encode()).hexdigest(), sha256(d1_marker.encode()).hexdigest(),
+        sha256(q0_marker.encode()).hexdigest(),
+    )
+
+
+def _context(connection: Connection, tenant: UUID, witness: MigrationLockWitness) -> HistoricalInstallContext:
+    """绑定当前 connection 的数据库、锁和原编码例程，失配时拒绝。"""
+    assert_migration_lock(connection, witness)
+    name, oid, backend, xid, version, same_admin, quote_oid = connection.execute(
+        historical._IDENTITY, {"quote_signature": catalogue._QUOTE_SIGNATURE},
+    ).one()
+    if ((oid, backend, xid, version, same_admin) !=
+        (witness.database_oid, witness.backend_pid, witness.top_xid8, "160014", True)
+        or not isinstance(name, str) or not name or type(quote_oid) is not int or not 0 < quote_oid < 2**32):
+        raise ShadowResearchInstallError("O16 D.2 原编码器或锁定物理根漂移")
+    return HistoricalInstallContext(tenant, name, quote_oid, witness)
+
+
+def _parent(
+    connection: Connection, tenant: UUID, archive: Path, *, require_active: bool,
+) -> _ParentReadback:
+    """调用原 D.1、R21 和 Q0 前驱读栈，返回已实证的原标记和实际发行身份。"""
+    runtime = catalogue.verify_installed_runtime(connection, r21._ASSETS, r21._ORDERED_SHA)
+    if runtime is None or not prerequisites._read_protected(connection) or not r21._f0_predecessor(connection):
+        raise ShadowResearchInstallError("O16 D.2 原 D.1 保护或标记缺失")
+    p1_marker = connection.execute(r21._P1_MARKER).scalar_one()
+    d1_marker = catalogue.read_runtime_marker(connection)
+    if not isinstance(p1_marker, str) or not isinstance(d1_marker, str):
+        raise ShadowResearchInstallError("O16 D.2 原父标记缺失")
+    login, oid, q0_marker = original_runtime._verify_q0(connection, tenant, archive, runtime)
+    active = None
+    if require_active:
+        rule, version, active = original_runtime._active_q0(connection, tenant, login, oid)
+        scope = {"tenant": tenant, "rule": rule, "version": version}
+        config = connection.execute(q0._CFG, scope).one()
+        release = connection.execute(q0._RELEASE, scope).one()
+        if (config._mapping["producer_body_sha256"], release[6]) != (q0._BODY_SHA, q0._PROFILE_SHA):
+            raise ShadowResearchInstallError("O16 D.2 首装只接受原 combined 启用前驱")
+    return _ParentReadback(p1_marker, d1_marker, q0_marker, phase.LoginBinding(login, oid), active)
+
+
+def _replay_parent(
+    connection: Connection, installed: historical.OverlayDelta, archive: Path, *, require_active: bool,
+) -> _ParentReadback:
+    """在相同物理根按已证 installed 调用原读栈，返回前驱实际标记。"""
+    def read(reader: historical.HistoricalReaderAdapter, tenant: UUID) -> _ParentReadback:
+        # 原函数共享 execute/exec_driver_sql，adapter 会逐条验证允许的调用。
+        return _parent(cast(Connection, reader), tenant, archive, require_active=require_active)
+
+    result, _ = historical.replay_historical(connection, installed.base, read, overlay=installed)
+    return result
+
+
+def _read_descriptor(name: str, expected_sha256: str) -> bytes:
+    """读取指定仓内描述符字节，文件来源或 SHA-256 漂移时拒绝。"""
+    path = _INSTALL_MANIFEST.parent / name
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ShadowResearchInstallError("O16 D.2 描述符来源不符")
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != expected_sha256:
+        raise ShadowResearchInstallError("O16 D.2 描述符指纹漂移")
+    return raw
+
+
+def _first_install(
+    connection: Connection, archive: Path, context: HistoricalInstallContext, authorities: phase.PhaseAuthorities,
+) -> phase.InstalledPhase:
+    """从原 D.1 原子装配，完成原读回和 native 验证后写入本库安装记录。"""
+    tenant, lock = context.tenant_id, context.lock
+    if connection.execute(_PRELOCK_TENANT, {"tenant": tenant}).scalar_one_or_none() is not True:
+        raise ShadowResearchInstallError("O16 D.2 首装需要锁定已启用租户")
+    original = _parent(connection, tenant, archive, require_active=True)
+    app = AppLogin(authorities.app.name, authorities.app.oid)
+    descriptor = _read_descriptor("catalogue-descriptor-v1.json", match.CATALOGUE_DESCRIPTOR_SHA256)
+    overlay_descriptor = _read_descriptor("overlay-catalogue-descriptor-v1.json", overlay_evidence.OVERLAY_DESCRIPTOR_SHA256)
+    prior = read_catalogue_snapshot(connection, "before")
+    profiles = _apply_original_steps(connection, archive, lock)
+    v2 = read_catalogue_snapshot(connection, "after-uncommitted")
+    verified = match.validate_current_delta(descriptor, prior, v2, app=app)
+    base = build_live_delta(prior, v2, verified, context)
+    del prior, v2
+    before_overlay = read_catalogue_snapshot(connection, "before")
+    for name, expected in overlay_evidence._OVERLAY_ASSET_SHA256.items():
+        body = _read_sql(_INSTALL_MANIFEST.parent / name, expected)
+        assert_migration_lock(connection, lock)
+        connection.exec_driver_sql(body, execution_options=_NO_PARAMETERS)
+    assert_migration_lock(connection, lock)
+    live = read_catalogue_snapshot(connection, "after-uncommitted")
+    matched = overlay_evidence.validate_overlay_delta(overlay_descriptor, before_overlay, live, app=app)
+    overlay = build_overlay_delta(before_overlay, live, matched, context, base)
+    del before_overlay
+    if _replay_parent(connection, overlay, archive, require_active=True) != original:
+        raise ShadowResearchInstallError("O16 D.2 装配改变原前驱或原启用配置")
+    if _verify_original_profiles(connection) != profiles:
+        raise ShadowResearchInstallError("O16 D.2 叠加改变原部署验证器")
+    terminal = overlay_evidence.installed_catalogue_sha256(live)
+    assert_migration_lock(connection, lock)
+    return phase.write_phase(connection, context, authorities, overlay, terminal)
+
+
+def _verified_installed(
+    connection: Connection, context: HistoricalInstallContext, authorities: phase.PhaseAuthorities,
+) -> phase.InstalledPhase:
+    """从实际安装记录读出前像，核对当前目录、原验证器和实际根锁。"""
+    installed = phase.read_phase(connection, context, authorities)
+    live = read_catalogue_snapshot(connection, "after-uncommitted")
+    try:
+        terminal = overlay_evidence.installed_catalogue_sha256(live)
+    except MatchError:
+        raise ShadowResearchInstallError("O16 D.2 已装目录证据形状漂移") from None
+    if terminal != installed.terminal_scope_sha256:
+        raise ShadowResearchInstallError("O16 D.2 已装本库目录或授权发生漂移")
+    _verify_original_profiles(connection)
+    assert_migration_lock(connection, context.lock)
+    return installed
+
+
+@contextmanager
+def _installation_root(
+    engine: Engine, database: str, *, reentry: bool,
+) -> Iterator[tuple[Connection, MigrationLockWitness]]:
+    """按 engine 的实际阶段取得根事务，重入在原会话锁后的只读 RR 快照进行。"""
+    if not reentry:
+        with engine.begin() as connection:
+            prerequisites._configure_transaction(connection, database, reentry=False)
+            yield connection, acquire_migration_lock(connection)
+        return
+    if not isinstance(engine.pool, NullPool):
+        raise ShadowResearchInstallError("O16 D.2 重入需要独立物理连接")
+    with engine.connect() as connection:
+        driver = _require_driver(connection, root_transaction=False)
+        with connection.begin():
+            prerequisites._configure_transaction(connection, database, reentry=True)
+            initial, count, exclusive = _probe(connection, driver)
+            if (count, exclusive) != (0, 0) or connection.exec_driver_sql(q0._APPROVAL_FENCE).scalar_one() is not True:
+                raise ShadowResearchInstallError("O16 D.2 重入无法获取原会话迁移锁")
+            assert_migration_lock(connection, initial)
+        with connection.begin():
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            connection.exec_driver_sql("SET LOCAL search_path=pg_catalog")
+            connection.exec_driver_sql("SET LOCAL row_security=on")
+            connection.exec_driver_sql("SET LOCAL timezone='UTC'")
+            if connection.execute(prerequisites._TARGET).one() != (
+                database, "160014", "postgres", "postgres", "origin", "repeatable read", "on", "none", 0, True, True,
+            ):
+                raise ShadowResearchInstallError("O16 D.2 重入物理库或只读 RR 根漂移")
+            lock, count, exclusive = _probe(connection, driver)
+            if ((lock.backend_pid, lock.database_oid) != (initial.backend_pid, initial.database_oid)
+                    or lock.top_xid8 == initial.top_xid8 or (count, exclusive) != (1, 1)):
+                raise ShadowResearchInstallError("O16 D.2 重入事务或原迁移锁漂移")
+            yield connection, lock
+
+
+def install_shadow_o16_mixed_runtime(
+    engine: Engine, database: str, archive_root: Path, tenant: UUID, app_login: str,
+) -> str:
+    """在专用 database 返回实际 O16 D.2 安装摘要。同版重入只读核验，异常整体回滚。"""
+    q0._verify_engine(engine, database)
+    if type(tenant) is not UUID or tenant.int == 0 or fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", app_login) is None:
+        raise ShadowResearchInstallError("O16 D.2 显式租户或 APP 登录不符")
+    with engine.connect() as observer:
+        reentry = observer.execute(q0._HAS_MIXED_STAGE).scalar_one() is True
+    with _installation_root(engine, database, reentry=reentry) as (connection, lock):
+        if (connection.execute(q0._HAS_MIXED_STAGE).scalar_one() is True) != reentry:
+            raise ShadowResearchInstallError("O16 D.2 进入原锁后安装状态变化")
+        connection.exec_driver_sql(prerequisites._F0_PARENT_LOCK)
+        lock_mode = "ACCESS SHARE" if reentry else "SHARE ROW EXCLUSIVE"
+        connection.exec_driver_sql("LOCK TABLE " + ",".join(_LOCK_RELS) + " IN " + lock_mode + " MODE")
+        context = _context(connection, tenant, lock)
+        authorities = _authorities(connection, tenant, _login(connection, _APP_LOGIN, {"login": app_login}))
+        if reentry:
+            installed = _verified_installed(connection, context, authorities)
+            if _replay_parent(connection, installed.overlay, archive_root, require_active=False).publisher != authorities.publisher:
+                raise ShadowResearchInstallError("O16 D.2 重入的原发行身份漂移")
+        else:
+            installed = _first_install(connection, archive_root, context, authorities)
+        assert_migration_lock(connection, lock)
+    return installed.phase_sha256
+
+
+def verify_q0_approval_phase(
+    connection: Connection, tenant: UUID, *, legacy_check: Callable[[Connection, UUID], tuple[str, int]],
+) -> tuple[str, int, str]:
+    """在原 Q0 审批物理根复验安装，返回真实发布者和阶段摘要，失配时拒绝。"""
+    driver = _require_driver(connection, root_transaction=True)
+    lock, count, exclusive = _probe(connection, driver)
+    if ((count, exclusive) != (1, 1)
+            or connection.exec_driver_sql("SHOW transaction_isolation").scalar_one() != "repeatable read"):
+        raise ShadowResearchInstallError("O16 D.2 原 Q0 审批需要已锁定 RR 根")
+    context = _context(connection, tenant, lock)
+    authorities = _authorities(connection, tenant, phase.read_bound_app(connection, tenant))
+    installed = _verified_installed(connection, context, authorities)
+    adapter = historical.HistoricalReaderAdapter(connection, installed.overlay.base, overlay=installed.overlay)
+    adapter.verify_live_delta()
+    login, oid = legacy_check(cast(Connection, adapter), tenant)
+    if (phase.LoginBinding(login, oid) != authorities.publisher
+            or adapter.dispatch_counts != dict.fromkeys(_APPROVAL_READS, 1)):
+        raise ShadowResearchInstallError("O16 D.2 原 Q0 审批读栈或发行身份漂移")
+    adapter.verify_live_delta()
+    assert_migration_lock(connection, lock)
+    return login, oid, installed.phase_sha256
+
+
+def main() -> int:
+    """解析显式隔离目标和 APP 登录，提交后输出安装摘要，拒绝时返回 2。"""
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--archive-root", required=True, type=Path)
+    parser.add_argument("--tenant-id", required=True, type=UUID)
+    parser.add_argument("--app-login", required=True)
+    args = parser.parse_args()
+    try:
+        if not (dsn := environ.get(_INSTALL_DSN)):
+            raise ShadowResearchInstallError("缺少 O16 D.2 专用安装连接")
+        engine = create_engine(make_url(dsn), hide_parameters=True, poolclass=NullPool, connect_args={"connect_timeout": 10})
+        try:
+            digest = install_shadow_o16_mixed_runtime(engine, args.database, args.archive_root, args.tenant_id, args.app_login)
+        finally:
+            engine.dispose()
+    except (OSError, ValueError, SQLAlchemyError, PlatformMigrationAdmissionError, ShadowResearchInstallError, MatchError):
+        print("O16 D.2 混合运行层未确认", file=stderr)
+        return 2
+    print(_SUCCESS, digest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias
 
+from utils.shadow_o16_mixed_roster import AppLogin, normalize_app_login_pair
 from utils.shadow_o16_mixed_match_rows import (
     Address,
     Json,
@@ -118,7 +119,7 @@ class ValidatedLocalRowDelta:
 
 
 @dataclass(frozen=True, slots=True)
-class _Packet:
+class ParsedCataloguePacket:
     """解析后仍与源字节摘要绑定的单阶段证据。"""
 
     raw: RawCatalog
@@ -247,7 +248,7 @@ def _role_slots(witness: Row) -> None:
                                                        "rolreplication", "rolbypassrls")), "MATCH_BOUND_ROLE_FLAGS")
 
 
-def _packet(source: SnapshotInput, stage: str) -> _Packet:
+def _packet(source: SnapshotInput, stage: str) -> ParsedCataloguePacket:
     """核对 source 的 stage、库/后端与原始字节绑定，失配抛 MatchError。"""
     hashes = SnapshotHashes(digest(source.raw_catalog_json), digest(source.r3_witness_json),
                             digest(source.typed_fields_json))
@@ -268,7 +269,7 @@ def _packet(source: SnapshotInput, stage: str) -> _Packet:
     require(as_row(typed["database_collation"])["database_oid"] == witness["database_oid"], "MATCH_COLLATION_DATABASE")
     require(raw.keys() == as_row(witness["raw_catalog_keys"]).keys(), "MATCH_RAW_SCOPE")
     _role_slots(witness)
-    return _Packet(raw, witness, typed, hashes)
+    return ParsedCataloguePacket(raw, witness, typed, hashes)
 
 
 def _native_scope(witness: Row, typed: Row) -> tuple[dict[Address, Row], dict[tuple[str, str], Row],
@@ -358,7 +359,7 @@ def _direct_items(
 
 
 def _direct_scope(
-    packet: _Packet, raw_rows: dict[str, Row], declarations: dict[tuple[str, str], Row],
+    packet: ParsedCataloguePacket, raw_rows: dict[str, Row], declarations: dict[tuple[str, str], Row],
     targets: dict[Address, Row], symbols: Symbols,
 ) -> str:
     """计算 packet 的全部直接字段口径摘要，缺字段或引用失配抛 MatchError。"""
@@ -469,7 +470,7 @@ def _membership_scope(
     return _ordered(portable)
 
 
-def _scope_digest(packet: _Packet, symbols: Symbols) -> str:
+def _scope_digest(packet: ParsedCataloguePacket, symbols: Symbols) -> str:
     """根据 packet 和 symbols 重制原 V2 字段口径摘要，失配抛 MatchError。"""
     originals, declarations, direct_decl, classes = _native_scope(packet.witness, packet.typed)
     targets = _direct_targets(packet.typed, originals, symbols)
@@ -591,7 +592,7 @@ class _ProjectedDelta:
 
 
 def _project_delta(
-    before: _Packet, after: _Packet, added: set[str], changed: set[str],
+    before: ParsedCataloguePacket, after: ParsedCataloguePacket, added: set[str], changed: set[str],
     prior_symbols: Symbols, live_symbols: Symbols,
 ) -> _ProjectedDelta:
     """构建给定 added/changed 的完整单库差量，超出原批准范围抛 MatchError。"""
@@ -633,7 +634,7 @@ def _project_delta(
     return _ProjectedDelta(added_rows, changed_rows, ordered)
 
 
-def _compile(before: _Packet, after: _Packet) -> tuple[bytes, tuple[ValidatedRowChange, ...]]:
+def _compile(before: ParsedCataloguePacket, after: ParsedCataloguePacket) -> tuple[bytes, tuple[ValidatedRowChange, ...]]:
     """重制 before/after 的完整原 V2 描述符及本库行绑定，漂移抛 MatchError。"""
     require(all(before.witness[field] == after.witness[field] for field in ("database_oid", "backend_pid", "role_slots")),
             "MATCH_CURRENT_ROOT_MIXED")
@@ -665,12 +666,15 @@ def _compile(before: _Packet, after: _Packet) -> tuple[bytes, tuple[ValidatedRow
 
 def validate_current_delta(
     descriptor_bytes: bytes, before: SnapshotInput, after: SnapshotInput,
+    *, app: AppLogin | None = None,
 ) -> ValidatedLocalRowDelta:
-    """以 descriptor_bytes 核对当前 before/after，返回本根行绑定，失配抛 MatchError。"""
+    """核对当前 before/after，返回本根行绑定。已明确的 app 单独验明实际授权，失配时拒绝。"""
     descriptor_sha = digest(descriptor_bytes)
     require(descriptor_sha == CATALOGUE_DESCRIPTOR_SHA256, "MATCH_PINNED_ACCEPTED_DESCRIPTOR")
     try:
         prior, current = _packet(before, _STAGES[0]), _packet(after, _STAGES[1])
+        if app is not None:
+            prior, current = normalize_app_login_pair(prior, current, app)
         candidate, local = _compile(prior, current)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise MatchError(f"MATCH_CURRENT_EVIDENCE:{type(exc).__name__}") from None

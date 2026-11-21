@@ -1225,10 +1225,11 @@ def _approve_in_locked_root(engine: Engine, args: Namespace) -> dict[str, object
             if (count, exclusive) != (0, 0) or conn.exec_driver_sql(_APPROVAL_FENCE).scalar_one() is not True:
                 _fail("Q0 审批无法获得原迁移锁")
             assert_migration_lock(conn, before)
+            mixed = conn.execute(_HAS_MIXED_STAGE).scalar_one() is True
 
         # 会话排他锁跨根保留。业务根的首个快照一定晚于该锁的获取。
         with conn.begin():
-            _configure_approval_transaction(conn, args.database, source_approval=source_approval)
+            _configure_approval_transaction(conn, args.database, source_approval=source_approval or mixed)
             approval, count, exclusive = _probe(conn, driver)
             if (
                 (approval.backend_pid, approval.database_oid) != (before.backend_pid, before.database_oid)
@@ -1304,4 +1305,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # 原历史读者按固定 SQL 对象识别查询。模块命令和导入调用必须共用同一套原读者。
+    from utils.install_shadow_o16_q0_owner import main as cli_main
+
+    raise SystemExit(cli_main())

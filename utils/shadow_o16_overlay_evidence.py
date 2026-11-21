@@ -13,6 +13,7 @@ from utils.shadow_o16_mixed_match import (
     _scope_digest,
     _verify_persistence,
 )
+from utils.shadow_o16_mixed_roster import AppLogin, normalize_app_login_pair
 from utils.shadow_o16_mixed_match_rows import (
     Json,
     MatchError,
@@ -47,14 +48,18 @@ _PUBLISHER_BODIES = (
     "d6252f466805497f2b2e2ea63b2c17984d2a4be7f0c702df1774886890f7ba3b",
     "bc2ef3e93f4cd16d1caed43521b543afb5c2f22829f23e7db914bc36bc4979b3",
 )
+_RELATION_MAINTENANCE_FIELDS = frozenset(("relpages", "reltuples", "relallvisible", "relfrozenxid", "relminmxid"))
 
 
 def _compile_overlay(
     predecessor: SnapshotInput, installed: SnapshotInput,
+    app: AppLogin | None,
 ) -> tuple[bytes, ValidatedLocalRowDelta]:
     """重制已批准叠加描述符，任何原生字段、绑定或范围偏差均拒绝。"""
     before = _packet(predecessor, "before")
     after = _packet(installed, "after-uncommitted")
+    if app is not None:
+        before, after = normalize_app_login_pair(before, after, app)
     require(all(before.witness[name] == after.witness[name] for name in ("database_oid", "backend_pid", "role_slots")),
             "OVERLAY_CATALOGUE_ROOT_MIXED")
     added = after.raw.keys() - before.raw.keys()
@@ -112,6 +117,7 @@ def _compile_overlay(
 
 def validate_overlay_delta(
     descriptor_bytes: bytes, predecessor: SnapshotInput, installed: SnapshotInput,
+    *, app: AppLogin | None = None,
 ) -> ValidatedLocalRowDelta:
     """从原 V2 和叠加后的同库证据重制已批准描述符，并绑定每条改变的本库记录。
 
@@ -119,8 +125,40 @@ def validate_overlay_delta(
     """
     require(digest(descriptor_bytes) == OVERLAY_DESCRIPTOR_SHA256, "OVERLAY_DESCRIPTOR_PIN_DRIFT")
     try:
-        candidate, result = _compile_overlay(predecessor, installed)
+        candidate, result = _compile_overlay(predecessor, installed, app)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise MatchError(f"OVERLAY_CATALOGUE_EVIDENCE:{type(exc).__name__}") from None
     require(candidate == descriptor_bytes, "OVERLAY_CATALOGUE_DESCRIPTOR_DRIFT")
     return result
+
+
+def installed_catalogue_sha256(source: SnapshotInput) -> str:
+    """从当前 source 复算本库已装目录摘要，字段或依赖证据失配时拒绝。
+
+    保留本库对象地址、关系文件身份、成员授权及每条依赖边。关系计数与冻结事务位点允许原维护更新。
+    """
+    try:
+        packet = _packet(source, "after-uncommitted")
+        symbols = native_symbols(packet.witness, packet.raw, packet.typed)
+        scope = _scope_digest(packet, symbols)
+        raw_hashes = {
+            key: digest(json_bytes({field: value for field, value in as_row(read_json(row)).items()
+                                   if field not in _RELATION_MAINTENANCE_FIELDS}))
+            if kind_of(key) == "relation" else digest(row)
+            for key, row in packet.raw.items()
+        }
+        dependencies = {
+            name: digest(json_bytes(_ordered(edges.items())))
+            for name, edges in _physical_graphs(packet.witness).items()
+        }
+        return digest(json_bytes({
+            "format": "DAYU_O16_D2_INSTALLED_CATALOGUE_V1",
+            "database_oid": packet.witness["database_oid"],
+            "roles": packet.witness["role_slots"],
+            "addresses": _ordered((physical, name) for physical, name in symbols.items()),
+            "raw_rows": raw_hashes,
+            "typed_scope_sha256": scope,
+            "dependency_sha256": dependencies,
+        }))
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise MatchError(f"OVERLAY_INSTALLED_CATALOGUE_EVIDENCE:{type(exc).__name__}") from None

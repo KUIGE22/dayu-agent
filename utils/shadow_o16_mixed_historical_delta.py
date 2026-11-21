@@ -98,7 +98,7 @@ def _verify_context(context: HistoricalInstallContext) -> None:
 
 def _verified_packet(
     snapshot: SnapshotInput, stage: str, expected: SnapshotHashes, context: HistoricalInstallContext,
-) -> match._Packet:
+) -> match.ParsedCataloguePacket:
     """关联 snapshot 与 MATCH 摘要及当前锁身份，返回 stage 原包或拒绝。"""
     packet = match._packet(snapshot, stage)
     lock = context.lock
@@ -182,13 +182,13 @@ def _carrier(rows: RawCatalog, kind: str, row: _Row) -> _Carrier | None:
     }
 
 
-def _catalogue_address(packet: match._Packet, key: str) -> Address:
+def _catalogue_address(packet: match.ParsedCataloguePacket, key: str) -> Address:
     """从绑定 packet 读取 key 的原生三元组，缺失或形状漂移时拒绝。"""
     return address(as_array(as_row(packet.witness["raw_catalog_keys"])[key]))
 
 
 def _bound_roster(
-    before: match._Packet, after: match._Packet, validated: ValidatedLocalRowDelta,
+    before: match.ParsedCataloguePacket, after: match.ParsedCataloguePacket, validated: ValidatedLocalRowDelta,
     added_counts: dict[str, int], changed_counts: dict[str, int],
 ) -> tuple[list[_BoundChange], set[str]]:
     """校准原行和 MATCH 的完整键集、地址及摘要，返回排序差量或拒绝。"""
@@ -227,7 +227,7 @@ def _value_at(kind: str, definition: JsonValue, slot: str) -> JsonValue:
 
 
 def _patches(
-    before: match._Packet, after: match._Packet, validated: ValidatedLocalRowDelta,
+    before: match.ParsedCataloguePacket, after: match.ParsedCataloguePacket, validated: ValidatedLocalRowDelta,
 ) -> tuple[tuple[CataloguePatch, ...], tuple[RoutinePatch, ...]]:
     """将已验证变更翻译为原查询真实载体字段与直接例程集合，额外变化均拒绝。"""
     roster, added_keys = _bound_roster(before, after, validated, _ADD_COUNTS, _CHANGE_COUNTS)
@@ -301,7 +301,7 @@ def build_live_delta(
 
 
 def _overlay_patches(
-    before: match._Packet, after: match._Packet, validated: ValidatedLocalRowDelta, base: LiveDelta,
+    before: match.ParsedCataloguePacket, after: match.ParsedCataloguePacket, validated: ValidatedLocalRowDelta, base: LiveDelta,
 ) -> OverlayDelta:
     """按 B/C 同根目录和已验 validated 翻译前像，偏离原读栈载体或标识时拒绝。"""
     roster, added = _bound_roster(before, after, validated, overlay_evidence._ADDED, overlay_evidence._CHANGED)
