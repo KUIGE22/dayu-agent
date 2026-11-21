@@ -1,5 +1,6 @@
 """Host V3 中心 broker 的私有读取和切换传输原语。"""
 
+import fcntl
 import os
 import select
 import socket
@@ -12,6 +13,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
+from pathlib import Path
 from struct import Struct, pack
 from threading import Lock
 from typing import Callable, Generator, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
@@ -30,12 +32,37 @@ from dayu.contracts.official_launcher_evidence import (
     HostStoreQuiescenceCancellationV1,
     HostStoreQuiescenceMonotonicClockV1,
 )
+from dayu.host.host_store_legacy_backup import (
+    LegacyHostStoreBackup,
+    _load_verified_preimage,
+    write_or_verify_legacy_host_store_backup,
+)
+from dayu.host.host_store_legacy_content import LegacyHostStoreContentRoots
+from dayu.host.host_store_legacy_normalization_receipt import LegacyMigrationReceiptScope, _legacy_database_path
+from dayu.host.host_store_legacy_preflight import preflight_legacy_host_store
+from dayu.host.host_store_legacy_rebuild import (
+    _observe_first_admin_legacy_projection_v1,
+    prepare_legacy_host_store_v3_upgrade,
+)
 from dayu.host.host_store_schema import (
     HostStoreSchemaError,
+    LegacyHostStoreCatalog,
     _tuple_cursor,
     _verify_host_store_v3_seed_integrity,
     _V3_CATALOG_SHA256,
     verify_host_store_v3_catalog,
+)
+from dayu.host.host_store_schema_fence import (
+    HostStoreSchemaFenceMode,
+    HostStoreSchemaGenerationFence,
+    acquire_host_store_schema_generation_fence,
+)
+from dayu.host.host_store_v3_cutover_protocol import (
+    HostStoreCutoverOuterReadyV2,
+    _Binding,
+    _child_binding,
+    _close_bindings,
+    _directory_hash,
 )
 from dayu.host.host_store_v3_operation_contracts import (
     HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1,
@@ -44,6 +71,9 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreAdminInitializedResultV1,
     HostStoreConcurrencyReadRequestV1,
     HostStoreConcurrencyReadResponseV1,
+    HostStoreFirstAdminPostBusinessFactsV1,
+    HostStoreFirstAdminSourceFactsV1,
+    HostStoreFirstAdminTableFactV1,
     HostStoreOneLaneRequestV1,
     HostStorePendingSessionSceneRequestV1,
     HostStorePendingTurnIdRequestV1,
@@ -109,6 +139,7 @@ from dayu.host.host_store_v3_operation_contracts import (
     decode_host_store_admin_initialized_result_v1,
     decode_host_store_run_cancel_first_result_v1,
     encode_host_store_admin_initialize_request_v1,
+    encode_host_store_admin_initialized_result_v1,
     encode_host_store_concurrency_read_request_v1,
     encode_host_store_concurrency_read_response_v1,
     encode_host_store_pending_turn_list_request_v1,
@@ -119,6 +150,15 @@ from dayu.host.host_store_v3_operation_contracts import (
     encode_host_store_session_list_request_v1,
     encode_host_store_session_read_request_v1,
     encode_host_store_session_read_response_v1,
+    host_store_first_admin_post_business_root_v1,
+    host_store_first_admin_source_root_v1,
+)
+from dayu.host.host_store_v3_quiescence import (
+    HOST_STORE_FILESYSTEM_LIMITS_V1,
+    HostStoreMaintenanceScopeV1,
+    _HeldMaintenanceScope,
+    _hold_maintenance_scope,
+    _stat_identity,
 )
 
 from dayu.packaging.host_store_v3.receipt_archive import (
@@ -140,7 +180,9 @@ from dayu.packaging.host_store_v3.receipt_archive import (
     _PREPARE_ROTATION,
     _Key as _ReceiptKey,
 )
+from dayu.packaging.host_store_v3.static_activation_registry import StaticActivationRegistryV1
 from dayu.process_liveness import OwnerIdentity
+from dayu.workspace_paths import build_host_store_default_path
 
 _WRITER_SQL = (
     "SELECT " + ", ".join(HOST_STORE_WRITER_STATE_COLUMNS_V1)
@@ -2885,7 +2927,7 @@ def _open_append_prepare_projection(
     after.__post_init__()
     if before._values() != _SEED or projection.begin is not None:
         raise _HostStoreOpenAppendError()
-    result = _open_append_first_admin_result(receipt)
+    _open_append_first_admin_result(receipt)
     fields = receipt.body.fields
     next_epoch = before.writer_epoch + 1
     next_count = before.active_segment_receipt_count + 1
@@ -2903,26 +2945,9 @@ def _open_append_prepare_projection(
     ):
         raise _HostStoreOpenAppendError()
 
-    physical = HostStoreReceiptArchiveSerializerV1.project_physical_row(receipt)
-    digest = bytes.fromhex(receipt.receipt_sha256)
-    expected_after = replace(
-        before, writer_epoch=next_epoch, boot_id=after.boot_id, last_committed_utc_us=after.last_committed_utc_us,
-        last_clock_monotonic_us=after.last_clock_monotonic_us,
-        last_transaction_sha256=_host_store_first_admin_transaction_sha256_v1(digest, after.last_clock_monotonic_us),
-        activation_manifest_sha256=result.post_activation_manifest_sha256,
-        defining_receipt_segment_id=before.active_segment_id, defining_receipt_ordinal=next_epoch,
-        defining_receipt_sha256=digest, active_segment_receipt_count=next_count,
-        active_segment_canonical_byte_count=(
-            before.active_segment_canonical_byte_count + cast(int, physical[_OPEN_APPEND_WRAPPER_COLUMN])
-        ),
-        active_segment_archive_index_byte_count=(
-            before.active_segment_archive_index_byte_count + cast(int, physical[_OPEN_APPEND_INDEX_COLUMN])
-        ),
-        receipt_chain_head_sha256=digest,
-    )
-    if expected_after != after:
+    if _first_admin_writer_after_v1(receipt, after.last_clock_monotonic_us) != after:
         raise _HostStoreOpenAppendError()
-    return physical
+    return HostStoreReceiptArchiveSerializerV1.project_physical_row(receipt)
 
 
 def _open_append_execute_one(
@@ -3476,6 +3501,641 @@ def _write_host_store_open_append_v1(
         raise
     if not connection.in_transaction:
         raise _HostStoreOpenAppendConnectionUnusableError()
+
+_FIRST_ADMIN_INIT_LOCK = ".dayu_init.lock"
+_FIRST_ADMIN_COMMIT_UNKNOWN = "HOST_STORE_FIRST_ADMIN_COMMIT_UNKNOWN"
+_FIRST_ADMIN_WAL_SIDECARS = ("-wal", "-shm")
+_FIRST_ADMIN_ROLLBACK_JOURNAL = "-journal"
+
+
+class _FirstAdminCommitUnknownError(RuntimeError):
+    """SQLite COMMIT 没有可确认的返回，旧能力不得结算。"""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _FirstAdminOwnerInputsV1:
+    """原父提供的维护及 PREPARED 事实，部署准入和源交接另由原父完成。"""
+
+    workspace: Path
+    maintenance: HostStoreMaintenanceScopeV1
+    migration: LegacyMigrationReceiptScope
+    backup_directory: Path
+    ready: HostStoreCutoverOuterReadyV2
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _FirstAdminHeldFilesV1:
+    """原独占 init、代际围栏与数据库路径身份，仅供本次私有调用使用。"""
+
+    inputs: _FirstAdminOwnerInputsV1
+    db: _HeldMaintenanceScope
+    fence: HostStoreSchemaGenerationFence
+    workspace_fd: int
+    init_fd: int
+    backup_identity: tuple[int, int, int, int, int, int]
+
+    def recheck(self) -> None:
+        """核对当前持锁 FD、原数据库和 C 目录仍对应相同物理对象。
+
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 原锁或 C 目录身份漂移。
+            OSError: 实际目录项或 FD 读回失败。
+        """
+        self.fence.recheck()
+        self.db.revalidate()
+        _first_admin_check_init_lock_v1(self.inputs, self.workspace_fd, self.init_fd)
+        _admin_require(self.backup_identity == _stat_identity(self.inputs.backup_directory.lstat()))
+
+
+def _first_admin_check_init_lock_v1(inputs: _FirstAdminOwnerInputsV1, workspace_fd: int, fd: int) -> None:
+    """核对已持有的原 workspace init 锁 FD 与迁移证据指向同一文件。
+
+    Args:
+        inputs: 当前父已保留的原维护范围。
+        workspace_fd: 规范数据库祖先链中的 workspace 句柄。
+        fd: 本协调器实际取得排他 flock 的原锁句柄。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 锁 inode、可写模式或所有者不符。
+        OSError: 无法查验实际描述符或文件。
+    """
+    info = os.fstat(fd)
+    _admin_require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o022
+        and (info.st_uid, info.st_gid) == (inputs.maintenance.expected_uid, inputs.maintenance.expected_gid)
+        and (info.st_dev, info.st_ino) == (inputs.migration.lock_device, inputs.migration.lock_inode)
+        and _stat_identity(info) == _stat_identity(os.stat(_FIRST_ADMIN_INIT_LOCK, dir_fd=workspace_fd, follow_symlinks=False))
+    )
+
+
+def _first_admin_match_outer_target_v1(
+    inputs: _FirstAdminOwnerInputsV1, binding: _CutoverAdminOrdinal1BindingV2, workspace_fd: int,
+) -> None:
+    """将已有外层 request/PREPARED 谱系、静态 M 和实际文件身份逐值对应。
+
+    Args:
+        inputs: 同一父从原 outer reader 保留的上下文。
+        binding: 此次已按连接准入的原预计身份。
+        workspace_fd: 已持有实际 workspace。
+    Returns:
+        无。核验本地固定字段，不构成安装或启动准入。
+    Raises:
+        _CutoverAdminGuardError: 目标、执行身份、M 或持久准备失配。
+    """
+    request, scope, record = inputs.ready.request, inputs.maintenance, binding.record
+    target, accepted = request.target, request.accepted
+    uid, gid = scope.expected_uid, scope.expected_gid
+    manifest = StaticActivationRegistryV1(
+        bytes.fromhex(accepted.static_schema_identity_sha256), bytes.fromhex(accepted.static_handler_identity_sha256),
+        bytes.fromhex(accepted.static_deployment_identity_sha256), record.expected_post_transform_bitmap,
+    ).manifest_sha256
+    _admin_require(
+        request.outer_attempt_id == record.cutover_execution_id
+        and (sys.platform, target.os_family) in (("darwin", "MACOS"), ("linux", "LINUX"))
+        and target.workspace_root == inputs.workspace
+        and target.workspace_identity_sha256 == _directory_hash(inputs.workspace, os.fstat(workspace_fd), uid, gid)
+        and target.db_path == scope.canonical_db_path
+        and target.database_identity_sha256 == scope.database_observation_identity_sha256
+        and target.parent_path == scope.canonical_parent_path
+        and target.parent_identity_sha256 == scope.parent_identity_sha256
+        and target.scope_sha256 == scope.scope_sha256
+        and manifest == record.post_static_activation_sha256
+    )
+
+
+@contextmanager
+def _hold_first_admin_files_v1(
+    inputs: _FirstAdminOwnerInputsV1, binding: _CutoverAdminOrdinal1BindingV2,
+) -> Iterator[_FirstAdminHeldFilesV1]:
+    """持有实际同源文件、原 init flock 和独占代际围栏，按逆序关闭。
+
+    Args:
+        inputs: 唯一父从已接受 PREPARED 范围取得的原事实。
+        binding: 既有连接对原能力、请求和期待的确切本地绑定。
+    Yields:
+        受本函数生命周期控制的实际文件证据。
+    Raises:
+        _CutoverAdminGuardError: 范围、锁或来源漂移。
+        OSError: 无法打开、加锁或读取相应文件。
+    """
+    _admin_require(
+        type(inputs) is _FirstAdminOwnerInputsV1 and type(inputs.maintenance) is HostStoreMaintenanceScopeV1
+        and type(inputs.ready) is HostStoreCutoverOuterReadyV2
+        and type(inputs.migration) is LegacyMigrationReceiptScope
+    )
+    inputs.ready.__post_init__()
+    expected, scope = binding.expected, inputs.maintenance
+    _admin_require(
+        scope.canonical_db_path == build_host_store_default_path(inputs.workspace)
+        and scope.scope_sha256 == expected.established_scope_sha256.hex()
+        and inputs.ready.preparation.preparation_sha256 == expected.accepted_prepared_record_sha256.hex()
+        and inputs.backup_directory.is_relative_to(inputs.workspace)
+        and inputs.backup_directory != inputs.workspace
+        and inputs.backup_directory.resolve(strict=True) == inputs.backup_directory
+    )
+    backup = inputs.backup_directory.lstat()
+    _admin_require(
+        stat.S_ISDIR(backup.st_mode) and not backup.st_mode & 0o022
+        and (backup.st_uid, backup.st_gid, backup.st_dev) == (scope.expected_uid, scope.expected_gid, scope.parent_st_dev)
+    )
+    with _hold_maintenance_scope(str(scope.canonical_db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1) as db:
+        _admin_require(db.scope == scope and db.leaf is not None)
+        # 规范路径的末两级目录恒为 workspace 下的 .dayu/host。
+        workspace_fd = db.parent_bindings[-2][0]
+        _first_admin_match_outer_target_v1(inputs, binding, workspace_fd)
+        fd = os.open(_FIRST_ADMIN_INIT_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=workspace_fd)
+        try:
+            _first_admin_check_init_lock_v1(inputs, workspace_fd, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = binding.record.expires_monotonic_us * _NS_PER_US
+            with acquire_host_store_schema_generation_fence(
+                str(inputs.workspace), scope=scope, mode=HostStoreSchemaFenceMode.EXCLUSIVE, deadline_monotonic_ns=deadline,
+            ) as fence:
+                held = _FirstAdminHeldFilesV1(
+                    inputs=inputs, db=db, fence=fence, workspace_fd=workspace_fd, init_fd=fd,
+                    backup_identity=_stat_identity(backup),
+                )
+                held.recheck()
+                yield held
+        finally:
+            os.close(fd)
+
+
+@dataclass(slots=True, repr=False)
+class _FirstAdminSqliteSidecarsV1:
+    """一条真实 SQLite 连接期间绑定的原 WAL/SHM 物理身份。"""
+
+    held: _FirstAdminHeldFilesV1
+    entries: dict[str, _Binding] = field(default_factory=dict)
+
+    def recheck(self, *, observe_created: bool = False) -> None:
+        """拒绝 rollback journal，只允许 owner 已开启 SQLite 后出现正常 sidecar。
+
+        Args:
+            observe_created: 原 SQLite 已建立首次快照，可绑定本事务由缺席变成的新文件。
+        Returns:
+            无。已存在文件仍持有其原 FD，后续不能替换或消失。
+        Raises:
+            _CutoverAdminGuardError: 出现未知 journal、sidecar 或 scope 漂移。
+            HostStoreCutoverOuterErrorV2: 非私有单链接的 sidecar 或其身份发生变化。
+        """
+        self.held.recheck()
+        db = self.held.db
+        leaf = db.scope.leaf_name
+        try:
+            os.stat(leaf + _FIRST_ADMIN_ROLLBACK_JOURNAL, dir_fd=db.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise _CutoverAdminGuardError(_ADMIN_INVALID)
+        for suffix in _FIRST_ADMIN_WAL_SIDECARS:
+            name = leaf + suffix
+            bound = self.entries.get(name)
+            if bound is not None:
+                bound.verify()
+            elif observe_created:
+                self.bind_if_present(name)
+            else:
+                try:
+                    os.stat(name, dir_fd=db.parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise _CutoverAdminGuardError(_ADMIN_INVALID)
+
+    def bind_if_present(self, name: str) -> None:
+        """复用 L0 的严格 no-follow 定位并持有一个实际 sidecar。
+
+        Args:
+            name: 当前主 SQLite 文件的固定 WAL 或 SHM 名。
+        Returns:
+            无。缺席仍由后续 recheck 独立核实。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 实际 FD/路径或文件安全形状不合。
+        """
+        db = self.held.db
+        try:
+            binding = _child_binding(
+                db.parent_fd, name, db.scope.expected_uid, db.scope.expected_gid,
+                directory=False, private=True, create=False,
+            )
+        except FileNotFoundError:
+            return
+        self.entries[name] = binding
+
+
+@contextmanager
+def _hold_first_admin_sidecars_v1(held: _FirstAdminHeldFilesV1) -> Iterator[_FirstAdminSqliteSidecarsV1]:
+    """先验证实际 sidecar 再允许 SQLite 打开，且在 SQL 连接关闭后释放原 FD。
+
+    Args:
+        held: 本次真实维护文件与两个原锁。
+    Yields:
+        待纳入后续同根事务的 WAL/SHM 观察。
+    Raises:
+        _CutoverAdminGuardError: 未知日志或实际维护文件失配。
+        HostStoreCutoverOuterErrorV2: sidecar 检查或关闭失败。
+    """
+    sidecars = _FirstAdminSqliteSidecarsV1(held)
+    try:
+        for suffix in _FIRST_ADMIN_WAL_SIDECARS:
+            sidecars.bind_if_present(held.db.scope.leaf_name + suffix)
+        sidecars.recheck()
+        yield sidecars
+    finally:
+        _close_bindings(list(sidecars.entries.values()))
+
+
+def _first_admin_business_roots_v1(roots: LegacyHostStoreContentRoots) -> tuple[bytes, bytes]:
+    """按 B1a 唯一编解码从原 CURRENT_FIVE 计算 P 和 V3 逻辑投影 Q。
+
+    Args:
+        roots: 同一原写事务或真实 C 冷读得到的五表内容。
+    Returns:
+        原前驱 P 和重建后的 Q。
+    Raises:
+        _HostStoreOpenAppendError: 旧库不属于本切片支持的发源目录。
+        HostStoreOperationReadError: 规范根形状有误。
+    """
+    if roots.catalog is not LegacyHostStoreCatalog.CURRENT_FIVE:
+        raise _HostStoreOpenAppendError()
+    tables = tuple(HostStoreFirstAdminTableFactV1(row.table, row.row_count, row.sha256) for row in roots.tables)
+    return (
+        host_store_first_admin_source_root_v1(HostStoreFirstAdminSourceFactsV1(roots.catalog_sha256, tables)),
+        host_store_first_admin_post_business_root_v1(HostStoreFirstAdminPostBusinessFactsV1(bytes.fromhex(_V3_CATALOG_SHA256), tables)),
+    )
+
+
+def _first_admin_build_projection_v1(
+    binding: _CutoverAdminOrdinal1BindingV2, roots: tuple[bytes, bytes], backup: LegacyHostStoreBackup,
+    sample: HostStoreClockSampleV1,
+) -> _HostStoreOpenAppendProjectionV1:
+    """用已核的原事实构建 320 字节 B1a、103 字段 A0 和邻接 writer。
+
+    Args:
+        binding: 原连接持有的一次首办能力及规范请求。
+        roots: 同一次五表原 P 与预期 Q。
+        backup: 先于任何目标 DDL 持久化的已核 C。
+        sample: 本次 owner 的实际时钟读数。
+    Returns:
+        供已有容量、物理写和回读共同使用的固定投影。
+    Raises:
+        _CutoverAdminGuardError: 能力与实际原前驱不符。
+        HostStoreOperationReceiptSchemaError: 规范 A0 无法封存。
+    """
+    record, expected = binding.record, binding.expected
+    pre, post = roots
+    _admin_require(record.prior_receipt_ordinal == 0 and expected.original_predecessor_root == pre)
+    before = WriterRecordV1(*_SEED)
+    result = HostStoreAdminInitializedResultV1(
+        record.cutover_execution_id, pre, post, record.post_static_activation_sha256,
+        bytes.fromhex(backup.database_sha256), bytes.fromhex(backup.manifest_sha256),
+        binding.record_sha256, record.nonce_sha256, expected.accepted_prepared_record_sha256,
+    )
+    result_raw = encode_host_store_admin_initialized_result_v1(result)
+    epoch, segment, local = before.writer_epoch + 1, before.active_segment_id, before.active_segment_receipt_count + 1
+    receipt = HostStoreReceiptArchiveSerializerV1.seal(HostStoreOperationReceiptBodyV1((
+        epoch, segment, local, record.operation_id, _ADMIN_ORDINAL, _OPEN_APPEND_CLASS,
+        record.canonical_request_sha256, binding.request_bytes, binding.semantic_key_sha256,
+        before.writer_epoch, epoch, pre, post, _OPEN_APPEND_INITIALIZED, sha256(result_raw).digest(), result_raw,
+        result.post_activation_manifest_sha256,
+        *(None,) * (_ReceiptKey.PRIOR_BOOT_ID - _ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256 - 1),
+        before.boot_id, sample.boot_id, sample.utc_us, before.receipt_chain_head_sha256,
+    )))
+    return _HostStoreOpenAppendProjectionV1(
+        before=before, after=_first_admin_writer_after_v1(receipt, sample.monotonic_us), receipt=receipt,
+    )
+
+
+def _first_admin_writer_after_v1(receipt: HostStoreOperationReceiptV1, monotonic_us: int) -> WriterRecordV1:
+    """从原 A0 和已观测单调时钟复算首办后完整 writer。
+
+    Args:
+        receipt: 已经验证的首办 A0。
+        monotonic_us: 原首办 writer 事务的单调时钟读数。
+    Returns:
+        完整十九列的预期状态。
+    Raises:
+        _HostStoreOpenAppendError: 事务摘要前像非法。
+        HostStoreOperationReadError: writer 原合同失配。
+    """
+    body = receipt.body.fields
+    digest = bytes.fromhex(receipt.receipt_sha256)
+    return replace(
+        WriterRecordV1(*_SEED), writer_epoch=cast(int, body[_ReceiptKey.POST_WRITER_EPOCH]),
+        boot_id=cast(bytes, body[_ReceiptKey.POST_BOOT_ID]), last_committed_utc_us=cast(int, body[_ReceiptKey.COMMITTED_AT_UTC_US]),
+        last_clock_monotonic_us=monotonic_us,
+        last_transaction_sha256=_host_store_first_admin_transaction_sha256_v1(digest, monotonic_us),
+        activation_manifest_sha256=cast(bytes, body[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256]),
+        defining_receipt_segment_id=cast(int, body[_ReceiptKey.SEGMENT_ID]), defining_receipt_ordinal=_ADMIN_ORDINAL,
+        defining_receipt_sha256=digest, active_segment_receipt_count=_ADMIN_ORDINAL,
+        active_segment_canonical_byte_count=len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt)),
+        active_segment_archive_index_byte_count=HostStoreReceiptArchiveSerializerV1.measure_index_bytes(receipt),
+        receipt_chain_head_sha256=digest,
+    )
+
+
+def _first_admin_read_receipt_v1(cursor: sqlite3.Cursor, manifest: bytes) -> HostStoreOperationReceiptV1:
+    """用唯一 A0 decoder 读取原固定 首办 ordinal/segment/local 的实际 106 列。
+
+    Args:
+        cursor: 同一实际物理根或独立冷快照的主游标。
+        manifest: 当前父独立已核 M(0)。
+    Returns:
+        从物理列重新核对的原 A0。
+    Raises:
+        _HostStoreOpenAppendError: 首记录缺失或不唯一。
+        HostStoreOperationReceiptSchemaError: 原 A0 或 M 失配。
+    """
+    key = (_ADMIN_ORDINAL,) * 3
+    rows = cast(list[tuple[HostStoreReceiptScalarV1, ...]], cursor.execute(_OPEN_APPEND_RECEIPT_SELECT, key).fetchall())
+    if len(rows) != 1:
+        raise _HostStoreOpenAppendError()
+    return HostStoreReceiptArchiveSerializerV1.read_physical_row(
+        dict(zip(_RECEIPT_COLUMNS, rows[0], strict=True)), expected_post_activation_sha256=manifest.hex(),
+    )
+
+
+def _first_admin_physical_association_v1(
+    cursor: sqlite3.Cursor, receipt: HostStoreOperationReceiptV1,
+) -> tuple[_CutoverAdminOrdinal1CommitAssociationV2, bytes, HostStoreAdminInitializedResultV1]:
+    """只从实际 writer/A0 和复算结果恢复首办关联，而不接受提案代替读回。
+
+    Args:
+        cursor: 当前已受 owner 控制的主库读快照。
+        receipt: 已从同一个游标的 SQLite 快照核验的原 A0。
+    Returns:
+        实际提交关联、原结果字节和已验证的 B1a 结果。
+    Raises:
+        _HostStoreOpenAppendError: writer 或回执的物理身份不吻合。
+    """
+    writer = _open_append_read_writer(cursor)
+    result = _open_append_first_admin_result(receipt)
+    _open_append_prepare_projection(_HostStoreOpenAppendProjectionV1(
+        before=WriterRecordV1(*_SEED), after=writer, receipt=receipt,
+    ))
+    fields = receipt.body.fields
+    return _CutoverAdminOrdinal1CommitAssociationV2(
+        capability_record_sha256=result.original_capability_record_sha256,
+        semantic_key_sha256=cast(bytes, fields[_ReceiptKey.SEMANTIC_KEY_SHA256]),
+        canonical_request_sha256=cast(bytes, fields[_ReceiptKey.REQUEST_SHA256]),
+        canonical_result_sha256=cast(bytes, fields[_ReceiptKey.RESULT_SHA256]),
+        post_transform_bitmap=writer.transform_bitmap, post_static_activation_sha256=writer.activation_manifest_sha256,
+        defining_receipt_segment_id=cast(int, writer.defining_receipt_segment_id),
+        defining_receipt_ordinal=cast(int, writer.defining_receipt_ordinal),
+        defining_receipt_sha256=cast(bytes, writer.defining_receipt_sha256),
+    ), cast(bytes, fields[_ReceiptKey.CANONICAL_RESULT_BYTES]), result
+
+
+def _open_first_admin_database_v1(held: _FirstAdminHeldFilesV1, *, mode: Literal["ro", "rw"]) -> sqlite3.Connection:
+    """为本次持锁物理读或写打开已存在的规范主库。
+
+    Args:
+        held: 当前实持同源 init 和 generation 锁。
+        mode: 写根仅 rw，独立回读仅 ro。
+    Returns:
+        由直接调用者关闭、没有隐式 BEGIN 的实际连接。
+    Raises:
+        sqlite3.Error: 实际 SQLite 不能打开。
+    """
+    return sqlite3.connect(f"{held.db.scope.canonical_db_path.as_uri()}?mode={mode}", uri=True, timeout=0, isolation_level=None)
+
+
+def _first_admin_commit_root_v1(
+    held: _FirstAdminHeldFilesV1, state: _CutoverAdminOrdinal1ConnectionStateV2,
+    binding: _CutoverAdminOrdinal1BindingV2, clock: HostStoreClockV1,
+) -> None:
+    """拥有唯一 SQLite 根，从原库预检到一次真实 COMMIT。
+
+    Args:
+        held: 原维护锁和数据库及 C 目录身份。
+        state: 此次已 reserve 的父端私有能力状态。
+        binding: 当前被 state 自身确认的同一能力。
+        clock: owner 原时钟来源。
+    Returns:
+        无。实际 COMMIT 已返回，后置业务回读由新连接完成。
+    Raises:
+        _HostStoreOpenAppendError: 源、C、容量、收据或 CAS 不成立。
+        _HostStoreOpenAppendConnectionUnusableError: 无法确认回滚，连接立即丢弃。
+        _FirstAdminCommitUnknownError: COMMIT 未能确认，当前能力进入 UNKNOWN。
+    """
+    with _hold_first_admin_sidecars_v1(held) as sidecars:
+        _admin_live_window(binding.record, clock.sample().monotonic_us)
+        with closing(_open_first_admin_database_v1(held, mode="rw")) as connection:
+            _first_admin_write_transaction_v1(connection, sidecars, state, binding, clock)
+
+
+def _first_admin_write_transaction_v1(
+    connection: sqlite3.Connection, sidecars: _FirstAdminSqliteSidecarsV1, state: _CutoverAdminOrdinal1ConnectionStateV2,
+    binding: _CutoverAdminOrdinal1BindingV2, clock: HostStoreClockV1,
+) -> None:
+    """执行现有私有调用刚打开的真实连接，由外层确认丢弃或关闭。
+
+    Args:
+        connection: 同一原锁、原生 WAL/SHM 检查已包住的唯一 rw 连接。
+        sidecars: 本次主库及原 sidecar 生命周期。
+        state: 当前 reserve 成功的已准入本地状态。
+        binding: 当前连接的原能力及规范请求。
+        clock: 合法父端持有的实际时钟。
+    Returns:
+        无。原 COMMIT 已知成功才返回。
+    Raises:
+        _HostStoreOpenAppendError: 源或持久写入失配。
+        _FirstAdminCommitUnknownError: 当前 COMMIT 无法确认。
+    """
+    held = sidecars.held
+    if type(connection) is not sqlite3.Connection or connection.in_transaction:
+        raise _HostStoreOpenAppendError()
+    cursor = _tuple_cursor(connection)
+    if _legacy_database_path(connection) != held.db.scope.canonical_db_path:
+        raise _HostStoreOpenAppendError()
+    cursor.execute("PRAGMA main.synchronous=FULL")
+    cursor.execute("PRAGMA foreign_keys=ON")
+    for statement, expected in (
+        ("PRAGMA query_only", (0,)), ("PRAGMA main.journal_mode", ("wal",)),
+        ("PRAGMA main.synchronous", (2,)), ("PRAGMA foreign_keys", (1,)),
+    ):
+        if cursor.execute(statement).fetchone() != expected:
+            raise _HostStoreOpenAppendError()
+    sidecars.recheck(observe_created=True)
+    cursor.execute("BEGIN IMMEDIATE")
+    try:
+        sidecars.recheck(observe_created=True)
+        roots = _first_admin_business_roots_v1(preflight_legacy_host_store(connection))
+        _admin_require(roots[0] == binding.expected.original_predecessor_root)
+        directory, migration = held.inputs.backup_directory, held.inputs.migration
+        sidecars.recheck()
+        _admin_live_window(binding.record, clock.sample().monotonic_us)
+        backup = write_or_verify_legacy_host_store_backup(connection, directory, migration)
+        sample = clock.sample()
+        _admin_live_window(binding.record, sample.monotonic_us)
+        projection = _first_admin_build_projection_v1(binding, roots, backup, sample)
+        _project_first_admin_open_capacity_v1(projection, sample, prior=(), open_receipts=())
+        sidecars.recheck()
+        _admin_live_window(binding.record, clock.sample().monotonic_us)
+        rebuilt = prepare_legacy_host_store_v3_upgrade(connection, directory, migration)
+        verified, _ = _load_verified_preimage(connection, directory, migration)
+        if rebuilt != backup or verified != backup:
+            raise _HostStoreOpenAppendError()
+        _persist_host_store_open_append_v1(connection, projection)
+        receipt = _first_admin_read_receipt_v1(cursor, binding.record.post_static_activation_sha256)
+        association, _, _ = _first_admin_physical_association_v1(cursor, receipt)
+        sidecars.recheck()
+        state.associate_commit(association, binding.connection, clock.sample().monotonic_us)
+    except _HostStoreOpenAppendConnectionUnusableError:
+        # 丢弃此连接，禁止再用其 SQL 或把不可确认的局部状态当成可提交。
+        raise
+    except BaseException:
+        try:
+            connection.rollback()
+        except BaseException:
+            raise _HostStoreOpenAppendConnectionUnusableError() from None
+        raise
+
+    try:
+        connection.commit()
+    except BaseException:
+        state.mark_commit_unknown(binding.connection)
+        raise _FirstAdminCommitUnknownError(_FIRST_ADMIN_COMMIT_UNKNOWN) from None
+    sidecars.recheck()
+
+
+def _first_admin_observe_committed_v1(
+    held: _FirstAdminHeldFilesV1, binding: _CutoverAdminOrdinal1BindingV2,
+) -> tuple[_CutoverAdminOrdinal1CommitAssociationV2, bytes]:
+    """独立 query_only reopen 核对真实 C、原五表和原 SQLite writer/A0。
+
+    Args:
+        held: 当前实持原文件身份和两个排他锁。
+        binding: 当前同一 cutover 的原父能力状态。
+    Returns:
+        原持久关联及 320 字节结果。
+    Raises:
+        _CutoverAdminGuardError: 持久结果与原 P/Q/C 或准备证据不符。
+    """
+    with _hold_first_admin_sidecars_v1(held) as sidecars:
+        with closing(_open_first_admin_database_v1(held, mode="ro")) as connection:
+            cursor = _tuple_cursor(connection)
+            if _legacy_database_path(connection) != held.db.scope.canonical_db_path:
+                raise _HostStoreOpenAppendError()
+            cursor.execute("PRAGMA query_only=ON")
+            cursor.execute("BEGIN")
+            cursor.execute("PRAGMA main.user_version").fetchone()
+            sidecars.recheck(observe_created=True)
+            backup, facts = _observe_first_admin_legacy_projection_v1(
+                connection, held.inputs.backup_directory, held.inputs.migration,
+            )
+            receipt = _first_admin_read_receipt_v1(cursor, binding.record.post_static_activation_sha256)
+            association, raw, result = _first_admin_physical_association_v1(cursor, receipt)
+            original_request = decode_host_store_admin_initialize_request_v1(
+                cast(bytes, receipt.body.fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]),
+            )
+            pre, post = _first_admin_business_roots_v1(facts)
+            _admin_require(
+                original_request.established_scope_sha256 == binding.expected.established_scope_sha256
+                and result.original_predecessor_root == pre == binding.expected.original_predecessor_root
+                and result.post_business_root == post
+                and result.backup_database_sha256.hex() == backup.database_sha256
+                and result.backup_manifest_sha256.hex() == backup.manifest_sha256,
+                _ADMIN_SEQUENCE,
+            )
+            os.fsync(held.db.parent_fd)
+            sidecars.recheck()
+            return association, raw
+
+
+def _execute_cutover_admin_ordinal1_initialize_v1(
+    state: _CutoverAdminOrdinal1ConnectionStateV2, record: HostStoreAdminOneShotCapabilityV2,
+    identity: _CutoverAdminConnectionIdentityV2, request_bytes: bytes, inputs: _FirstAdminOwnerInputsV1,
+) -> bytes | Literal["IN_FLIGHT"]:
+    """执行原父已准入的首次 ADMIN，只有独立物理回读后才能完成。
+
+    Args:
+        state: 原父从私有连接独立准入的本地状态。
+        record: 同一状态原已接受的不可变首次能力。
+        identity: 同一个已接受的私有连接实例。
+        request_bytes: 从此连接收到的实际 130 字节正文。
+        inputs: 现有父侧独立原维护与持久备份范围。
+    Returns:
+        已回读的原 B1a 结果，或同一在途请求的内部标签。
+    Raises:
+        _CutoverAdminGuardError: 顺序或同一原已接受业务能力失配。
+        _HostStoreOpenAppendError: SQLite 写根或读回失败。
+    """
+    clock = HostStoreClockV1()
+    binding = state._binding_for(identity)
+    _admin_require(binding.record is record and record.prior_receipt_ordinal == 0)
+    if state.reserve(record, identity, request_bytes, clock.sample().monotonic_us) == "IN_FLIGHT":
+        return "IN_FLIGHT"
+    try:
+        with _hold_first_admin_files_v1(inputs, binding) as held:
+            _first_admin_commit_root_v1(held, state, binding, clock)
+            association, raw = _first_admin_observe_committed_v1(held, binding)
+        state.complete_committed(association, raw, identity)
+        return raw
+    except BaseException as error:
+        if state.phase == "UNKNOWN" and type(error) is not _FirstAdminCommitUnknownError:
+            raise _FirstAdminCommitUnknownError(_FIRST_ADMIN_COMMIT_UNKNOWN) from None
+        if state.phase == "IN_FLIGHT":
+            state.invalidate()
+        raise
+
+
+def _read_cutover_admin_ordinal1_committed_v1(
+    state: _CutoverAdminOrdinal1ConnectionStateV2, record: HostStoreAdminOneShotCapabilityV2,
+    identity: _CutoverAdminConnectionIdentityV2, request_bytes: bytes, inputs: _FirstAdminOwnerInputsV1,
+) -> bytes | Literal["IN_FLIGHT"]:
+    """只读结算已知首办或鲜活 VERIFY 的 epoch1/bitmap0 原持久结果。
+
+    Args:
+        state: 原已知 COMMIT 的同一状态或新准入的 VERIFY 状态。
+        record: 当前连接已接受的同一能力。
+        identity: 当前已接受的连接实例。
+        request_bytes: 从该私有连接接收的原 130 字节。
+        inputs: 来自独立父的原持久 C、PREPARED 与维护范围。
+    Returns:
+        已读回原业务结果，或同一在途 VERIFY 的内部标签。
+    Raises:
+        _CutoverAdminGuardError: 未知旧能力、错身份或非 epoch1 的状态拒绝。
+    """
+    clock = HostStoreClockV1()
+    binding = state._binding_for(identity)
+    _admin_require(binding.record is record and type(request_bytes) is bytes and request_bytes == binding.request_bytes)
+    known = record.prior_receipt_ordinal == 0
+    if known:
+        _admin_require(state.phase == "COMMIT_ASSOCIATED", _ADMIN_SEQUENCE)
+    else:
+        _admin_require(record.prior_receipt_ordinal == _ADMIN_ORDINAL and record.prior_transform_bitmap == 0)
+        if state.reserve(record, identity, request_bytes, clock.sample().monotonic_us) == "IN_FLIGHT":
+            return "IN_FLIGHT"
+    try:
+        with _hold_first_admin_files_v1(inputs, binding) as held:
+            association, raw = _first_admin_observe_committed_v1(held, binding)
+        if known:
+            state.complete_committed(association, raw, identity)
+        else:
+            state.complete_verified_readback(_CutoverAdminOrdinal1AlreadyAppliedReadbackV2(
+                code=_ADMIN_READBACK, current_capability_record_sha256=binding.record_sha256,
+                current_request_sha256=record.canonical_request_sha256,
+                current_defining_segment_id=association.defining_receipt_segment_id,
+                current_defining_ordinal=association.defining_receipt_ordinal,
+                current_defining_receipt_sha256=association.defining_receipt_sha256,
+                current_defining_result_sha256=association.canonical_result_sha256,
+                current_transform_bitmap=association.post_transform_bitmap,
+                current_static_activation_sha256=association.post_static_activation_sha256,
+                original_receipt_segment_id=association.defining_receipt_segment_id,
+                original_receipt_ordinal=association.defining_receipt_ordinal,
+                original_receipt_sha256=association.defining_receipt_sha256,
+                original_result_sha256=association.canonical_result_sha256,
+            ), raw, identity, clock.sample().monotonic_us)
+        return raw
+    except BaseException:
+        if state.phase == "IN_FLIGHT":
+            state.invalidate()
+        raise
+
 
 _ROTATION_WRITER_ROTATING = "ROTATING"
 _ROTATION_TRANSACTION_DOMAIN = b"DAYU_HOST_STORE_RECEIPT_ROTATION_PREPARE_TRANSACTION_V1\0"

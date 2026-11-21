@@ -7,13 +7,14 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import loads
 from pathlib import Path
 from struct import pack
+from time import monotonic_ns, time_ns
 from typing import Literal, cast
 from uuid import UUID
 
@@ -37,15 +38,25 @@ from dayu.host.host_store_schema import (
     verify_host_store_v3_catalog,
     verify_host_store_v3_seed,
 )
+from dayu.host.host_store_v3_quiescence import (
+    HOST_STORE_FILESYSTEM_LIMITS_V1,
+    resolve_host_store_maintenance_scope,
+)
 from dayu.packaging.host_store_v3 import receipt_archive as archive
 from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
+from dayu.packaging.host_store_v3.static_activation_registry import StaticActivationRegistryV1
+from dayu.state_dir_lock import StateDirSingleInstanceLock
+from dayu.workspace_paths import build_host_store_default_path
 from tests.application import test_host_store_legacy_rebuild as legacy_fixture
 from tests.application import test_host_store_v3_cutover_protocol as outer_fixture
 from tests.application import test_host_store_v3_receipt_archive as archive_fixture
+from tests.application import test_host_store_v3_schema_fence as generation_fixture
+from tests.packaging import test_host_store_v3_runtime_broker_handlers as admin_fixture
 
 pytestmark = pytest.mark.unit
 legacy = legacy_fixture.legacy
 golden = archive_fixture.golden
+native_workspace = generation_fixture.workspace
 _CATALOG = bytes.fromhex("05a61872ef3d388d6a769807460587d504ada1b5062cab5e8326b56b5da4b652")
 _SUCCESSOR = bytes.fromhex("b7f5cb376bf3a3aab0b6395fbfeeed85437c79a95254ca7c46ff7364060ca626")
 _NORMALIZED = "0f55daa20290dbd280e24fe3e75053e85d704d8d23ea85ce5dac366584a1be7c"
@@ -851,6 +862,385 @@ def _load_scoped_receipt(connection: sqlite3.Connection, expected_m: str) -> arc
     columns = archive.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
     (row,) = connection.execute("SELECT " + ",".join(columns) + " FROM main.host_store_operation_receipts").fetchall()
     return _CODEC.read_physical_row(dict(zip(columns, row, strict=True)), expected_post_activation_sha256=expected_m)
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeFirstAdmin:
+    """隔离真实文件和独立观测的合成原五表。"""
+
+    inputs: broker._FirstAdminOwnerInputsV1
+    roots: LegacyHostStoreContentRoots
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeFirstAdminCall:
+    """同一父一次已准入请求和 private 连接身份。"""
+
+    state: broker._CutoverAdminOrdinal1ConnectionStateV2
+    capability: broker.HostStoreAdminOneShotCapabilityV2
+    identity: broker._CutoverAdminConnectionIdentityV2
+    raw: bytes
+
+
+def _isolated_admin_clock(self: broker.HostStoreClockV1) -> broker.HostStoreClockSampleV1:
+    """在本隔离工作区的测试进程用系统时钟和合成 boot。
+
+    Args:
+        self: 私有协调器创建的原时钟读取器。
+    Returns:
+        当前 UTC/monotonic 真实读数及合成 boot。
+    Raises:
+        HostStoreWriterClockError: 合成测试运行环境的时钟非法。
+    """
+    return broker.HostStoreClockSampleV1(admin_fixture._BOOT, time_ns() // 1000, monotonic_ns() // 1000)
+
+
+@pytest.fixture
+def native_first_admin(
+    legacy: _Legacy, native_workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_NativeFirstAdmin]:
+    """基于现有合成五表准备真实 canonical WAL 文件和两个永久锁。
+
+    Args:
+        legacy: 原合成五表及其已初始化 SQLite。
+        native_workspace: 既有围栏 fixture 管理的合成规范 workspace。
+        monkeypatch: 将 Linux 专用 boot 来源隔离为合成读数。
+    Yields:
+        本次所有测试数据均限定在合成 workspace 中。
+    Raises:
+        sqlite3.Error: 本次合成库初始化失败。
+    """
+    store, _, migration = legacy
+    path = build_host_store_default_path(native_workspace)
+    with closing(sqlite3.connect(path)) as target:
+        store.get_connection().backup(target)
+        assert target.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        _start_read(target)
+        roots = rebuild._observe_first_admin_legacy_predecessor_v1(target)
+    path.chmod(0o600)
+    (path.parent / generation_fixture._LOCK).touch(mode=0o600)
+    init_lock = StateDirSingleInstanceLock(
+        state_dir=native_workspace, lock_file_name=".dayu_init.lock", lock_name="dayu workspace init",
+    )
+    init_lock.acquire()
+    init_lock.release()
+    lock_identity = (native_workspace / ".dayu_init.lock").stat()
+    directory = native_workspace / "evidence"
+    directory.mkdir(mode=0o700)
+    maintenance = resolve_host_store_maintenance_scope(str(path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)
+    request = outer_fixture._request(native_workspace, maintenance, outer=admin_fixture._EXECUTION)
+    ready = cutover.HostStoreCutoverOuterReadyV2(request=request, preparation=outer_fixture._preparation(request))
+    monkeypatch.setattr(broker.HostStoreClockV1, "sample", _isolated_admin_clock)
+    yield _NativeFirstAdmin(broker._FirstAdminOwnerInputsV1(
+        workspace=native_workspace, maintenance=maintenance, ready=ready, backup_directory=directory,
+        migration=replace(migration, lock_device=lock_identity.st_dev, lock_inode=lock_identity.st_ino),
+    ), roots)
+
+
+def _admit_native_first_admin(
+    native: _NativeFirstAdmin, association: broker._CutoverAdminOrdinal1CommitAssociationV2 | None = None,
+) -> _NativeFirstAdminCall:
+    """在相同原 scope 构造一次 action1 或独立新鲜 action2。
+
+    Args:
+        native: 此测试实际规范物理源，以及独立原 P。
+        association: 有时为实际已读回的历史 Q/A0 关联。
+    Returns:
+        已准入的一次合成能力和它的真正 B1a 请求字节。
+    Raises:
+        broker._CutoverAdminGuardError: 原规范合成请求/能力不通过。
+    """
+    action: Literal[1, 2] = 1 if association is None else 2
+    prepared = bytes.fromhex(native.inputs.ready.preparation.preparation_sha256)
+    scope = bytes.fromhex(native.inputs.maintenance.scope_sha256)
+    tables = tuple(contract.HostStoreFirstAdminTableFactV1(row.table, row.row_count, row.sha256) for row in native.roots.tables)
+    pre_root = contract.host_store_first_admin_source_root_v1(
+        contract.HostStoreFirstAdminSourceFactsV1(native.roots.catalog_sha256, tables),
+    )
+    seed = admin_fixture._case(action, prepared_sha=prepared)
+    accepted = native.inputs.ready.request.accepted
+    manifest = StaticActivationRegistryV1(
+        bytes.fromhex(accepted.static_schema_identity_sha256), bytes.fromhex(accepted.static_handler_identity_sha256),
+        bytes.fromhex(accepted.static_deployment_identity_sha256), 0,
+    ).manifest_sha256
+    raw = contract.encode_host_store_admin_initialize_request_v1(replace(
+        seed.request, established_scope_sha256=scope, original_predecessor_root=pre_root,
+    ))
+    now = monotonic_ns() // 1000
+    request_sha = sha256(raw).digest()
+    record = admin_fixture._seal(replace(
+        seed.record, canonical_request_sha256=request_sha, issued_monotonic_us=now,
+        expires_monotonic_us=now + 30_000_000,
+        pre_static_activation_sha256=manifest, post_static_activation_sha256=manifest,
+        prior_stage_result_sha256=bytes(32) if association is None else association.canonical_result_sha256,
+        prior_receipt_sha256=bytes(32) if association is None else association.defining_receipt_sha256,
+    ))
+    if association is not None:
+        record = admin_fixture._seal(replace(
+            record, connection_id=b"V" * 16, capability_id=b"I" * 16, nonce_sha256=sha256(b"fresh verify").digest(),
+        ))
+    expected = replace(
+        seed.expected, canonical_request_sha256=request_sha, established_scope_sha256=scope, connection_id=record.connection_id,
+        original_predecessor_root=pre_root, prior_stage_result_sha256=record.prior_stage_result_sha256,
+        prior_receipt_sha256=record.prior_receipt_sha256,
+        pre_static_activation_sha256=manifest, post_static_activation_sha256=manifest,
+        original_receipt_sha256=None if association is None else association.defining_receipt_sha256,
+        original_result_sha256=None if association is None else association.canonical_result_sha256,
+    )
+    state = broker._CutoverAdminOrdinal1ConnectionStateV2()
+    state.admit_record(record, expected, expected.connection, raw, memoryview(raw).tobytes(), now)
+    return _NativeFirstAdminCall(state, record, expected.connection, raw)
+
+
+def test_private_first_admin_commits_actual_root_and_fresh_verify_reads_only(native_first_admin: _NativeFirstAdmin) -> None:
+    """真实提交 C、A0、writer 和逻辑投影，并验证 fresh VERIFY 不重复写。
+
+    Args:
+        native_first_admin: 该测试真实合成 SQLite 及原范围。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 事务或任一独立冷读与原证据不一致。
+    """
+    native = native_first_admin
+    call = _admit_native_first_admin(native)
+    raw = broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert isinstance(raw, bytes) and len(raw) == 320
+    assert call.state.phase == "SETTLED"
+    association = call.state.settlement
+    assert isinstance(association, broker._CutoverAdminOrdinal1CommitAssociationV2)
+    path = native.inputs.maintenance.canonical_db_path
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as independent:
+        _start_read(independent)
+        backup, roots = rebuild._observe_first_admin_legacy_projection_v1(
+            independent, native.inputs.backup_directory, native.inputs.migration,
+        )
+        assert roots == native.roots
+        receipt = _load_scoped_receipt(independent, call.capability.post_static_activation_sha256.hex())
+        result = contract.decode_host_store_admin_initialized_result_v1(raw)
+        assert receipt.body.fields[15] == raw
+        assert receipt.body.fields[14] == sha256(raw).digest()
+        assert receipt.body.fields[7] == call.raw
+        assert result.backup_database_sha256.hex() == backup.database_sha256
+        assert result.backup_manifest_sha256.hex() == backup.manifest_sha256
+        assert result.prepared_record_sha256.hex() == native.inputs.ready.preparation.preparation_sha256
+        assert result.original_capability_record_sha256 == association.capability_record_sha256
+        assert result.original_nonce_sha256 == call.capability.nonce_sha256
+        writer = _writer(independent)
+        assert writer.writer_epoch == 1 and writer.transform_bitmap == 0
+        assert writer.defining_receipt_sha256 == writer.receipt_chain_head_sha256 == bytes.fromhex(receipt.receipt_sha256)
+    verify = _admit_native_first_admin(native, association)
+    assert verify.capability.connection_id != call.capability.connection_id
+    assert verify.capability.nonce_sha256 != call.capability.nonce_sha256
+    assert broker._read_cutover_admin_ordinal1_committed_v1(
+        verify.state, verify.capability, verify.identity, verify.raw, native.inputs,
+    ) == raw
+    assert isinstance(verify.state.settlement, broker._CutoverAdminOrdinal1AlreadyAppliedReadbackV2)
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as independent:
+        assert _writer(independent) == writer
+        assert _load_scoped_receipt(independent, call.capability.post_static_activation_sha256.hex()) == receipt
+
+
+@pytest.mark.parametrize("fault", ("cas", "commit", "commit-close"))
+def test_private_first_admin_native_denial_leaves_original_db(
+    native_first_admin: _NativeFirstAdmin, monkeypatch: pytest.MonkeyPatch, fault: Literal["cas", "commit", "commit-close"],
+) -> None:
+    """真实 INSERT 或 CAS 后拒绝下一步，再用新连接检查完整原库。
+
+    Args:
+        native_first_admin: 原合成 SQLite 与预先独立观察的前驱。
+        monkeypatch: 仅为合成连接附 SQLite authorizer。
+        fault: 拒绝实际 writer CAS 或单次 COMMIT，可叠加持有资源的关闭失败。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 实际 CAS 未到达、旧库变化或有 V3 残留。
+    """
+    native = native_first_admin
+    original_open = broker._open_first_admin_database_v1
+    trace: list[str] = []
+    denied: list[bool] = []
+    modes: list[str] = []
+
+    def authorize(code: int, name: str | None, column: str | None, database: str | None, source: str | None) -> int:
+        """Python 层保持原逻辑，只让实际 SQLite 拒绝指定语句。"""
+        if fault == "cas" and code == sqlite3.SQLITE_UPDATE and name == "host_store_writer_state":
+            denied.append(any(_is_receipt_insert(statement) for statement in trace))
+            return sqlite3.SQLITE_DENY
+        if fault != "cas" and code == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+            denied.append(any(_is_writer_update(statement) for statement in trace))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def open_fault(held: broker._FirstAdminHeldFilesV1, *, mode: Literal["ro", "rw"]) -> sqlite3.Connection:
+        """通过原 reader/writer 工厂打开真实库后安装测试故障。"""
+        modes.append(mode)
+        conn = original_open(held, mode=mode)
+        if mode == "rw":
+            conn.set_trace_callback(trace.append)
+            conn.set_authorizer(authorize)
+        return conn
+
+    monkeypatch.setattr(broker, "_open_first_admin_database_v1", open_fault)
+    cleanup_count = 0
+    close_bindings = broker._close_bindings
+
+    def close_fault(bindings: list[cutover._Binding]) -> None:
+        """保留真正资源清理，随后报告一次原故障结算不确定。"""
+        nonlocal cleanup_count
+        close_bindings(bindings)
+        cleanup_count += 1
+        raise OSError("synthetic close uncertainty")
+
+    if fault == "commit-close":
+        monkeypatch.setattr(broker, "_close_bindings", close_fault)
+    call = _admit_native_first_admin(native)
+    error, match, phase = (
+        (broker._HostStoreOpenAppendError, _APPEND_INVALID, "INVALIDATED") if fault == "cas"
+        else (broker._FirstAdminCommitUnknownError, "^HOST_STORE_FIRST_ADMIN_COMMIT_UNKNOWN$", "UNKNOWN")
+    )
+    with pytest.raises(error, match=match):
+        broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert denied == [True] and call.state.phase == phase
+    with pytest.raises(broker._CutoverAdminGuardError):
+        broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    with pytest.raises(broker._CutoverAdminGuardError):
+        broker._read_cutover_admin_ordinal1_committed_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert modes == ["rw"] and cleanup_count == int(fault == "commit-close")
+    path = native.inputs.maintenance.canonical_db_path
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as independent:
+        _start_read(independent)
+        assert independent.execute("PRAGMA main.user_version").fetchone() == (0,)
+        assert rebuild._observe_first_admin_legacy_predecessor_v1(independent) == native.roots
+        assert independent.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='table' AND name LIKE 'host_store_%'",
+        ).fetchall() == []
+    assert not any(_normalized_sql(statement) == "commit" for statement in trace)
+
+
+@pytest.mark.parametrize("fault", ("init-busy", "journal", "wal-link", "shm-link", "different-target"))
+def test_private_first_admin_refuses_foreign_source_before_sqlite_open(
+    native_first_admin: _NativeFirstAdmin, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    """真实锁竞争、异源 PREPARED 和不合法 SQLite 附件都拒绝于连接打开前。
+
+    Args:
+        native_first_admin: 真实合成源、父目录与锁。
+        monkeypatch: 首个 SQLite 打开如果被触及时失败。
+        fault: 制造一种可在实际资源层独立观察的原源失配。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 输入被接受、触及 SQLite 或产生备份写入。
+    """
+    native = native_first_admin
+    path = native.inputs.maintenance.canonical_db_path
+    lock = StateDirSingleInstanceLock(
+        state_dir=native.inputs.workspace, lock_file_name=".dayu_init.lock", lock_name="dayu workspace init",
+    )
+
+    def unexpected_open(held: broker._FirstAdminHeldFilesV1, *, mode: Literal["ro", "rw"]) -> sqlite3.Connection:
+        """错误来源在实际 SQLite 打开前本应拒绝。"""
+        pytest.fail(f"unexpected SQLite {mode} open")
+
+    monkeypatch.setattr(broker, "_open_first_admin_database_v1", unexpected_open)
+    try:
+        if fault == "init-busy":
+            lock.acquire()
+        elif fault == "journal":
+            path.with_name(path.name + "-journal").touch(mode=0o600)
+        elif fault == "different-target":
+            wrong_scope = replace(native.inputs.maintenance, database_observation_identity_sha256="f" * 64)
+            request = outer_fixture._request(native.inputs.workspace, wrong_scope, outer=admin_fixture._EXECUTION)
+            ready = cutover.HostStoreCutoverOuterReadyV2(request=request, preparation=outer_fixture._preparation(request))
+            native = replace(native, inputs=replace(native.inputs, ready=ready))
+        else:
+            suffix = fault.removesuffix("-link")
+            path.with_name(path.name + "-" + suffix).symlink_to(path)
+        call = _admit_native_first_admin(native)
+        with pytest.raises((BlockingIOError, broker._CutoverAdminGuardError, cutover.HostStoreCutoverOuterErrorV2)):
+            broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+        assert call.state.phase == "INVALIDATED" and list(native.inputs.backup_directory.iterdir()) == []
+    finally:
+        lock.release()
+
+
+def test_private_first_admin_known_commit_cold_retry_no_second_write(
+    native_first_admin: _NativeFirstAdmin, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """阻断提交后结算，再以同一原连接状态回读且无 writer 重开。
+
+    Args:
+        native_first_admin: 现有合成持久文件。
+        monkeypatch: 在实际 COMMIT 后且新的冷读打开前注入一次失败。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 已知提交不能只读恢复或发生第二次写入。
+    """
+    native = native_first_admin
+    call = _admit_native_first_admin(native)
+    original_open = broker._open_first_admin_database_v1
+    open_modes: list[str] = []
+
+    def open_fault(held: broker._FirstAdminHeldFilesV1, *, mode: Literal["ro", "rw"]) -> sqlite3.Connection:
+        """首个 ro 入口在真正 COMMIT 结束后产生合成 IO 故障。"""
+        open_modes.append(mode)
+        if open_modes == ["rw", "ro"]:
+            raise sqlite3.OperationalError("synthetic cold read unavailable")
+        return original_open(held, mode=mode)
+
+    monkeypatch.setattr(broker, "_open_first_admin_database_v1", open_fault)
+    with pytest.raises(sqlite3.OperationalError, match="synthetic cold read unavailable"):
+        broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert call.state.phase == "COMMIT_ASSOCIATED"
+    assert broker._execute_cutover_admin_ordinal1_initialize_v1(
+        call.state, call.capability, call.identity, call.raw, native.inputs,
+    ) == "IN_FLIGHT"
+    raw = broker._read_cutover_admin_ordinal1_committed_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert isinstance(raw, bytes) and len(raw) == 320
+    assert call.state.phase == "SETTLED" and open_modes == ["rw", "ro", "ro"]
+
+
+@pytest.mark.parametrize("sample_cut", (2, 3))
+def test_private_first_admin_expires_before_open_or_backup(
+    native_first_admin: _NativeFirstAdmin, monkeypatch: pytest.MonkeyPatch, sample_cut: int,
+) -> None:
+    """在取得锁后或完整预检后跨过能力截止，目标库和 C 均不可修改。
+
+    Args:
+        native_first_admin: 原合成物理 workspace。
+        monkeypatch: 在确切 owner 采样点产生合成超期读数。
+        sample_cut: 首次 reserve 后的实际对照采样位置。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 超期之前或之后访问了不该打开的文件。
+    """
+    native = native_first_admin
+    call = _admit_native_first_admin(native)
+    sample_count = 0
+    original_open = broker._open_first_admin_database_v1
+    modes: list[str] = []
+
+    def clock_sample(self: broker.HostStoreClockV1) -> broker.HostStoreClockSampleV1:
+        """以真实本进程读数走前置流程，仅在指定点切到原能力截止。"""
+        nonlocal sample_count
+        sample_count += 1
+        sample = _isolated_admin_clock(self)
+        return replace(sample, monotonic_us=call.capability.expires_monotonic_us) if sample_count == sample_cut else sample
+
+    def observe_open(held: broker._FirstAdminHeldFilesV1, *, mode: Literal["ro", "rw"]) -> sqlite3.Connection:
+        """记录该真实 SQLite 打开是否已到达。"""
+        modes.append(mode)
+        return original_open(held, mode=mode)
+
+    monkeypatch.setattr(broker.HostStoreClockV1, "sample", clock_sample)
+    monkeypatch.setattr(broker, "_open_first_admin_database_v1", observe_open)
+    with pytest.raises(broker._CutoverAdminGuardError):
+        broker._execute_cutover_admin_ordinal1_initialize_v1(call.state, call.capability, call.identity, call.raw, native.inputs)
+    assert modes == ([] if sample_cut == 2 else ["rw"])
+    assert call.state.phase == "INVALIDATED" and list(native.inputs.backup_directory.iterdir()) == []
 
 
 def _cached_native_source(
