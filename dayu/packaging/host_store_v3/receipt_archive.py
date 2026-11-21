@@ -1141,6 +1141,68 @@ class _ReceiptSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class _HistoryReceiptRef:
+    """原索引核验过程中取得的单回执短定位。"""
+
+    segment_id: int
+    ordinal: int
+    receipt_sha256: bytes
+    operation: tuple[str, int, bytes] = field(repr=False)
+    operation_class: str
+    result_code: str
+    post_manifest_sha256: bytes = field(repr=False)
+    intent: tuple[str, int, int] | None = field(repr=False)
+    begin_token_id: bytes | None = field(repr=False)
+
+
+def _history_receipt_ref(receipt: HostStoreOperationReceiptV1) -> _HistoryReceiptRef:
+    """从同一已核 A0 提取与原 identity、operation 和 status 索引一致的键。
+
+    Args:
+        receipt: 已经核验字节和索引语义的 A0。
+    Returns:
+        只包含短键、坐标和摘要的定位。
+    Raises:
+        无。原 A0 已确认字段形态。
+    """
+    fields = receipt.body.fields
+    operation = cast(str, fields[_Key.OPERATION_ID])
+    intent = None
+    if operation in _CLEAR_STAGES:
+        intent = (
+            cast(str, fields[_Key.CLEANUP_SESSION_ID]), cast(int, fields[_Key.CLEANUP_SESSION_INCARNATION]),
+            cast(int, fields[_Key.CLEANUP_GENERATION]),
+        )
+    token = fields[_Key.CLEANUP_STATUS_TOKEN_ID] if operation == _BEGIN else None
+    return _HistoryReceiptRef(
+        cast(int, fields[_Key.SEGMENT_ID]), cast(int, fields[_Key.RECEIPT_ORDINAL]),
+        bytes.fromhex(receipt.receipt_sha256),
+        (operation, cast(int, fields[_Key.OPERATION_VERSION]), cast(bytes, fields[_Key.SEMANTIC_KEY_SHA256])),
+        cast(str, fields[_Key.OPERATION_CLASS]), cast(str, fields[_Key.RESULT_CODE]),
+        cast(bytes, fields[_Key.POST_ACTIVATION_MANIFEST_SHA256]), intent, cast(bytes | None, token),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchivedHistoryReceipt:
+    """原 key8 wrapper 的唯一跨度及受证短索引。"""
+
+    ref: _HistoryReceiptRef
+    span: _ReceiptSpan
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryPrefixMeasure:
+    """真实前驱和同段尾前独立计量。"""
+
+    head: "_ChainHead"
+    wrapper_bytes: int
+    index_bytes: int
+    operation_count: int
+    status_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class _SegmentSummary:
     """确定性归档外层、链头及独立实测值。"""
 
@@ -1176,6 +1238,8 @@ class _ArchiveProof:
     clock_facts: _SealedClockFacts
     begin_spans: tuple[tuple[_TokenIdentity, _ReceiptSpan], ...] = field(repr=False)
     uniqueness_keys: frozenset[_UniqueKey] = field(repr=False)
+    history: tuple[_ArchivedHistoryReceipt, ...] = field(repr=False)
+    tail_prefix: _HistoryPrefixMeasure
 
 
 @dataclass(frozen=True, slots=True)
@@ -1879,6 +1943,19 @@ class _SegmentScan:
         return begin.read() if isinstance(begin, _HistoricalBegin) else begin
 
 
+def _history_prefix_measure(scan: _SegmentScan) -> _HistoryPrefixMeasure:
+    """从单次原活扫描观察当前链头及段内成员计量。
+
+    Args:
+        scan: 原扫描到此次末条以前的实际状态。
+    Returns:
+        与原前驱和计数同时关联的短投影。
+    Raises:
+        无。
+    """
+    return _HistoryPrefixMeasure(scan.head, scan.wrapper_bytes, scan.index_bytes, len(scan.groups[1]), len(scan.groups[2]))
+
+
 def _archive_uniqueness_keys(fields: tuple[HostStoreReceiptScalarV1, ...]) -> tuple[_UniqueKey, ...]:
     """按归档查找与原物理约束识别重复操作。
 
@@ -2356,7 +2433,27 @@ def _verify_archive(
     _archive_require(type(raw) is bytes and _ARCHIVE_FIXED_BYTES + 4 <= len(raw), _ARCHIVE_ARRAY_INVALID)
     _archive_require(len(raw) <= _MAX_INDEX_BYTES, _ARCHIVE_CAPACITY_INVALID)
     _archive_require(type(checkpoint) is HostStoreReceiptArchiveCheckpointV1, _ARCHIVE_CHAIN_INVALID)
-    scan = _scan_from_prior(prior)
+    return _verify_archive_in_scan(raw, checkpoint, _scan_from_prior(prior))
+
+
+def _verify_archive_in_scan(
+    raw: bytes, checkpoint: HostStoreReceiptArchiveCheckpointV1, scan: _SegmentScan,
+) -> HostStoreReceiptArchiveSegmentV1:
+    """在已经归并原前档的扫描中核验一个真实物理段。
+
+    Args:
+        raw: inspector 返回的唯一原不可变字节。
+        checkpoint: 同一 SQLite 快照的 P15。
+        scan: 按真实顺序延伸至当前空段的原 scanner。
+    Returns:
+        原文件、跨度和索引全部与 P15 一致的段证明。
+    Raises:
+        HostStoreReceiptArchiveError: 原链、字节、容量或索引失配。
+        HostStoreOperationReceiptSchemaError: 单条 A0 不合。
+    """
+    _archive_require(type(raw) is bytes and _ARCHIVE_FIXED_BYTES + 4 <= len(raw), _ARCHIVE_ARRAY_INVALID)
+    _archive_require(len(raw) <= _MAX_INDEX_BYTES, _ARCHIVE_CAPACITY_INVALID)
+    _archive_require(type(checkpoint) is HostStoreReceiptArchiveCheckpointV1, _ARCHIVE_CHAIN_INVALID)
     reader = _Reader(raw)
     header = _read_archive_header(reader)
     _archive_require(
@@ -2368,13 +2465,19 @@ def _verify_archive(
     _expect_archive_head(reader, 4, header.count, _ARCHIVE_ARRAY_INVALID)
     _archive_require(header.count <= (reader.limit - reader.offset) // _MIN_RECEIPT_BYTES, _ARCHIVE_ARRAY_INVALID)
     clocks = _SealedClockScan()
+    history: list[_ArchivedHistoryReceipt] = []
+    tail_prefix = None
     for local in range(1, header.count + 1):
+        if local == header.count:
+            tail_prefix = _history_prefix_measure(scan)
         start = reader.offset
         receipt = _read_receipt(reader)
         end = reader.offset
-        scan.append(receipt, local=local, wrapper_size=end - start, source=_HistoricalBegin(raw, _ReceiptSpan(start, end)))
+        span = _ReceiptSpan(start, end)
+        scan.append(receipt, local=local, wrapper_size=end - start, source=_HistoricalBegin(raw, span))
         scan.require_member_budget()
         clocks.observe(scan.head.boot_id, cast(int, receipt.body.fields[_Key.COMMITTED_AT_UTC_US]))
+        history.append(_ArchivedHistoryReceipt(_history_receipt_ref(receipt), span))
         del receipt
 
     raw_view = memoryview(raw)
@@ -2386,7 +2489,12 @@ def _verify_archive(
     _archive_require(header.receipt_root == arrays.roots[0] and header.segment_root == root, _ARCHIVE_ARRAY_INVALID)
     summary = _archive_summary(raw, scan, arrays, counts, header.first, root)
     _compare_checkpoint(checkpoint, summary)
-    proof = _ArchiveProof(raw, summary, scan.head.boot_id, clocks.freeze(), tuple(scan.own_begins), frozenset(scan.own_keys))
+    if tail_prefix is None:
+        raise HostStoreReceiptArchiveError(_ARCHIVE_ARRAY_INVALID)
+    proof = _ArchiveProof(
+        raw, summary, scan.head.boot_id, clocks.freeze(), tuple(scan.own_begins), frozenset(scan.own_keys),
+        tuple(history), tail_prefix,
+    )
     return _segment_readback(raw, summary, proof)
 
 

@@ -1,5 +1,6 @@
 """Host V3 中心 broker 的私有读取和切换传输原语。"""
 
+from errno import EMFILE, ENFILE, ENOMEM
 import fcntl
 import json
 import os
@@ -233,20 +234,30 @@ from dayu.packaging.host_store_v3.receipt_archive import (
     HostStoreOperationReceiptSchemaError,
     HostStoreOperationReceiptV1,
     HostStoreReceiptArchiveCandidateV1,
+    HostStoreReceiptArchiveCheckpointV1,
     HostStoreReceiptArchiveError,
     HostStoreReceiptArchiveOpenStateV1,
     HostStoreReceiptArchiveSegmentV1,
     HostStoreReceiptArchiveSerializerV1,
     HostStoreReceiptArchiveVerifiedWriterOpenV1,
     HostStoreReceiptScalarV1,
+    _HistoryPrefixMeasure,
+    _HistoryReceiptRef,
+    _LOWER_HEX64,
     _MAX_ARCHIVE_RECEIPTS,
+    _MAX_CANCEL_APPLIED_RECEIPT_BYTES,
     _MAX_INDEX_BYTES,
     _MIN_RECEIPT_BYTES,
     _MAX_RECEIPT_BYTES,
     _PREPARE_ROTATION,
     _TOKEN_KINDS,
     _SegmentScan,
+    _WriterBootFold,
+    _archive_outer_bytes,
+    _history_prefix_measure,
+    _history_receipt_ref,
     _scan_from_prior,
+    _verify_archive_in_scan,
     _Key as _ReceiptKey,
 )
 from dayu.packaging.host_store_v3.static_activation_registry import StaticActivationRegistryV1
@@ -7512,3 +7523,691 @@ def _hold_host_store_receipt_history_snapshot_v1(
                     stack.close()
                 except (HostStoreSchemaFenceError, HostStoreMaintenancePersistenceError, OSError):
                     raise _HostStoreReceiptHistoryIntegrityError() from None
+
+
+_HISTORY_FINALIZE = "INTERNAL_FINALIZE_RECEIPT_SEGMENT_ROTATION_V1"
+_HISTORY_FINALIZED = "ROTATION_FINALIZED"
+_HISTORY_P15_SQL = (
+    "SELECT segment_id,first_receipt_ordinal,last_receipt_ordinal,receipt_count,"
+    "canonical_receipt_byte_count,canonical_archive_index_byte_count,canonical_archive_envelope_byte_count,"
+    "receipt_array_root_sha256,prior_segment_sha256,archived_head_receipt_sha256,archive_content_sha256,"
+    "archive_byte_count,archive_state,sealed_at_utc_us,segment_sha256 FROM main.host_store_receipt_segments"
+    " ORDER BY segment_id LIMIT ?"
+)
+_HISTORY_ORDINAL_SQL = _NO_IO_RECEIPT_SELECT + " WHERE receipt_ordinal=? LIMIT 2"
+# CBOR 字节之外仅有 SQLite record headers 和 BLOB 摘要的物理 hex 文本扩展。
+_HISTORY_SQLITE_ROW_LIMIT = _MAX_CANCEL_APPLIED_RECEIPT_BYTES + len(_RECEIPT_COLUMNS) * (64 + 9)
+_HISTORY_ADMIN_OPERATIONS = (_ADMIN_OPERATION, _admin_transform_spec_v1(2)[0], _admin_transform_spec_v1(3)[0])
+_HistoryReceiptSource = Literal["LIVE", "SEALED"]
+_HistoryIntentKey = tuple[str, int, int]
+
+
+def _history_require(condition: bool) -> None:
+    """约束实际 S2 proof，失败仅暴露固定历史诊断。
+
+    Args:
+        condition: 真实同快照证据中必须成立的关系。
+    Returns:
+        无。
+    Raises:
+        _HostStoreReceiptHistoryIntegrityError: 证据不合。
+    """
+    if not condition:
+        raise _HostStoreReceiptHistoryIntegrityError()
+
+
+def _history_lookup_text(value: str, cap: int) -> None:
+    """检查查询键原字节上限并返回固定的私有错误分类。
+
+    Args:
+        value: 调用方提供的原操作名或会话键。
+        cap: 原 A0 的 UTF-8 字节上限。
+    Returns:
+        无。保留原字符串。
+    Raises:
+        _HostStoreReceiptHistoryIntegrityError: 键形状不合。
+    """
+    try:
+        _bounded_text(value, cap)
+    except HostStoreOperationReadError:
+        raise _HostStoreReceiptHistoryIntegrityError() from None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ScopedHistoryReceiptV1:
+    """只在原已核历史生命周期内提供原 wrapper 和其定位。"""
+
+    _owner: _HeldHostStoreReceiptHistorySnapshotV1
+    _kind: _HistoryReceiptSource
+    _ref: _HistoryReceiptRef
+    _raw: bytes
+    _receipt: HostStoreOperationReceiptV1
+
+    @property
+    def source(self) -> _HistoryReceiptSource:
+        """返回实物来源类别；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._kind
+
+    @property
+    def segment_id(self) -> int:
+        """返回原段序号；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._ref.segment_id
+
+    @property
+    def ordinal(self) -> int:
+        """返回原全局序号；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._ref.ordinal
+
+    @property
+    def receipt_sha256(self) -> bytes:
+        """返回已核原回执摘要；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._ref.receipt_sha256
+
+    @property
+    def canonical_bytes(self) -> bytes:
+        """返回原规范包装；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._raw
+
+    @property
+    def receipt(self) -> HostStoreOperationReceiptV1:
+        """返回由原包装确认的回执；原快照失效时抛完整性错误。"""
+        self._owner._verify_lifetime()
+        return self._receipt
+
+
+class _OwnedHistoryIterationV1(_HistoryIterationV1[_ScopedHistoryReceiptV1]):
+    """与已核 S2 owner 同寿命的登记迭代。"""
+
+    def __next__(self) -> _ScopedHistoryReceiptV1:
+        """撤销优先于正常耗尽，并沿用 S1 登记清理。
+
+        Returns:
+            原 scope 中已核下一条。
+        Raises:
+            StopIteration: 原 scope 仍活动且已正常耗尽。
+            ValueError: 原 scope 到期、撤销或跨线程/进程。
+        """
+        self._held._verify_lifetime()
+        return super().__next__()
+
+
+@dataclass(slots=True, repr=False)
+class _HistoryLookupV1:
+    """全链扫描派生的短定位，无原大 payload 副本。"""
+
+    ordinals: list[_HistoryReceiptRef] = field(default_factory=list)
+    operations: dict[tuple[str, int, bytes], _HistoryReceiptRef] = field(default_factory=dict)
+    begins: dict[bytes, _HistoryReceiptRef] = field(default_factory=dict)
+    intents: dict[_HistoryIntentKey, list[_HistoryReceiptRef]] = field(default_factory=dict)
+
+    def add(self, ref: _HistoryReceiptRef, *, finalize: bool, prepare: bool) -> None:
+        """登记经原索引查证的定位并折叠历史状态。
+
+        Args:
+            ref: 已经与原 A0 和原索引核对的定位。
+            finalize: 本段开始且实际有上一段时的唯一位置。
+            prepare: 实际 SEALED 或 ROTATING 的末尾位置。
+        Returns:
+            无。
+        Raises:
+            _HostStoreReceiptHistoryIntegrityError: 键、原角色或当时的 M 不合。
+        """
+        _history_require(ref.ordinal == len(self.ordinals) + 1 and ref.operation not in self.operations)
+        operation, version, _ = ref.operation
+        if finalize:
+            _history_require((operation, version, ref.operation_class, ref.result_code)
+                             == (_HISTORY_FINALIZE, 1, "INTERNAL", _HISTORY_FINALIZED))
+        elif prepare:
+            _history_require((operation, version, ref.operation_class, ref.result_code)
+                             == (_PREPARE_ROTATION, 1, "INTERNAL", _ROTATION_PREPARED))
+        else:
+            _history_require(operation not in (_HISTORY_FINALIZE, _PREPARE_ROTATION) and ref.operation_class != "INTERNAL")
+
+        if operation in _HISTORY_ADMIN_OPERATIONS:
+            expected_ordinal = _HISTORY_ADMIN_OPERATIONS.index(operation) + 1
+            _history_require(ref.operation_class == "ADMIN" and ref.segment_id == 1 and ref.ordinal == expected_ordinal and (
+                expected_ordinal == 1 or self.ordinals[-1].operation[0] == _HISTORY_ADMIN_OPERATIONS[expected_ordinal - 2]
+            ))
+        else:
+            # 只有原真实定义阶段改变 M；它们在整链验证后另按业务原字节复核。
+            _history_require(ref.operation_class != "ADMIN" and bool(self.ordinals)
+                             and ref.post_manifest_sha256 == self.ordinals[-1].post_manifest_sha256)
+        self.ordinals.append(ref)
+        self.operations[ref.operation] = ref
+        if ref.begin_token_id is not None:
+            _history_require(ref.begin_token_id not in self.begins)
+            self.begins[ref.begin_token_id] = ref
+        if ref.intent is not None:
+            self.intents.setdefault(ref.intent, []).append(ref)
+
+
+def _history_read_live_a0(
+    row: tuple[HostStoreReceiptScalarV1, ...], scan: _SegmentScan,
+) -> HostStoreOperationReceiptV1:
+    """从本次 106 列和实际祖先 BEGIN 恢复一条原 A0。
+
+    Args:
+        row: 固定原字段顺序的同快照物理投影。
+        scan: 已查证前档和活段或已完成全链扫描。
+    Returns:
+        原 A0 与两项实际派生长度均已核的回执。
+    Raises:
+        ValueError: 实际物理值、BEGIN 或摘要不合。
+    """
+    physical = dict(zip(_RECEIPT_COLUMNS, row, strict=True))
+    operation, stage = physical["operation_id"], physical["cleanup_stage"]
+    kind = _TOKEN_KINDS.get((operation, stage)) if type(operation) is str and type(stage) is str else None
+    begin = None
+    if kind is not None and kind != 1:
+        token = physical["cleanup_status_token_id"]
+        if type(token) is not bytes or token not in scan.begins:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        retained = scan.begins[token][1]
+        begin = retained if isinstance(retained, HostStoreOperationReceiptV1) else retained.read()
+    return HostStoreReceiptArchiveSerializerV1.read_physical_row(physical, begin=begin)
+
+
+@dataclass(slots=True, repr=False)
+class _OwnedHostStoreReceiptHistoryV1:
+    """一次真实物理快照中已经完成核验的历史与查找。"""
+
+    _snapshot: _HeldHostStoreReceiptHistorySnapshotV1
+    _archives: tuple[HostStoreReceiptArchiveSegmentV1, ...]
+    _scan: _SegmentScan
+    _lookups: _HistoryLookupV1
+
+    def _discard_evidence(self) -> None:
+        """作用域结束时释放原大字节和查找表；无参数、返回或异常。"""
+        self._archives = ()
+        self._scan.begins.clear()
+        self._scan.keys.clear()
+        self._scan.own_keys.clear()
+        for members in self._scan.groups:
+            members.clear()
+        self._lookups.ordinals.clear()
+        self._lookups.operations.clear()
+        self._lookups.begins.clear()
+        self._lookups.intents.clear()
+
+    @property
+    def writer(self) -> WriterRecordV1:
+        """返回原 W19；原快照失效时抛完整性错误。"""
+        return self._snapshot.writer
+
+    def _read_ref(self, ref: _HistoryReceiptRef) -> _ScopedHistoryReceiptV1:
+        """重读选中跨度或真实活段物理行。
+
+        Args:
+            ref: 一条同原快照已验证的短定位。
+        Returns:
+            实物来源、原编码和精确定位。
+        Raises:
+            ValueError: 原定位、字节、范围或实际物理身份漂移。
+        """
+        self._snapshot.recheck()
+        if ref.segment_id <= len(self._archives):
+            kind: _HistoryReceiptSource = "SEALED"
+            archive = self._archives[ref.segment_id - 1]
+            proof = archive._proof
+            if proof is None or proof.source is not archive.canonical_bytes:
+                raise _HostStoreReceiptHistoryIntegrityError()
+            member = proof.history[ref.ordinal - archive.first_receipt_ordinal]
+            _history_require(member.ref == ref)
+            self._snapshot._inspector.recheck_segment(ref.segment_id)
+            raw = proof.source[member.span.start:member.span.end]
+            receipt = HostStoreReceiptArchiveSerializerV1.decode_receipt(raw)
+        else:
+            kind = "LIVE"
+            with _history_cursor_v1(self._snapshot) as cursor:
+                rows = cursor.execute(_HISTORY_ORDINAL_SQL, (ref.ordinal,)).fetchall()
+                _history_require(len(rows) == 1)
+                receipt = _history_read_live_a0(cast(tuple[HostStoreReceiptScalarV1, ...], rows[0]), self._scan)
+            raw = HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt)
+        _history_require(_history_receipt_ref(receipt) == ref)
+        return _ScopedHistoryReceiptV1(self._snapshot, kind, ref, raw, receipt)
+
+    def read_ordinal(self, ordinal: int, *, expected_sha256: bytes | None = None) -> _ScopedHistoryReceiptV1 | None:
+        """按全局序号和可选确切摘要定位原回执。
+
+        Args:
+            ordinal: 原正整数序号。
+            expected_sha256: 可选的确切 32 字节摘要。
+        Returns:
+            已核原回执，或无摘要约束时经全链确认的未命中。
+        Raises:
+            ValueError: 坐标、必需的摘要或 scope 不合。
+        """
+        self._snapshot.recheck()
+        _history_require(_in_range(ordinal, 1, _I64_MAX) and (
+            expected_sha256 is None or type(expected_sha256) is bytes and len(expected_sha256) == 32
+        ))
+        ref = self._lookups.ordinals[ordinal - 1] if ordinal <= len(self._lookups.ordinals) else None
+        if expected_sha256 is not None:
+            _history_require(ref is not None and ref.receipt_sha256 == expected_sha256)
+        return None if ref is None else self._read_ref(ref)
+
+    def find_operation(self, operation_id: str, version: int, semantic_sha256: bytes) -> _ScopedHistoryReceiptV1 | None:
+        """按原 key9 操作身份查找唯一已验回执。
+
+        Args:
+            operation_id: 原操作名。
+            version: 原正整数版本。
+            semantic_sha256: 原语义键的确切 32 字节。
+        Returns:
+            已核原回执或完整链中的未命中。
+        Raises:
+            ValueError: 键形状或实际作用域不合。
+        """
+        self._snapshot.recheck()
+        _history_lookup_text(operation_id, 96)
+        _history_require(_in_range(version, 1, _I64_MAX) and type(semantic_sha256) is bytes
+                         and len(semantic_sha256) == 32)
+        ref = self._lookups.operations.get((operation_id, version, semantic_sha256))
+        return None if ref is None else self._read_ref(ref)
+
+    def find_begin_by_token_id(self, token_id: bytes) -> _ScopedHistoryReceiptV1 | None:
+        """用原已持久化 32 字节 token ID 查找唯一实际 BEGIN。
+
+        Args:
+            token_id: 原 A0 和 STATUS_TOKEN_INDEX key2 的确切持久 ID。
+        Returns:
+            同一链的原 BEGIN，或完整链中的未命中。
+        Raises:
+            ValueError: ID、实际证据或作用域不合。
+        """
+        self._snapshot.recheck()
+        _history_require(type(token_id) is bytes and len(token_id) == 32)
+        ref = self._lookups.begins.get(token_id)
+        return None if ref is None else self._read_ref(ref)
+
+    def _iter_refs(self, refs: Iterable[_HistoryReceiptRef]) -> Generator[_ScopedHistoryReceiptV1, None, None]:
+        """按已知查找顺序逐条恢复原字节。
+
+        Args:
+            refs: 同一已证查找中的有序定位。
+        Yields:
+            同作用域的实物回执。
+        Raises:
+            ValueError: 任一被选证据失效。
+        """
+        for ref in refs:
+            yield self._read_ref(ref)
+
+    def iter_clear_intent(self, session_id: str, incarnation: int, generation: int) -> Iterator[_ScopedHistoryReceiptV1]:
+        """按原 family1 范围顺序枚举所有匹配清理阶段。
+
+        Args:
+            session_id: 原持久 session 字符串。
+            incarnation: 原正整数实例代。
+            generation: 原正整数清理代。
+        Returns:
+            受原快照登记的 ordinal 顺序迭代。
+        Raises:
+            ValueError: 键或原物理范围不合。
+        """
+        self._snapshot.recheck()
+        _history_lookup_text(session_id, 256)
+        _history_require(_in_range(incarnation, 1, _I64_MAX) and _in_range(generation, 1, _I64_MAX))
+        refs = self._lookups.intents.get((session_id, incarnation, generation))
+        return _OwnedHistoryIterationV1(self._snapshot, self._iter_refs(refs if refs is not None else ()))
+
+    def iter_verified_range(self, start: int, end: int) -> Iterator[_ScopedHistoryReceiptV1]:
+        """按闭区间逐条读取全链中存在的原定位。
+
+        Args:
+            start: 包含的原起点。
+            end: 包含的原终点。
+        Returns:
+            受原快照登记的有序迭代。
+        Raises:
+            ValueError: 原边界或实际证据不合。
+        """
+        self._snapshot.recheck()
+        _history_require(_in_range(start, 1, _I64_MAX) and _in_range(end, start, _I64_MAX))
+        positions = range(start - 1, min(end, len(self._lookups.ordinals)))
+        return _OwnedHistoryIterationV1(self._snapshot, self._iter_refs(self._lookups.ordinals[index] for index in positions))
+
+
+def _history_checkpoint(raw: tuple[HostStoreReceiptScalarV1, ...]) -> HostStoreReceiptArchiveCheckpointV1:
+    """校验物理 checkpoint 的类型和在打开档案前可核的范围。
+
+    Args:
+        raw: 固定查询从同一 SQLite 快照读出的原 15 列。
+    Returns:
+        与原 P15 字段精确相对的有界投影。
+    Raises:
+        _HostStoreReceiptHistoryIntegrityError: 物理类型、状态、摘要或计数不合。
+    """
+    numbers = tuple(raw[index] for index in (0, 1, 2, 3, 4, 5, 6, 11, 13))
+    hashes = tuple(raw[index] for index in (7, 8, 9, 10, 14))
+    _history_require(all(type(value) is int for value in numbers)
+                     and all(type(value) is str and _LOWER_HEX64.fullmatch(value) is not None for value in hashes)
+                     and type(raw[12]) is str and raw[12] == "SEALED")
+    segment, first, last, count, wrappers, indexes, envelope, size, utc = cast(tuple[int, ...], numbers)
+    receipt_root, prior_root, head, content, segment_root = cast(tuple[str, ...], hashes)
+    _history_require(1 <= first <= last <= _I64_MAX and 1 <= segment <= _I64_MAX
+                     and 1 <= count <= _MAX_ARCHIVE_RECEIPTS and count == last - first + 1
+                     and wrappers > 0 and indexes >= count and 182 <= envelope <= 198
+                     and size == wrappers + indexes + envelope <= _MAX_INDEX_BYTES
+                     and 0 < utc <= _MAX_UTC_US)
+    return HostStoreReceiptArchiveCheckpointV1(
+        segment_id=segment, first_receipt_ordinal=first, last_receipt_ordinal=last, receipt_count=count,
+        canonical_receipt_byte_count=wrappers, canonical_archive_index_byte_count=indexes,
+        canonical_archive_envelope_byte_count=envelope, receipt_array_root_sha256=receipt_root,
+        prior_segment_sha256=prior_root, archived_head_receipt_sha256=head, archive_content_sha256=content,
+        archive_byte_count=size, archive_state="SEALED", sealed_at_utc_us=utc, segment_sha256=segment_root,
+    )
+
+
+def _history_sealed_segments(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, lookups: _HistoryLookupV1, fold: _WriterBootFold,
+) -> tuple[tuple[HostStoreReceiptArchiveSegmentV1, ...], _SegmentScan]:
+    """从实际 P15、原实物和原四域逐段核验全部 SEALED。
+
+    Args:
+        held: 私有实际 SQLite/FD 同作用域。
+        lookups: 从已验证段提取的短定位，不暴露部分结果。
+        fold: 基于实际 UTC 和 boot 的同一全链折叠。
+    Returns:
+        所有不可变实物段和与其连接的待验活段 scanner。
+    Raises:
+        ValueError: 任一物理路径、P15、链、时钟或索引不一致。
+    """
+    archives: list[HostStoreReceiptArchiveSegmentV1] = []
+    scan = _scan_from_prior(())
+    writer = held.writer
+    with _history_cursor_v1(held) as cursor:
+        for row in cursor.execute(_HISTORY_P15_SQL, (writer.active_segment_id,)):
+            held._verify_lifetime()
+            checkpoint = _history_checkpoint(cast(tuple[HostStoreReceiptScalarV1, ...], row))
+            _history_require(
+                checkpoint.segment_id == scan.segment_id < writer.active_segment_id
+                and checkpoint.first_receipt_ordinal == scan.head.ordinal + 1
+                and checkpoint.prior_segment_sha256 == scan.prior_root.hex(),
+            )
+            raw = held._inspector.read_segment(
+                checkpoint.segment_id, bytes.fromhex(checkpoint.segment_sha256), checkpoint.archive_byte_count,
+            )
+            verified = _verify_archive_in_scan(raw, checkpoint, scan)
+            proof = verified._proof
+            if proof is None:
+                raise _HostStoreReceiptHistoryIntegrityError()
+            fold.extend(proof.clock_facts)
+            _history_require(checkpoint.receipt_count >= 2)
+            for member in proof.history:
+                held._verify_lifetime()
+                lookups.add(
+                    member.ref,
+                    finalize=checkpoint.segment_id > 1 and member.ref.ordinal == checkpoint.first_receipt_ordinal,
+                    prepare=member.ref.ordinal == checkpoint.last_receipt_ordinal,
+                )
+            last = proof.history[-1]
+            _history_check_prepare(
+                HostStoreReceiptArchiveSerializerV1.decode_receipt(raw[last.span.start:last.span.end]),
+                proof.tail_prefix, segment=checkpoint.segment_id, first=checkpoint.first_receipt_ordinal,
+                prior_root=scan.prior_root, manifest=last.ref.post_manifest_sha256,
+            )
+            archives.append(verified)
+            # 只转移已核祖先身份及键；逐段大字节仅由实际原缓冲持有。
+            scan = _SegmentScan(
+                scan.segment_id + 1, bytes.fromhex(verified.segment_sha256), scan.head, scan.begins, scan.keys,
+            )
+    _history_require(
+        scan.segment_id == writer.active_segment_id
+        and scan.head.ordinal + 1 == writer.active_segment_first_receipt_ordinal
+        and scan.prior_root == writer.receipt_archive_root_sha256,
+    )
+    return tuple(archives), scan
+
+
+def _history_check_prepare(
+    tail: HostStoreOperationReceiptV1, prefix: _HistoryPrefixMeasure, *,
+    segment: int, first: int, prior_root: bytes, manifest: bytes,
+) -> None:
+    """用实际前缀计量及直接前驱验证原 PREPARE 完整规范字节。
+
+    Args:
+        tail: 当前段真实末条，整条 A0 已核。
+        prefix: 同一段尾前实测链头与四个计量。
+        segment: 已核实际段号。
+        first: 已核该段第一条全局序号。
+        prior_root: 从实际前一封档或原 seed 取得的归档根。
+        manifest: 同次已核 PREPARE 前后必须一致的 M。
+    Returns:
+        无。历史 sealed 不推导未留存的原 writer T。
+    Raises:
+        ValueError: PREPARE 请求/结果或证据前缀不合。
+    """
+    predecessor = prefix.head
+    _history_require(predecessor.ordinal >= first)
+    request, _ = _validate_rotation_prepare_receipt_v1(tail)
+    expected = _HostStoreReceiptRotationPrepareRequestV1(
+        segment_id=segment, first_receipt_ordinal=first,
+        pre_writer_epoch=predecessor.ordinal, prior_receipt_sha256=predecessor.receipt_hash,
+        prior_canonical_receipt_byte_count=prefix.wrapper_bytes,
+        prior_canonical_archive_index_byte_count=prefix.index_bytes,
+        prior_operation_member_count=prefix.operation_count, prior_status_member_count=prefix.status_count,
+        prior_archive_root_sha256=prior_root, current_activation_manifest_sha256=manifest,
+        prior_boot_id=predecessor.boot_id,
+    )
+    _history_require(request == expected)
+
+
+def _history_live_segment(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, scan: _SegmentScan, lookups: _HistoryLookupV1,
+    fold: _WriterBootFold,
+) -> None:
+    """顺序核验真实物理活段且不按 segment 筛掉异常残留。
+
+    Args:
+        held: 实际已固定的物理 SQLite 读根。
+        scan: 同一历史前缀已核并进入活段的原 scanner。
+        lookups: 从全链产生的受证短定位。
+        fold: 同一次全链持久时钟折叠。
+    Returns:
+        全部活段证据与原 W19 相同；ROTATING 同时核最后 PREPARE。
+    Raises:
+        ValueError: 任一实际物理索引、回执、前驱、计数或时钟失配。
+    """
+    writer = held.writer
+    count = writer.active_segment_receipt_count
+    rotating = writer.receipt_rotation_state == _ROTATION_WRITER_ROTATING
+    seen = 0
+    with _history_cursor_v1(held) as cursor:
+        for raw in cursor.execute(_ROTATION_LIVE_SQL, (count + 1,)):
+            held._verify_lifetime()
+            seen += 1
+            _history_require(seen <= count)
+            physical = cast(tuple[HostStoreReceiptScalarV1, ...], raw)
+            receipt = _history_read_live_a0(physical, scan)
+            ref = _history_receipt_ref(receipt)
+            prepare = rotating and seen == count
+            lookups.add(ref, finalize=seen == 1 and writer.active_segment_id > 1, prepare=prepare)
+            if prepare:
+                _history_check_prepare(
+                    receipt, _history_prefix_measure(scan), segment=writer.active_segment_id,
+                    first=writer.active_segment_first_receipt_ordinal,
+                    prior_root=writer.receipt_archive_root_sha256, manifest=writer.activation_manifest_sha256,
+                )
+                _history_require(writer.last_transaction_sha256 == _host_store_rotation_prepare_transaction_sha256_v1(
+                    ref.receipt_sha256, writer.last_clock_monotonic_us,
+                ))
+            scan.append(receipt, local=seen, wrapper_size=cast(int, physical[_OPEN_APPEND_WRAPPER_COLUMN]))
+            scan.require_member_budget()
+            fold.observe(scan.head.boot_id, cast(int, receipt.body.fields[_ReceiptKey.COMMITTED_AT_UTC_US]))
+            del receipt
+    _history_require(seen == count and not fold.boot_invalid and (
+        scan.head.ordinal, scan.head.receipt_hash, scan.head.boot_id, fold.current_boot, fold.last_utc_us,
+        scan.wrapper_bytes, scan.index_bytes,
+    ) == (
+        writer.writer_epoch, writer.receipt_chain_head_sha256, writer.boot_id, writer.boot_id,
+        writer.last_committed_utc_us, writer.active_segment_canonical_byte_count,
+        writer.active_segment_archive_index_byte_count,
+    ))
+    _history_require(scan.wrapper_bytes + scan.index_bytes
+                     + _archive_outer_bytes(count, len(scan.groups[1]), len(scan.groups[2])) <= _MAX_INDEX_BYTES)
+
+
+def _history_admin_transform(
+    original: HostStoreOperationReceiptV1, previous: HostStoreOperationReceiptV1,
+    init_result: HostStoreAdminInitializedResultV1, init_raw: bytes, scope_sha: bytes, *,
+    ordinal: _AdminTransformOrdinal, previous_bitmap: int,
+) -> _HostStoreAdminTransformResultV1:
+    """从真实历史 A0 核验一笔 defining ADMIN 与原前驱和 prior bytes。
+
+    Args:
+        original: 此阶段的实际原 committed A0。
+        previous: 同一全链中的原定义前驱。
+        init_result: 已核原 INITIALIZED 业务事实。
+        init_raw: 原不变 INIT320 持久字节。
+        scope_sha: 当前真实持有的维护范围摘要。
+        ordinal: 真实原阶段。
+        previous_bitmap: 从 prior defining 链独立查得的位图。
+    Returns:
+        独立核验全部保留字节和摘要关联后的原结果。
+    Raises:
+        ValueError: 原阶段、请求、报告、结果或 A0 重新封存不一致。
+    """
+    fields = original.body.fields
+    prior = previous.body.fields
+    request = _decode_host_store_admin_transform_request_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]))
+    result = _decode_host_store_admin_transform_result_v1(_admin_pending_receipt_result_v1(original))
+    operation, _, before, after = _admin_transform_spec_v1(ordinal)
+    prior_raw = _admin_pending_receipt_result_v1(previous)
+    prior_manifest = cast(bytes, prior[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256])
+    previous_sha = bytes.fromhex(previous.receipt_sha256)
+    if ordinal == 3 and request.prior_stage_bytes != prior_raw:
+        historical = _decode_host_store_admin_transform_readback_v1(request.prior_stage_bytes)
+        verify = _HostStoreAdminTransformRequestV1(
+            init_result.cutover_execution_id, 2, _ADMIN_VERIFY, scope_sha, init_result.prepared_record_sha256,
+            sha256(init_raw).digest(), 1, 2, previous_sha, previous_bitmap, previous_bitmap,
+            prior_manifest, prior_manifest, init_raw,
+        )
+        prior_raw = _admin_pending_readback_v1(verify, historical.current_capability_record_sha256, previous)
+    expected = _HostStoreAdminTransformRequestV1(
+        init_result.cutover_execution_id, ordinal, _ADMIN_FIRST, scope_sha, init_result.prepared_record_sha256,
+        sha256(prior_raw).digest(), 1, ordinal - 1, previous_sha, before, after,
+        prior_manifest, result.post_manifest_sha256, prior_raw,
+    )
+    _history_require(previous_bitmap == before and request == expected and (
+        result.execution_id, result.ordinal, result.transform_id, result.prior_stage_result_sha256,
+        result.prior_defining_segment, result.prior_defining_ordinal, result.prior_defining_sha256,
+        result.pre_bitmap, result.post_bitmap, result.pre_manifest_sha256, result.post_manifest_sha256,
+        result.request_sha256, result.prepared_sha256,
+    ) == (
+        expected.execution_id, ordinal, operation, expected.prior_stage_result_sha256, 1, ordinal - 1,
+        previous_sha, before, after, prior_manifest, expected.post_manifest_sha256,
+        sha256(_encode_host_store_admin_transform_request_v1(expected)).digest(), expected.prepared_sha256,
+    ))
+    sample = HostStoreClockSampleV1(
+        cast(bytes, fields[_ReceiptKey.POST_BOOT_ID]), cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US]),
+        result.owner_monotonic_us,
+    )
+    _history_require(original == HostStoreReceiptArchiveSerializerV1.seal(
+        _admin_pending_body_v1(expected, result, previous, sample),
+    ))
+    return result
+
+
+def _history_verify_defining(owner: _OwnedHostStoreReceiptHistoryV1) -> None:
+    """只把真正的最新 ADMIN 定义链绑定到 W19 的 locator、M、位图。
+
+    Args:
+        owner: 已完整验证物理链且尚未交给调用方的同作用域 owner。
+    Returns:
+        原 epoch0 种子或独立查证的最新定义与持久 W19 相同。
+    Raises:
+        ValueError: 非原 INIT、变换序列、原报告、M 或定义位置漂移。
+    """
+    writer = owner.writer
+    if writer.writer_epoch == 0:
+        _history_require(writer._values() == _SEED and not owner._lookups.ordinals)
+        return
+    root = owner._lookups.ordinals[0]
+    init = owner._read_ref(root).receipt
+    initial = _open_append_first_admin_result(init)
+    request = decode_host_store_admin_initialize_request_v1(
+        cast(bytes, init.body.fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]),
+    )
+    scope_sha = bytes.fromhex(owner._snapshot._scope.scope.scope_sha256)
+    _history_require(root.segment_id == 1 and request.established_scope_sha256 == scope_sha)
+    expected = _first_admin_writer_after_v1(init, writer.last_clock_monotonic_us if writer.writer_epoch == 1 else 0)
+    previous = init
+    init_raw = _admin_pending_receipt_result_v1(init)
+    previous_result = None
+    for ordinal in (2, 3):
+        if len(owner._lookups.ordinals) < ordinal:
+            break
+        ref = owner._lookups.ordinals[ordinal - 1]
+        if ref.operation[0] != _HISTORY_ADMIN_OPERATIONS[ordinal - 1]:
+            break
+        original = owner._read_ref(ref).receipt
+        result = _history_admin_transform(
+            original, previous, initial, init_raw, scope_sha,
+            ordinal=cast(_AdminTransformOrdinal, ordinal), previous_bitmap=expected.transform_bitmap,
+        )
+        if previous_result is not None:
+            _history_require(previous_result.post_root_sha256 == result.pre_root_sha256
+                             and (expected.boot_id != original.body.fields[_ReceiptKey.POST_BOOT_ID]
+                                  or result.owner_monotonic_us >= expected.last_clock_monotonic_us))
+        expected = _admin_pending_after_writer_v1(expected, original, result)
+        previous, previous_result = original, result
+    _history_require((
+        writer.defining_receipt_segment_id, writer.defining_receipt_ordinal, writer.defining_receipt_sha256,
+        writer.transform_bitmap, writer.activation_manifest_sha256,
+    ) == (
+        expected.defining_receipt_segment_id, expected.defining_receipt_ordinal, expected.defining_receipt_sha256,
+        expected.transform_bitmap, expected.activation_manifest_sha256,
+    ))
+    if writer.writer_epoch == expected.writer_epoch:
+        _history_require(writer == expected)
+
+
+@contextmanager
+def _hold_host_store_receipt_history_v1(
+    workspace_root: str, *, deadline_monotonic_ns: int,
+) -> Iterator[_OwnedHostStoreReceiptHistoryV1]:
+    """同一实际 generation/SQLite/FD 寿命中验证全历史后交付私有查找。
+
+    Args:
+        workspace_root: 原 broker 的规范实际 workspace。
+        deadline_monotonic_ns: 覆盖本次原读取和退出重核的绝对单调截止。
+    Yields:
+        唯一已完全核验的实际历史 owner。
+    Raises:
+        ValueError: 实际源、原回执、读根、资源或 ROTATING 证据无法交付。
+    """
+    with _hold_host_store_receipt_history_snapshot_v1(
+        workspace_root, deadline_monotonic_ns=deadline_monotonic_ns,
+    ) as held:
+        limit = sqlite3.SQLITE_LIMIT_LENGTH
+        connection = held._connection
+        original_limit = connection.getlimit(limit)
+        connection.setlimit(limit, min(original_limit, _HISTORY_SQLITE_ROW_LIMIT))
+        try:
+            lookups, fold = _HistoryLookupV1(), _WriterBootFold()
+            archives, scan = _history_sealed_segments(held, lookups, fold)
+            _history_live_segment(held, scan, lookups, fold)
+            owner = _OwnedHostStoreReceiptHistoryV1(held, archives, scan, lookups)
+            try:
+                _history_verify_defining(owner)
+                if held.writer.receipt_rotation_state != _ROTATION_WRITER_ROTATING:
+                    yield owner
+                    return
+            finally:
+                owner._discard_evidence()
+        except (HostStoreOperationReadError, _HostStoreOpenAppendError, _CutoverAdminGuardError):
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+        except OSError as error:
+            if error.errno in (ENOMEM, EMFILE, ENFILE):
+                raise _HostStoreReceiptHistoryResourceError() from None
+            raise
+        finally:
+            connection.setlimit(limit, original_limit)
+    # 对合法 ROTATING 仍执行 S1 正常物理退出与 inspector FINISH 重核。
+    raise _HostStoreReceiptHistoryBusyError("ROTATING")
