@@ -1018,6 +1018,11 @@ def _run_e2_child_case(workspace: Path, case: str) -> None:
         lease.close()
         control.close()
         return
+    if case in _E2_CURRENT_ADMIN_CASES:
+        _e2_current_admin_case(workspace, case, owner, lease, ready, scope)
+        lease.close()
+        control.close()
+        return
     if case.startswith("e2-pause-"):
         _e2_install_barrier(native, case.removeprefix("e2-pause-"))
     times = (
@@ -1818,6 +1823,8 @@ class _E2RacingClock(_E2Clock):
         scope: p0.HostStoreMaintenanceScopeV1,
         ready: l0.p.HostStoreCutoverOuterReadyV2,
         kind: str,
+        *,
+        times: tuple[int, ...] = (10,),
     ) -> None:
         """绑定本case对象。
 
@@ -1826,12 +1833,13 @@ class _E2RacingClock(_E2Clock):
             scope: 实际范围。
             ready: 实际外层。
             kind: 合成漂移种类。
+            times: 本次发生合成漂移的读数。
         Returns:
             无。
         Raises:
             无。
         """
-        super().__init__(workspace, (10,), "d" * 64, "")
+        super().__init__(workspace, times, "d" * 64, "")
         self.scope, self.ready, self.kind = scope, ready, kind
 
     def now_monotonic_ns(self) -> int:
@@ -3434,6 +3442,145 @@ def test_e2_actual_closed_api_and_graph_hostiles(tmp_path: Path, case: str) -> N
         AssertionError: 实际行为不符。
     """
     assert "RESULT " in l0._child(tmp_path, case).stdout
+
+
+_E2_CURRENT_ADMIN_CASES = tuple(
+    "e2-current-admin-" + name
+    for name in (
+        "at-sample2", "before-expiry", "allocation-missing", "partial", "terminal", "counter",
+        "marker-missing", "marker-changed", "target-changed", "marker-during-clock",
+        "before-sample2", "expired", "other-clock-epoch", "malformed-clock-epoch",
+        "clock-epoch-exception", "clock-now-exception", "bool-clock",
+    )
+)
+
+
+def _e2_current_admin_case(
+    workspace: Path, case: str, owner: e.HostStoreQuiescenceEvidenceOwnerV2,
+    lease: l0.p.HostStoreCutoverControlLeaseV2, ready: l0.p.HostStoreCutoverOuterReadyV2,
+    scope: p0.HostStoreMaintenanceScopeV1,
+) -> None:
+    """从真实持久图与标记验证当前停写证据，观测 SQL 及目标是否打开。
+
+    Args:
+        workspace: 本 case 独占的合成物理根。
+        case: 原始阈值或单一真实状态变化。
+        owner: 真实 L0 绑定的 E2 owner。
+        lease: 同一保持登记的原 L0 租约。
+        ready: 真实提交后回读的 PREPARED 聚合。
+        scope: 此 case 的实际目标槽位。
+    Returns:
+        无。输出仅含本 case 的结构化验收事实。
+    Raises:
+        AssertionError: 状态、时钟、打开边界或 SQL 写入与预期不符。
+    """
+    name = case.removeprefix("e2-current-admin-")
+    native = lease._connection()
+    state: e.HostStoreQuiescenceEvidenceStateV2 | None = None
+    if name != "allocation-missing":
+        target = {"terminal": "REQUEST_BOUND", "partial": "SAMPLE2_PUBLISHED"}.get(name, "ATTESTATION_PUBLISHED")
+        state = _e2_seed_state(workspace, owner, ready, target)
+    if name == "terminal":
+        assert state is not None and state.binding is not None
+        owner.terminalize_quiescence_evidence_v2(
+            binding_sha256=state.binding.binding_sha256, reason="OPERATOR_ABORT", expected_state="REQUEST_BOUND",
+            expected_state_sha256=state.binding.binding_sha256,
+        )
+    if name == "counter":
+        native.execute(
+            "UPDATE quiescence_scope_counter_v2 SET last_epoch=last_epoch+1 WHERE scope_sha256=?", (scope.scope_sha256,),
+        )
+    if name in ("marker-missing", "marker-changed", "target-changed"):
+        _e2_mutate_physical(scope, ready, "target" if name == "target-changed" else name.removeprefix("marker-"))
+    final = None if state is None else state.final
+    sample2 = -1 if final is None else p0.decode_host_store_legacy_writer_quiescence_v1(
+        final.readback_bytes,
+    ).sample2_monotonic_ns
+    expires = ready.preparation.expires_monotonic_ns
+    now = {
+        "before-expiry": expires - 1, "before-sample2": sample2 - 1, "expired": expires, "bool-clock": True,
+    }.get(name, sample2)
+    epoch = "e" * 64 if name == "other-clock-epoch" else ready.preparation.monotonic_epoch_identity_sha256
+    special_clock = {
+        "malformed-clock-epoch": "e2-initial-epoch-malformed",
+        "clock-epoch-exception": "e2-initial-epoch-exception",
+        "clock-now-exception": "e2-initial-now-exception",
+    }.get(name, "")
+    clock = (
+        _E2RacingClock(workspace, scope, ready, "missing", times=(now,))
+        if name == "marker-during-clock" else _E2Clock(workspace, (now,), epoch, special_clock)
+    )
+    before = _e2_snapshot(native)
+    changes = native.total_changes
+    statements: list[str] = []
+    original_connect = sqlite3.connect
+    new_opens = 0
+
+    def probe_connect(
+        database: Path | str, *, timeout: float = 5.0,
+        isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED", uri: bool = False,
+    ) -> sqlite3.Connection:
+        """允许原内存目录基准，拒绝任何新增持久库连接。"""
+        nonlocal new_opens
+        if database == ":memory:":
+            return original_connect(database, timeout=timeout, isolation_level=isolation_level, uri=uri)
+        new_opens += 1
+        raise AssertionError("current attestation must use the existing metadata connection")
+
+    native.set_trace_callback(statements.append)
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(sqlite3, "connect", probe_connect)
+            if name in ("at-sample2", "before-expiry"):
+                assert final is not None
+                observed, publication = owner._read_current_admin_attestation_v2(monotonic_clock=clock)
+                assert observed == ready and publication == final
+            elif name in ("allocation-missing", "partial", "terminal", "counter"):
+                detail = {
+                    "allocation-missing": "STATE_KEY_CONFLICT", "partial": "STATE_ORDER_INVALID",
+                    "terminal": "STATE_ORDER_INVALID", "counter": "SCOPE_COUNTER_REGRESSION",
+                }[name]
+                with pytest.raises(e.HostStoreQuiescenceEvidenceErrorV2, match=detail):
+                    owner._read_current_admin_attestation_v2(monotonic_clock=clock)
+            elif name in ("marker-missing", "marker-changed", "target-changed", "marker-during-clock"):
+                with pytest.raises(l0.p.HostStoreCutoverOuterErrorV2, match="TARGET_IDENTITY_INVALID"):
+                    owner._read_current_admin_attestation_v2(monotonic_clock=clock)
+            else:
+                with pytest.raises(RuntimeError, match="^F0_CORE_QUIESCENCE_ADMIN_CLOCK_INVALID$"):
+                    owner._read_current_admin_attestation_v2(monotonic_clock=clock)
+    finally:
+        native.set_trace_callback(None)
+    assert sqlite3.connect is original_connect and new_opens == 0
+    assert native is lease._connection() and not native.in_transaction
+    assert native.total_changes == changes and _e2_snapshot(native) == before
+    assert statements.count("BEGIN IMMEDIATE") == 1
+    settlement = "COMMIT" if name in ("at-sample2", "before-expiry") else "ROLLBACK"
+    assert [statement for statement in statements if statement in ("COMMIT", "ROLLBACK")] == [settlement]
+    assert not any(statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")) for statement in statements)
+    assert clock.waits == 0
+    if name in ("allocation-missing", "partial", "terminal", "counter", "marker-missing", "marker-changed", "target-changed"):
+        assert (clock.epochs, clock.nows) == (0, 0)
+    elif name in ("other-clock-epoch", "malformed-clock-epoch", "clock-epoch-exception"):
+        assert (clock.epochs, clock.nows) == (1, 0)
+    else:
+        assert (clock.epochs, clock.nows) == (1, 1)
+    print("RESULT " + json.dumps({"case": case, "zero_dml": True, "target_open_count": new_opens}), flush=True)
+
+
+@pytest.mark.parametrize("case", _E2_CURRENT_ADMIN_CASES)
+def test_e2_current_admin_uses_only_held_durable_evidence(tmp_path: Path, case: str) -> None:
+    """现时证明必须从同一真实副库读出，并与原准备和时钟对应。
+
+    Args:
+        tmp_path: 本 case 合成工作区。
+        case: 对应的原读取或单一负例。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原生子进程观察到写入、开库或判定漂移。
+    """
+    completed = l0._child(tmp_path, case)
+    assert '"zero_dml": true, "target_open_count": 0' in completed.stdout
 
 
 _E2_WRITER_CASES = tuple(

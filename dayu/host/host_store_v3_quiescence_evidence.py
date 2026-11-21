@@ -57,6 +57,7 @@ _HASH = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _RAW16 = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 _B64U = re.compile(r"[A-Za-z0-9_-]*\Z", re.ASCII)
 _INVALID = "V2 证据字节无效"
+_ADMIN_CLOCK_INVALID = "F0_CORE_QUIESCENCE_ADMIN_CLOCK_INVALID"
 _LiteralT = TypeVar("_LiteralT", bound=str)
 
 _EvidenceErrorCodeV2: TypeAlias = Literal[
@@ -2251,6 +2252,53 @@ class HostStoreQuiescenceEvidenceOwnerV2:
                 raise _recovery("PREDECESSOR_HASH_MISMATCH")
             self._current(db, state.allocation)
             return state
+
+    def _read_current_admin_attestation_v2(
+        self, *, monotonic_clock: HostStoreQuiescenceMonotonicClockV1,
+    ) -> tuple[HostStoreCutoverOuterReadyV2, HostStoreQuiescenceAttestationPublicationV2]:
+        """沿原 L0 租约冷读当前仍有效的完整停写证明。
+
+        Args:
+            monotonic_clock: 同一父使用的停写时钟，读取与 PREPARED 同代的当前时间。
+        Returns:
+            实际持久 READY 和原 ATTESTATION 发布。返回前已退出副库短事务。
+        Raises:
+            HostStoreCutoverOuterErrorV2: 原租约无效或现时 READY、标记、范围不符。
+            HostStoreQuiescenceEvidenceErrorV2: 图缺失、未发布完整证明或已不是当前 epoch。
+            RuntimeError: 当前时钟代或时刻无法证明。
+        """
+        transaction = self._check_lease()
+        key = build_quiescence_attempt_key_v2(
+            scope_sha256=self._scope.scope_sha256, outer_attempt_id=self._outer.request.outer_attempt_id,
+        )
+        with transaction as db:
+            self._selected()
+            state = self._load(db, key.attempt_key_sha256)
+            publication = state.final
+            if state.state != "ATTESTATION_PUBLISHED" or publication is None or state.terminal is not None:
+                raise _recovery("STATE_ORDER_INVALID")
+            self._current(db, state.allocation)
+            readback = decode_host_store_legacy_writer_quiescence_v1(publication.readback_bytes)
+            if (
+                readback.writer_count != 0
+                or readback.admission_block_epoch != state.allocation.admission_block_epoch
+                or readback.record_sha256 != publication.readback_semantic_sha256
+            ):
+                raise _recovery("PUBLIC_TRANSITION_BYTES_INVALID")
+            preparation = self._outer.preparation
+            try:
+                epoch = monotonic_clock.monotonic_epoch_identity_sha256()
+                now = (
+                    monotonic_clock.now_monotonic_ns()
+                    if type(epoch) is str and epoch == preparation.monotonic_epoch_identity_sha256 else None
+                )
+            except Exception:
+                raise RuntimeError(_ADMIN_CLOCK_INVALID) from None
+            if type(now) is not int or not readback.sample2_monotonic_ns <= now < preparation.expires_monotonic_ns:
+                raise RuntimeError(_ADMIN_CLOCK_INVALID)
+            # 可信时钟调用返回后再复核实际标记，避免把此前的 ACTIVE 当成现时状态。
+            self._physical()
+            return self._outer, publication
 
 
 _ObservedStatus: TypeAlias = Literal["UNOBSERVED", "RETURNED_VALID", "RETURNED_INVALID", "RAISED"]
