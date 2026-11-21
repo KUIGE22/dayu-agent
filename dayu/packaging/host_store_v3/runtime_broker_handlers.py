@@ -1,6 +1,7 @@
 """Host V3 中心 broker 的私有读取和切换传输原语。"""
 
 import fcntl
+import json
 import os
 import select
 import socket
@@ -13,11 +14,11 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from math import isfinite
 from pathlib import Path
 from struct import Struct, pack
-from threading import Lock
+from threading import Lock, get_ident
 from typing import Callable, Generator, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
@@ -55,14 +56,23 @@ from dayu.host.host_store_legacy_backup import (
     _load_verified_preimage,
     write_or_verify_legacy_host_store_backup,
 )
-from dayu.host.host_store_legacy_content import LegacyHostStoreContentRoots
+from dayu.host.host_store_legacy_content import (
+    LegacyHostStoreContentRoots,
+    _TABLES as _LEGACY_TABLES,
+    _table_columns,
+    _table_content_root,
+)
 from dayu.host.host_store_legacy_normalization_receipt import LegacyMigrationReceiptScope, _legacy_database_path
-from dayu.host.host_store_legacy_preflight import preflight_legacy_host_store
+from dayu.host.host_store_legacy_preflight import _DOCUMENT_BYTES, _unique_json_object, preflight_legacy_host_store
 from dayu.host.host_store_legacy_rebuild import (
+    _FIRST_ADMIN_NONEMPTY_SQL,
     _observe_first_admin_legacy_projection_v1,
+    _verify_new_fields,
     prepare_legacy_host_store_v3_upgrade,
 )
+from dayu.host.prepared_turn import PendingTurnSnapshotValue
 from dayu.host.host_store_schema import (
+    HOST_STORE_USER_VERSION,
     HostStoreSchemaError,
     LegacyHostStoreCatalog,
     _tuple_cursor,
@@ -122,6 +132,22 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreWriterStateReadRequestV1,
     HostStoreWriterStateReadResponseV1,
     WriterRecordV1,
+    _ADMIN_TRANSFORM_APPLIED,
+    _ADMIN_TRANSFORM_CAPABILITY,
+    _ADMIN_TRANSFORM_NOOP,
+    _AdminTransformOperation,
+    _AdminTransformOrdinal,
+    _AdminTransformPurpose,
+    _HostStoreAdminTransformReadbackV1,
+    _HostStoreAdminTransformRequestV1,
+    _HostStoreAdminTransformResultV1,
+    _admin_transform_spec_v1,
+    _decode_host_store_admin_transform_readback_v1,
+    _decode_host_store_admin_transform_request_v1,
+    _decode_host_store_admin_transform_result_v1,
+    _encode_host_store_admin_transform_readback_v1,
+    _encode_host_store_admin_transform_request_v1,
+    _encode_host_store_admin_transform_result_v1,
     _FIRST_SEND_OPERATION,
     _HostStoreFirstSendIntentRequestV1,
     _I64_MAX,
@@ -1421,7 +1447,7 @@ class _CutoverAdminGuardError(RuntimeError):
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class HostStoreAdminOneShotCapabilityV2:
-    """ordinal 1 签发记录的完整不可变字节前像。"""
+    """三段原签发记录共用的完整不可变字节前像。"""
 
     schema: Literal[2]
     cutover_execution_id: bytes
@@ -1431,10 +1457,10 @@ class HostStoreAdminOneShotCapabilityV2:
     authenticated_peer_class: Literal["CUTOVER_ADMIN"]
     unit_label: Literal["CUTOVER_ADMIN_CLIENT"]
     unit_build_sha256: bytes
-    admin_sequence_ordinal: Literal[1]
-    operation_id: Literal["ADMIN_INITIALIZE_OR_VERIFY_V3"]
-    purpose_code: Literal["HOST_STORE_INITIALIZE"]
-    capability_code: Literal["ADMIN_INITIALIZE"]
+    admin_sequence_ordinal: Literal[1, 2, 3]
+    operation_id: Literal["ADMIN_INITIALIZE_OR_VERIFY_V3"] | _AdminTransformOperation
+    purpose_code: Literal["HOST_STORE_INITIALIZE"] | _AdminTransformPurpose
+    capability_code: Literal["ADMIN_INITIALIZE", "ADMIN_TRANSFORM"]
     prior_stage_result_sha256: bytes
     prior_receipt_ordinal: int
     prior_receipt_sha256: bytes
@@ -1512,13 +1538,11 @@ def _admin_record_values(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_Ad
     _admin_require(type(record) is HostStoreAdminOneShotCapabilityV2)
     _admin_require(
         _in_range(record.schema, _ADMIN_SCHEMA, _ADMIN_SCHEMA)
-        and _in_range(record.admin_sequence_ordinal, _ADMIN_ORDINAL, _ADMIN_ORDINAL)
+        and _in_range(record.admin_sequence_ordinal, _ADMIN_ORDINAL, 3)
         and all(
             type(value) is str and value == expected
             for value, expected in (
                 (record.authenticated_peer_class, _ADMIN_PEER), (record.unit_label, _ADMIN_UNIT),
-                (record.operation_id, _ADMIN_OPERATION), (record.purpose_code, _ADMIN_PURPOSE),
-                (record.capability_code, _ADMIN_CAPABILITY),
             )
         )
         and record.consumed is False
@@ -1538,7 +1562,29 @@ def _admin_record_values(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_Ad
         and _in_range(record.expires_monotonic_us, record.issued_monotonic_us + 1, _I64_MAX)
         and record.expires_monotonic_us - record.issued_monotonic_us <= _ADMIN_WINDOW_CAP_US
     )
-    if record.prior_receipt_ordinal == 0:
+    if record.admin_sequence_ordinal != _ADMIN_ORDINAL:
+        operation, purpose, before, after = _admin_transform_spec_v1(record.admin_sequence_ordinal)
+        _admin_require(
+            all(type(value) is str for value in (record.operation_id, record.purpose_code, record.capability_code))
+            and (record.operation_id, record.purpose_code, record.capability_code) == (operation, purpose, _ADMIN_TRANSFORM_CAPABILITY)
+            and record.prior_receipt_ordinal > 0
+            and _admin_nonzero_sha(record.prior_stage_result_sha256) and _admin_nonzero_sha(record.prior_receipt_sha256)
+            and (
+                (record.prior_transform_bitmap, record.expected_post_transform_bitmap) == (before, after)
+                or (record.prior_transform_bitmap == record.expected_post_transform_bitmap
+                    and record.prior_transform_bitmap & after == after
+                    and record.pre_static_activation_sha256 == record.post_static_activation_sha256)
+            )
+        )
+    else:
+        _admin_require(all(
+            type(actual) is str and actual == expected
+            for actual, expected in (
+                (record.operation_id, _ADMIN_OPERATION), (record.purpose_code, _ADMIN_PURPOSE),
+                (record.capability_code, _ADMIN_CAPABILITY),
+            )
+        ))
+    if record.admin_sequence_ordinal == _ADMIN_ORDINAL and record.prior_receipt_ordinal == 0:
         _admin_require(
             _is_bytes(record.prior_stage_result_sha256, 32) and record.prior_stage_result_sha256 == _ADMIN_ZERO_SHA
             and _is_bytes(record.prior_receipt_sha256, 32) and record.prior_receipt_sha256 == _ADMIN_ZERO_SHA
@@ -1546,7 +1592,7 @@ def _admin_record_values(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_Ad
             and (record.expected_post_transform_bitmap != 0
                  or record.pre_static_activation_sha256 == record.post_static_activation_sha256)
         )
-    else:
+    elif record.admin_sequence_ordinal == _ADMIN_ORDINAL:
         _admin_require(
             _admin_nonzero_sha(record.prior_stage_result_sha256) and _admin_nonzero_sha(record.prior_receipt_sha256)
             and record.prior_transform_bitmap == record.expected_post_transform_bitmap
@@ -1642,11 +1688,30 @@ def _admin_semantic_key(record: HostStoreAdminOneShotCapabilityV2, record_sha256
     Raises:
         无。
     """
-    raw = _run_map((
-        1, record.cutover_execution_id, record.admin_sequence_ordinal, record_sha256,
+    return _admin_semantic_values_v2(
+        record.cutover_execution_id, record.admin_sequence_ordinal, record_sha256,
         record.nonce_sha256, record.operation_id, record.canonical_request_sha256,
-    ))
-    return _admin_digest(_ADMIN_SEMANTIC_DOMAIN, raw)
+    )
+
+
+def _admin_semantic_values_v2(
+    execution: bytes, ordinal: int, record_sha: bytes, nonce_sha: bytes, operation: str, request_sha: bytes,
+) -> bytes:
+    """按原域从当前签发或已读回历史关联复算语义键。
+
+    Args:
+        execution: 原 cutover 身份。
+        ordinal: 原阶段序号。
+        record_sha: 原完整能力记录摘要。
+        nonce_sha: 原现场 nonce 摘要。
+        operation: 精确阶段操作。
+        request_sha: 原规范请求摘要。
+    Returns:
+        与原 A0 一致的语义键。
+    Raises:
+        无。调用方核过全部序号及摘要。
+    """
+    return _admin_digest(_ADMIN_SEMANTIC_DOMAIN, _run_map((1, execution, ordinal, record_sha, nonce_sha, operation, request_sha)))
 
 
 def _host_store_admin_one_shot_semantic_key_v2(record: HostStoreAdminOneShotCapabilityV2) -> bytes:
@@ -4882,6 +4947,8 @@ class _FirstAdminHeldFilesV1:
     workspace_fd: int
     init_fd: int
     backup_identity: tuple[int, int, int, int, int, int]
+    backup_fd: int
+    main: _Binding
 
     def recheck(self) -> None:
         """核对当前持锁 FD、原数据库和 C 目录仍对应相同物理对象。
@@ -4894,8 +4961,24 @@ class _FirstAdminHeldFilesV1:
         """
         self.fence.recheck()
         self.db.revalidate()
+        self.main.verify()
         _first_admin_check_init_lock_v1(self.inputs, self.workspace_fd, self.init_fd)
-        _admin_require(self.backup_identity == _stat_identity(self.inputs.backup_directory.lstat()))
+        _admin_require(
+            self.backup_identity == _stat_identity(os.fstat(self.backup_fd))
+            == _stat_identity(self.inputs.backup_directory.lstat())
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AdminHeldExpectationV1:
+    """原 owner 从固定 cutover 和阶段期限投影的文件检查事实。"""
+
+    execution_id: bytes
+    established_scope_sha256: bytes
+    accepted_prepared_record_sha256: bytes
+    post_bitmap: int
+    post_manifest_sha256: bytes
+    expires_monotonic_us: int
 
 
 def _first_admin_check_init_lock_v1(inputs: _FirstAdminOwnerInputsV1, workspace_fd: int, fd: int) -> None:
@@ -4921,28 +5004,28 @@ def _first_admin_check_init_lock_v1(inputs: _FirstAdminOwnerInputsV1, workspace_
 
 
 def _first_admin_match_outer_target_v1(
-    inputs: _FirstAdminOwnerInputsV1, binding: _CutoverAdminOrdinal1BindingV2, workspace_fd: int,
+    inputs: _FirstAdminOwnerInputsV1, expected: _AdminHeldExpectationV1, workspace_fd: int,
 ) -> None:
     """将已有外层 request/PREPARED 谱系、静态 M 和实际文件身份逐值对应。
 
     Args:
         inputs: 同一父从原 outer reader 保留的上下文。
-        binding: 此次已按连接准入的原预计身份。
+        expected: 此次已被冻结的外层和阶段事实。
         workspace_fd: 已持有实际 workspace。
     Returns:
         无。核验本地固定字段，不构成安装或启动准入。
     Raises:
         _CutoverAdminGuardError: 目标、执行身份、M 或持久准备失配。
     """
-    request, scope, record = inputs.ready.request, inputs.maintenance, binding.record
+    request, scope = inputs.ready.request, inputs.maintenance
     target, accepted = request.target, request.accepted
     uid, gid = scope.expected_uid, scope.expected_gid
     manifest = StaticActivationRegistryV1(
         bytes.fromhex(accepted.static_schema_identity_sha256), bytes.fromhex(accepted.static_handler_identity_sha256),
-        bytes.fromhex(accepted.static_deployment_identity_sha256), record.expected_post_transform_bitmap,
+        bytes.fromhex(accepted.static_deployment_identity_sha256), expected.post_bitmap,
     ).manifest_sha256
     _admin_require(
-        request.outer_attempt_id == record.cutover_execution_id
+        request.outer_attempt_id == expected.execution_id
         and (sys.platform, target.os_family) in (("darwin", "MACOS"), ("linux", "LINUX"))
         and target.workspace_root == inputs.workspace
         and target.workspace_identity_sha256 == _directory_hash(inputs.workspace, os.fstat(workspace_fd), uid, gid)
@@ -4951,13 +5034,13 @@ def _first_admin_match_outer_target_v1(
         and target.parent_path == scope.canonical_parent_path
         and target.parent_identity_sha256 == scope.parent_identity_sha256
         and target.scope_sha256 == scope.scope_sha256
-        and manifest == record.post_static_activation_sha256
+        and manifest == expected.post_manifest_sha256
     )
 
 
 @contextmanager
 def _hold_first_admin_files_v1(
-    inputs: _FirstAdminOwnerInputsV1, binding: _CutoverAdminOrdinal1BindingV2,
+    inputs: _FirstAdminOwnerInputsV1, binding: _CutoverAdminOrdinal1BindingV2 | _AdminHeldExpectationV1,
 ) -> Iterator[_FirstAdminHeldFilesV1]:
     """持有实际同源文件、原 init flock 和独占代际围栏，按逆序关闭。
 
@@ -4976,7 +5059,12 @@ def _hold_first_admin_files_v1(
         and type(inputs.migration) is LegacyMigrationReceiptScope
     )
     inputs.ready.__post_init__()
-    expected, scope = binding.expected, inputs.maintenance
+    expected = binding if isinstance(binding, _AdminHeldExpectationV1) else _AdminHeldExpectationV1(
+        binding.record.cutover_execution_id, binding.expected.established_scope_sha256,
+        binding.expected.accepted_prepared_record_sha256, binding.record.expected_post_transform_bitmap,
+        binding.record.post_static_activation_sha256, binding.record.expires_monotonic_us,
+    )
+    scope = inputs.maintenance
     _admin_require(
         scope.canonical_db_path == build_host_store_default_path(inputs.workspace)
         and scope.scope_sha256 == expected.established_scope_sha256.hex()
@@ -4994,21 +5082,29 @@ def _hold_first_admin_files_v1(
         _admin_require(db.scope == scope and db.leaf is not None)
         # 规范路径的末两级目录恒为 workspace 下的 .dayu/host。
         workspace_fd = db.parent_bindings[-2][0]
-        _first_admin_match_outer_target_v1(inputs, binding, workspace_fd)
+        _first_admin_match_outer_target_v1(inputs, expected, workspace_fd)
         fd = os.open(_FIRST_ADMIN_INIT_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=workspace_fd)
         try:
             _first_admin_check_init_lock_v1(inputs, workspace_fd, fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            deadline = binding.record.expires_monotonic_us * _NS_PER_US
+            deadline = expected.expires_monotonic_us * _NS_PER_US
             with acquire_host_store_schema_generation_fence(
                 str(inputs.workspace), scope=scope, mode=HostStoreSchemaFenceMode.EXCLUSIVE, deadline_monotonic_ns=deadline,
             ) as fence:
-                held = _FirstAdminHeldFilesV1(
-                    inputs=inputs, db=db, fence=fence, workspace_fd=workspace_fd, init_fd=fd,
-                    backup_identity=_stat_identity(backup),
-                )
-                held.recheck()
-                yield held
+                with ExitStack() as files:
+                    main = _child_binding(
+                        db.parent_fd, scope.leaf_name, scope.expected_uid, scope.expected_gid,
+                        directory=False, private=True, create=False,
+                    )
+                    files.callback(os.close, main.fd)
+                    backup_fd = os.open(inputs.backup_directory, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+                    files.callback(os.close, backup_fd)
+                    held = _FirstAdminHeldFilesV1(
+                        inputs=inputs, db=db, fence=fence, workspace_fd=workspace_fd, init_fd=fd,
+                        backup_identity=_stat_identity(backup), backup_fd=backup_fd, main=main,
+                    )
+                    held.recheck()
+                    yield held
         finally:
             os.close(fd)
 
@@ -5484,6 +5580,1123 @@ def _read_cutover_admin_ordinal1_committed_v1(
         if state.phase == "IN_FLIGHT":
             state.invalidate()
         raise
+
+
+_ADMIN_PENDING_TABLE = "pending_conversation_turns"
+_ADMIN_PENDING_COLUMNS = (
+    "pending_turn_id", "session_id", "scene_name", "user_text", "source_run_id", "created_at", "updated_at",
+    "resumable", "state", "resume_source_json", "resume_attempt_count", "last_resume_error_message",
+    "pre_resume_state", "resume_lease_id", "metadata_json",
+)
+_ADMIN_PENDING_TEXT_INDEX = _ADMIN_PENDING_COLUMNS.index("resume_source_json")
+_ADMIN_PENDING_SQL = (
+    "SELECT " + ", ".join(_ADMIN_PENDING_COLUMNS) + " FROM main.pending_conversation_turns ORDER BY pending_turn_id COLLATE BINARY"
+)
+_ADMIN_PENDING_CAS_SQL = (
+    "UPDATE main.pending_conversation_turns SET resume_source_json=? WHERE pending_turn_id COLLATE BINARY = ?"
+    " AND resume_source_json COLLATE BINARY = ?"
+)
+_ADMIN_PENDING_ROOT_DOMAIN = b"DAYU_HOST_ADMIN_PENDING_ROWS_V1\0"
+_ADMIN_PENDING_TX_DOMAIN = b"DAYU_HOST_ADMIN_PENDING_TRANSFORM_TRANSACTION_V1\0"
+_ADMIN_LANE_OLD = "concurrency_lane"
+_ADMIN_LANE_NEW = "business_concurrency_lane"
+_ADMIN_OUTPUT_OLD = "max_output_tokens"
+_ADMIN_COMMIT_UNKNOWN = "HOST_STORE_ADMIN_PENDING_COMMIT_UNKNOWN"
+_AdminPendingRow = tuple[str | int | None, ...]
+_AdminPendingRows = tuple[_AdminPendingRow, ...]
+
+
+class _AdminPendingCommitUnknownError(RuntimeError):
+    """原生 COMMIT 已尝试且当前连接不能独立结算。"""
+
+
+def _admin_pending_json_v1(raw: str) -> dict[str, PendingTurnSnapshotValue]:
+    """按原 preflight 模型读回完整非空 JSON 字典。
+
+    Args:
+        raw: 原 SQLite TEXT，不经过裁剪或重编码。
+    Returns:
+        重键、非有限数和无效 Unicode 均已被拒绝的字典。
+    Raises:
+        ValueError: 原文、限额或实际 JSON 不合。
+        RecursionError: 输入不能通过严格解析。
+    """
+    if type(raw) is not str or not 0 < len(raw.encode("utf-8")) <= _DOCUMENT_BYTES:
+        raise ValueError(_ADMIN_SEQUENCE)
+    node: PendingTurnSnapshotValue = json.loads(raw, object_pairs_hook=_unique_json_object)
+    if not isinstance(node, dict):
+        raise ValueError(_ADMIN_SEQUENCE)
+    # 检查转义还原后 Unicode 和有限数，包含未选中行。
+    json.dumps(node, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return node
+
+
+def _admin_pending_mutate_v1(value: PendingTurnSnapshotValue, ordinal: _AdminTransformOrdinal) -> bool:
+    """递归执行唯一已选的原业务转换，保留新键原值。
+
+    Args:
+        value: 已通过严格 JSON 检查的原树副本。
+        ordinal: 固定 rewrite 或 strip 阶段。
+    Returns:
+        至少一个字典键改变时为真。
+    Raises:
+        RecursionError: 输入导致的不能完成的递归。
+    """
+    changed = False
+    if isinstance(value, dict):
+        if ordinal == 2 and _ADMIN_LANE_OLD in value:
+            old = value.pop(_ADMIN_LANE_OLD)
+            value.setdefault(_ADMIN_LANE_NEW, old)
+            changed = True
+        elif ordinal == 3 and _ADMIN_OUTPUT_OLD in value:
+            del value[_ADMIN_OUTPUT_OLD]
+            changed = True
+        for member in value.values():
+            if _admin_pending_mutate_v1(member, ordinal):
+                changed = True
+    elif isinstance(value, list):
+        for member in value:
+            if _admin_pending_mutate_v1(member, ordinal):
+                changed = True
+    return changed
+
+
+def _admin_pending_matches_v1(
+    source: PendingTurnSnapshotValue, actual: PendingTurnSnapshotValue, ordinal: _AdminTransformOrdinal,
+) -> bool:
+    """按原键关系独立验证输出，从不调用变换过程。
+
+    Args:
+        source: 独立解析的原输入树。
+        actual: 待接受的严格输出树。
+        ordinal: 已知且固定的业务转换。
+    Returns:
+        源与目标的每个递归映射均满足唯一规则时为真。
+    Raises:
+        RecursionError: 任一对象深度高于可无损验证范围。
+    """
+    if isinstance(source, dict):
+        if not isinstance(actual, dict):
+            return False
+        old = _ADMIN_LANE_OLD if ordinal == 2 else _ADMIN_OUTPUT_OLD
+        expected = source.keys() - {old}
+        needs_new = ordinal == 2 and old in source and _ADMIN_LANE_NEW not in source
+        if needs_new:
+            expected.add(_ADMIN_LANE_NEW)
+        if actual.keys() != expected:
+            return False
+        return all(
+            _admin_pending_matches_v1(source[old if needs_new and key == _ADMIN_LANE_NEW else key], member, ordinal)
+            for key, member in actual.items()
+        )
+    if isinstance(source, list):
+        return isinstance(actual, list) and len(source) == len(actual) and all(
+            _admin_pending_matches_v1(left, right, ordinal) for left, right in zip(source, actual, strict=True)
+        )
+    if type(source) is float and type(actual) is float:
+        return pack(">d", source) == pack(">d", actual)
+    return type(source) is type(actual) and source == actual
+
+
+def _admin_pending_transform_json_v1(raw: str, ordinal: _AdminTransformOrdinal) -> str:
+    """严格读回并在需要时输出原固定 JSON 规范文本。
+
+    Args:
+        raw: 原确切 SQLite TEXT。
+        ordinal: 只允许第2或第3段。
+    Returns:
+        原未改 bytes 或经过独立确认的唯一新文本。
+    Raises:
+        _CutoverAdminGuardError: 输入或输出不能无损完成。
+    """
+    try:
+        _admin_transform_spec_v1(ordinal)
+        if raw == "" and type(raw) is str:
+            return raw
+        candidate = _admin_pending_json_v1(raw)
+        if not _admin_pending_mutate_v1(candidate, ordinal):
+            return raw
+        output = json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        _admin_require(
+            _admin_pending_matches_v1(_admin_pending_json_v1(raw), _admin_pending_json_v1(output), ordinal),
+            _ADMIN_SEQUENCE,
+        )
+        return output
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise _CutoverAdminGuardError(_ADMIN_SEQUENCE) from None
+
+
+def _admin_pending_rows_v1(cursor: sqlite3.Cursor) -> _AdminPendingRows:
+    """按实际 BINARY PK 读回 15 个原列及验证 SQLite 存储类型。
+
+    Args:
+        cursor: 当前主库或已核 C 的实际 SQLite 游标。
+    Returns:
+        完整原值；未改变成员也保留。
+    Raises:
+        _CutoverAdminGuardError: 行数、原列类型或实际次序不合。
+        sqlite3.Error: 原表缺失或读取失败。
+    """
+    rows: list[_AdminPendingRow] = []
+    previous: bytes | None = None
+    for raw in cursor.execute(_ADMIN_PENDING_SQL):
+        row = cast(_AdminPendingRow, raw)
+        _admin_require(
+            len(row) == len(_ADMIN_PENDING_COLUMNS)
+            and all(type(row[key]) is str for key in (0, 1, 2, 3, 4, 5, 6, 8, 9, 14))
+            and all(type(row[key]) is int for key in (7, 10))
+            and all(row[key] is None or type(row[key]) is str for key in (11, 12, 13)),
+            _ADMIN_SEQUENCE,
+        )
+        key = cast(str, row[0]).encode("utf-8")
+        _admin_require(previous is None or previous < key, _ADMIN_SEQUENCE)
+        rows.append(row)
+        previous = key
+    return tuple(rows)
+
+
+def _admin_pending_rows_root_v1(rows: _AdminPendingRows) -> bytes:
+    """散列完整原 pending 行流，保留成员长度与 BINARY 次序。
+
+    Args:
+        rows: 由实际列序与原存储类型组成的行。
+    Returns:
+        确定性业务根。
+    Raises:
+        ValueError: 原值不能表示为已定 CBOR。
+    """
+    digest = sha256(_ADMIN_PENDING_ROOT_DOMAIN + len(rows).to_bytes(8, "big"))
+    for row in rows:
+        fields = b"".join(
+            _header(1, -1 - value) if type(value) is int and value < 0 else _obs_scalar(value) for value in row
+        )
+        member = b"\x82\x81" + _obs_scalar(row[0]) + _header(4, len(row)) + fields
+        digest.update(len(member).to_bytes(8, "big"))
+        digest.update(member)
+    return digest.digest()
+
+
+def _admin_pending_after_rows_v1(rows: _AdminPendingRows, ordinal: _AdminTransformOrdinal) -> _AdminPendingRows:
+    """从同一现存原快照派生完整业务后像。
+
+    Args:
+        rows: 已严格读取原物理全列。
+        ordinal: 此次原固定阶段。
+    Returns:
+        所有行的完整新像，只有 JSON 目标列可变。
+    Raises:
+        _CutoverAdminGuardError: 任一原 JSON 行或输出不成立。
+    """
+    target = _ADMIN_PENDING_TEXT_INDEX
+    return tuple(
+        (*row[:target], _admin_pending_transform_json_v1(cast(str, row[target]), ordinal), *row[target + 1:])
+        for row in rows
+    )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AdminPendingPrefixV1:
+    """同一物理快照的有限原阶段前缀及当前业务投影。"""
+
+    writer: WriterRecordV1
+    receipts: tuple[HostStoreOperationReceiptV1, ...]
+    rows: _AdminPendingRows
+    operation_count: int
+    status_count: int
+
+    @property
+    def boot_ids(self) -> frozenset[bytes]:
+        """读取从实际已核链得到的原启动身份。
+
+        Returns:
+            所有已提交阶段的 boot ID。
+        Raises:
+            无。
+        """
+        return frozenset(cast(bytes, item.body.fields[_ReceiptKey.POST_BOOT_ID]) for item in self.receipts)
+
+
+def _admin_pending_manifest_v1(held: _FirstAdminHeldFilesV1, bitmap: int) -> bytes:
+    """以原固定同 scope 静态三元组计算对应状态的 M。
+
+    Args:
+        held: 原 outer/PREPARED 持有范围。
+        bitmap: 当前已验证或此阶段预期位图。
+    Returns:
+        原静态公式的结果。
+    Raises:
+        ValueError: 原静态材料或位图不合。
+    """
+    accepted = held.inputs.ready.request.accepted
+    return StaticActivationRegistryV1(
+        bytes.fromhex(accepted.static_schema_identity_sha256), bytes.fromhex(accepted.static_handler_identity_sha256),
+        bytes.fromhex(accepted.static_deployment_identity_sha256), bitmap,
+    ).manifest_sha256
+
+
+def _admin_pending_backup_rows_v1(
+    held: _FirstAdminHeldFilesV1, connection: sqlite3.Connection, cursor: sqlite3.Cursor,
+) -> tuple[LegacyHostStoreBackup, LegacyHostStoreContentRoots, _AdminPendingRows]:
+    """验证实际 C 文件和原其它四表，再读初始 15 列 pending 行。
+
+    Args:
+        held: 同 owner 原合法主库与 C 目录身份。
+        connection: 当前实际目标 SQLite。
+        cursor: 同一目标快照。
+    Returns:
+        原 C/清单、原五表根、原 pending 原始行。
+    Raises:
+        _CutoverAdminGuardError: 原 C 身份或不改写的原关系失配。
+        sqlite3.Error: 实际 SQLite 读取失败。
+        OSError: 原文件无法无跟随查验。
+    """
+    held.recheck()
+    backup, legacy = _load_verified_preimage(connection, held.inputs.backup_directory, held.inputs.migration)
+    scope = held.db.scope
+    bindings: list[_Binding] = []
+    try:
+        for path, digest in (
+            (backup.database_path, backup.database_sha256), (backup.manifest_path, backup.manifest_sha256),
+        ):
+            _admin_require(path.parent == held.inputs.backup_directory, _ADMIN_SEQUENCE)
+            bound = _child_binding(
+                held.backup_fd, path.name, scope.expected_uid, scope.expected_gid, directory=False, private=True, create=False,
+            )
+            bindings.append(bound)
+            with os.fdopen(os.dup(bound.fd), "rb") as stream:
+                _admin_require(file_digest(stream, "sha256").hexdigest() == digest, _ADMIN_SEQUENCE)
+            bound.verify()
+        with closing(sqlite3.connect(backup.database_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+            source.execute("PRAGMA query_only=ON")
+            source.execute("BEGIN")
+            _admin_require(_legacy_database_path(source) == backup.database_path, _ADMIN_SEQUENCE)
+            old = _tuple_cursor(source)
+            digest = bytes.fromhex(legacy.catalog_sha256)
+            for (table, pk), expected in zip(_LEGACY_TABLES, legacy.table_roots, strict=True):
+                columns = _table_columns(old, table)
+                rebuilt = {column.name: column for column in _table_columns(cursor, table)}
+                _admin_require(all(rebuilt.get(column.name) == column for column in columns), _ADMIN_SEQUENCE)
+                if table != _ADMIN_PENDING_TABLE:
+                    _admin_require(_table_content_root(
+                        cursor, table, pk, digest, None, source_columns=columns,
+                    ) == expected, _ADMIN_SEQUENCE)
+                _verify_new_fields(cursor, table, table, columns)
+            rows = _admin_pending_rows_v1(old)
+        for bound, digest in zip(bindings, (backup.database_sha256, backup.manifest_sha256), strict=True):
+            bound.verify()
+            with os.fdopen(os.dup(bound.fd), "rb") as stream:
+                # 重用的原 fd 经首次散列已前进。
+                stream.seek(0)
+                _admin_require(file_digest(stream, "sha256").hexdigest() == digest, _ADMIN_SEQUENCE)
+            bound.verify()
+        held.recheck()
+    finally:
+        _close_bindings(bindings)
+    return backup, LegacyHostStoreContentRoots(LegacyHostStoreCatalog.CURRENT_FIVE, bytes.fromhex(legacy.catalog_sha256), legacy.table_roots), rows
+
+
+def _admin_pending_receipt_result_v1(receipt: HostStoreOperationReceiptV1) -> bytes:
+    """取得已验证 A0 保存的原本阶段结果。
+
+    Args:
+        receipt: 实际原 A0。
+    Returns:
+        持久结果原 bytes。
+    Raises:
+        无。A0 的固定类型已核。
+    """
+    return cast(bytes, receipt.body.fields[_ReceiptKey.CANONICAL_RESULT_BYTES])
+
+
+def _admin_pending_request_v1(
+    held: _FirstAdminHeldFilesV1, ordinal: _AdminTransformOrdinal, action: Literal[1, 2],
+    defining: HostStoreOperationReceiptV1, pre_bitmap: int, prior_stage: bytes,
+) -> _HostStoreAdminTransformRequestV1:
+    """从原阶段顺序派生独立规范请求，不以线路请求为输入。
+
+    Args:
+        held: 此次原 scope/PREPARED。
+        ordinal: 当前准确阶段。
+        action: 实际待写或仅历史查证。
+        defining: 此阶段验证的实际定义收据。
+        pre_bitmap: 与定义收据相符的已核位图。
+        prior_stage: 实际上一阶段提交或此连接只读结果。
+    Returns:
+        唯一精确阶段请求。
+    Raises:
+        ValueError: 作用域、阶段或位图不合。
+    """
+    post_bitmap = _admin_transform_spec_v1(ordinal)[3] if action == _ADMIN_FIRST else pre_bitmap
+    fields = defining.body.fields
+    return _HostStoreAdminTransformRequestV1(
+        held.inputs.ready.request.outer_attempt_id, ordinal, action, bytes.fromhex(held.db.scope.scope_sha256),
+        bytes.fromhex(held.inputs.ready.preparation.preparation_sha256), sha256(prior_stage).digest(),
+        cast(int, fields[_ReceiptKey.SEGMENT_ID]), cast(int, fields[_ReceiptKey.RECEIPT_ORDINAL]),
+        bytes.fromhex(defining.receipt_sha256), pre_bitmap, post_bitmap,
+        _admin_pending_manifest_v1(held, pre_bitmap), _admin_pending_manifest_v1(held, post_bitmap), prior_stage,
+    )
+
+
+def _admin_pending_readback_v1(
+    request: _HostStoreAdminTransformRequestV1, capability_record_sha: bytes,
+    original: HostStoreOperationReceiptV1,
+) -> bytes:
+    """独立编码此次 VERIFY 和真实旧 durable A0 的关联。
+
+    Args:
+        request: 此连接已批准的严格 VERIFY 请求。
+        capability_record_sha: 本次而非历史原能力记录摘要。
+        original: 实际验真的该阶段原物理提交。
+    Returns:
+        本连接的新 16 键历史查证报告。
+    Raises:
+        ValueError: 确切关联字段失配。
+    """
+    fields = original.body.fields
+    return _encode_host_store_admin_transform_readback_v1(_HostStoreAdminTransformReadbackV1(
+        request.execution_id, request.ordinal, capability_record_sha,
+        sha256(_encode_host_store_admin_transform_request_v1(request)).digest(), request.prior_stage_result_sha256,
+        cast(int, fields[_ReceiptKey.SEGMENT_ID]), cast(int, fields[_ReceiptKey.RECEIPT_ORDINAL]),
+        bytes.fromhex(original.receipt_sha256), cast(bytes, fields[_ReceiptKey.RESULT_SHA256]),
+        request.prior_defining_segment, request.prior_defining_ordinal, request.prior_defining_sha256,
+        request.pre_bitmap, request.pre_manifest_sha256,
+    ))
+
+
+def _admin_pending_historical_prior_v1(
+    held: _FirstAdminHeldFilesV1, ordinal: _AdminTransformOrdinal, prior: bytes,
+    previous: tuple[HostStoreOperationReceiptV1, ...],
+) -> None:
+    """查证原 A0 中的历史 prior bytes，无新连接报告替代。
+
+    Args:
+        held: 当前原范围与已核静态材料。
+        ordinal: 被查证的当前历史阶段。
+        prior: 从该历史 A0 请求读出的旧连接结果。
+        previous: 此阶段以前实际已核验 A0。
+    Returns:
+        无。
+    Raises:
+        _CutoverAdminGuardError: 字节、链或历史证明不符。
+        ValueError: 深度历史报告格式不符。
+    """
+    original = previous[-1]
+    if prior == _admin_pending_receipt_result_v1(original):
+        return
+    _admin_require(ordinal == 3 and len(previous) == 2, _ADMIN_SEQUENCE)
+    history = _decode_host_store_admin_transform_readback_v1(prior)
+    request = _admin_pending_request_v1(
+        held, 2, _ADMIN_VERIFY, original, 1, _admin_pending_receipt_result_v1(previous[0]),
+    )
+    _admin_require(
+        prior == _admin_pending_readback_v1(request, history.current_capability_record_sha256, original), _ADMIN_SEQUENCE,
+    )
+
+
+def _admin_pending_result_v1(
+    request: _HostStoreAdminTransformRequestV1, before: _AdminPendingRows, after: _AdminPendingRows,
+    capability_record_sha: bytes, nonce_sha: bytes, monotonic: int,
+) -> _HostStoreAdminTransformResultV1:
+    """按原前后像重建唯一持久业务结果。
+
+    Args:
+        request: 实际阶段请求。
+        before: 真实完整原行。
+        after: 单一业务规则后的全列。
+        capability_record_sha: 原现场完整签发记录摘要。
+        nonce_sha: 该原记录的 nonce 摘要。
+        monotonic: 原 owner 实际单调微秒。
+    Returns:
+        唯一完整 durable result。
+    Raises:
+        ValueError: 全列成员数或字节无法规范化。
+    """
+    changed = sum(left != right for left, right in zip(before, after, strict=True))
+    return _HostStoreAdminTransformResultV1(
+        _ADMIN_TRANSFORM_APPLIED if changed else _ADMIN_TRANSFORM_NOOP, request.execution_id, request.ordinal,
+        _admin_transform_spec_v1(request.ordinal)[0], request.prior_stage_result_sha256, request.prior_defining_segment,
+        request.prior_defining_ordinal, request.prior_defining_sha256, request.pre_bitmap, request.post_bitmap,
+        request.pre_manifest_sha256, request.post_manifest_sha256, _admin_pending_rows_root_v1(before),
+        _admin_pending_rows_root_v1(after), changed, capability_record_sha, nonce_sha,
+        sha256(_encode_host_store_admin_transform_request_v1(request)).digest(), monotonic, request.prepared_sha256,
+    )
+
+
+def _admin_pending_body_v1(
+    request: _HostStoreAdminTransformRequestV1, result: _HostStoreAdminTransformResultV1,
+    previous: HostStoreOperationReceiptV1, sample: HostStoreClockSampleV1,
+) -> HostStoreOperationReceiptBodyV1:
+    """生成原普通 ADMIN transform A0 的唯一确切 Body。
+
+    Args:
+        request: 已核业务逻辑请求。
+        result: 已核物理前后像和原能力结果。
+        previous: 实际确定前驱 A0。
+        sample: 此次原 owner UTC/boot/monotonic。
+    Returns:
+        原 A0 serializer 可封存的业务 Body。
+    Raises:
+        ValueError: 原结果字节无法规范化。
+    """
+    prior = previous.body.fields
+    ordinal = request.ordinal
+    result_bytes = _encode_host_store_admin_transform_result_v1(result)
+    return HostStoreOperationReceiptBodyV1((
+        ordinal, 1, ordinal, result.transform_id, 1, "ADMIN",
+        result.request_sha256, _encode_host_store_admin_transform_request_v1(request),
+        _admin_semantic_values_v2(
+            request.execution_id, ordinal, result.capability_record_sha256, result.nonce_sha256,
+            result.transform_id, result.request_sha256,
+        ),
+        ordinal - 1, ordinal, result.pre_root_sha256, result.post_root_sha256,
+        result.result_code, sha256(result_bytes).digest(), result_bytes, request.post_manifest_sha256,
+        result.transform_id, 1, request.pre_bitmap, request.post_bitmap,
+        *(None,) * (_ReceiptKey.PRIOR_BOOT_ID - _ReceiptKey.TRANSFORM_BITMAP_AFTER - 1),
+        prior[_ReceiptKey.POST_BOOT_ID], sample.boot_id, sample.utc_us, bytes.fromhex(previous.receipt_sha256),
+    ))
+
+
+def _admin_pending_after_writer_v1(
+    before: WriterRecordV1, receipt: HostStoreOperationReceiptV1, result: _HostStoreAdminTransformResultV1,
+) -> WriterRecordV1:
+    """派生唯一相邻 W19 后像，对应实际封存 A0 和位图 M。
+
+    Args:
+        before: 原 W19 或历史已核前段 W19。
+        receipt: 原 serializer 封存的此次 A0。
+        result: 此次实际原持久结果和单调时钟。
+    Returns:
+        完整后像。
+    Raises:
+        HostStoreOperationReadError: 原 W19 形状不合。
+    """
+    fields = receipt.body.fields
+    digest = bytes.fromhex(receipt.receipt_sha256)
+    ordinal = result.ordinal
+    return replace(
+        before, writer_epoch=ordinal, boot_id=cast(bytes, fields[_ReceiptKey.POST_BOOT_ID]),
+        last_committed_utc_us=cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US]),
+        last_clock_monotonic_us=result.owner_monotonic_us,
+        last_transaction_sha256=_admin_digest(
+            _ADMIN_PENDING_TX_DOMAIN, _run_map((1, ordinal, digest, result.owner_monotonic_us)),
+        ),
+        activation_manifest_sha256=result.post_manifest_sha256, transform_bitmap=result.post_bitmap,
+        defining_receipt_segment_id=1, defining_receipt_ordinal=ordinal, defining_receipt_sha256=digest,
+        active_segment_receipt_count=ordinal,
+        active_segment_canonical_byte_count=(
+            before.active_segment_canonical_byte_count + len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
+        ),
+        active_segment_archive_index_byte_count=(
+            before.active_segment_archive_index_byte_count + HostStoreReceiptArchiveSerializerV1.measure_index_bytes(receipt)
+        ),
+        receipt_chain_head_sha256=digest,
+    )
+
+
+def _admin_pending_verify_transform_v1(
+    held: _FirstAdminHeldFilesV1, ordinal: _AdminTransformOrdinal, receipt: HostStoreOperationReceiptV1,
+    previous: tuple[HostStoreOperationReceiptV1, ...], rows: _AdminPendingRows,
+) -> tuple[_HostStoreAdminTransformResultV1, _AdminPendingRows]:
+    """从实物 C 逐段重放原确定性业务并匹配完整原 A0。
+
+    Args:
+        held: 同一实际原 scope。
+        ordinal: 当前应见的历史提交序号。
+        receipt: 此序号的实际物理 A0。
+        previous: 此前从同一库读回并已核的 A0。
+        rows: 原 C 经过此前阶段后的完整期望行。
+    Returns:
+        精确历史持久结果及此阶段后的全列。
+    Raises:
+        _CutoverAdminGuardError: 历史 A0、语义键、原 C 或后像不合。
+        ValueError: 原请求、报告或实际结果字节不合。
+    """
+    fields = receipt.body.fields
+    request = _decode_host_store_admin_transform_request_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]))
+    _admin_pending_historical_prior_v1(held, ordinal, request.prior_stage_bytes, previous)
+    expected = _admin_pending_request_v1(
+        held, ordinal, _ADMIN_FIRST, previous[-1], _admin_transform_spec_v1(ordinal)[2], request.prior_stage_bytes,
+    )
+    _admin_require(request == expected, _ADMIN_SEQUENCE)
+    current = _decode_host_store_admin_transform_result_v1(_admin_pending_receipt_result_v1(receipt))
+    after = _admin_pending_after_rows_v1(rows, ordinal)
+    expected_result = _admin_pending_result_v1(
+        expected, rows, after, current.capability_record_sha256, current.nonce_sha256, current.owner_monotonic_us,
+    )
+    sample = HostStoreClockSampleV1(
+        cast(bytes, fields[_ReceiptKey.POST_BOOT_ID]), cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US]),
+        current.owner_monotonic_us,
+    )
+    _admin_require(
+        current == expected_result and receipt == HostStoreReceiptArchiveSerializerV1.seal(
+            _admin_pending_body_v1(expected, expected_result, previous[-1], sample),
+        ),
+        _ADMIN_SEQUENCE,
+    )
+    return current, after
+
+
+def _admin_pending_prefix_v1(
+    held: _FirstAdminHeldFilesV1, connection: sqlite3.Connection, source_root: bytes,
+) -> _AdminPendingPrefixV1:
+    """在原物理主库快照独立验证只含三段 ADMIN 的 OPEN 前缀。
+
+    Args:
+        held: 同源 owner 持有的原主库、围栏及 C 目录。
+        connection: 当前实际读或写事务。
+        source_root: 原正式准备绑定的 P。
+    Returns:
+        已核 W19、完整实际 A0、真实当前业务与实际档索引计数。
+    Raises:
+        _CutoverAdminGuardError: 真实六类锚、前缀、当前行或静态 M 不符。
+        sqlite3.Error: 实际读取发生失败。
+    """
+    cursor = _tuple_cursor(connection)
+    verify_host_store_v3_catalog(connection)
+    _admin_require(
+        connection.in_transaction and _legacy_database_path(connection) == held.db.scope.canonical_db_path
+        and cursor.execute("PRAGMA main.encoding").fetchone() == ("UTF-8",)
+        and cursor.execute("PRAGMA main.foreign_key_check").fetchone() is None
+        and cursor.execute("PRAGMA main.integrity_check").fetchall() == [("ok",)]
+        and cursor.execute(_FIRST_ADMIN_NONEMPTY_SQL).fetchone() is None,
+        _ADMIN_SEQUENCE,
+    )
+    writer = _open_append_read_writer(cursor)
+    _admin_require(
+        _in_range(writer.writer_epoch, 1, 3) and writer.active_segment_receipt_count == writer.writer_epoch
+        and writer.active_segment_id == writer.active_segment_first_receipt_ordinal == 1
+        and writer.receipt_archive_root_sha256 == _ADMIN_ZERO_SHA and writer.receipt_rotation_state == _OPEN_APPEND_OPEN,
+        _ADMIN_SEQUENCE,
+    )
+    archive = _open_append_live_archive_v1(cursor, writer, ())
+    raw = cursor.execute(_ROTATION_LIVE_SQL, (4,)).fetchall()
+    _admin_require(len(raw) == writer.writer_epoch, _ADMIN_SEQUENCE)
+    receipts = tuple(_runtime_slot_read_receipt_v1(cursor, member, archive) for member in raw)
+    for local, receipt in enumerate(receipts, 1):
+        archive.append(receipt, local=local, wrapper_size=len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt)))
+    _admin_require(
+        archive.wrapper_bytes == writer.active_segment_canonical_byte_count
+        and archive.index_bytes == writer.active_segment_archive_index_byte_count
+        and archive.head.receipt_hash == writer.receipt_chain_head_sha256,
+        _ADMIN_SEQUENCE,
+    )
+    HostStoreReceiptArchiveSerializerV1.verify_writer_boot_lineage(
+        replace(
+            _first_segment_archive_state(writer), operation_member_count=len(archive.groups[1]),
+            status_member_count=len(archive.groups[2]),
+        ),
+        prior=(), open_receipts=receipts, writer_last_committed_utc_us=writer.last_committed_utc_us,
+    )
+    backup, roots, rows = _admin_pending_backup_rows_v1(held, connection, cursor)
+    init = receipts[0]
+    initial = _open_append_first_admin_result(init)
+    initial_request = decode_host_store_admin_initialize_request_v1(
+        cast(bytes, init.body.fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]),
+    )
+    pre, post = _first_admin_business_roots_v1(roots)
+    _admin_require(
+        initial.original_predecessor_root == source_root == pre and initial.post_business_root == post
+        and initial.cutover_execution_id == held.inputs.ready.request.outer_attempt_id
+        and initial_request.established_scope_sha256.hex() == held.db.scope.scope_sha256
+        and initial.prepared_record_sha256.hex() == held.inputs.ready.preparation.preparation_sha256
+        and initial.backup_database_sha256.hex() == backup.database_sha256
+        and initial.backup_manifest_sha256.hex() == backup.manifest_sha256
+        and initial.post_activation_manifest_sha256 == _admin_pending_manifest_v1(held, 0),
+        _ADMIN_SEQUENCE,
+    )
+    # INIT 的单调坐标只在原持久 W19 中出现，后续阶段自己的坐标保存在原 durable body。
+    expected = _first_admin_writer_after_v1(init, writer.last_clock_monotonic_us if len(receipts) == 1 else 0)
+    for index, receipt in enumerate(receipts[1:], 1):
+        result, rows = _admin_pending_verify_transform_v1(held, cast(_AdminTransformOrdinal, index + 1), receipt, receipts[:index], rows)
+        if index > 1 and expected.boot_id == receipt.body.fields[_ReceiptKey.POST_BOOT_ID]:
+            _admin_require(result.owner_monotonic_us >= expected.last_clock_monotonic_us, _ADMIN_SEQUENCE)
+        expected = _admin_pending_after_writer_v1(expected, receipt, result)
+    _admin_require(
+        writer == expected and _admin_pending_rows_v1(cursor) == rows,
+        _ADMIN_SEQUENCE,
+    )
+    held.recheck()
+    return _AdminPendingPrefixV1(writer, receipts, rows, len(archive.groups[1]), len(archive.groups[2]))
+
+
+def _admin_pending_measure_append_v1(
+    prefix: _AdminPendingPrefixV1, projection: _HostStoreOpenAppendProjectionV1, sample: HostStoreClockSampleV1,
+) -> None:
+    """按实际原 index members 验证候选及真实下一 PREPARE 保留。
+
+    Args:
+        prefix: 此快照已核真实首段及实测索引计数。
+        projection: 正在准备同一物理 append。
+        sample: 本阶段原 owner 时钟。
+    Returns:
+        无。追加一条及后续保留均可容纳时返回。
+    Raises:
+        HostStoreReceiptArchiveError: 原活段或容量不合。
+        _CutoverAdminGuardError: 实际容纳不足。
+    """
+    before, after = prefix.writer, projection.after
+    members = HostStoreReceiptArchiveSerializerV1.index_members(projection.receipt)
+    state = replace(
+        _first_segment_archive_state(before), operation_member_count=prefix.operation_count, status_member_count=prefix.status_count,
+    )
+    prepare_before = _seal_active_rotation_prepare_v1(
+        before, operation_member_count=prefix.operation_count, status_member_count=prefix.status_count,
+        sample=sample, chain_boot_ids=prefix.boot_ids,
+    )
+    prepare_after = _seal_active_rotation_prepare_v1(
+        after, operation_member_count=prefix.operation_count + int(members.operation is not None),
+        status_member_count=prefix.status_count + int(members.status is not None),
+        sample=sample, chain_boot_ids=prefix.boot_ids | {sample.boot_id},
+    )
+    measured = HostStoreReceiptArchiveSerializerV1.project_verified_writer_open_capacity(
+        state, (HostStoreReceiptArchiveCandidateV1(receipt=projection.receipt),), (prepare_before, prepare_after),
+        prior=(), open_receipts=prefix.receipts, writer_last_committed_utc_us=before.last_committed_utc_us,
+    )
+    _admin_require(measured.capacity.actual_max_fit == 1, _ADMIN_SEQUENCE)
+
+
+def _admin_pending_observe_v1(
+    held: _FirstAdminHeldFilesV1, source_root: bytes, *, allow_legacy: bool = False,
+) -> _AdminPendingPrefixV1 | None:
+    """从独立的只读物理连接核真实 C、链和持久业务。
+
+    Args:
+        held: 同原父持证范围。
+        source_root: 原冻结源 P。
+        allow_legacy: 唯一阶段1读取许可，可核尚未初始化的完整原五表。
+    Returns:
+        已持久前缀，或只在获准时已核 pristine 源 None。
+    Raises:
+        _CutoverAdminGuardError: 原物理状态、源或链与阶段不符。
+        sqlite3.Error: 实际只读操作失败。
+    """
+    with _hold_first_admin_sidecars_v1(held) as sidecars:
+        with closing(_open_first_admin_database_v1(held, mode="ro")) as connection:
+            cursor = _tuple_cursor(connection)
+            cursor.execute("PRAGMA query_only=ON")
+            cursor.execute("BEGIN")
+            version = cursor.execute("PRAGMA main.user_version").fetchone()
+            sidecars.recheck(observe_created=True)
+            _ensure_read_snapshot(connection)
+            _admin_require(_legacy_database_path(connection) == held.db.scope.canonical_db_path, _ADMIN_SEQUENCE)
+            if version != (HOST_STORE_USER_VERSION,) and allow_legacy:
+                _admin_require(
+                    _first_admin_business_roots_v1(preflight_legacy_host_store(connection))[0] == source_root,
+                    _ADMIN_SEQUENCE,
+                )
+                result = None
+            else:
+                result = _admin_pending_prefix_v1(held, connection, source_root)
+                os.fsync(held.db.parent_fd)
+            sidecars.recheck()
+            return result
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AdminPendingIssuedV1:
+    """同 private connection 唯一尚未结算的父端签发。"""
+
+    record: HostStoreAdminOneShotCapabilityV2
+    request_bytes: bytes
+    before: _AdminPendingPrefixV1 | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AdminPendingSettledV1:
+    """同连接已核原字节与早先精确请求关联。"""
+
+    record: HostStoreAdminOneShotCapabilityV2
+    request_bytes: bytes
+    result_bytes: bytes
+
+
+class _CutoverAdminPendingExecutionV2:
+    """持有原已准入私有连接与单一现场阶段状态的父端组件。"""
+
+    __slots__ = (
+        "_inputs", "_source_root", "_identity", "_connection_id", "_unit_build", "_generation",
+        "_first", "_clock", "_boot", "_issued", "_done", "_phase", "_association", "_owner_thread",
+    )
+
+    def __init__(
+        self, inputs: _FirstAdminOwnerInputsV1, source_root: bytes, identity: _CutoverAdminConnectionIdentityV2, *,
+        connection_id: bytes, endpoint_generation: int, unit_build_sha256: bytes,
+    ) -> None:
+        """绑定同一原父提供的已接受 cutover 和连接事实。
+
+        Args:
+            inputs: 已接受原 scope、PREPARED 和原持久备份范围。
+            source_root: 原可信根已冻结的 legacy P。
+            identity: 原私有连接被接受后保持的身份对象。
+            connection_id: 该连接的原 server ID。
+            endpoint_generation: 实际原 endpoint generation。
+            unit_build_sha256: 已审核的原 peer build 摘要。
+        Returns:
+            无。组件本身没有外部准入或派发能力。
+        Raises:
+            _CutoverAdminGuardError: 原绑定形状不正确。
+            HostStoreWriterClockError: 原 owner 时钟不能取得。
+        """
+        _admin_require(
+            type(inputs) is _FirstAdminOwnerInputsV1 and type(identity) is _CutoverAdminConnectionIdentityV2
+            and _admin_nonzero_sha(source_root) and _admin_nonzero_sha(unit_build_sha256)
+            and _is_bytes(connection_id, 16) and connection_id != _ADMIN_ZERO_ID
+            and _in_range(endpoint_generation, 1, _I64_MAX)
+        )
+        self._inputs = inputs
+        self._source_root = source_root
+        self._identity = identity
+        self._connection_id = connection_id
+        self._unit_build = unit_build_sha256
+        self._generation = endpoint_generation
+        self._owner_thread = get_ident()
+        self._first = _CutoverAdminOrdinal1ConnectionStateV2()
+        self._clock = HostStoreClockV1()
+        self._boot = self._clock.sample().boot_id
+        self._issued: _AdminPendingIssuedV1 | None = None
+        self._done: list[_AdminPendingSettledV1] = []
+        self._phase: _AdminPhase = "AWAITING"
+        self._association: _HostStoreOpenAppendProjectionV1 | None = None
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        """禁止连接内存状态复制或持久到其它 owner。
+
+        Args:
+            protocol: 不支持的复制协议号。
+        Returns:
+            无。
+        Raises:
+            _CutoverAdminGuardError: 请求导出现场状态。
+        """
+        raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+
+    @property
+    def phase(self) -> _AdminPhase:
+        """读取唯一阶段在当前连接的状态。
+
+        Returns:
+            当前阶段或确认未知的固定标签。
+        Raises:
+            无。
+        """
+        return self._phase
+
+    def _sample(self) -> HostStoreClockSampleV1:
+        """读取同一父内部时钟，拒绝现场 boot 身份变化。
+
+        Returns:
+            原配对 UTC 和 monotonic。
+        Raises:
+            _CutoverAdminGuardError: 同一连接的时钟代不符。
+        """
+        sample = self._clock.sample()
+        _admin_require(sample.boot_id == self._boot, _ADMIN_SEQUENCE)
+        return sample
+
+    def _held_expectation(self, bitmap: int, manifest: bytes, expires: int) -> _AdminHeldExpectationV1:
+        """形成此父独有的文件核验期待。
+
+        Args:
+            bitmap: 本阶段的 M 状态。
+            manifest: 从原三份静态摘要导出的 M。
+            expires: 当前原单调期限。
+        Returns:
+            已冻结 scope/prepare 与窗口共同投影。
+        Raises:
+            ValueError: 原输入摘要无法解释。
+        """
+        return _AdminHeldExpectationV1(
+            self._inputs.ready.request.outer_attempt_id, bytes.fromhex(self._inputs.maintenance.scope_sha256),
+            bytes.fromhex(self._inputs.ready.preparation.preparation_sha256), bitmap, manifest, expires,
+        )
+
+    def _record(
+        self, ordinal: Literal[1, 2, 3], raw: bytes, previous_result_sha: bytes, prior_ordinal: int,
+        prior_sha: bytes, before: int, after: int, pre_manifest: bytes, post_manifest: bytes, now: int,
+    ) -> HostStoreAdminOneShotCapabilityV2:
+        """由唯一原父现场生成随机 capability ID 与 nonce 的不可变记录。
+
+        Args:
+            ordinal: 本连接下一阶段号。
+            raw: 独立实际请求。
+            previous_result_sha: 已核前一阶段结果摘要。
+            prior_ordinal: 当前实际 defining 序号。
+            prior_sha: 当前实际 defining SHA。
+            before: 真实位图前值。
+            after: 预期位图后值。
+            pre_manifest: 真实 M 前值。
+            post_manifest: 预期 M 后值。
+            now: 当前 owner 单调微秒。
+        Returns:
+            完整自排除 SHA 已验证的原记录。
+        Raises:
+            _CutoverAdminGuardError: 请求、摘要或窗口不合法。
+        """
+        operation: Literal["ADMIN_INITIALIZE_OR_VERIFY_V3"] | _AdminTransformOperation
+        purpose: Literal["HOST_STORE_INITIALIZE"] | _AdminTransformPurpose
+        capability: Literal["ADMIN_INITIALIZE", "ADMIN_TRANSFORM"]
+        if ordinal == 1:
+            operation, purpose, capability = _ADMIN_OPERATION, _ADMIN_PURPOSE, _ADMIN_CAPABILITY
+        else:
+            operation, purpose, _, _ = _admin_transform_spec_v1(ordinal)
+            capability = _ADMIN_TRANSFORM_CAPABILITY
+        record = HostStoreAdminOneShotCapabilityV2(
+            schema=_ADMIN_SCHEMA, cutover_execution_id=self._inputs.ready.request.outer_attempt_id,
+            broker_boot_id=self._boot, endpoint_generation=self._generation, connection_id=self._connection_id,
+            authenticated_peer_class=_ADMIN_PEER, unit_label=_ADMIN_UNIT, unit_build_sha256=self._unit_build,
+            admin_sequence_ordinal=ordinal, operation_id=operation, purpose_code=purpose, capability_code=capability,
+            prior_stage_result_sha256=previous_result_sha, prior_receipt_ordinal=prior_ordinal,
+            prior_receipt_sha256=prior_sha, prior_transform_bitmap=before, expected_post_transform_bitmap=after,
+            pre_static_activation_sha256=pre_manifest, post_static_activation_sha256=post_manifest,
+            canonical_request_sha256=sha256(raw).digest(), capability_id=os.urandom(16), capability_sha256=_ADMIN_ZERO_SHA,
+            nonce_sha256=sha256(os.urandom(32)).digest(), issued_monotonic_us=now,
+            expires_monotonic_us=now + _ADMIN_WINDOW_CAP_US, consumed=False,
+        )
+        return replace(record, capability_sha256=_admin_digest(_ADMIN_BODY_DOMAIN, _encode_host_store_admin_capability_body_v2(record)))
+
+    def issue(
+        self, ordinal: Literal[1, 2, 3], identity: _CutoverAdminConnectionIdentityV2,
+    ) -> tuple[HostStoreAdminOneShotCapabilityV2, bytes]:
+        """核同一阵营的实际文件，然后独立制备唯一下一阶段能力和期待 wire。
+
+        Args:
+            ordinal: 已完成前缀之后的唯一下一阶段。
+            identity: 原父实际持有的同一连接对象。
+        Returns:
+            本地 capability 和独立规范期待请求。
+        Raises:
+            _CutoverAdminGuardError: 窗口、顺序、作用域或同源证据不符。
+        """
+        _admin_require(
+            get_ident() == self._owner_thread and identity is self._identity
+            and self._phase in ("AWAITING", "SETTLED") and self._issued is None
+            and _in_range(ordinal, 1, 3) and ordinal == len(self._done) + 1,
+            _ADMIN_SEQUENCE,
+        )
+        accepted = self._inputs.ready.request.accepted
+        manifest0 = StaticActivationRegistryV1(
+            bytes.fromhex(accepted.static_schema_identity_sha256), bytes.fromhex(accepted.static_handler_identity_sha256),
+            bytes.fromhex(accepted.static_deployment_identity_sha256), 0,
+        ).manifest_sha256
+        expiry = self._sample().monotonic_us + _ADMIN_WINDOW_CAP_US
+        with _hold_first_admin_files_v1(self._inputs, self._held_expectation(0, manifest0, expiry)) as held:
+            prefix = _admin_pending_observe_v1(held, self._source_root, allow_legacy=ordinal == 1)
+            if ordinal == 1:
+                raw = encode_host_store_admin_initialize_request_v1(HostStoreAdminInitializeRequestV1(
+                    self._inputs.ready.request.outer_attempt_id, _ADMIN_FIRST if prefix is None else _ADMIN_VERIFY,
+                    bytes.fromhex(held.db.scope.scope_sha256),
+                    bytes.fromhex(held.inputs.ready.preparation.preparation_sha256), self._source_root,
+                ))
+                previous_result_sha = _ADMIN_ZERO_SHA if prefix is None else sha256(
+                    _admin_pending_receipt_result_v1(prefix.receipts[-1]),
+                ).digest()
+                bitmap = 0 if prefix is None else prefix.writer.transform_bitmap
+                manifest = _admin_pending_manifest_v1(held, bitmap)
+                index = 0 if prefix is None else prefix.writer.writer_epoch
+                prior_sha = _ADMIN_ZERO_SHA if prefix is None else prefix.writer.receipt_chain_head_sha256
+                record = self._record(
+                    ordinal, raw, previous_result_sha, index, prior_sha, bitmap, bitmap,
+                    manifest, manifest, self._sample().monotonic_us,
+                )
+            else:
+                if prefix is None or prefix.writer.writer_epoch < ordinal - 1:
+                    raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+                request = _admin_pending_request_v1(
+                    held, ordinal, _ADMIN_VERIFY if prefix.writer.writer_epoch >= ordinal else _ADMIN_FIRST,
+                    prefix.receipts[-1], prefix.writer.transform_bitmap, self._done[-1].result_bytes,
+                )
+                raw = _encode_host_store_admin_transform_request_v1(request)
+                record = self._record(
+                    ordinal, raw, request.prior_stage_result_sha256, request.prior_defining_ordinal,
+                    request.prior_defining_sha256, request.pre_bitmap, request.post_bitmap,
+                    request.pre_manifest_sha256, request.post_manifest_sha256, self._sample().monotonic_us,
+                )
+        self._issued, self._phase = _AdminPendingIssuedV1(record, raw, prefix), "ISSUED"
+        return record, raw
+
+    def _initialize(
+        self, held: _FirstAdminHeldFilesV1, stage: _AdminPendingIssuedV1, received: bytes,
+    ) -> bytes:
+        """沿原 ordinal1 字节和状态结算首次写入或当前 verified prefix。
+
+        Args:
+            held: 原物理范围和实际维护锁。
+            stage: 从真实持久前像独立制备的原第一阶段。
+            received: 此同一连接实际收到的原 130 字节请求。
+        Returns:
+            原持久 B1a 320 bytes。
+        Raises:
+            _CutoverAdminGuardError: 原能力、当前 defining 或原历史 INIT 不符。
+        """
+        record, prefix, raw = stage.record, stage.before, stage.request_bytes
+        original = None if prefix is None else prefix.receipts[0]
+        expected = _CutoverAdminOrdinal1ExpectedV2(
+            cutover_execution_id=record.cutover_execution_id, broker_boot_id=record.broker_boot_id,
+            endpoint_generation=record.endpoint_generation, connection_id=record.connection_id,
+            unit_build_sha256=record.unit_build_sha256, prior_stage_result_sha256=record.prior_stage_result_sha256,
+            prior_receipt_ordinal=record.prior_receipt_ordinal, prior_receipt_sha256=record.prior_receipt_sha256,
+            prior_transform_bitmap=record.prior_transform_bitmap, expected_post_transform_bitmap=record.expected_post_transform_bitmap,
+            pre_static_activation_sha256=record.pre_static_activation_sha256,
+            post_static_activation_sha256=record.post_static_activation_sha256,
+            canonical_request_sha256=record.canonical_request_sha256, defining_receipt_segment_id=0 if prefix is None else 1,
+            connection=self._identity, established_scope_sha256=bytes.fromhex(held.db.scope.scope_sha256),
+            accepted_prepared_record_sha256=bytes.fromhex(held.inputs.ready.preparation.preparation_sha256),
+            original_predecessor_root=self._source_root,
+            original_receipt_sha256=None if original is None else bytes.fromhex(original.receipt_sha256),
+            original_result_sha256=None if original is None else sha256(_admin_pending_receipt_result_v1(original)).digest(),
+        )
+        self._first.admit_record(record, expected, self._identity, raw, received, self._sample().monotonic_us)
+        action = self._first.reserve(record, self._identity, received, self._sample().monotonic_us)
+        _admin_require(action == "DISPATCH_ONCE", _ADMIN_SEQUENCE)
+        binding = self._first._binding_for(self._identity)
+        if prefix is None or original is None:
+            _first_admin_commit_root_v1(held, self._first, binding, self._clock)
+            self._phase = "COMMIT_ASSOCIATED"
+            association, original_result = _first_admin_observe_committed_v1(held, binding)
+            self._first.complete_committed(association, original_result, self._identity)
+            return original_result
+        original_result = _admin_pending_receipt_result_v1(original)
+        self._first.complete_verified_readback(_CutoverAdminOrdinal1AlreadyAppliedReadbackV2(
+            code=_ADMIN_READBACK, current_capability_record_sha256=binding.record_sha256,
+            current_request_sha256=record.canonical_request_sha256, current_defining_segment_id=1,
+            current_defining_ordinal=record.prior_receipt_ordinal, current_defining_receipt_sha256=record.prior_receipt_sha256,
+            current_defining_result_sha256=record.prior_stage_result_sha256, current_transform_bitmap=record.prior_transform_bitmap,
+            current_static_activation_sha256=record.pre_static_activation_sha256, original_receipt_segment_id=1,
+            original_receipt_ordinal=1, original_receipt_sha256=bytes.fromhex(original.receipt_sha256),
+            original_result_sha256=sha256(original_result).digest(),
+        ), original_result, self._identity, self._sample().monotonic_us)
+        return original_result
+
+    def _apply(
+        self, held: _FirstAdminHeldFilesV1, stage: _AdminPendingIssuedV1,
+        request: _HostStoreAdminTransformRequestV1, before: _AdminPendingPrefixV1,
+    ) -> bytes:
+        """在真实写根执行单列 CAS、A0 和 writer，再用新连接结算。
+
+        Args:
+            held: 当前实际合法锁和文件范围。
+            stage: 本连接实际已签发的原能力。
+            request: 向同一连接收取并精确匹配的原请求。
+            before: 已核的当前实物前缀。
+        Returns:
+            经独立冷读的原本阶段 durable result。
+        Raises:
+            _CutoverAdminGuardError: 原前驱、行、A0 或阶段签发失配。
+            _AdminPendingCommitUnknownError: 上层在确实进入 COMMIT 阶段时映射未知。
+        """
+        record = stage.record
+        with _hold_first_admin_sidecars_v1(held) as sidecars:
+            with closing(_open_first_admin_database_v1(held, mode="rw")) as connection:
+                connection.execute("PRAGMA main.synchronous=FULL")
+                connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    sidecars.recheck(observe_created=True)
+                    cursor = _runtime_slot_cursor_v1(connection)
+                    prefix = _admin_pending_prefix_v1(held, connection, self._source_root)
+                    _admin_require(prefix == before, _ADMIN_SEQUENCE)
+                    sample = self._sample()
+                    _admin_live_window(record, sample.monotonic_us)
+                    _check_host_store_writer_clock_v1(before.writer, sample, chain_boot_ids=before.boot_ids)
+                    rows = _admin_pending_after_rows_v1(before.rows, request.ordinal)
+                    result = _admin_pending_result_v1(
+                        request, before.rows, rows, _host_store_admin_capability_record_sha256_v2(record),
+                        record.nonce_sha256, sample.monotonic_us,
+                    )
+                    receipt = HostStoreReceiptArchiveSerializerV1.seal(_admin_pending_body_v1(request, result, before.receipts[-1], sample))
+                    after = _admin_pending_after_writer_v1(before.writer, receipt, result)
+                    projection = _HostStoreOpenAppendProjectionV1(before=before.writer, after=after, receipt=receipt)
+                    _admin_pending_measure_append_v1(before, projection, sample)
+                    physical = HostStoreReceiptArchiveSerializerV1.project_physical_row(receipt)
+                    for old, new in zip(before.rows, rows, strict=True):
+                        if new != old:
+                            index = _ADMIN_PENDING_TEXT_INDEX
+                            _open_append_execute_one(cursor, _ADMIN_PENDING_CAS_SQL, (new[index], old[0], old[index]))
+                    _open_append_execute_one(cursor, _OPEN_APPEND_RECEIPT_INSERT, physical)
+                    _open_append_execute_one(
+                        cursor, _OPEN_APPEND_WRITER_CAS, _open_append_writer_values(after) + _open_append_writer_values(before.writer),
+                    )
+                    _open_append_read_receipt(cursor, projection, physical)
+                    written = _admin_pending_prefix_v1(held, connection, self._source_root)
+                    _admin_require(
+                        written.rows == rows and written.writer == after and written.receipts == (*before.receipts, receipt),
+                        _ADMIN_SEQUENCE,
+                    )
+                    sidecars.recheck()
+                    _admin_live_window(record, self._sample().monotonic_us)
+                except BaseException:
+                    try:
+                        connection.rollback()
+                    except BaseException:
+                        raise _HostStoreOpenAppendConnectionUnusableError() from None
+                    raise
+                self._association, self._phase = projection, "COMMIT_ASSOCIATED"
+                connection.commit()
+                sidecars.recheck()
+        check = _admin_pending_observe_v1(held, self._source_root)
+        _admin_require(check == written and self._association == projection, _ADMIN_SEQUENCE)
+        return _admin_pending_receipt_result_v1(receipt)
+
+    def execute(
+        self, record: HostStoreAdminOneShotCapabilityV2, identity: _CutoverAdminConnectionIdentityV2, raw: bytes,
+    ) -> bytes:
+        """执行同一私有连接 exact 阶段请求，或只返回原结算缓存。
+
+        Args:
+            record: 该父端刚发或已结算的同一个不可变记录实例。
+            identity: 接收原线体的同一个 actual 私有连接。
+            raw: 此连接收到的完整规范申请。
+        Returns:
+            已通过独立读回的真实原阶段结果。
+        Raises:
+            _CutoverAdminGuardError: 未准入、签发失效、错序或字节漂移。
+            _AdminPendingCommitUnknownError: 真实尝试 COMMIT 后不可结算。
+        """
+        _admin_require(
+            get_ident() == self._owner_thread and self._phase not in ("UNKNOWN", "INVALIDATED")
+            and identity is self._identity, _ADMIN_SEQUENCE,
+        )
+        _admin_require(type(record) is HostStoreAdminOneShotCapabilityV2 and type(raw) is bytes)
+        for prior in self._done:
+            if record is prior.record:
+                _admin_require(raw == prior.request_bytes)
+                return prior.result_bytes
+        stage = self._issued
+        if stage is None or self._phase != "ISSUED":
+            raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+        _admin_require(record is stage.record and raw == stage.request_bytes)
+        _admin_live_window(record, self._sample().monotonic_us)
+        self._phase = "IN_FLIGHT"
+        expectation = self._held_expectation(
+            record.expected_post_transform_bitmap, record.post_static_activation_sha256, record.expires_monotonic_us,
+        )
+        try:
+            with _hold_first_admin_files_v1(self._inputs, expectation) as held:
+                ordinal = record.admin_sequence_ordinal
+                observed = _admin_pending_observe_v1(held, self._source_root, allow_legacy=ordinal == 1)
+                _admin_require(observed == stage.before, _ADMIN_SEQUENCE)
+                if ordinal == 1:
+                    result = self._initialize(held, stage, raw)
+                else:
+                    if observed is None:
+                        raise _CutoverAdminGuardError(_ADMIN_SEQUENCE)
+                    request = _decode_host_store_admin_transform_request_v1(raw)
+                    if request.action == _ADMIN_VERIFY:
+                        result = _admin_pending_readback_v1(
+                            request, _host_store_admin_capability_record_sha256_v2(record), observed.receipts[ordinal - 1],
+                        )
+                        _admin_live_window(record, self._sample().monotonic_us)
+                    else:
+                        result = self._apply(held, stage, request, observed)
+            self._done.append(_AdminPendingSettledV1(record, stage.request_bytes, result))
+            self._association, self._issued, self._phase = None, None, "SETTLED"
+            return result
+        except BaseException:
+            if self._phase == "COMMIT_ASSOCIATED" or self._first.phase in ("COMMIT_ASSOCIATED", "UNKNOWN"):
+                self._phase = "UNKNOWN"
+                raise _AdminPendingCommitUnknownError(_ADMIN_COMMIT_UNKNOWN) from None
+            self._phase = "INVALIDATED"
+            raise
 
 
 _ROTATION_WRITER_ROTATING = "ROTATING"

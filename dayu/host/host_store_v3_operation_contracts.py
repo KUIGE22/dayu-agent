@@ -3552,3 +3552,321 @@ def _first_send_request_wire_v1(request: _HostStoreFirstSendIntentRequestV1) -> 
     digest = sha256(_FIRST_SEND_REQUEST_DOMAIN + len(raw).to_bytes(8, "big") + raw).digest()
     semantic = sha256(_FIRST_SEND_KEY_DOMAIN + len(run).to_bytes(4, "big") + run + bytes(16)).digest()
     return raw, digest, semantic
+
+
+_ADMIN_TRANSFORM_REWRITE = "ADMIN_REWRITE_PENDING_CONCURRENCY_LANE_V1"
+_ADMIN_TRANSFORM_STRIP = "ADMIN_STRIP_PENDING_MAX_OUTPUT_TOKENS_V1"
+_ADMIN_TRANSFORM_PURPOSE_REWRITE = "HOST_STORE_REWRITE_CONCURRENCY"
+_ADMIN_TRANSFORM_PURPOSE_STRIP = "HOST_STORE_STRIP_MAX_OUTPUT_TOKENS"
+_ADMIN_TRANSFORM_CAPABILITY = "ADMIN_TRANSFORM"
+_ADMIN_TRANSFORM_APPLIED = "TRANSFORM_APPLIED"
+_ADMIN_TRANSFORM_NOOP = "TRANSFORM_NOOP"
+_ADMIN_TRANSFORM_READBACK = "ALREADY_APPLIED_READBACK"
+_ADMIN_TRANSFORM_STAGE_BYTES_MAX = 4096
+_AdminTransformOrdinal = Literal[2, 3]
+_AdminTransformAction = Literal[1, 2]
+_AdminTransformOperation = Literal["ADMIN_REWRITE_PENDING_CONCURRENCY_LANE_V1", "ADMIN_STRIP_PENDING_MAX_OUTPUT_TOKENS_V1"]
+_AdminTransformPurpose = Literal["HOST_STORE_REWRITE_CONCURRENCY", "HOST_STORE_STRIP_MAX_OUTPUT_TOKENS"]
+_AdminTransformCode = Literal["TRANSFORM_APPLIED", "TRANSFORM_NOOP"]
+
+
+def _admin_transform_spec_v1(ordinal: int) -> tuple[_AdminTransformOperation, _AdminTransformPurpose, int, int]:
+    """读取唯一段号对应的操作、用途与位图转换。
+
+    Args:
+        ordinal: 原父端阶段号。
+    Returns:
+        operation、purpose、apply 前位图与后位图。
+    Raises:
+        ValueError: 非第 2 或第 3 段。
+    """
+    if type(ordinal) is int:
+        if ordinal == 2:
+            return _ADMIN_TRANSFORM_REWRITE, _ADMIN_TRANSFORM_PURPOSE_REWRITE, 0, 1
+        if ordinal == 3:
+            return _ADMIN_TRANSFORM_STRIP, _ADMIN_TRANSFORM_PURPOSE_STRIP, 1, 3
+    raise ValueError("HOST_STORE_ADMIN_TRANSFORM_WIRE_INVALID")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HostStoreAdminTransformRequestV1:
+    """父端生成并由同连接原请求核对的阶段逻辑身份。"""
+
+    execution_id: bytes
+    ordinal: _AdminTransformOrdinal
+    action: _AdminTransformAction
+    scope_sha256: bytes
+    prepared_sha256: bytes
+    prior_stage_result_sha256: bytes
+    prior_defining_segment: int
+    prior_defining_ordinal: int
+    prior_defining_sha256: bytes
+    pre_bitmap: int
+    post_bitmap: int
+    pre_manifest_sha256: bytes
+    post_manifest_sha256: bytes
+    prior_stage_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HostStoreAdminTransformResultV1:
+    """一次真实提交的规范业务 Body，随原 A0 永久保留。"""
+
+    result_code: _AdminTransformCode
+    execution_id: bytes
+    ordinal: _AdminTransformOrdinal
+    transform_id: _AdminTransformOperation
+    prior_stage_result_sha256: bytes
+    prior_defining_segment: int
+    prior_defining_ordinal: int
+    prior_defining_sha256: bytes
+    pre_bitmap: int
+    post_bitmap: int
+    pre_manifest_sha256: bytes
+    post_manifest_sha256: bytes
+    pre_root_sha256: bytes
+    post_root_sha256: bytes
+    changed_count: int
+    capability_record_sha256: bytes
+    nonce_sha256: bytes
+    request_sha256: bytes
+    owner_monotonic_us: int
+    prepared_sha256: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HostStoreAdminTransformReadbackV1:
+    """本私有连接只读核验生成的报告，与历史持久 Body 区分。"""
+
+    execution_id: bytes
+    ordinal: _AdminTransformOrdinal
+    current_capability_record_sha256: bytes
+    current_request_sha256: bytes
+    prior_stage_result_sha256: bytes
+    original_segment: int
+    original_ordinal: int
+    original_receipt_sha256: bytes
+    original_result_sha256: bytes
+    current_defining_segment: int
+    current_defining_ordinal: int
+    current_defining_sha256: bytes
+    current_bitmap: int
+    current_manifest_sha256: bytes
+
+
+def _admin_transform_wire_require(condition: bool) -> None:
+    """以统一不含原值的诊断拒绝非法字节或值。
+
+    Args:
+        condition: 阶段 codec 不变量。
+    Returns:
+        无。
+    Raises:
+        ValueError: 条件不成立。
+    """
+    if not condition:
+        raise ValueError("HOST_STORE_ADMIN_TRANSFORM_WIRE_INVALID")
+
+
+def _admin_transform_hashes_v1(values: tuple[bytes, ...]) -> bool:
+    """核对原摘要的精确宽度和非哨兵值。
+
+    Args:
+        values: 同一 codec 声明的原摘要。
+    Returns:
+        各值均为严格非零 bstr32 是否成立。
+    Raises:
+        无。
+    """
+    return all(_is_bytes(value, 32) and value != bytes(32) for value in values)
+
+
+def _encode_host_store_admin_transform_request_v1(request: _HostStoreAdminTransformRequestV1) -> bytes:
+    """编码阶段 apply/verify 的确定性 15 键请求。
+
+    Args:
+        request: 原阶段请求。
+    Returns:
+        规范 CBOR。
+    Raises:
+        ValueError: 序位、位图、摘要或 prior 原字节不成立。
+    """
+    _admin_transform_wire_require(type(request) is _HostStoreAdminTransformRequestV1)
+    _, _, bitmap_before, bitmap_after = _admin_transform_spec_v1(request.ordinal)
+    _admin_transform_wire_require(
+        _in_range(request.action, 1, 2)
+        and _is_bytes(request.execution_id, 16) and request.execution_id != bytes(16)
+        and _admin_transform_hashes_v1((
+            request.scope_sha256, request.prepared_sha256, request.prior_stage_result_sha256,
+            request.prior_defining_sha256, request.pre_manifest_sha256, request.post_manifest_sha256,
+        ))
+        and _in_range(request.prior_defining_segment, 1, _I64_MAX)
+        and _in_range(request.prior_defining_ordinal, 1, _I64_MAX)
+        and type(request.prior_stage_bytes) is bytes and 0 < len(request.prior_stage_bytes) <= _ADMIN_TRANSFORM_STAGE_BYTES_MAX
+        and sha256(request.prior_stage_bytes).digest() == request.prior_stage_result_sha256
+        and _in_range(request.pre_bitmap, 0, 3) and _in_range(request.post_bitmap, 0, 3)
+        and (
+            (request.action == 1 and (request.pre_bitmap, request.post_bitmap) == (bitmap_before, bitmap_after))
+            or (request.action == 2 and request.pre_bitmap == request.post_bitmap
+                and request.pre_bitmap & bitmap_after == bitmap_after
+                and request.pre_manifest_sha256 == request.post_manifest_sha256)
+        )
+    )
+    return _run_map((
+        1, request.execution_id, request.ordinal, request.action, request.scope_sha256, request.prepared_sha256,
+        request.prior_stage_result_sha256, request.prior_defining_segment, request.prior_defining_ordinal,
+        request.prior_defining_sha256, request.pre_bitmap, request.post_bitmap, request.pre_manifest_sha256,
+        request.post_manifest_sha256, request.prior_stage_bytes,
+    ))
+
+
+def _decode_host_store_admin_transform_request_v1(raw: bytes) -> _HostStoreAdminTransformRequestV1:
+    """读取唯一 15 键请求，核查位图约束和完整重编码。
+
+    Args:
+        raw: 进入私有阶段的候选 CBOR 原值。
+    Returns:
+        完整原请求值。
+    Raises:
+        ValueError: 字节、规范编码或字段边界错误。
+    """
+    reader = _F0CborReader(raw)
+    reader.map_size(15)
+    _admin_transform_wire_require(reader.unsigned(0) == 1)
+    value = _HostStoreAdminTransformRequestV1(
+        reader.binary(1, maximum=16, exact=16), cast(_AdminTransformOrdinal, reader.unsigned(2)),
+        cast(_AdminTransformAction, reader.unsigned(3)), reader.binary(4, maximum=32, exact=32),
+        reader.binary(5, maximum=32, exact=32), reader.binary(6, maximum=32, exact=32),
+        reader.unsigned(7), reader.unsigned(8), reader.binary(9, maximum=32, exact=32),
+        reader.unsigned(10), reader.unsigned(11), reader.binary(12, maximum=32, exact=32),
+        reader.binary(13, maximum=32, exact=32), reader.binary(14, maximum=_ADMIN_TRANSFORM_STAGE_BYTES_MAX),
+    )
+    reader.finish()
+    _admin_transform_wire_require(_encode_host_store_admin_transform_request_v1(value) == raw)
+    return value
+
+
+def _encode_host_store_admin_transform_result_v1(result: _HostStoreAdminTransformResultV1) -> bytes:
+    """编码原仅提交分支生成的 22 键 durable Body。
+
+    Args:
+        result: 实际 stage 关联和业务根。
+    Returns:
+        存入原 A0 的规范结果。
+    Raises:
+        ValueError: 字段、位图、根或候选数不符。
+    """
+    _admin_transform_wire_require(type(result) is _HostStoreAdminTransformResultV1)
+    operation, _, before, after = _admin_transform_spec_v1(result.ordinal)
+    _admin_transform_wire_require(
+        _is_bytes(result.execution_id, 16) and result.execution_id != bytes(16)
+        and result.transform_id == operation and type(result.transform_id) is str
+        and _in_range(result.changed_count, 0, _I64_MAX) and _in_range(result.owner_monotonic_us, 0, _I64_MAX)
+        and _in_range(result.prior_defining_segment, 1, _I64_MAX) and _in_range(result.prior_defining_ordinal, 1, _I64_MAX)
+        and _in_range(result.pre_bitmap, before, before) and _in_range(result.post_bitmap, after, after)
+        and type(result.result_code) is str
+        and result.result_code == (_ADMIN_TRANSFORM_APPLIED if result.changed_count else _ADMIN_TRANSFORM_NOOP)
+        and ((result.pre_root_sha256 != result.post_root_sha256) == (result.changed_count > 0))
+        and _admin_transform_hashes_v1((
+            result.prior_stage_result_sha256, result.prior_defining_sha256, result.pre_manifest_sha256,
+            result.post_manifest_sha256, result.pre_root_sha256, result.post_root_sha256,
+            result.capability_record_sha256, result.nonce_sha256, result.request_sha256, result.prepared_sha256,
+        ))
+    )
+    return _run_map((
+        1, result.result_code, result.execution_id, result.ordinal, result.transform_id, 1,
+        result.prior_stage_result_sha256, result.prior_defining_segment, result.prior_defining_ordinal,
+        result.prior_defining_sha256, result.pre_bitmap, result.post_bitmap, result.pre_manifest_sha256,
+        result.post_manifest_sha256, result.pre_root_sha256, result.post_root_sha256, result.changed_count,
+        result.capability_record_sha256, result.nonce_sha256, result.request_sha256, result.owner_monotonic_us,
+        result.prepared_sha256,
+    ))
+
+
+def _decode_host_store_admin_transform_result_v1(raw: bytes) -> _HostStoreAdminTransformResultV1:
+    """读取完整提交 Body，拒绝未定义字段或不一致的原字节。
+
+    Args:
+        raw: A0 保留的结果原 bytes。
+    Returns:
+        已验证的历史提交描述。
+    Raises:
+        ValueError: 非确定编码或结构冲突。
+    """
+    reader = _F0CborReader(raw)
+    reader.map_size(22)
+    _admin_transform_wire_require(reader.unsigned(0) == 1)
+    code = cast(_AdminTransformCode, reader.text(1, maximum=32))
+    execution, ordinal = reader.binary(2, maximum=16, exact=16), cast(_AdminTransformOrdinal, reader.unsigned(3))
+    transform_id = cast(_AdminTransformOperation, reader.text(4, maximum=96))
+    _admin_transform_wire_require(reader.unsigned(5) == 1)
+    value = _HostStoreAdminTransformResultV1(
+        code, execution, ordinal, transform_id, reader.binary(6, maximum=32, exact=32),
+        reader.unsigned(7), reader.unsigned(8), reader.binary(9, maximum=32, exact=32),
+        reader.unsigned(10), reader.unsigned(11), reader.binary(12, maximum=32, exact=32),
+        reader.binary(13, maximum=32, exact=32), reader.binary(14, maximum=32, exact=32),
+        reader.binary(15, maximum=32, exact=32), reader.unsigned(16),
+        reader.binary(17, maximum=32, exact=32), reader.binary(18, maximum=32, exact=32),
+        reader.binary(19, maximum=32, exact=32), reader.unsigned(20), reader.binary(21, maximum=32, exact=32),
+    )
+    reader.finish()
+    _admin_transform_wire_require(_encode_host_store_admin_transform_result_v1(value) == raw)
+    return value
+
+
+def _encode_host_store_admin_transform_readback_v1(report: _HostStoreAdminTransformReadbackV1) -> bytes:
+    """编码此连接独立产生的 16 键只读验证报告。
+
+    Args:
+        report: 本次能力/请求和历史原 A0 的关联合同。
+    Returns:
+        下一阶段唯一可绑定的该次报告原字节。
+    Raises:
+        ValueError: 连接关联、历史位置或 bitmap 格式失配。
+    """
+    _admin_transform_wire_require(type(report) is _HostStoreAdminTransformReadbackV1)
+    _, _, _, after = _admin_transform_spec_v1(report.ordinal)
+    _admin_transform_wire_require(
+        _is_bytes(report.execution_id, 16) and report.execution_id != bytes(16)
+        and _in_range(report.original_segment, 1, _I64_MAX) and _in_range(report.original_ordinal, 1, _I64_MAX)
+        and _in_range(report.current_defining_segment, 1, _I64_MAX)
+        and _in_range(report.current_defining_ordinal, report.original_ordinal, _I64_MAX)
+        and _in_range(report.current_bitmap, after, 3) and report.current_bitmap & after == after
+        and _admin_transform_hashes_v1((
+            report.current_capability_record_sha256, report.current_request_sha256, report.prior_stage_result_sha256,
+            report.original_receipt_sha256, report.original_result_sha256, report.current_defining_sha256,
+            report.current_manifest_sha256,
+        ))
+    )
+    return _run_map((
+        1, _ADMIN_TRANSFORM_READBACK, report.execution_id, report.ordinal, report.current_capability_record_sha256,
+        report.current_request_sha256, report.prior_stage_result_sha256, report.original_segment, report.original_ordinal,
+        report.original_receipt_sha256, report.original_result_sha256, report.current_defining_segment,
+        report.current_defining_ordinal, report.current_defining_sha256, report.current_bitmap, report.current_manifest_sha256,
+    ))
+
+
+def _decode_host_store_admin_transform_readback_v1(raw: bytes) -> _HostStoreAdminTransformReadbackV1:
+    """以唯一键序读回先前 stage 的只读历史报告。
+
+    Args:
+        raw: 已持久后继请求中保留的原前驱报告。
+    Returns:
+        原严格规范关联。
+    Raises:
+        ValueError: 存在非最短、错字节或未知字段。
+    """
+    reader = _F0CborReader(raw)
+    reader.map_size(16)
+    _admin_transform_wire_require(reader.unsigned(0) == 1 and reader.text(1, maximum=32) == _ADMIN_TRANSFORM_READBACK)
+    value = _HostStoreAdminTransformReadbackV1(
+        reader.binary(2, maximum=16, exact=16), cast(_AdminTransformOrdinal, reader.unsigned(3)),
+        reader.binary(4, maximum=32, exact=32), reader.binary(5, maximum=32, exact=32),
+        reader.binary(6, maximum=32, exact=32), reader.unsigned(7), reader.unsigned(8),
+        reader.binary(9, maximum=32, exact=32), reader.binary(10, maximum=32, exact=32),
+        reader.unsigned(11), reader.unsigned(12), reader.binary(13, maximum=32, exact=32), reader.unsigned(14),
+        reader.binary(15, maximum=32, exact=32),
+    )
+    reader.finish()
+    _admin_transform_wire_require(_encode_host_store_admin_transform_readback_v1(value) == raw)
+    return value
