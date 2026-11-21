@@ -37,6 +37,7 @@ _OVERLAY_ASSET_SHA256 = {
 }
 _ADDED = {"column": 27, "constraint": 14, "index": 4, "policy": 3, "relation": 6, "routine": 7,
           "trigger": 21, "type": 4}
+_CHANGED = {"column": 57, "relation": 1, "policy": 3, "routine": 1}
 _CHANGED_MASKS = {
     "column": ("attacl",), "relation": ("relacl",), "policy": ("polwithcheck", "with_check"),
     "routine": ("definition", "prosrc"),
@@ -59,7 +60,7 @@ def _compile_overlay(
     added = after.raw.keys() - before.raw.keys()
     changed = {key for key in before.raw.keys() & after.raw.keys() if before.raw[key] != after.raw[key]}
     require(before.raw.keys() <= after.raw.keys() and Counter(map(kind_of, added)) == _ADDED
-            and Counter(map(kind_of, changed)) == {"column": 57, "relation": 1, "policy": 3, "routine": 1},
+            and Counter(map(kind_of, changed)) == _CHANGED,
             "OVERLAY_CATALOGUE_ROW_SCOPE")
     old_symbols = native_symbols(before.witness, before.raw, before.typed)
     new_symbols = native_symbols(after.witness, after.raw, after.typed)

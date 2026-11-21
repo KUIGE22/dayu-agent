@@ -1,4 +1,4 @@
-"""同根读取经验证的 V2 到 D.1 历史目录及原例程。"""
+"""按已验证安装差量读取同一物理事务中的原 D.1 目录及例程。"""
 
 from collections import Counter
 from collections.abc import Callable
@@ -25,6 +25,8 @@ from utils import install_shadow_o16_runtime as runtime_cli
 from utils import install_shadow_research_staging as research
 from utils import shadow_o16_catalog as d1
 from utils import shadow_o16_genesis8 as genesis
+from utils import shadow_o16_mixed_overlay_readback as overlay_readback
+from utils import shadow_o16_overlay_evidence as overlay_evidence
 
 
 class HistoricalProofError(research.ShadowResearchInstallError):
@@ -72,6 +74,17 @@ class LiveDelta:
     quote_oid: int
     catalogue: tuple[CataloguePatch, ...]
     routines: tuple[RoutinePatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayDelta:
+    """同根叠加到 V2 的前像和两条直接查询的目标。"""
+
+    base: LiveDelta
+    catalogue: tuple[CataloguePatch, ...]
+    publisher: RoutinePatch
+    tables: overlay_readback.Q0TableOids
+    policies: overlay_readback.OpeningPolicyOids
 
 
 _SqlParameter: TypeAlias = str | int | bytes | UUID | list[str] | list[int] | None
@@ -195,7 +208,7 @@ _CATALOGUE_PATCH_CTES = """
         WHERE x.remove_object IS DISTINCT FROM true
     )
 """
-_CATALOGUE_GUARD = text(d1._OBJECTS + _CATALOGUE_PATCH_CTES + """
+_CATALOGUE_GUARD_SQL = """
     SELECT count(*),count(*) FILTER (
         WHERE c.kind IS NOT NULL AND c.name IS NOT DISTINCT FROM x.object_name AND
           (CASE WHEN x.remove_object THEN c.definition ELSE c.definition#>x.path END)
@@ -203,7 +216,9 @@ _CATALOGUE_GUARD = text(d1._OBJECTS + _CATALOGUE_PATCH_CTES + """
     )
     FROM exact_patch x LEFT JOIN physical_catalogue c
       ON (c.kind,c.object_oid,c.object_subid)=(x.kind,x.object_oid,x.object_subid)
-""")
+"""
+_CATALOGUE_GUARD = text(d1._OBJECTS + _CATALOGUE_PATCH_CTES + _CATALOGUE_GUARD_SQL)
+_OVERLAY_CTE_NAMES = ("physical_catalogue", "exact_patch", "projected_catalogue", "historical_catalogue_delta")
 _ROUTINE_CTE = """
     WITH exact_body AS (
         SELECT x.* FROM pg_catalog.jsonb_to_recordset(CAST(:historical_routine_delta AS jsonb))
@@ -223,6 +238,11 @@ _ROUTINE_GUARD = text(_ROUTINE_CTE + """
 _BODY = "COALESCE((SELECT x.old_body FROM exact_body x WHERE x.object_oid=p.oid),p.prosrc)"
 _EXPECTED_PARENT_READS = {
     "catalogue": 1, "prior-r21": 1, "prior-q0": 1, "acl": 1, "protected": 1, "hooks": 1, "owner": 1,
+}
+_OVERLAY_PARENT_READS = {"q0-tables": 1, "opening-policies": 1}
+_OVERLAY_PATCH_COUNT = 148
+_OVERLAY_PATHS = {
+    "column": ("attacl",), "relation": ("15",), "policy": ("polwithcheck",), "function": ("prosrc",),
 }
 
 
@@ -270,14 +290,29 @@ def _anchored(source: str, old: str, new: str) -> str:
     return source.replace(old, new, 1)
 
 
-def _compile_statements() -> dict[str, TextClause]:
-    """固定原读者源码并构造六条实时历史投影，源和锚点漂移直接拒绝。"""
+def _overlay_ctes(sql: str) -> str:
+    """将固定 SQL 中的差量名称改为叠加作用域，返回 SQL 文本。"""
+    for name in _OVERLAY_CTE_NAMES:
+        sql = sql.replace(name, f"overlay_{name}")
+    return sql
+
+
+def _catalogue_ctes(use_overlay: bool) -> str:
+    """按 use_overlay 选择原 V2 或逐层投影，固定锚点失配时拒绝。"""
+    if not use_overlay:
+        return d1._OBJECTS + _CATALOGUE_PATCH_CTES
+    original = _anchored(_CATALOGUE_PATCH_CTES, "FROM catalogue c", "FROM overlay_projected_catalogue c")
+    return d1._OBJECTS + _overlay_ctes(_CATALOGUE_PATCH_CTES) + original
+
+
+def _compile_statements(use_overlay: bool = False) -> dict[str, TextClause]:
+    """按 use_overlay 构造原读栈投影，原文件和 SQL 锚点漂移时拒绝。"""
     for module, expected in _MODULE_PINS:
         path = Path(module.__file__ or "").resolve()
         _require(path.is_file() and _sha(path.read_bytes()) == expected, "ORIGINAL_HISTORICAL_SOURCE_DRIFT")
     for source, expected in _QUERY_PINS.values():
         _require(_sha(source.text) == expected, "ORIGINAL_SQL_PIN_DRIFT")
-    ctes = d1._OBJECTS + _CATALOGUE_PATCH_CTES
+    ctes = _catalogue_ctes(use_overlay)
     queries = {
         "catalogue": ctes + ", objects AS (SELECT kind,definition FROM projected_catalogue)" + d1._FINGERPRINT,
     }
@@ -369,11 +404,72 @@ def _routine_parameters(delta: LiveDelta, bodies: dict[int, _RoutineValues]) -> 
     return _json(output)
 
 
-class HistoricalReaderAdapter:
-    """在指定物理事务执行原读栈及六条 V2 到 D.1 的历史投影。"""
+def _overlay_parameters(overlay: OverlayDelta, original_routines: str) -> tuple[str, str]:
+    """把 overlay 及原例程 SQL 参数合并，拒绝叠加行数、路径或发布者前后像漂移。"""
+    _require(len(overlay.catalogue) == _OVERLAY_PATCH_COUNT, "OVERLAY_CATALOGUE_PATCH_ROSTER")
+    publisher = overlay.publisher
+    metadata = _strict_json(publisher.metadata_json)
+    _require(
+        isinstance(metadata, dict) and metadata.get("oid") == str(publisher.oid) and "prosrc" not in metadata
+        and publisher.signature == overlay_evidence._PUBLISHER
+        and (_sha(publisher.old_body), publisher.live_body_sha256) == overlay_evidence._PUBLISHER_BODIES
+        and all(item.oid != publisher.oid for item in overlay.base.routines),
+        "OVERLAY_PUBLISHER_PATCH_PREIMAGE",
+    )
+    output: list[JsonValue] = []
+    seen: set[tuple[str, int, int]] = set()
+    removed: Counter[str] = Counter()
+    changed: Counter[str] = Counter()
+    for patch in overlay.catalogue:
+        key = (patch.kind, patch.oid, patch.subid)
+        is_new = patch.old_json is None
+        _require(
+            patch.kind in _KINDS and _positive_oid(patch.oid)
+            and type(patch.subid) is int and 0 <= patch.subid < 32768
+            and (patch.subid > 0) == (patch.kind == "column")
+            and (type(patch.name) is str and bool(patch.name) if patch.kind in _NAMED_KINDS else patch.name is None)
+            and key not in seen and patch.path == (() if is_new else _OVERLAY_PATHS.get(patch.kind)),
+            "OVERLAY_CATALOGUE_PATCH_SHAPE",
+        )
+        seen.add(key)
+        live = _strict_json(patch.live_json)
+        old = None if patch.old_json is None else _strict_json(patch.old_json)
+        if is_new:
+            _require(isinstance(live, dict | list), "OVERLAY_NEW_CATALOGUE_SHAPE")
+            removed[patch.kind] += 1
+        else:
+            _require(_json(live) != _json(old), "OVERLAY_UNCHANGED_CATALOGUE_PATCH")
+            changed[patch.kind] += 1
+            if patch.kind == "function":
+                _require(
+                    patch.oid == publisher.oid and patch.name == publisher.signature.partition("(")[0]
+                    and isinstance(live, str) and _sha(live) == publisher.live_body_sha256 and old == publisher.old_body,
+                    "OVERLAY_CATALOGUE_PUBLISHER_BINDING",
+                )
+        output.append({
+            "kind": patch.kind, "object_oid": patch.oid, "object_subid": patch.subid,
+            "object_name": patch.name, "path": list[JsonValue](patch.path), "remove_object": is_new,
+            "live_value": live, "old_value": old,
+        })
+    _require(
+        removed == {("function" if kind == "routine" else kind): count for kind, count in overlay_evidence._ADDED.items()}
+        and changed == {"column": 57, "function": 1, "policy": 3, "relation": 1},
+        "OVERLAY_CATALOGUE_PATCH_KINDS",
+    )
+    routines = _strict_json(original_routines)
+    _require(isinstance(routines, list), "ORIGINAL_ROUTINE_PARAMETER_SHAPE")
+    assert isinstance(routines, list)
+    return _json(output), _json([*routines, {
+        "signature": publisher.signature, "object_oid": publisher.oid, "old_body": publisher.old_body,
+        "live_body_sha256": publisher.live_body_sha256, "metadata": metadata,
+    }])
 
-    def __init__(self, connection: Connection, delta: LiveDelta) -> None:
-        """绑定实际 connection 和已验 delta，连接、源或输入不符时拒绝。"""
+
+class HistoricalReaderAdapter:
+    """在指定物理事务按 V2 或叠加阶段执行原读栈。"""
+
+    def __init__(self, connection: Connection, delta: LiveDelta, *, overlay: OverlayDelta | None = None) -> None:
+        """绑定 connection、已验 delta 和可选 overlay，任一阶段或证据失配时拒绝。"""
         _require(
             connection.in_transaction()
             and delta.compiled_descriptor_sha256 == _DESCRIPTOR_SHA
@@ -383,11 +479,16 @@ class HistoricalReaderAdapter:
             and type(delta.database_name) is str and bool(delta.database_name),
             "INVALID_LIVE_DELTA_IDENTITY",
         )
+        _require(overlay is None or overlay.base is delta, "OVERLAY_PREDECESSOR_DELTA_DRIFT")
         self.connection = connection
         self.delta = delta
-        self.statements = _compile_statements()
+        self.overlay = overlay
+        self.statements = _compile_statements(overlay is not None)
         self.catalogue_delta, bodies = _catalogue_parameters(delta)
         self.routine_delta = _routine_parameters(delta, bodies)
+        self.overlay_catalogue = None
+        if overlay is not None:
+            self.overlay_catalogue, self.routine_delta = _overlay_parameters(overlay, self.routine_delta)
         runtime = d1.load_runtime_catalog(r21._ASSETS, r21._ORDERED_SHA)
         self.prior_common: dict[str, _SqlParameter] = {
             "legacy": dumps({key: pair[0] for key, pair in d1._LEGACY_ACL.items()}),
@@ -404,12 +505,22 @@ class HistoricalReaderAdapter:
         self._identity()
         scopes = {"schemas": list(d1._SCHEMAS), "roles": list(dict.fromkeys((*d1._ROLES, *r21._ROLES)))}
         total = len(self.delta.catalogue)
-        actual = self.connection.execute(
-            _CATALOGUE_GUARD, {**scopes, "historical_catalogue_delta": self.catalogue_delta},
-        ).one()
+        params = {**scopes, "historical_catalogue_delta": self.catalogue_delta}
+        guard = _CATALOGUE_GUARD
+        if self.overlay is not None:
+            overlay_readback.validate_readback_oids(self.connection, self.overlay.tables, self.overlay.policies)
+            overlay_rows = self.connection.execute(
+                text(d1._OBJECTS + _overlay_ctes(_CATALOGUE_PATCH_CTES + _CATALOGUE_GUARD_SQL)),
+                {**scopes, "overlay_historical_catalogue_delta": self.overlay_catalogue},
+            ).one()
+            _require(overlay_rows == (_OVERLAY_PATCH_COUNT, _OVERLAY_PATCH_COUNT), "OVERLAY_LIVE_CATALOGUE_PATCH_SCOPE")
+            params["overlay_historical_catalogue_delta"] = self.overlay_catalogue
+            guard = text(_catalogue_ctes(True) + _CATALOGUE_GUARD_SQL)
+        actual = self.connection.execute(guard, params).one()
         _require(actual == (total, total), "LIVE_CATALOGUE_PATCH_SCOPE_MISMATCH")
         body_rows = self.connection.execute(_ROUTINE_GUARD, {"historical_routine_delta": self.routine_delta}).one()
-        _require(body_rows == (6, 6), "LIVE_ROUTINE_PATCH_SCOPE_MISMATCH")
+        count = len(self.delta.routines) + int(self.overlay is not None)
+        _require(body_rows == (count, count), "LIVE_ROUTINE_PATCH_SCOPE_MISMATCH")
         self._verified = True
 
     def _identity(self) -> None:
@@ -468,8 +579,21 @@ class HistoricalReaderAdapter:
                 if route in {"catalogue", "prior", "acl"}
                 else {"historical_routine_delta": self.routine_delta}
             )
+            if self.overlay_catalogue is not None and route in {"catalogue", "prior", "acl"}:
+                extra["overlay_historical_catalogue_delta"] = self.overlay_catalogue
             self.dispatch_counts[hit] += 1
             return self.connection.execute(self.statements[route], {**parameters, **extra})
+        overlay = self.overlay
+        if overlay is not None and statement is q0._TABLES:
+            _require(parameters == {"schemas": list(q0._SCHEMAS)}, "OVERLAY_Q0_TABLE_SCOPE_DRIFT")
+            self._identity()
+            self.dispatch_counts["q0-tables"] += 1
+            return self.connection.execute(*overlay_readback.q0_tables_query(q0._SCHEMAS, overlay.tables))
+        if overlay is not None and statement is d1._ACTUAL_POLICIES:
+            _require(parameters == {"names": list(d1._POLICY_NAMES)}, "OVERLAY_OPENING_POLICY_SCOPE_DRIFT")
+            self._identity()
+            self.dispatch_counts["opening-policies"] += 1
+            return self.connection.execute(*overlay_readback.opening_policies_query(d1._POLICY_NAMES, overlay.policies))
         approved = any(statement is candidate for candidate in _ORIGINAL_READS)
         tenant_guc = (
             isinstance(statement, TextClause) and statement.text == _TENANT_GUC
@@ -487,11 +611,13 @@ class HistoricalReaderAdapter:
 
 def replay_historical(
     connection: Connection, delta: LiveDelta, original_reader: Callable[[HistoricalReaderAdapter, UUID], _ReaderOutput],
+    *, overlay: OverlayDelta | None = None,
 ) -> tuple[_ReaderOutput, dict[str, int]]:
-    """使用同根 connection 和 delta 调用原读者，返回实际结果和读次数，任一路径漂移时拒绝。"""
-    adapter = HistoricalReaderAdapter(connection, delta)
+    """按同根 delta 和可选 overlay 调用原读者，返回实际结果及调用次数，任一路径漂移时拒绝。"""
+    adapter = HistoricalReaderAdapter(connection, delta, overlay=overlay)
     adapter.verify_live_delta()
     result = original_reader(adapter, delta.tenant_id)
-    _require(adapter.dispatch_counts == _EXPECTED_PARENT_READS, "ORIGINAL_HISTORICAL_READER_COVERAGE_DRIFT")
+    expected = _EXPECTED_PARENT_READS if overlay is None else {**_EXPECTED_PARENT_READS, **_OVERLAY_PARENT_READS}
+    _require(adapter.dispatch_counts == expected, "ORIGINAL_HISTORICAL_READER_COVERAGE_DRIFT")
     adapter.verify_live_delta()
     return result, dict(adapter.dispatch_counts)
