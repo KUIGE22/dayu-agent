@@ -1,0 +1,26 @@
+# 回复发件箱 aggregate M1 · 逐字段原生限长修订
+
+本记录修订已通过的 R2 §2 中 Outbox 的物理宽度、窄排序预检及实体回读。实际基线为 `518981dc2199efa3f225d544b237becca8cd1daa`／tree `a69306bffd65a743afed5d1ce7f5e79afc8b54c5`，handler `fdc48987c27b0a3e4c2ea173dee1a426799c4bd6d54d8cb331f77a79659f193f`，契约 `8b8917882a9155b8113ea701595c23d265762b44ee999d4575f471be6c4d047d`。正式 aggregate `b668bbef6fee6b7ff0e94dfd7dff7bcf3e5dcc4d960426281f98cae05bfdcb54` 唯一开放 M1。原 R2 `890dd2ff077fb19106df65e19a5791465c2e97ba808a3e230afa27c8cb4b5dc9`、旧候选及其独审证据保留。外置初稿 `f3a14431e2eddd71ea3e9d7fed79194f9b7547f54d7fe0e3bceb824aff972e9c` 已被真实兼容性反例替代，不能作为实施依据。
+
+## 证据与取舍
+
+- 初始 SQL 的 `length(CAST(列 AS BLOB))` 物理载入完整异常值，真实 17／48 MiB 原 READ 的峰值增量分别为 19,087,360／51,593,216 B。原复现 `188cbbf5e22614ece65d6c614c35970ba9e442c3613c26f0c55ee87649822f0e`、结果 `c0cdc104469431cc461cef7b845530ca0055d29d21877a58f62072e56135241d`。SQLite 3.43 增加了 `octet_length`，项目现有 Python ≥3.11。旧引擎仍须保持支持。 [SQLite 3.43 发布记录](https://www.sqlite.org/releaselog/3_43_0.html)
+- 合成实际 Python 3.11.2／SQLite 3.40.1 可在原 DDL 型普通表写入全 signed int64 rowid，旧 Python `blobopen` 的参数转换对超 signed int32 的合法 rowid 抛 OverflowError。另有本地 Python 3.11.15 的 Blob 对象分配失败可能发生在原句柄取得之后、向 Python 交付之前。此次采用全运行时统一的登记游标与单列限长读取，避免新 Blob 资源类型、SQLite 功能探测和版本分支。
+- 旧版实测用例 `aggregate-outbox-blob-sqlite40-control-v3.py` SHA-256 `cb49ef9dc559b039f0fbe61f712b62d802953e5272d85bd9e98d6f10966a53c0`，结果 `1a21cf2f6e0956c659aebc9a049748265f3b63918868bde3ef130b900d1d13e4`。直接以参数绑定完整 signed int64（含零及两个极值），三种实际编码保持原字节。同一行的两个大邻列不造成错误；单列合法 31/32、127/128 ASCII 单位分别接受，超过 cap 的控制返回 `SQLITE_TOOBIG`，17／48 MiB 实值均在替代语句被拒。旧版同一条限长 SELECT 若额外返回 `typeof(other)` 会误拒合法小值，故严格分离原限额下的 metadata 见证与受限单列读取。初代 Linux RSS 对照继承父进程高水位，不能解释其中的零增量。
+- 本地同一真实生产 S1 读根的 Darwin 3.50.4 原型 `aggregate-m1-column-limit-s1-probe.py` SHA-256 `15b3836a3b63731358e6f14871051aada5379f8d58efc51f90e009d9f474dea7`，JSON `a1508c3d467986bc236e59c705b8c4460c0b73db97f6540b9a316a612dc101bf`。注册的单列读取核三编码实际 32／64 B 边界、过界拒绝、原限额恢复、全 signed 64-bit 绑定及 NUL/非 BMP raw 字节。真正 17／48 MiB 物理行各以不同进程运行，受限拒绝峰值增量分别 3,637,248／3,571,712 B；同一宽行合法 32 B 邻列均成功。旧 3.40.1 原始 `OP_Column` 在溢出数据搬运前核 `SQLITE_LIMIT_LENGTH`；裸列 `typeof` 通过类型标志从列记录头取得结果。 [旧 SQLite VDBE 实现](https://raw.githubusercontent.com/sqlite/sqlite/version-3.40.1/src/vdbe.c) [SQLite 限额](https://www.sqlite.org/limits.html)
+
+## 适配实现与边界
+
+1. 仅 Outbox 组件使用该路径。固定单读入口及请求类型保持。用原连接上限、真实登记游标取 `SELECT rowid, typeof(列)… , delivery_attempt_count, typeof(lease_id)`，原 READ ID/key 的精确 BINARY、原参数和 LIMIT 2 保持。原真 DDL `host_store_schema.py:162–176` 是无 rowid 业务列的 SQLite rowid 表。rowid 是已选物理行的内部 signed int64（含最小、零、最大），严格 int；不进入 wire。固定公开字段的 `typeof` 预计 TEXT，唯一允许缺席的错误字段须精确 NULL。尝试数必须原生 INTEGER，租约仍只出现为 `typeof(lease_id)`，永远没有租约单列投影、读取、长度、比较、日志或摘要。
+2. 每个非缺席公开 TEXT 的固定读取语句严格为 `SELECT CAST(代码内固定列 AS BLOB) FROM main.reply_outbox WHERE rowid=?`。该语句恰一个输出列、一个真正 signed 64-bit 参数，用真实活 S1 的登记游标，不带文本筛选、不求 SQL 长度、不夹 `typeof` 或第二结果，也不加排序及中间记录。原限额与该字段 native cap 取小值，只在这一个单列读取期间收紧 `SQLITE_LIMIT_LENGTH`。保存原限额后，从首次设置前就建立 `try/finally`，在成功/失败均恢复并确认原值后才执行任何后续语句。原 cap 来自 `_native_text_cap`，即 UTF-8 上限或 UTF-16 两倍原生上限；同一连接每一字段语句均使用该字段的同一有效上限，避免缓存语句复用更宽资源预算。
+3. 只拦截这条单列 SELECT 明确的 `SQLITE_TOOBIG`。有效上限等于字段 native cap 时，按 `SCHEMA_DRIFT` 拒绝这一选中字段。若原环境 SQLite 上限比字段 cap 更低，保留该更低限额，原生失败沿物理 S1 分类传播，避免把部署资源约束误称为数据合同漂移。限额恢复失败为原物理错误，不能向外发布。其余 SQLite 异常、MemoryError、真实失效及清理保留原 S1 优先级与单进程隔离。
+4. 单列成功后检查实际唯一 one-column tuple 和严格 bytes，使用真实原类型和 `len(raw)` 构造单字段旧 helper 三元组。用已接受的 `_read_physical_texts` 按真实 DB 编码严格解码并复测 UTF-8 上限，逐项丢弃 raw 字节后读取下一列。合法 NULL 错误字段根据原见证带 `(null,None,None)`，不读内容。大字段只有一次实际受限读取，无二次读取/整行 CAST/全量 payload 保留。DDL、原数据规则、DeliveryContext、W19、规范 CBOR、计数、整包预算及完整退出后交付的逻辑均保留。
+5. LIST 继续用同一三项 AND 筛选先计数（LIMIT 4097、上限 4096）。在同一不可变只读快照、相同参数和相同已选集合，用登记窄游标扫描 `rowid` 与实际三排序列的 `typeof`，并由第二登记游标以步骤 2 的单列上限逐项核该三小字段。实际预检数必须等于 count；任何已选坏类型、原宽度或严格译码失败使整次拒绝。预检只保留当前行小字段且不排序、不缓存实体。然后在同一快照和完全相同筛选中执行原生 `updated_at COLLATE BINARY DESC, created_at COLLATE BINARY DESC, delivery_id COLLATE BINARY ASC`；排序游标只交付 rowid。每次将该 rowid 与相同原筛选通过固定参数查询真实物理窄类型行并核回原 rowid，再逐公开字段受限读取。隐藏 rowid 替代二次转码的主键作同一物理回读，实际业务主键仍由原 SQL 作第三排序键、由 S1 wire 核原 ID 唯一。不同编码的 BINARY 顺序继续由 SQLite 决定。两阶段每行检查实际读根寿命及原单调截止，原 scanner 收尾、原物理栅栏及最终退出保持。
+6. 产品写范围仅 `runtime_broker_handlers.py` 现有 Outbox 新路径，测试范围仅其现有 Outbox 测试文件；允许策略和实际 fix 记录文档。原共享 text helpers 及其消费者、receipt history S1 物理 owner/游标工厂、registries、wire、SQLite schema、worker、proxy、旧仓储、两处 README、原 source 五件及 90 SQL 资产保留冻结。登记 11／33 和 P0 未激活状态继续准确。
+
+## 复验与验收
+
+- 新候选两入口各对 17／48 MiB 物理正文、超宽 metadata 用 fresh PID 测峰值，核增长与异常 payload 已脱钩。用另一个列合法但原行巨大的正例核句法无假拒；验证超宽三排序字段在进入原生 sort 前拒绝，真实筛选排除的坏行保持原行为。保留上线前旧查询作为负对照。实际新测试观察分开的类型/租约见证、单列 SELECT SQL、严格绑定和白名单，复核未捕获租约值的只读 trace 与异进程读回。
+- 同一候选在现代 Darwin、现代 Linux 和实际旧 Python 3.11.2／SQLite 3.40.1 临时隔离环境执行。覆盖三个实际 encoding，ROWID 最小/零/最大，两三态状态/错误/租约关系，双合法宽字段、原生与 UTF-8 cap 的等于／过界、坏原字节、NUL/非 BMP、原 BINARY ties、真实 W19 同快照交错，含整包三界与 4096/4097。对旧 Linux 内存用独立 fresh 可解释高水位或原生指标，不复用继承父高峰的零增量。
+- 覆盖资源与失败次序：真实正常读前后限额相等；领域过宽恢复原限额再原生正常收尾；环境原 cap 更小保留且不伪报域错误；注入其他原 SQLite 错误、限额恢复失败、先前已识别域错误后的原物理失效，仍无半个公开结果。保留早终止 scanner、先 cursor/连接收尾再代际释放、原最终 deadline 的故障证据。不增加 Blob 资源或新的资源登记职责。
+- 按受影响的 S3 新旧 wire、历史/围栏、目录、Host/Service/Web、旧投递 CAS、架构组跑复验，固定解释器的 Pyright/Ruff 与实际改动检查。新 handler 改动可执行语句 80% 以上，全文件单列。两个实际安装 wheel 必须从新冻结 handler 重新构建，另验真实 D10、两个已安装 READ/LIST 和物理故障优先。源五件及 90 项资产重新核实际身份。修复的正式通过需要独立复审。

@@ -1211,12 +1211,23 @@ def test_native_outbox_authorizer_scope_readback_and_public_lease_boundary(
         assert history._exclusive(path) and write_events == []
 
         selection = [stmt for stmt in trace if "FROM main.reply_outbox" in stmt]
-        assert len(selection) == 4
         order = next(stmt for stmt in selection if "ORDER BY" in stmt)
         assert "reply_content" not in order and "metadata_json" not in order and "lease_id" not in order
+        assert order.startswith("SELECT rowid FROM main.reply_outbox")
         for stmt in selection:
             assert "lease_id" not in stmt.replace("typeof(lease_id)", "")
-        assert sum("typeof(lease_id)" in stmt for stmt in selection) == 2
+        witnesses = [stmt for stmt in selection if "typeof(lease_id)" in stmt]
+        assert len(witnesses) == 2
+        assert all(stmt.startswith("SELECT rowid, typeof(delivery_id)") and "CAST(" not in stmt for stmt in witnesses)
+        fields = [stmt for stmt in selection if stmt.startswith("SELECT CAST(")]
+        assert len(fields) == 23  # 十项公开非空实体字段分别读两次，排序预检另核三项。
+        assert all(stmt.count("CAST(") == 1 and "typeof(" not in stmt and ", " not in stmt for stmt in fields)
+        # 另一个原游标活跃时，SQLite trace 可记录未展开绑定的语句。
+        assert all(stmt.partition(" FROM ")[2] in (
+            "main.reply_outbox WHERE rowid=?", "main.reply_outbox WHERE rowid=1",
+        ) for stmt in fields)
+        assert any(stmt.endswith("WHERE rowid=1") for stmt in fields)
+        assert selection.index(order) > selection.index(fields[2])
 
         keeper.execute("UPDATE reply_outbox SET lease_id=?", (_NATIVE_LEASE_B,))
         assert _native_list(workspace) == first_list
@@ -1504,35 +1515,39 @@ def test_native_outbox_text_width_is_checked_at_physical_and_wire_boundaries(
     """
     maximum = 1 << 24
     too_wide = "a" * (maximum + 1) if overrun_native else "答" * (maximum // 3 + 1)
-    real_projection = broker._reply_outbox_physical_row
+    real_read = broker._read_physical_texts
     sightings: list[int] = []
 
-    def observe(row: broker._PhysicalRow, native_encoding: broker._NativeEncoding) -> ReplyOutboxReadRowV1:
-        """核未修改的实际 reply_content 三列再调用原物理解释。
+    def observe(
+        row: broker._PhysicalRow, columns: tuple[broker._TextColumn, ...], native_encoding: broker._NativeEncoding,
+        *, nullable_indexes: frozenset[int], native_caps: dict[str, int] | None = None,
+    ) -> tuple[str | None, ...]:
+        """检查实际受限 SQLite SELECT 交付的原字节，再调用原严格投影。
 
         Args:
-            row: SQLite 实际投影。
-            native_encoding: 同次原数据库编码。
+            row: 当前单列的真实存储类型、原宽度与 bytes。
+            columns: 此次测试会检查公开正文的固定列。
+            native_encoding: 原生库编码。
+            nullable_indexes: 原读取的可空位置。
+            native_caps: 独立的原生尺寸限制。
         Returns:
-            真业务投影或其固定诊断。
+            原物理 TEXT 严格解码的结果。
         Raises:
-            HostStoreOperationReadError: 原物理数据超宽。
+            HostStoreOperationReadError: 原值不满足 UTF-8 宽度。
         """
-        storage, width, materialized = row[15:18]
-        assert storage == "text" and type(width) is int
-        if overrun_native:
-            assert width == maximum + 1 and materialized is None
-        else:
-            assert width == 2 * len(too_wide) and type(materialized) is bytes and len(materialized) == width
-        sightings.append(width)
-        return real_projection(row, native_encoding)
+        if columns == (("reply_content", maximum),):
+            storage, width, raw = row
+            assert storage == "text" and type(width) is int and type(raw) is bytes
+            assert not overrun_native and width == 2 * len(too_wide) == len(raw)
+            sightings.append(width)
+        return real_read(row, columns, native_encoding, nullable_indexes=nullable_indexes, native_caps=native_caps)
 
     with _native_outbox_stage(workspace, encoding) as (_, keeper):
         _native_insert(keeper, replace(_ROW, reply_content=too_wide))
-        monkeypatch.setattr(broker, "_reply_outbox_physical_row", observe)
+        monkeypatch.setattr(broker, "_read_physical_texts", observe)
         _reject("SCHEMA_DRIFT", lambda: _native_list(workspace))
         _reject("SCHEMA_DRIFT", lambda: _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(_ROW.delivery_id)))
-        assert len(sightings) == 2
+        assert len(sightings) == (0 if overrun_native else 2)
 
 
 def test_native_outbox_actual_list_count_capacity(workspace: Path) -> None:
@@ -1616,3 +1631,257 @@ def test_registration_outbox_members_reach_the_fixed_components(workspace: Path)
         list_raw = _native_list(workspace, HostStoreReplyOutboxListRequestV1(state="delivered"))
         assert read_raw == list_raw == expected
         assert _NATIVE_LEASE_A.encode() not in read_raw and history._exclusive(path)
+
+
+@pytest.mark.parametrize("encoding", _NATIVE_ENCODINGS)
+def test_native_outbox_signed_rowid_keeps_exact_time_cap_and_raw_text(workspace: Path, encoding: str) -> None:
+    """三种编码从真实完整 signed rowid 回读原值，时间字段支持 native 精确上界。
+
+    Args:
+        workspace: 合成物理工作区。
+        encoding: SQLite 实际编码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: rowid 或原 TEXT 字节边界悄然变更。
+    """
+    stamp = "2026-11-22T00:00:00.123456+00:00"
+    signs = (-(1 << 63), 0, (1 << 63) - 1)
+    assert len(stamp.encode()) == 32
+    rows = tuple(
+        replace(_ROW, delivery_id=identifier, delivery_key=f"signed-{index}", created_at=stamp, updated_at=stamp,
+                reply_content="正文\x00𐀀")
+        for index, identifier in enumerate(("𐀀", "", " id "))
+    )
+    with _native_outbox_stage(workspace, encoding) as (_, keeper):
+        for rowid, row in zip(signs, rows, strict=True):
+            _native_insert(keeper, row)
+            keeper.execute("UPDATE reply_outbox SET rowid=? WHERE delivery_key=?", (rowid, row.delivery_key))
+        assert tuple(row[0] for row in keeper.execute("SELECT rowid FROM reply_outbox ORDER BY rowid")) == signs
+        for record in rows:
+            expected = _packet((_row_bytes(record),), epoch=0, head=_ZERO)[0]
+            assert _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(record.delivery_id)) == expected
+        chosen = tuple(row[0] for row in keeper.execute(_NATIVE_SORT_REFERENCE))
+        wanted = tuple(next(row for row in rows if row.delivery_id == key) for key in chosen)
+        assert _native_list(workspace) == _packet(tuple(_row_bytes(row) for row in wanted), epoch=0, head=_ZERO)[0]
+
+
+def test_native_outbox_two_width_limits_do_not_apply_to_whole_row(workspace: Path) -> None:
+    """同一行的两个真实 16 MiB 合法列可共存，小列保留自己的宽度。
+
+    Args:
+        workspace: 合成物理工作区。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 某字段的原生限额误拒同一行的合法邻列。
+    """
+    cap = 1 << 24
+    body = "x" * cap
+    metadata_json = "{}" + " " * (cap - 2)
+    row = replace(_ROW, reply_content=body, metadata=DeliveryContextV1())
+    expected = _packet((_row_bytes(row),), epoch=0, head=_ZERO)[0]
+    with _native_outbox_stage(workspace) as (_, keeper):
+        _native_insert(keeper, row, metadata_json=metadata_json)
+        assert keeper.execute(
+            "SELECT length(CAST(reply_content AS BLOB)), length(CAST(metadata_json AS BLOB)) FROM reply_outbox",
+        ).fetchone() == (cap, cap)
+        assert _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(row.delivery_id)) == expected
+        assert _native_list(workspace) == expected
+
+
+@pytest.mark.parametrize("sort_column", ("delivery_id", "created_at", "updated_at"))
+def test_native_outbox_overwide_sort_keys_never_enter_sqlite_sort(
+    workspace: Path, sort_column: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只有原选择集的三项窄键全部核实后才运行真实原生 ORDER BY。
+
+    Args:
+        workspace: 合成物理工作区。
+        sort_column: 超过本列 native cap 的真实排序字段。
+        monkeypatch: 在原连接附加 native SQLite trace。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 已选超宽键仍进入排序，或排除行改变结果。
+    """
+    actual_connect = sqlite3.connect
+    trace: list[str] = []
+
+    def audited(path: str, *, uri: bool, timeout: float, isolation_level: None) -> sqlite3.Connection:
+        """在真实 RO 连接上观测将被执行的原语句。
+
+        Args:
+            path: 本入口的实际 SQLite URI。
+            uri: 实际 URI 标记。
+            timeout: 原 SQLite 等待设置。
+            isolation_level: 原显式事务设置。
+        Returns:
+            仍由实际 S1 生命周期管理的真实连接。
+        Raises:
+            sqlite3.Error: 原 native 连接失败。
+        """
+        conn = actual_connect(path, uri=uri, timeout=timeout, isolation_level=isolation_level)
+        conn.set_trace_callback(trace.append)
+        return conn
+
+    with _native_outbox_stage(workspace) as (_, keeper):
+        _native_insert(keeper, _ROW)
+        bad = replace(_ROW, delivery_id="oversized", delivery_key="bad-key", session_id="excluded")
+        _native_insert(keeper, bad)
+        cap = 256 if sort_column == "delivery_id" else 32
+        keeper.execute(f"UPDATE reply_outbox SET {sort_column}=? WHERE delivery_key=?", ("9" * (cap + 1), "bad-key"))
+        monkeypatch.setattr(sqlite3, "connect", audited)
+        _reject("SCHEMA_DRIFT", lambda: _native_list(workspace))
+        emitted = [stmt for stmt in trace if "FROM main.reply_outbox" in stmt]
+        assert not any("ORDER BY" in stmt for stmt in emitted)
+        assert any(stmt.startswith(f"SELECT CAST({sort_column} AS BLOB)") for stmt in emitted)
+        trace.clear()
+        request = HostStoreReplyOutboxListRequestV1(session_id="s1")
+        assert decode_host_store_reply_outbox_list_response_v1(_native_list(workspace, request)).rows == (_ROW,)
+        emitted = [stmt for stmt in trace if "FROM main.reply_outbox" in stmt]
+        assert any("ORDER BY" in stmt for stmt in emitted)
+
+
+class _NativeOutboxLimitFaultConnection(sqlite3.Connection):
+    """在真实 SQLite 连接的限额恢复点模拟一次物理恢复失败。"""
+
+    fail_restore_from: int | None = None
+    failed_restore = False
+
+    def setlimit(self, category: int, limit: int, /) -> int:
+        """只阻止受测恢复动作，其余动作调用原生 SQLite。
+
+        Args:
+            category: 原 SQLite 限额类别。
+            limit: 本次实际申请的上限。
+        Returns:
+            修改前的实际限制。
+        Raises:
+            sqlite3.Error: 原 SQLite 操作失败。
+        """
+        previous = self.getlimit(category)
+        if category == sqlite3.SQLITE_LIMIT_LENGTH and self.fail_restore_from == previous and limit > previous:
+            self.failed_restore = True
+            return previous
+        return super().setlimit(category, limit)
+
+
+@pytest.mark.parametrize("scenario", ("selected_width", "environment", "sqlite_auth", "restore"))
+def test_native_outbox_scoped_limit_restores_or_keeps_physical_error_priority(
+    workspace: Path, scenario: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实范围与其他原生故障优先，确认单字段读取前后原限额。
+
+    Args:
+        workspace: 合成物理工作区。
+        scenario: 读出宽度错误、环境限额、其他 SQLite 错误或恢复失败。
+        monkeypatch: 在原 SQLite 读根装配受控原生测试条件。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 限额被错误提升、恢复错误变业务诊断，或读失败后仍持锁。
+    """
+    category = sqlite3.SQLITE_LIMIT_LENGTH
+    content_cap = 1 << 24
+    environment_limit = 4096
+    real_connect = sqlite3.connect
+    real_begins = broker._begin_receipt_history_v1
+    real_close = broker._history_close_sqlite_v1
+    baseline: list[int] = []
+    at_cleanup: list[int] = []
+    opened: list[_NativeOutboxLimitFaultConnection] = []
+
+    def audited(path: str, *, uri: bool, timeout: float, isolation_level: None) -> sqlite3.Connection:
+        """构造真正的 SQLite 只读连接，用于实际恢复检查。
+
+        Args:
+            path: 原真只读连接 URI。
+            uri: 实际 URI 模式。
+            timeout: 原零等待。
+            isolation_level: 原显式事务模式。
+        Returns:
+            真实 SQLite 连接。
+        Raises:
+            sqlite3.Error: 原生连接本身失败。
+        """
+        conn = real_connect(path, uri=uri, timeout=timeout, isolation_level=isolation_level,
+                            factory=_NativeOutboxLimitFaultConnection)
+        opened.append(conn)
+        return conn
+
+    def begin(held: broker._HeldHostStoreReceiptHistorySnapshotV1) -> None:
+        """先建立原生产快照，再布置已确认的异常来源。
+
+        Args:
+            held: 当前原物理只读快照。
+        Returns:
+            无。
+        Raises:
+            sqlite3.Error: 原 SQLite 快照失败。
+        """
+        real_begins(held)
+        conn = opened[-1]
+        if scenario == "environment":
+            conn.setlimit(category, environment_limit)
+        baseline.append(conn.getlimit(category))
+        if scenario == "restore":
+            conn.fail_restore_from = content_cap
+        elif scenario == "sqlite_auth":
+            def authorize(action: int, table: str | None, _field: str | None,
+                          _database: str | None, _trigger: str | None) -> int:
+                """仅在真实低限额 SELECT 时让 SQLite 自身报授权错误。
+
+                Args:
+                    action: SQLite 原生动作。
+                    table: 原表名。
+                    _field: 原列名。
+                    _database: 原数据库名。
+                    _trigger: 原触发器名。
+                Returns:
+                    原 authorizer 判定。
+                Raises:
+                    无。
+                """
+                if action == sqlite3.SQLITE_READ and table == "reply_outbox" and conn.getlimit(category) < baseline[-1]:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(authorize)
+
+    def close(held: broker._HeldHostStoreReceiptHistorySnapshotV1) -> bool:
+        """记录原 owner 收尾前的真实连接限额。
+
+        Args:
+            held: 正在正常清理的原 SQLite 读根。
+        Returns:
+            真实 S1 的清理证明结果。
+        Raises:
+            无。原 owner 统一分类清理失败。
+        """
+        at_cleanup.append(held._connection.getlimit(category))
+        return real_close(held)
+
+    with _native_outbox_stage(workspace) as (path, keeper):
+        if scenario in ("selected_width", "restore"):
+            content = "x" * (content_cap + 1)
+        elif scenario == "environment":
+            content = "x" * (environment_limit + 1)
+        else:
+            content = "normal"
+        _native_insert(keeper, replace(_ROW, reply_content=content))
+        with monkeypatch.context() as cut:
+            cut.setattr(sqlite3, "connect", audited)
+            cut.setattr(broker, "_begin_receipt_history_v1", begin)
+            cut.setattr(broker, "_history_close_sqlite_v1", close)
+            if scenario == "selected_width":
+                _reject("SCHEMA_DRIFT", lambda: _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(_ROW.delivery_id)))
+            else:
+                with pytest.raises(receipt_files._HostStoreReceiptHistoryIntegrityError):
+                    _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(_ROW.delivery_id))
+        assert len(baseline) == len(at_cleanup) == len(opened) == 1
+        assert history._exclusive(path)
+        if scenario == "restore":
+            assert opened[0].failed_restore and at_cleanup == [content_cap]
+        else:
+            assert not opened[0].failed_restore and at_cleanup == baseline

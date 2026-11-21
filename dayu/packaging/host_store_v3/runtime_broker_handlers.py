@@ -8272,7 +8272,21 @@ _REPLY_OUTBOX_TEXT: tuple[_TextColumn, ...] = (
     ("metadata_json", _OBSERVATION_LONG_TEXT_CAP),
     ("last_error_message", _OUTBOX_ERROR_CAP),
 )
-_REPLY_OUTBOX_NULLABLE_TEXT = frozenset({len(_REPLY_OUTBOX_TEXT) - 1})
+_REPLY_OUTBOX_TYPE_SQL = (
+    "SELECT rowid, " + ", ".join(f"typeof({column})" for column, _ in _REPLY_OUTBOX_TEXT)
+    + ", delivery_attempt_count, typeof(lease_id)" + _REPLY_OUTBOX_FROM
+)
+_REPLY_OUTBOX_FIELD_SQL = {
+    column: f"SELECT CAST({column} AS BLOB){_REPLY_OUTBOX_FROM} WHERE rowid=?"
+    for column, _ in _REPLY_OUTBOX_TEXT
+}
+_REPLY_OUTBOX_SORT_TYPES_SQL = (
+    "SELECT rowid, " + ", ".join(f"typeof({column})" for column, _ in _REPLY_OUTBOX_ORDER) + _REPLY_OUTBOX_FROM
+)
+_REPLY_OUTBOX_NATIVE_ORDER = (
+    " ORDER BY updated_at COLLATE BINARY DESC, created_at COLLATE BINARY DESC, delivery_id COLLATE BINARY ASC"
+)
+_REPLY_OUTBOX_ROWID_MIN = -_I64_MAX - 1
 _REPLY_OUTBOX_HAS_LEASE = (
     ReplyOutboxState.DELIVERY_IN_PROGRESS.value,
     ReplyOutboxState.DELIVERED.value,
@@ -8315,45 +8329,105 @@ def _reply_outbox_required_text(text: str | None) -> str:
     return text
 
 
-def _reply_outbox_physical_row(row: _PhysicalRow, encoding: _NativeEncoding) -> ReplyOutboxReadRowV1:
-    """按真物理标量构造公开行，lease 只按 typeof 和原状态核对。
+def _reply_outbox_rowid(value: HostStoreReadScalarV1 | float) -> int:
+    """确认原 SQLite 物理行号，保留 signed 64-bit 原域。
 
     Args:
-        row: 十一项 TEXT 三列投影、原计数和一个 lease 类型。
+        value: 固定查询选择的实际 rowid。
+    Returns:
+        同一快照下的确切物理行号。
+    Raises:
+        HostStoreOperationReadError: 真实值类型或大小不合。
+    """
+    if type(value) is not int or not _in_range(value, _REPLY_OUTBOX_ROWID_MIN, _I64_MAX):
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    return value
+
+
+def _reply_outbox_bounded_text(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor, rowid: int,
+    column: _TextColumn, storage: HostStoreReadScalarV1 | float, encoding: _NativeEncoding,
+) -> str:
+    """在 SQLite 取出原数据之前，给固定单列施加原生 byte 上界。
+
+    Args:
+        held: 本次实际 S1 活读根。
+        cursor: 同一读根登记的真实字段读取游标。
+        rowid: 同快照窄查询已经选中的原物理行。
+        column: 代码内冻结的公开列与 UTF-8 宽度。
+        storage: 原限额下只取 typeof 得到的真实存储见证。
+        encoding: 本次原主库物理编码。
+    Returns:
+        逐字段译回的原始合法 TEXT。
+    Raises:
+        HostStoreOperationReadError: 真实类型、原生宽度或 UTF-8 内容失配。
+        ValueError: 不能复原本次 SQLite 连接的先前限额。
+        sqlite3.Error: 原 SQLite 查询、恢复或较低环境限额故障。
+    """
+    _schema_require(type(storage) is str and storage == "text")
+    held._verify_lifetime()
+    con = held._connection
+    limit = sqlite3.SQLITE_LIMIT_LENGTH
+    previous = con.getlimit(limit)
+    cap = _native_text_cap(*column, encoding, None)
+    effective = min(previous, cap)
+    # 低限额期间只运行这个固定单列语句，避免旧 SQLite 把附带列计入中间记录。
+    try:
+        con.setlimit(limit, effective)
+        if con.getlimit(limit) != effective:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        try:
+            actual: _PhysicalRow | None = cursor.execute(_REPLY_OUTBOX_FIELD_SQL[column[0]], (rowid,)).fetchone()
+        except sqlite3.DataError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_TOOBIG and effective == cap:
+                raise HostStoreOperationReadError("SCHEMA_DRIFT") from None
+            raise
+    finally:
+        con.setlimit(limit, previous)
+        if con.getlimit(limit) != previous:
+            raise _HostStoreReceiptHistoryIntegrityError()
+
+    if actual is None or len(actual) != 1 or type(actual[0]) is not bytes:
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    raw = actual[0]
+    (text,) = _read_physical_texts((storage, len(raw), raw), (column,), encoding, nullable_indexes=frozenset())
+    return _reply_outbox_required_text(text)
+
+
+def _reply_outbox_physical_row(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor, row: _PhysicalRow, encoding: _NativeEncoding,
+) -> ReplyOutboxReadRowV1:
+    """按物理类型见证和逐一有界的原字节构造公开行。
+
+    Args:
+        held: 已选中同一物理行的实际读根。
+        cursor: 同根实际登记游标。
+        row: 原 rowid、十一项 TEXT 类型、原计数与租约类型。
         encoding: 同次 SQLite 快照的已核物理编码。
     Returns:
-        原业务十二项，保留原 ID、文案、时间与交付上下文。
+        原业务十二项，包括公开交付上下文。
     Raises:
-        HostStoreOperationReadError: 原列类型、宽度、lease 或 JSON 漂移。
+        HostStoreOperationReadError: 原列类型、宽度、租约类型或 JSON 漂移。
+        sqlite3.Error: 原 SQLite 单列查询或恢复限额失败。
     """
-    width = 3 * len(_REPLY_OUTBOX_TEXT)
-    _schema_require(len(row) == width + 2)
-    values = _read_physical_texts(row[:width], _REPLY_OUTBOX_TEXT, encoding, nullable_indexes=_REPLY_OUTBOX_NULLABLE_TEXT)
-    delivery_id, key, session, scene, run_id, content, state, created, updated, metadata = (
-        _reply_outbox_required_text(value) for value in values[:-1]
-    )
-    attempts, lease_storage = row[width:]
-    if type(attempts) is not int or lease_storage != ("text" if state in _REPLY_OUTBOX_HAS_LEASE else "null"):
+    _schema_require(len(row) == 1 + len(_REPLY_OUTBOX_TEXT) + 2)
+    rowid = _reply_outbox_rowid(row[0])
+    attempts, lease_storage = row[-2:]
+    if type(attempts) is not int or type(lease_storage) is not str:
         raise HostStoreOperationReadError("SCHEMA_DRIFT")
-    return ReplyOutboxReadRowV1(
-        delivery_id, key, session, scene, run_id, content, state, attempts, values[-1],
-        created, updated, _read_delivery_metadata(metadata),
+    values = tuple(
+        _reply_outbox_bounded_text(held, cursor, rowid, column, storage, encoding)
+        for column, storage in zip(_REPLY_OUTBOX_TEXT[:-1], row[1:-3], strict=True)
     )
-
-
-def _reply_outbox_row_sql(encoding: _NativeEncoding) -> str:
-    """生成只含安全投影与 lease 类型的确定查询前缀。
-
-    Args:
-        encoding: 数据库的实际原生编码。
-    Returns:
-        可附加一个固定条件及参数的 SQL。
-    Raises:
-        无。
-    """
-    return (
-        "SELECT " + _observed_text_selection(_REPLY_OUTBOX_TEXT, encoding)
-        + ", delivery_attempt_count, typeof(lease_id)" + _REPLY_OUTBOX_FROM
+    delivery_id, key, session, scene, run_id, content, state, created, updated, metadata = values
+    _schema_require(lease_storage == ("text" if state in _REPLY_OUTBOX_HAS_LEASE else "null"))
+    error_type = row[-3]
+    error = None if error_type == "null" else _reply_outbox_bounded_text(
+        held, cursor, rowid, _REPLY_OUTBOX_TEXT[-1], error_type, encoding,
+    )
+    return ReplyOutboxReadRowV1(
+        delivery_id, key, session, scene, run_id, content, state, attempts, error,
+        created, updated, _read_delivery_metadata(metadata),
     )
 
 
@@ -8377,14 +8451,13 @@ def _read_reply_outbox_v1(
         lookup, clause = request.delivery_id, " WHERE delivery_id COLLATE BINARY=? LIMIT 2"
     else:
         lookup, clause = request.delivery_key, " WHERE delivery_key COLLATE BINARY=? LIMIT 2"
-    with _history_cursor_v1(held) as cursor:
-        row = _selected_one(cursor.execute(_reply_outbox_row_sql(encoding) + clause, (lookup,)))
     records: tuple[ReplyOutboxReadRowV1, ...] = ()
-    if row is not None:
-        record = _reply_outbox_physical_row(row, encoding)
-        del row
-        _schema_require(lookup == (record.delivery_id if by_id else record.delivery_key))
-        records = (record,)
+    with _history_cursor_v1(held) as cursor:
+        row = _selected_one(cursor.execute(_REPLY_OUTBOX_TYPE_SQL + clause, (lookup,)))
+        if row is not None:
+            record = _reply_outbox_physical_row(held, cursor, row, encoding)
+            _schema_require(lookup == (record.delivery_id if by_id else record.delivery_key))
+            records = (record,)
     writer = held.writer
     return _pack_reply_outbox_observation_v1(
         records, len(records), writer.writer_epoch, writer.receipt_chain_head_sha256, maximum=1,
@@ -8412,26 +8485,36 @@ def _reply_outbox_list_filter(request: HostStoreReplyOutboxListRequestV1) -> tup
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(parameters)
 
 
-def _reply_outbox_order_sql(encoding: _NativeEncoding, filters: str) -> str:
-    """为原 BINARY 排序只提供有界时间和主键，并保留坏行 witness。
+def _reply_outbox_precheck_sort(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, encoding: _NativeEncoding,
+    filters: str, parameters: tuple[str, ...], count: int,
+) -> None:
+    """在原生排序前，窄读同一已选集合的每项排序键。
 
     Args:
-        encoding: 当前实际数据库编码。
-        filters: 来自代码内三个封闭谓词的固定片段。
+        held: 原物理读根及固定 SQLite 快照。
+        encoding: 同次读到的实际数据库编码。
+        filters: 三个封闭条件生成的固定片段。
+        parameters: 同次原始筛选实参。
+        count: 同一真正已选集合的预期精确数量。
     Returns:
-        有界排序并只投影选中主键和有效性 witness 的查询。
+        无。选中集合的三项键均已按字段限额核对。
     Raises:
-        无。
+        HostStoreOperationReadError: 任何排序键缺失、类型、宽度、编码或计数漂移。
+        sqlite3.Error: 原 SQLite 读取或收尾失败。
     """
-    guards = tuple(_is_bounded_text_sql(column, cap, encoding) for column, cap in _REPLY_OUTBOX_ORDER)
-    # CASE 保留合法值的 SQLite TEXT 比较，坏值仍入选，按显式 witness 整次拒绝。
-    sort = ", ".join(
-        f"(CASE WHEN {guard} THEN {column} END) COLLATE BINARY {direction}"
-        for guard, (column, _), direction in zip(guards, _REPLY_OUTBOX_ORDER, ("DESC", "DESC", "ASC"), strict=True)
-    )
-    keys = _observed_text_selection((_REPLY_OUTBOX_ID,), encoding)
-    witness = " AND ".join(guards)
-    return f"SELECT {keys}, CASE WHEN {witness} THEN 1 ELSE 0 END{_REPLY_OUTBOX_FROM}{filters} ORDER BY {sort}{_LIMIT_LIST}"
+    seen = 0
+    with _history_cursor_v1(held) as types, _history_cursor_v1(held) as fields:
+        types.execute(_REPLY_OUTBOX_SORT_TYPES_SQL + filters + _LIMIT_LIST, parameters)
+        while (actual := types.fetchone()) is not None:
+            held._verify_lifetime()
+            row: _PhysicalRow = actual
+            _schema_require(len(row) == 1 + len(_REPLY_OUTBOX_ORDER) and seen < count)
+            rowid = _reply_outbox_rowid(row[0])
+            for column, storage in zip(_REPLY_OUTBOX_ORDER, row[1:], strict=True):
+                _reply_outbox_bounded_text(held, fields, rowid, column, storage, encoding)
+            seen += 1
+    _schema_require(seen == count)
 
 
 def _reply_outbox_list_rows(
@@ -8451,25 +8534,21 @@ def _reply_outbox_list_rows(
         HostStoreOperationReadError: 排序 witness 或精确实体选中漂移。
         sqlite3.Error: 原生查询或关闭失败。
     """
-    row_sql = _reply_outbox_row_sql(encoding) + (
+    row_sql = _REPLY_OUTBOX_TYPE_SQL + (
         filters + " AND " if filters else " WHERE "
-    ) + "delivery_id COLLATE BINARY=? LIMIT 2"
+    ) + "rowid=? LIMIT 2"
+    # 已在同一快照预核完全相同的选中集合，SQLite 只用原有界 TEXT 键排序。
+    order_sql = "SELECT rowid" + _REPLY_OUTBOX_FROM + filters + _REPLY_OUTBOX_NATIVE_ORDER + _LIMIT_LIST
     with _history_cursor_v1(held) as keys, _history_cursor_v1(held) as rows:
-        keys.execute(_reply_outbox_order_sql(encoding, filters), parameters)
+        keys.execute(order_sql, parameters)
         while (key_row := keys.fetchone()) is not None:
-            witness: _PhysicalRow = key_row
-            _schema_require(len(witness) == 4 and type(witness[3]) is int and witness[3] == 1)
-            (original,) = _read_physical_texts(witness[:3], (_REPLY_OUTBOX_ID,), encoding, nullable_indexes=frozenset())
-            key = _reply_outbox_required_text(original)
-            _bounded_text(key, _OBSERVATION_ID_CAP, identifier=True)
-            row = _selected_one(rows.execute(row_sql, (*parameters, key)))
-            if row is None:
+            key: _PhysicalRow = key_row
+            _schema_require(len(key) == 1)
+            rowid = _reply_outbox_rowid(key[0])
+            row = _selected_one(rows.execute(row_sql, (*parameters, rowid)))
+            if row is None or _reply_outbox_rowid(row[0]) != rowid:
                 raise HostStoreOperationReadError("SCHEMA_DRIFT")
-            record = _reply_outbox_physical_row(row, encoding)
-            _schema_require(record.delivery_id == key)
-            del row
-            yield record
-            del record
+            yield _reply_outbox_physical_row(held, rows, row, encoding)
 
 
 def _list_reply_outbox_v1(
@@ -8491,6 +8570,7 @@ def _list_reply_outbox_v1(
     count_sql = "SELECT COUNT(*) FROM (SELECT 1" + _REPLY_OUTBOX_FROM + filters + _LIMIT_LIST + ")"
     with _history_cursor_v1(held) as cursor:
         count = _observed_count(cursor.execute(count_sql, parameters), maximum=_OBSERVATION_LIST_CAP)
+    _reply_outbox_precheck_sort(held, encoding, filters, parameters, count)
     writer = held.writer
     with closing(_HistoryIterationV1(held, _reply_outbox_list_rows(held, encoding, filters, parameters))) as records:
         return _pack_reply_outbox_observation_v1(
