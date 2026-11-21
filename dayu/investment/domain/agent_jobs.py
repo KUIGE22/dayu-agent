@@ -27,18 +27,25 @@ from dayu.contracts.agent_canonical_json import (
 from dayu.contracts.agent_execution import (
     HostInvocationOutcomeV1,
     ProviderLifecycleStateV1,
+    ProviderOperationIdentityStateV1,
     ProviderSendAuthorityV1,
+    ReceiptEntryV1,
+    ReceiptSetV1,
     ResultEvidenceV1,
+    RunOutcomeEnvelopeV1,
     SinkKeyInputV1,
     UsageKindV1,
     encode_provider_send_authority_v1,
     encode_run_provider_receipt_v1,
+    hash_run_provider_receipt_v1,
     hash_sink_key_input_v1,
     parse_outcome_document_body_v1,
     parse_provider_send_authority_v1,
     parse_receipt_set_v1,
     parse_run_outcome_envelope_v1,
+    parse_run_provider_receipt_v1,
     parse_usage_observation_v1,
+    provider_operation_identity_sha256_v1,
 )
 from dayu.investment.domain.jobs import (
     AuthorizedAgentRunV1,
@@ -2405,6 +2412,16 @@ def validate_agent_run_outcome_wire_v1(
     Raises:
         JobInputError: 类型、规范 wire、历史证据或原生字段对应关系非法。
     """
+    _read_validated_agent_run_outcome_wire_v1(value)
+
+
+def _read_validated_agent_run_outcome_wire_v1(
+    value: AgentRunOutcomeCommitRequestV1 | AgentRunOutcomeCommitRecordV1,
+) -> RunOutcomeEnvelopeV1:
+    """核对十九字段原生记录或十八字段请求并返回已验证的 C1 信封。
+
+    value 提供完整原始字节和原生身份。线格式或身份失配时抛 JobInputError。
+    """
     if type(value) not in (AgentRunOutcomeCommitRequestV1, AgentRunOutcomeCommitRecordV1):
         raise JobInputError("AGENT_OUTCOME_WIRE_INVALID")
     try:
@@ -2450,8 +2467,50 @@ def validate_agent_run_outcome_wire_v1(
             envelope.result_sha256,
         ):
             raise JobInputError("AGENT_OUTCOME_WIRE_INVALID")
+        return envelope
     except (ValueError, UnicodeError, OverflowError):
         raise JobInputError("AGENT_OUTCOME_WIRE_INVALID") from None
+
+
+def verify_committed_c1_send_intent_v1(
+    original: AgentRunOutcomeCommitRecordV1, *, receipt_bytes: bytes, receipt_sha256: str, request_fingerprint: str,
+) -> None:
+    """比较原 C1 成功信封的首 SEND_INTENT 和独立提供的首叶。
+
+    original 提供原十八字段及提交时间。receipt_bytes、receipt_sha256 和
+    request_fingerprint 分别为候选叶的原字节、原域摘要和客户端请求指纹。
+    完全相等时返回 None；缺叶、非规范线格式或身份失配时抛 ValueError。
+    """
+    if type(original) is not AgentRunOutcomeCommitRecordV1:
+        raise ValueError("C1 首 SEND_INTENT 需要精确持久记录")
+    envelope = _read_validated_agent_run_outcome_wire_v1(original)
+    history: ReceiptSetV1 = parse_receipt_set_v1(envelope.lifecycle_receipt_set_canonical_bytes)
+    if (
+        envelope.host_invocation_outcome is not HostInvocationOutcomeV1.RESULT_COMMITTED
+        or not history.entries
+        or history.entries[-1].receipt.lifecycle_state is not ProviderLifecycleStateV1.DONE
+    ):
+        raise ValueError("C1 缺少完整成功生命周期")
+
+    first: ReceiptEntryV1 = history.entries[0]
+    receipt = parse_run_provider_receipt_v1(receipt_bytes)
+    usage = parse_usage_observation_v1(receipt.usage_observation_bytes)
+    operation = ProviderOperationIdentityStateV1.NOT_OBSERVED
+    if (
+        first.lifecycle_ordinal != 0
+        or receipt.request_ordinal != 0
+        or receipt.lifecycle_state is not ProviderLifecycleStateV1.SEND_INTENT
+        or receipt.provider_request_id is not None
+        or usage.kind is not UsageKindV1.NOT_OBSERVED
+        or receipt.run_id != history.reserved_host_run_id
+        or first.provider_operation_identity_state is not operation
+        or first.provider_operation_identity_sha256 != provider_operation_identity_sha256_v1(operation, None)
+        or first.request_fingerprint != request_fingerprint
+        or first.receipt_sha256 != receipt_sha256
+        or hash_run_provider_receipt_v1(receipt) != receipt_sha256
+        or encode_run_provider_receipt_v1(first.receipt) != receipt_bytes
+    ):
+        raise ValueError("C1 首 SEND_INTENT 绑定失配")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2549,6 +2608,7 @@ __all__ = [
     "project_success_provider_lifecycle_v1",
     "read_committed_assessment_payload_v1",
     "validate_agent_run_outcome_wire_v1",
+    "verify_committed_c1_send_intent_v1",
     "ExperimentKeyV1",
     "encode_experiment_key_v1",
     "parse_experiment_key_v1",
