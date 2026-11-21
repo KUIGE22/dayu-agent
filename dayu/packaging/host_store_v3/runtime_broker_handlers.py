@@ -18,8 +18,8 @@ from hashlib import file_digest, sha256
 from math import isfinite
 from pathlib import Path
 from struct import Struct, pack
-from threading import Lock, get_ident
-from typing import Callable, Generator, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
+from threading import TIMEOUT_MAX, Lock, get_ident
+from typing import Callable, Generator, Iterator, Literal, NoReturn, Protocol, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
 from dayu.contracts.agent_execution import (
@@ -75,6 +75,7 @@ from dayu.host.host_store_schema import (
     HOST_STORE_USER_VERSION,
     HostStoreSchemaError,
     LegacyHostStoreCatalog,
+    _catalog_sha256,
     _tuple_cursor,
     _verify_host_store_v3_seed_integrity,
     _V3_CATALOG_SHA256,
@@ -213,10 +214,19 @@ from dayu.host.host_store_v3_quiescence import (
     HostStoreMaintenanceScopeV1,
     HostStoreMaintenancePersistenceError,
     _HeldMaintenanceScope,
+    _hold_maintenance_directory_scope_v1,
     _hold_maintenance_scope,
     _stat_identity,
 )
 
+from dayu.packaging.host_store_v3._receipt_history_files import (
+    _HostStoreReceiptHistoryBusyError,
+    _HostStoreReceiptHistoryIntegrityError,
+    _HostStoreReceiptHistoryResourceError,
+    _ReceiptHistoryInspectorV1,
+    _hold_receipt_history_inspector_v1,
+    _receipt_history_remaining_v1,
+)
 from dayu.packaging.host_store_v3.receipt_archive import (
     HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1,
     HostStoreOperationReceiptBodyV1,
@@ -7097,3 +7107,408 @@ def _read_host_store_first_segment_rotation_prepare_v1(
         return None
     except _ROTATION_PERSIST_ERRORS:
         raise _HostStoreOpenAppendError() from None
+
+
+_HISTORY_WORKER_SHA = bytes.fromhex("49d649c0f14f54c00a7633797b67f3cb24a866ebfc50471ad07e90930795f0b6")
+# 在当前解释器实物运行固定字面量，不以任意路径重开工作器。
+_HISTORY_WORKER_BOOTSTRAP = f"""
+import hashlib, os, stat, sys
+host, code = map(int, sys.argv[1:])
+original = os.fstat(code)
+if not stat.S_ISREG(original.st_mode) or not 0 < original.st_size <= 131072:
+    raise SystemExit(1)
+data = os.pread(code, original.st_size + 1, 0)
+actual = os.fstat(code)
+os.close(code)
+if (len(data) != original.st_size
+    or (original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns, original.st_ctime_ns)
+        != (actual.st_dev, actual.st_ino, actual.st_size, actual.st_mtime_ns, actual.st_ctime_ns)
+    or hashlib.sha256(data).digest() != {_HISTORY_WORKER_SHA!r}):
+    raise SystemExit(1)
+exec(compile(data, "_receipt_history_fd_worker.py", "exec"), globals())
+_serve(host)
+"""
+_HISTORY_ORIGIN_PID = os.getpid()
+_HISTORY_RESERVATION = Lock()
+_HISTORY_ACTIVE_THREAD: int | None = None
+
+
+class _HistoryScannerV1(Protocol):
+    """只用于回收同一私有 owner 已登记迭代器。"""
+
+    def close(self) -> None:
+        """结束原扫描及其实际 SQLite 语句。
+
+        Returns:
+            无。
+        Raises:
+            sqlite3.Error: 原语句无法关闭。
+        """
+        ...
+
+
+@dataclass(slots=True, repr=False)
+class _HeldHostStoreReceiptHistorySnapshotV1:
+    """同作用域中的真正 SQLite 读根，私有持有连接、游标和扫描。"""
+
+    _connection: sqlite3.Connection
+    _scope: _HeldMaintenanceScope
+    _generation: HostStoreSchemaGenerationFence
+    _inspector: _ReceiptHistoryInspectorV1
+    _deadline: int
+    _pid: int
+    _thread: int
+    _active: bool = True
+    _writer: WriterRecordV1 | None = None
+    _cursors: set[sqlite3.Cursor] = field(default_factory=set)
+    _reserving_cursor: sqlite3.Cursor | None = None
+    _scanners: set[_HistoryScannerV1] = field(default_factory=set)
+
+    def _verify_lifetime(self) -> None:
+        """确认本次快照只在原进程线程及期限内使用。
+
+        Returns:
+            无。
+        Raises:
+            ValueError: 到期或作用域已经失效。
+        """
+        if not self._active or self._pid != os.getpid() or self._thread != get_ident():
+            raise _HostStoreReceiptHistoryIntegrityError()
+        _receipt_history_remaining_v1(self._deadline)
+
+    @property
+    def writer(self) -> WriterRecordV1:
+        """返回已从本次原读取事务核实的 W19。
+
+        Returns:
+            已核不可变 W19。
+        Raises:
+            ValueError: 不在原生命周期内或 W19 尚未建立。
+        """
+        self._verify_lifetime()
+        if self._writer is None:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        return self._writer
+
+    def recheck(self) -> None:
+        """重核活 SQLite 快照、目录范围、实际 generation 和 inspector。
+
+        Returns:
+            无。
+        Raises:
+            ValueError: 本次原持有范围无法证明。
+        """
+        self._verify_lifetime()
+        if not self._connection.in_transaction:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        try:
+            self._scope.revalidate()
+            self._generation.recheck()
+            self._inspector.recheck()
+            self._scope.revalidate()
+        except (HostStoreMaintenancePersistenceError, HostStoreSchemaFenceError, OSError):
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+
+
+@dataclass(frozen=True, slots=True)
+class _QuarantinedHistorySnapshotV1:
+    """需要真实 OS 进程终止的单一未证明 SQLite 读根。"""
+
+    stack: ExitStack
+    held: _HeldHostStoreReceiptHistorySnapshotV1
+
+
+_HISTORY_POISONED: _QuarantinedHistorySnapshotV1 | None = None
+
+
+def _history_close_cursor_v1(held: _HeldHostStoreReceiptHistorySnapshotV1, cursor: sqlite3.Cursor) -> None:
+    """先关闭实际语句才解除它在原 owner 的登记。
+
+    Args:
+        held: 实际拥有游标的原 SQLite 根。
+        cursor: 当前词法查询借用的原生游标。
+    Returns:
+        无。
+    Raises:
+        sqlite3.Error: 不能证明实际游标已结束。
+    """
+    if held._pid != os.getpid() or held._thread != get_ident():
+        raise _HostStoreReceiptHistoryIntegrityError()
+    if cursor is held._reserving_cursor:
+        cursor.close()
+        held._reserving_cursor = None
+    elif cursor in held._cursors:
+        cursor.close()
+        held._cursors.remove(cursor)
+
+
+@contextmanager
+def _history_cursor_v1(held: _HeldHostStoreReceiptHistorySnapshotV1) -> Iterator[sqlite3.Cursor]:
+    """固定 SQL 的词法借用，不在 owner 外交付连接或游标。
+
+    Args:
+        held: 活的当前物理读取根。
+    Yields:
+        已登记的实际原生 tuple 游标。
+    Raises:
+        ValueError: owner 失效。
+        sqlite3.Error: 分配或收尾失败。
+    """
+    held._verify_lifetime()
+    cursor = _tuple_cursor(held._connection)
+    # 登记分配出错时仍保留强引用，由 owner 收尾。
+    held._reserving_cursor = cursor
+    held._cursors.add(cursor)
+    held._reserving_cursor = None
+    try:
+        yield cursor
+    finally:
+        _history_close_cursor_v1(held, cursor)
+
+
+_HistoryRowT = TypeVar("_HistoryRowT")
+
+
+class _HistoryIterationV1(Iterator[_HistoryRowT]):
+    """一个可确定结束的已登记同快照原扫描。"""
+
+    def __init__(self, held: _HeldHostStoreReceiptHistorySnapshotV1,
+                 source: Generator[_HistoryRowT, None, None]) -> None:
+        """为同编译模块的固定扫描登记已拥有的迭代。
+
+        Args:
+            held: 当前活读根。
+            source: 内部固定 SQL 的原 scanner。
+        Returns:
+            无。
+        Raises:
+            ValueError: 原范围不再活动。
+        """
+        held._verify_lifetime()
+        self._held = held
+        self._source = source
+        self._open = True
+        held._scanners.add(self)
+
+    def __next__(self) -> _HistoryRowT:
+        """只在当前已核 owner 寿命内推进一项。
+
+        Returns:
+            原固定扫描的下一项。
+        Raises:
+            StopIteration: 已关闭或耗尽。
+            ValueError: 物理来源或生命周期已改变。
+        """
+        if not self._open:
+            raise StopIteration
+        self._held.recheck()
+        try:
+            return next(self._source)
+        except StopIteration:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """终止实际 scanner，成功才解除登记。
+
+        Returns:
+            无。
+        Raises:
+            sqlite3.Error: 原活语句不能确认结束。
+        """
+        if self._open:
+            if self._held._pid != os.getpid() or self._held._thread != get_ident():
+                raise _HostStoreReceiptHistoryIntegrityError()
+            self._source.close()
+            self._open = False
+            self._held._scanners.remove(self)
+
+
+def _history_close_sqlite_v1(held: _HeldHostStoreReceiptHistorySnapshotV1) -> bool:
+    """冻结查询，按严格次序结束所有登记资源和真实 SQLite 根。
+
+    Args:
+        held: 当前实际 SQLite 读取 owner。
+    Returns:
+        全部分配的原扫描和 SQLite 读根是否均已结束。
+    Raises:
+        无。无法证明清理时由上层保留完整围栏和读根。
+    """
+    held._active = False
+    failed = False
+    for scanner in tuple(held._scanners):
+        try:
+            scanner.close()
+        except Exception:
+            failed = True
+    if held._reserving_cursor is not None:
+        try:
+            _history_close_cursor_v1(held, held._reserving_cursor)
+        except Exception:
+            failed = True
+    for cursor in tuple(held._cursors):
+        try:
+            _history_close_cursor_v1(held, cursor)
+        except Exception:
+            failed = True
+    if failed or held._scanners or held._cursors or held._reserving_cursor is not None:
+        return False
+    try:
+        held._connection.rollback()
+        held._connection.close()
+    except Exception:
+        return False
+    return True
+
+
+@contextmanager
+def _reserve_receipt_history_v1(deadline: int) -> Iterator[None]:
+    """只允许一个本进程实际历史读取根。
+
+    Args:
+        deadline: 原单调截止。
+    Yields:
+        本次调用唯一保留的进程级进入权。
+    Raises:
+        ValueError: 重入、进程变化、争用期限或本进程已故障隔离。
+    """
+    global _HISTORY_ACTIVE_THREAD
+    thread = get_ident()
+    if os.getpid() != _HISTORY_ORIGIN_PID or _HISTORY_ACTIVE_THREAD == thread or _HISTORY_POISONED is not None:
+        raise _HostStoreReceiptHistoryIntegrityError()
+    try:
+        remaining = _receipt_history_remaining_v1(deadline)
+    except _HostStoreReceiptHistoryBusyError:
+        if _HISTORY_POISONED is not None:
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+        raise
+    if not _HISTORY_RESERVATION.acquire(timeout=min(TIMEOUT_MAX, remaining)):
+        if _HISTORY_POISONED is not None:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        raise _HostStoreReceiptHistoryBusyError("LOCK_CONTENDED")
+    try:
+        if _HISTORY_POISONED is not None:
+            raise _HostStoreReceiptHistoryIntegrityError()
+        _receipt_history_remaining_v1(deadline)
+        _HISTORY_ACTIVE_THREAD = thread
+        yield
+    finally:
+        _HISTORY_ACTIVE_THREAD = None
+        _HISTORY_RESERVATION.release()
+
+
+def _begin_receipt_history_v1(held: _HeldHostStoreReceiptHistorySnapshotV1) -> None:
+    """用同一登记游标固定真实 SQLite 原快照再验证实际目录。
+
+    Args:
+        held: 已绑定全部原物理文件后的独立只读连接。
+    Returns:
+        W19 成为原物理快照的只读观察。
+    Raises:
+        ValueError: 原模式、catalog、W19 或路径失配。
+        sqlite3.Error: SQLite 无法读取原视图。
+    """
+    with _history_cursor_v1(held) as cursor:
+        cursor.execute("PRAGMA query_only=ON")
+        cursor.execute("BEGIN")
+        writer = _open_append_read_writer(cursor)
+        main = (0, "main", str(held._scope.scope.canonical_db_path))
+        if (cursor.execute("PRAGMA query_only").fetchone() != (1,)
+                or cursor.execute("PRAGMA main.journal_mode").fetchone() != ("wal",)
+                or cursor.execute("PRAGMA database_list").fetchall() != [main]
+                or cursor.execute("PRAGMA main.user_version").fetchone() != (HOST_STORE_USER_VERSION,)
+                or _catalog_sha256(cursor) != _V3_CATALOG_SHA256):
+            raise _HostStoreReceiptHistoryIntegrityError()
+        held._writer = writer
+    held.recheck()
+
+
+@contextmanager
+def _hold_host_store_receipt_history_snapshot_v1(
+    workspace_root: str, *, deadline_monotonic_ns: int,
+) -> Iterator[_HeldHostStoreReceiptHistorySnapshotV1]:
+    """持有原 generation 下的真实 SQLite 只读物理快照。
+
+    Args:
+        workspace_root: 原 broker 规范绝对 workspace。
+        deadline_monotonic_ns: 原可信单调截止，覆盖整个物理范围。
+    Yields:
+        只在同一生命周期生效的实际物理快照。
+    Raises:
+        ValueError: 原作用域、真实资源或信任来源不能完成。
+    """
+    global _HISTORY_POISONED
+    if (type(workspace_root) is not str or type(deadline_monotonic_ns) is not int
+            or not 0 < deadline_monotonic_ns < 1 << 64):
+        raise _HostStoreReceiptHistoryIntegrityError()
+    deadline = deadline_monotonic_ns
+    with _reserve_receipt_history_v1(deadline):
+        stack = ExitStack()
+        try:
+            path = build_host_store_default_path(Path(workspace_root))
+            scope = stack.enter_context(_hold_maintenance_directory_scope_v1(
+                str(path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1,
+            ))
+            if scope.leaf is None:
+                raise _HostStoreReceiptHistoryIntegrityError()
+            fence = stack.enter_context(acquire_host_store_schema_generation_fence(
+                workspace_root, scope=scope.scope, mode=HostStoreSchemaFenceMode.SHARED,
+                deadline_monotonic_ns=deadline,
+            ))
+            with _hold_receipt_history_inspector_v1(
+                scope.parent_fd, (scope.scope.expected_uid, scope.scope.expected_gid),
+                digest=_HISTORY_WORKER_SHA, bootstrap=_HISTORY_WORKER_BOOTSTRAP, deadline=deadline,
+            ) as inspector:
+                scope.revalidate()
+                fence.recheck()
+                connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=0)
+                try:
+                    held = _HeldHostStoreReceiptHistorySnapshotV1(
+                        connection, scope, fence, inspector, deadline, os.getpid(), get_ident(),
+                    )
+                    quarantine = _QuarantinedHistorySnapshotV1(stack, held)
+                except BaseException:
+                    connection.close()
+                    raise
+                try:
+                    _begin_receipt_history_v1(held)
+                    yield held
+                    held.recheck()
+                finally:
+                    closed = False
+                    try:
+                        closed = _history_close_sqlite_v1(held)
+                    finally:
+                        if not closed:
+                            # 读根未经证明关闭：保留原 generation，直到 OS 进程退出。
+                            _HISTORY_POISONED = quarantine
+                            raise _HostStoreReceiptHistoryIntegrityError() from None
+                scope.revalidate()
+                fence.recheck()
+                inspector.finish()
+                scope.revalidate()
+                fence.recheck()
+        except HostStoreSchemaFenceError as error:
+            if str(error) == "HOST_STORE_SCHEMA_GENERATION_FENCE_BUSY":
+                raise _HostStoreReceiptHistoryBusyError("LOCK_CONTENDED") from None
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+        except sqlite3.Error as error:
+            try:
+                code = error.sqlite_errorcode
+            except AttributeError:
+                code = 0
+            if code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise _HostStoreReceiptHistoryBusyError("SQLITE_BUSY") from None
+            if code & 0xff in (sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_FULL):
+                raise _HostStoreReceiptHistoryResourceError() from None
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+        except MemoryError:
+            raise _HostStoreReceiptHistoryResourceError() from None
+        except (HostStoreMaintenancePersistenceError, _HostStoreOpenAppendError, HostStoreOperationReadError, OSError):
+            raise _HostStoreReceiptHistoryIntegrityError() from None
+        finally:
+            if _HISTORY_POISONED is None:
+                try:
+                    stack.close()
+                except (HostStoreSchemaFenceError, HostStoreMaintenancePersistenceError, OSError):
+                    raise _HostStoreReceiptHistoryIntegrityError() from None

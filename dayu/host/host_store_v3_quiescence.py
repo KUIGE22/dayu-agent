@@ -958,14 +958,15 @@ class _HeldMaintenanceScope:
 
 
 @contextmanager
-def _hold_maintenance_scope(
-    db_path_text: str, *, filesystem_limits: HostStoreFilesystemLimitsV1
+def _hold_maintenance_path_v1(
+    db_path_text: str, *, filesystem_limits: HostStoreFilesystemLimitsV1, hold_leaf: bool,
 ) -> Iterator[_HeldMaintenanceScope]:
     """打开并保持规范路径，从父 FD 执行后续标记操作。
 
     Args:
         db_path_text: 原始绝对路径。
         filesystem_limits: POSIX 持有 FD 上的限额查询。
+        hold_leaf: 原维护调用是否同时实持数据库叶 FD。
 
     Yields:
         生命周期内保持打开的路径范围。
@@ -1028,7 +1029,8 @@ def _hold_maintenance_scope(
             raise _scope_error("LEAF_IDENTITY_DRIFT") from None
         if leaf is not None:
             _validate_leaf(leaf, uid, gid)
-            _open_exact(stack, parent_fd, leaf_name, leaf, flags=0, error="LEAF_IDENTITY_DRIFT")
+            if hold_leaf:
+                _open_exact(stack, parent_fd, leaf_name, leaf, flags=0, error="LEAF_IDENTITY_DRIFT")
 
         scope = _scope_from_stat(db_path_text, parent_stat, leaf, uid, gid)
         marker_name_max = _query_limit(filesystem_limits, parent_fd, "PC_NAME_MAX")
@@ -1037,6 +1039,42 @@ def _hold_maintenance_scope(
         if len(str(scope.marker_path).encode("utf-8")) + 1 > path_max:
             raise _scope_error("PATH_FULL_LENGTH_EXCEEDED")
         yield _HeldMaintenanceScope(scope, parent_fd, tuple(parent_bindings), leaf, marker_name_max, path_max)
+
+
+@contextmanager
+def _hold_maintenance_scope(
+    db_path_text: str, *, filesystem_limits: HostStoreFilesystemLimitsV1,
+) -> Iterator[_HeldMaintenanceScope]:
+    """按原维护路径持有全部祖先和实际数据库叶。
+
+    Args:
+        db_path_text: 原规范维护库路径。
+        filesystem_limits: 原描述符路径限额。
+    Yields:
+        原维护作用域与完整物理绑定。
+    Raises:
+        HostStoreMaintenancePersistenceError: 原路径或叶状态失配。
+    """
+    with _hold_maintenance_path_v1(db_path_text, filesystem_limits=filesystem_limits, hold_leaf=True) as held:
+        yield held
+
+
+@contextmanager
+def _hold_maintenance_directory_scope_v1(
+    db_path_text: str, *, filesystem_limits: HostStoreFilesystemLimitsV1,
+) -> Iterator[_HeldMaintenanceScope]:
+    """保留原目录绑定与 main 元数据，避免开启 SQLite inode 辅助 FD。
+
+    Args:
+        db_path_text: broker 原规范维护库路径。
+        filesystem_limits: 原描述符路径限额。
+    Yields:
+        仅持目录 FD 的原作用域。
+    Raises:
+        HostStoreMaintenancePersistenceError: 原路径或叶静态身份失配。
+    """
+    with _hold_maintenance_path_v1(db_path_text, filesystem_limits=filesystem_limits, hold_leaf=False) as held:
+        yield held
 
 
 def _canonical_host_json(values: Mapping[str, _MarkerValue | None]) -> bytes:
