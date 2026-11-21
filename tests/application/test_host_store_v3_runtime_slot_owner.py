@@ -2,9 +2,9 @@
 
 import sqlite3
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
+from json import dumps
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -13,7 +13,8 @@ import pytest
 
 from dayu.contracts.agent_execution import ProviderObservationAuthorityV1, SinkKeyInputV1, hash_sink_key_input_v1
 from dayu.host.host_store_legacy_normalization_receipt import LegacyMigrationReceiptScope
-from dayu.host.host_store_v3_operation_contracts import WriterRecordV1
+from dayu.host import host_store_v3_operation_contracts as contract
+from dayu.host.host_store_v3_operation_contracts import HostStoreRuntimeSlotReserveRequestV1, WriterRecordV1
 from dayu.host.host_store import HostStore
 from dayu.packaging.host_store_v3 import receipt_archive as a0
 from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
@@ -81,45 +82,26 @@ def _authority(now: int, run: str = _RUN_ID) -> ProviderObservationAuthorityV1:
 
 
 def _projection(
-    first: a0.HostStoreOperationReceiptV1, before: WriterRecordV1,
+    first: a0.HostStoreOperationReceiptV1, before: WriterRecordV1, *, run_id: str = _RUN_ID,
 ) -> broker._HostStoreRuntimeSlotProjectionV1:
-    """生成依原 A0 共同字段关联的 synthetic 物理投影。
+    """经真实 NO_IO preparer 绑定同一文件原链和合法类型请求。
 
     Args:
-        first: 文件已提交的实际首办回执。
+        first: 文件中已提交的原 writer 链头。
         before: 同一实际文件中的十九列 writer。
+        run_id: 测试作用域的目标 run。
     Returns:
-        供 NO_IO 物理核执行的 synthetic 投影。
+        唯一原物理投影。
     Raises:
-        ValueError: A0 字段或 writer 形状失配。
+        ValueError: 原业务、A0 或 writer 形状失配。
     """
+    assert bytes.fromhex(first.receipt_sha256) == before.receipt_chain_head_sha256
     now = before.last_committed_utc_us + 1
-    epoch = before.writer_epoch + 1
-    local = before.active_segment_receipt_count + 1
-    # 两份 opaque bytes 只覆盖 A0 保存/读回，无新增 operation wire。
-    request = b"synthetic NO_IO input bytes"
-    result = b"synthetic NO_IO result bytes"
-    fields = list(first.body.fields)
-    fields[:21] = [
-        epoch, before.active_segment_id, local, "OUTCOME_RUNTIME_SLOT_RESERVE_V1", 1, "MUTATION",
-        sha256(request).digest(), request, b"s" * 32, before.writer_epoch, epoch, b"p" * 32, b"q" * 32,
-        "APPLIED", sha256(result).digest(), result, before.activation_manifest_sha256, None, None, None, None,
-    ]
-    fields[99:] = [before.boot_id, before.boot_id, now, before.receipt_chain_head_sha256]
-    receipt = _CODEC.seal(a0.HostStoreOperationReceiptBodyV1(tuple(fields)))
-    digest = bytes.fromhex(receipt.receipt_sha256)
-    after = replace(
-        before, writer_epoch=epoch, last_transaction_sha256=sha256(b"synthetic physical next writer").digest(),
-        last_committed_utc_us=now, last_clock_monotonic_us=before.last_clock_monotonic_us + 1,
-        active_segment_receipt_count=local,
-        active_segment_canonical_byte_count=before.active_segment_canonical_byte_count + len(_CODEC.encode_receipt(receipt)),
-        active_segment_archive_index_byte_count=before.active_segment_archive_index_byte_count + _CODEC.measure_index_bytes(receipt),
-        receipt_chain_head_sha256=digest,
-    )
-    return broker._HostStoreRuntimeSlotProjectionV1(
-        authority=_authority(now), service_type=_SERVICE, scene_name=_SCENE,
-        owner=OwnerIdentity(198, _OWNER_START, str(UUID(bytes=before.boot_id))),
-        before=before, after=after, receipt=receipt,
+    request = HostStoreRuntimeSlotReserveRequestV1(authority=_authority(now, run_id), service_type=_SERVICE, scene_name=_SCENE)
+    owner = OwnerIdentity(198, _OWNER_START, str(UUID(bytes=before.boot_id)))
+    return broker._prepare_host_store_runtime_slot_reserve_v1(
+        request, owner, before, broker.HostStoreClockSampleV1(before.boot_id, now, before.last_clock_monotonic_us + 1),
+        chain_boot_ids=frozenset({before.boot_id}),
     )
 
 
@@ -168,7 +150,7 @@ def _assert_four_rows(
     """
     assert len(conn.execute("PRAGMA main.table_info('runs')").fetchall()) == 20
     assert len(conn.execute("PRAGMA main.table_info('run_outcome_escrows')").fetchall()) == 24
-    authority = projection.authority
+    authority = projection.request.authority
     now = projection.after.last_committed_utc_us
     iso = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=now)).isoformat()
     run = conn.execute("SELECT * FROM main.runs WHERE run_id=?", (_RUN_ID,)).fetchone()
@@ -206,7 +188,13 @@ def test_no_io_real_four_rows_obey_outer_commit(native: _Fresh, commit: bool) ->
     candidate = _projection(first, before)
     with closing(sqlite3.connect(source, isolation_level=None)) as owner:
         admin_fixture._begin_admin_fixture(owner)
-        broker._persist_host_store_runtime_slot_reserve_v1(owner, candidate)
+        actual = broker._execute_host_store_runtime_slot_reserve_v1(
+            owner, candidate.request, candidate.owner, broker.HostStoreClockSampleV1(
+                candidate.after.boot_id, candidate.after.last_committed_utc_us, candidate.after.last_clock_monotonic_us,
+            ), chain_boot_ids=frozenset({before.boot_id}),
+        )
+        assert actual.receipt_ordinal == candidate.after.writer_epoch and actual.receipt_sha256 == candidate.receipt.receipt_sha256
+        assert actual.result_bytes == candidate.receipt.body.fields[15]
         assert owner.in_transaction
         _assert_four_rows(owner, candidate)
         assert _cold_snapshot(source) == baseline
@@ -320,12 +308,12 @@ def test_no_io_occupied_run_or_sink_rejected_without_writing_twice(native: _Fres
             broker._persist_host_store_runtime_slot_reserve_v1(owner, candidate)
         else:
             other_run = "run_" + "56" * 16
-            other = replace(candidate, authority=_authority(candidate.after.last_committed_utc_us, other_run))
-            broker._persist_host_store_runtime_slot_reserve_v1(owner, other)
+            candidate = _projection(first, before, run_id=other_run)
+            broker._persist_host_store_runtime_slot_reserve_v1(owner, candidate)
             # 只布置物理占位反例。后续请求仍用自身合法的原中立 sink。
             assert owner.execute(
                 "UPDATE main.run_outcome_escrows SET sink_key_sha256=? WHERE run_id=?",
-                (candidate.authority[10], other_run),
+                (_authority(candidate.after.last_committed_utc_us)[10], other_run),
             ).rowcount == 1
             assert owner.execute("SELECT 1 FROM main.runs WHERE run_id=?", (_RUN_ID,)).fetchone() is None
         owner.commit()
@@ -409,3 +397,333 @@ def test_no_io_invalid_native_owner_boot_rejected(native: _Fresh, boot_id: str) 
         assert _snapshot(owner) == base and owner.in_transaction
         owner.rollback()
     assert _cold_snapshot(source) == base
+
+
+def _execute(
+    conn: sqlite3.Connection, projection: broker._HostStoreRuntimeSlotProjectionV1, *,
+    prior: tuple[a0.HostStoreReceiptArchiveSegmentV1, ...] = (),
+) -> broker._HostStoreRuntimeSlotAppliedV1:
+    """在测试根使用唯一真实私有执行入口。
+
+    Args:
+        conn: 真实持有的 SQLite 根事务。
+        projection: 本次原请求和样本。
+        prior: 同一个测试根已验的封档。
+    Returns:
+        真实内核的原结果与收据定位。
+    Raises:
+        RuntimeError: 原候选拒绝。
+    """
+    after = projection.after
+    return broker._execute_host_store_runtime_slot_reserve_v1(
+        conn, projection.request, projection.owner,
+        broker.HostStoreClockSampleV1(after.boot_id, after.last_committed_utc_us, after.last_clock_monotonic_us),
+        chain_boot_ids=frozenset({projection.before.boot_id}), prior=prior,
+    )
+
+
+def test_no_io_cold_and_live_replay_after_expiry_and_successor(native: _Fresh) -> None:
+    """实际后缀验证、独立只读连接以及已过期重放均零写入。
+
+    Args:
+        native: 当前测试实际磁盘库和第一条原收据。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 丢失原结果或重放启动写入。
+    """
+    source, first, before = native
+    initial = _projection(first, before)
+    following = _projection(initial.receipt, initial.after, run_id="run_" + "57" * 16)
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        original = _execute(owner, initial)
+        _execute(owner, following)
+        owner.commit()
+    committed = _cold_snapshot(source)
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        admin_fixture._start_read(cold)
+        assert broker._read_host_store_runtime_slot_reserve_v1(cold, initial.request) == original
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        traces: list[str] = []
+        owner.set_trace_callback(traces.append)
+        expired = broker.HostStoreClockSampleV1(
+            before.boot_id, initial.request.authority[8] + 1, following.after.last_clock_monotonic_us + 1,
+        )
+        assert broker._execute_host_store_runtime_slot_reserve_v1(
+            owner, initial.request, OwnerIdentity(999, 2.0, "different-owner"), expired,
+            chain_boot_ids=frozenset({before.boot_id}),
+        ) == original
+        assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "SAVEPOINT")) for sql in traces)
+        owner.commit()
+    assert _cold_snapshot(source) == committed
+
+
+@pytest.mark.parametrize("fault", ("changed_request", "missing_pair", "chain_head", "advanced"))
+def test_no_io_replay_physical_conflicts_fail_closed(native: _Fresh, fault: str) -> None:
+    """同语义键异字节、残缺业务状态和错误链头都拒绝历史返回。
+
+    Args:
+        native: 当前测试真实磁盘库。
+        fault: 本次唯一注入的物理冲突。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 历史返回带入变化值或忽略链断。
+    """
+    source, first, before = native
+    projection = _projection(first, before)
+    request = projection.request
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        _execute(owner, projection)
+        if fault == "changed_request":
+            request = replace(request, scene_name="同语义键其他请求")
+        elif fault == "missing_pair":
+            owner.execute("DELETE FROM main.run_outcome_escrows WHERE run_id=?", (_RUN_ID,))
+        elif fault == "chain_head":
+            owner.execute("UPDATE main.host_store_writer_state SET receipt_chain_head_sha256=?", ("01" * 32,))
+        else:
+            owner.execute(
+                "UPDATE main.run_outcome_escrows SET state='SEND_INTENT_COMMITTED',version=1 WHERE run_id=?", (_RUN_ID,),
+            )
+        owner.commit()
+    committed = _cold_snapshot(source)
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        admin_fixture._start_read(cold)
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_INVALID):
+            broker._read_host_store_runtime_slot_reserve_v1(cold, request)
+    assert _cold_snapshot(source) == committed
+
+
+@pytest.mark.parametrize("key", (6, 7, 8, 11, 12, 14, 15, 102))
+def test_no_io_resealed_physical_projection_cannot_replace_authority(native: _Fresh, key: int) -> None:
+    """A0 重新封存的替换值仍须通过独立上游 request 及业务根重算。
+
+    Args:
+        native: 当前测试真实磁盘库。
+        key: 符合 A0 结构但与上游失联的字段。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 无效候选改变持久前像。
+    """
+    source, first, before = native
+    candidate = _projection(first, before)
+    receipt = a0_fixture._amend_receipt(candidate.receipt, {key: b"z" * (32 if key not in (7, 15) else 1)})
+    digest = bytes.fromhex(receipt.receipt_sha256)
+    after = replace(
+        candidate.after, receipt_chain_head_sha256=digest,
+        active_segment_canonical_byte_count=before.active_segment_canonical_byte_count + len(_CODEC.encode_receipt(receipt)),
+        active_segment_archive_index_byte_count=before.active_segment_archive_index_byte_count + _CODEC.measure_index_bytes(receipt),
+        last_transaction_sha256=broker._admin_digest(
+            b"DAYU_HOST_RUNTIME_SLOT_TRANSACTION_V1\x00",
+            broker._run_map((1, digest, candidate.after.last_clock_monotonic_us)),
+        ),
+    )
+    base = _cold_snapshot(source)
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_INVALID):
+            broker._persist_host_store_runtime_slot_reserve_v1(owner, replace(candidate, receipt=receipt, after=after))
+        assert owner.in_transaction and _snapshot(owner) == base
+        owner.rollback()
+    assert _cold_snapshot(source) == base
+
+
+archive_golden = a0_fixture.archive_golden
+
+
+def _stage_following_archive_fixture(
+    connection: sqlite3.Connection,
+    before: WriterRecordV1,
+    receipt: a0.HostStoreOperationReceiptV1,
+    *,
+    archived: a0.HostStoreReceiptArchiveSegmentV1 | None = None,
+    begin: a0.HostStoreOperationReceiptV1 | None = None,
+) -> WriterRecordV1:
+    """给隔离组件布置实际 A0 行及对应 writer，模拟已有邻接操作的持久前像。
+
+    Args:
+        connection: 测试持有的真实根事务。
+        before: 本次原 writer 投影。
+        receipt: 与前驱连贯的原 A0 结构向量。
+        archived: 测试中已读回验证的前一封档，仅在新活段起点提供。
+        begin: 原续接对应的确切历史 BEGIN。
+    Returns:
+        实物全列 writer 的对应期望。
+    Raises:
+        sqlite3.Error: 该测试的物理写入或形状失配。
+    """
+    physical = _CODEC.project_physical_row(receipt, begin=begin)
+    columns = a0.HOST_STORE_OPERATION_RECEIPT_COLUMNS_V1
+    placeholders = ", ".join("?" for _ in columns)
+    if archived is not None:
+        connection.execute("DELETE FROM main.host_store_operation_receipts")
+    connection.execute(
+        "INSERT INTO main.host_store_operation_receipts (" + ", ".join(columns) + f") VALUES ({placeholders})", physical,
+    )
+    values = receipt.body.fields
+    digest = bytes.fromhex(receipt.receipt_sha256)
+    wrapper_size = len(_CODEC.encode_receipt(receipt))
+    index_size = _CODEC.measure_index_bytes(receipt, begin=begin)
+    head = replace(
+        before, writer_epoch=cast(int, values[0]), active_segment_id=cast(int, values[1]),
+        active_segment_first_receipt_ordinal=(
+            before.active_segment_first_receipt_ordinal if archived is None else archived.last_receipt_ordinal + 1
+        ),
+        last_committed_utc_us=cast(int, values[101]), last_clock_monotonic_us=before.last_clock_monotonic_us + 1,
+        last_transaction_sha256=digest, receipt_chain_head_sha256=digest,
+        active_segment_receipt_count=cast(int, values[2]),
+        active_segment_canonical_byte_count=(before.active_segment_canonical_byte_count if archived is None else 0) + wrapper_size,
+        active_segment_archive_index_byte_count=(before.active_segment_archive_index_byte_count if archived is None else 0)
+        + index_size,
+        receipt_archive_root_sha256=before.receipt_archive_root_sha256 if archived is None else bytes.fromhex(archived.segment_sha256),
+    )
+    keys = contract.HOST_STORE_WRITER_STATE_COLUMNS_V1
+    before_values = head._values()
+    bindings = tuple(item.hex() if type(item) is bytes and n in (5, 6, 10, 16, 17) else item
+                     for n, item in enumerate(before_values))
+    connection.execute("UPDATE main.host_store_writer_state SET " + ", ".join(f"{key}=?" for key in keys), bindings)
+    assert admin_fixture._writer(connection) == head
+    return head
+
+
+def _retain_verified_sealed_fixture(
+    tmp_path: Path, segment: a0.HostStoreReceiptArchiveSegmentV1,
+) -> a0.HostStoreReceiptArchiveSegmentV1:
+    """保留组件用的合成 A0 封档和结构检查点，供新进程重验。
+
+    Args:
+        tmp_path: 已隔离测试目录。
+        segment: 已验证的合成封档。
+    Returns:
+        从落盘原字节重新验证的相同封档。
+    Raises:
+        OSError: 合成测试字节无法保存或读回。
+        ValueError: 原结构检查点或字节不符。
+    """
+    checkpoint = a0_fixture._history_checkpoint(segment)
+    raw = tmp_path / "prior-segment-1.cbor"
+    raw.write_bytes(segment.canonical_bytes)
+    (tmp_path / "prior-segment-1.checkpoint.json").write_text(
+        dumps(asdict(checkpoint), sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8",
+    )
+    return _CODEC.verify_segment(raw.read_bytes(), checkpoint=checkpoint)
+
+
+def test_no_io_open_replay_verifies_status_begin_from_actual_bound_prior(
+    native: _Fresh, archive_golden: a0_fixture._ArchiveFixture, tmp_path: Path,
+) -> None:
+    """原 OPEN 目标能跨有 SEALED BEGIN 的健康后缀精确冷读。
+
+    Args:
+        native: 使用首办组件实际提交的合成物理库。
+        archive_golden: 原 BEGIN、续接与相邻操作的独立 A0 归档向量。
+        tmp_path: 保存本次实际封档原字节的隔离目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原权威封档不成立，或健康后缀未能读回。
+    """
+    source, first, before = native
+    begin_template = a0_fixture._archive_receipts(a0_fixture._archive_case(archive_golden, "clear-begin-history"))[0]
+    status_template = a0_fixture._archive_receipts(a0_fixture._archive_case(archive_golden, "split-status-segment"))[0]
+    anchor_template = a0_fixture._archive_receipts(a0_fixture._archive_case(archive_golden, "run-create"))[0]
+    begin = a0_fixture._lineage_receipt(
+        begin_template, first, ordinal=2, segment=1, local=2, boot=before.boot_id,
+        utc_us=before.last_committed_utc_us + 1,
+    )
+    sealed = _retain_verified_sealed_fixture(tmp_path, a0_fixture._seal_history((first, begin), ()))
+    unverified = _CODEC.build_segment((first, begin))
+    different_begin = a0_fixture._amend_receipt(begin, {101: before.last_committed_utc_us + 2})
+    different = a0_fixture._seal_history((first, different_begin), ())
+    assert unverified.canonical_bytes == sealed.canonical_bytes and different.segment_sha256 != sealed.segment_sha256
+    anchor = a0_fixture._amend_receipt(a0_fixture._lineage_receipt(
+        anchor_template, begin, ordinal=3, segment=2, local=1, boot=before.boot_id,
+        utc_us=before.last_committed_utc_us + 2,
+    ), {16: before.activation_manifest_sha256})
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        open_head = _stage_following_archive_fixture(owner, before, anchor, archived=sealed)
+        active = _projection(anchor, open_head)
+        original = _execute(owner, active, prior=(sealed,))
+        tail = a0_fixture._amend_receipt(a0_fixture._lineage_receipt(
+            status_template, active.receipt, ordinal=5, segment=2, local=3, boot=before.boot_id,
+            utc_us=active.after.last_committed_utc_us + 1,
+        ), {16: before.activation_manifest_sha256})
+        _stage_following_archive_fixture(owner, active.after, tail, begin=begin)
+        owner.commit()
+    committed = _cold_snapshot(source)
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        admin_fixture._start_read(cold)
+        assert broker._read_host_store_runtime_slot_reserve_v1(cold, active.request, prior=(sealed,)) == original
+        for broken in ((), (unverified,), (different,)):
+            with pytest.raises(broker._HostStoreOpenAppendError, match=_INVALID):
+                broker._read_host_store_runtime_slot_reserve_v1(cold, active.request, prior=broken)
+    assert _cold_snapshot(source) == committed
+
+
+def test_no_io_sealed_target_without_live_rows_cannot_become_fresh(
+    native: _Fresh, archive_golden: a0_fixture._ArchiveFixture, tmp_path: Path,
+) -> None:
+    """封档中的原 NO_IO 语义键即使没有活跃行也不能重新产生首次写入。
+
+    Args:
+        native: 真实测试库和已提交的原首办投影。
+        archive_golden: 用于布置健康活段锚点的独立 A0 向量。
+        tmp_path: 用于保留本次实际原封档的隔离目录。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原封档请求失去边界保护或持久前像漂移。
+    """
+    source, first, before = native
+    initial = _projection(first, before)
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        assert _execute(owner, initial).receipt_sha256 == initial.receipt.receipt_sha256
+        owner.commit()
+
+    prior = (_retain_verified_sealed_fixture(tmp_path, a0_fixture._seal_history((first, initial.receipt), ())),)
+    anchor_case = a0_fixture._archive_case(archive_golden, "run-create")
+    anchor_template = a0_fixture._archive_receipts(anchor_case)[0]
+    anchor = a0_fixture._amend_receipt(a0_fixture._lineage_receipt(
+        anchor_template, initial.receipt, ordinal=3, segment=2, local=1, boot=before.boot_id,
+        utc_us=initial.after.last_committed_utc_us + 1,
+    ), {16: before.activation_manifest_sha256})
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        open_head = _stage_following_archive_fixture(owner, initial.after, anchor, archived=prior[0])
+        assert owner.execute("DELETE FROM main.run_outcome_escrows WHERE run_id=?", (_RUN_ID,)).rowcount == 1
+        assert owner.execute("DELETE FROM main.runs WHERE run_id=?", (_RUN_ID,)).rowcount == 1
+        assert owner.execute("SELECT receipt_sha256 FROM main.host_store_operation_receipts").fetchall() == [
+            (anchor.receipt_sha256,),
+        ]
+        owner.commit()
+    committed = _cold_snapshot(source)
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as cold:
+        admin_fixture._start_read(cold)
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_INVALID):
+            broker._read_host_store_runtime_slot_reserve_v1(cold, initial.request, prior=prior)
+
+    with closing(sqlite3.connect(source, isolation_level=None)) as owner:
+        admin_fixture._begin_admin_fixture(owner)
+        traces: list[str] = []
+        owner.set_trace_callback(traces.append)
+        # 原请求仍在发行窗口内，排除过期拒绝替代真正的封档语义键保护。
+        sample = broker.HostStoreClockSampleV1(
+            open_head.boot_id, open_head.last_committed_utc_us + 1, open_head.last_clock_monotonic_us + 1,
+        )
+        assert initial.request.authority[7] <= sample.utc_us < initial.request.authority[8]
+        with pytest.raises(broker._HostStoreOpenAppendError, match=_INVALID):
+            broker._execute_host_store_runtime_slot_reserve_v1(
+                owner, initial.request, initial.owner, sample,
+                chain_boot_ids=frozenset({open_head.boot_id}), prior=prior,
+            )
+        assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "SAVEPOINT")) for sql in traces)
+        assert owner.in_transaction and _snapshot(owner) == committed
+        owner.commit()
+    assert _cold_snapshot(source) == committed

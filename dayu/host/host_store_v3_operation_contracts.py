@@ -9,6 +9,15 @@ from math import isfinite
 import re
 from struct import unpack
 from typing import Callable, Iterable, Literal, TypeVar, cast
+from unicodedata import normalize
+
+from dayu.contracts.agent_execution import (
+    ProviderObservationAuthorityV1,
+    _F0CborReader,
+    _authority_cbor_v1,
+    _read_authority_cbor_v1,
+    _validate_observation_authority_v1,
+)
 
 HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1: tuple[str, ...] = (
     "SCHEMA_VERIFY_V3",
@@ -3272,3 +3281,134 @@ def _host_store_admin_initialize_semantic_key_v1(
         _FIRST_ADMIN_VERSION, request.cutover_execution_id, _FIRST_ADMIN_ORDINAL, capability_record_sha256,
         nonce_sha256, _FIRST_ADMIN_OPERATION, sha256(request_bytes).digest(),
     )))
+
+
+_RUNTIME_SLOT_OPERATION = "OUTCOME_RUNTIME_SLOT_RESERVE_V1"
+_RUNTIME_SLOT_STATE = "RUNTIME_SLOT_RESERVED_NO_IO"
+_RUNTIME_SLOT_RUN = re.compile(r"run_[0-9a-f]{32}")
+_RUNTIME_SLOT_REQUEST_DOMAIN = b"DAYU_HOST_RUNTIME_SLOT_REQUEST_V1\0"
+_RUNTIME_SLOT_KEY_DOMAIN = b"DAYU_HOST_RUNTIME_SLOT_KEY_V1\0"
+_RUNTIME_SLOT_RESULT_DOMAIN = b"DAYU_HOST_STORE_CANONICAL_RESULT_V1\0"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class HostStoreRuntimeSlotReserveRequestV1:
+    """中央 broker 的 NO_IO 请求值，准入由实际 owner 完成。"""
+
+    authority: ProviderObservationAuthorityV1
+    service_type: str
+    scene_name: str | None
+
+    def __post_init__(self) -> None:
+        """校验原中立作用域及业务文本。
+
+        Args:
+            无。
+        Returns:
+            无。
+        Raises:
+            ValueError: 中立字段、run 或业务文本形状不符。
+        """
+        _validate_observation_authority_v1(self.authority)
+        service = _bounded_text(self.service_type, 64, identifier=True, trimmed=True)
+        scene = _bounded_text(self.scene_name, 256, nullable=True, identifier=True, trimmed=True)
+        if (
+            _RUNTIME_SLOT_RUN.fullmatch(self.authority[3]) is None or self.authority[9] != 0
+            or service is None or normalize("NFC", service) != service
+            or (scene is not None and normalize("NFC", scene) != scene)
+        ):
+            raise ValueError("HOST_STORE_RUNTIME_SLOT_REQUEST_INVALID")
+
+
+def encode_host_store_runtime_slot_reserve_request_v1(request: HostStoreRuntimeSlotReserveRequestV1) -> bytes:
+    """编码固定四键 NO_IO 请求，保留中立 authority 的全部十三项。
+
+    Args:
+        request: 原完整类型请求。
+    Returns:
+        唯一确定性 CBOR 前像。
+    Raises:
+        ValueError: 请求形状、原身份或业务文本失配。
+    """
+    if type(request) is not HostStoreRuntimeSlotReserveRequestV1:
+        raise ValueError("HOST_STORE_RUNTIME_SLOT_REQUEST_INVALID")
+    request.__post_init__()
+    return (
+        b"\xa4\x00\x01\x01" + _authority_cbor_v1(request.authority)
+        + b"\x02" + _obs_scalar(request.service_type) + b"\x03" + _obs_scalar(request.scene_name)
+    )
+
+
+def decode_host_store_runtime_slot_reserve_request_v1(raw: bytes) -> HostStoreRuntimeSlotReserveRequestV1:
+    """逐固定键解析 NO_IO 请求并核对完整重编码。
+
+    Args:
+        raw: 现有受限入口取得的完整候选字节。
+    Returns:
+        经过中立字段和规范字节核对的请求值。
+    Raises:
+        ValueError: 外层、内部中立字段或任何字节不符合闭合合同。
+    """
+    try:
+        reader = _F0CborReader(raw)
+        reader.map_size(4)
+        if reader.unsigned(0) != 1:
+            raise ValueError()
+        reader.key(1)
+        authority = _read_authority_cbor_v1(reader)
+        service = reader.text(2, maximum=64)
+        # null 是最后一个值。读当前位置并检查 EOF，不能用尾迹替代键和值。
+        if raw.endswith(b"\xf6"):
+            reader.key(3)
+            if reader.take(1) != b"\xf6":
+                raise ValueError()
+            scene = None
+        else:
+            scene = reader.text(3, maximum=256)
+        reader.finish()
+        request = HostStoreRuntimeSlotReserveRequestV1(authority=authority, service_type=service, scene_name=scene)
+        if encode_host_store_runtime_slot_reserve_request_v1(request) != raw:
+            raise ValueError()
+        return request
+    except ValueError:
+        raise ValueError("HOST_STORE_RUNTIME_SLOT_REQUEST_INVALID") from None
+
+
+def _runtime_slot_request_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1) -> tuple[bytes, bytes, bytes]:
+    """取得原请求与两个独立域隔离摘要。
+
+    Args:
+        request: 原完整请求值。
+    Returns:
+        原请求 bytes、request SHA、semantic key SHA。
+    Raises:
+        ValueError: 闭合请求或文本失配。
+    """
+    raw = encode_host_store_runtime_slot_reserve_request_v1(request)
+    run = request.authority[3].encode("utf-8")
+    sink = bytes.fromhex(request.authority[10])
+    digest = sha256(_RUNTIME_SLOT_REQUEST_DOMAIN + len(raw).to_bytes(8, "big") + raw).digest()
+    semantic = sha256(_RUNTIME_SLOT_KEY_DOMAIN + len(run).to_bytes(4, "big") + run + sink).digest()
+    return raw, digest, semantic
+
+
+def _runtime_slot_result_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1, created_utc_us: int) -> tuple[bytes, bytes]:
+    """编码固定的 NO_IO 成功结果和原 canonical result 域。
+
+    Args:
+        request: 已验证的原 NO_IO 请求。
+        created_utc_us: 原业务行和收据共用的创建 UTC 微秒。
+    Returns:
+        原结果 bytes 和 operation/version 绑定摘要。
+    Raises:
+        ValueError: 创建 UTC 不符合原时间范围。
+    """
+    if not _in_range(created_utc_us, 1, _MAX_UTC_US):
+        raise ValueError("HOST_STORE_RUNTIME_SLOT_REQUEST_INVALID")
+    raw = _run_map((1, request.authority[3], bytes.fromhex(request.authority[10]), 0, 0, created_utc_us, _RUNTIME_SLOT_STATE))
+    operation = _RUNTIME_SLOT_OPERATION.encode("ascii")
+    digest = sha256(
+        _RUNTIME_SLOT_RESULT_DOMAIN + len(operation).to_bytes(4, "big") + operation + (1).to_bytes(4, "big")
+        + len(raw).to_bytes(4, "big") + raw
+    ).digest()
+    return raw, digest
