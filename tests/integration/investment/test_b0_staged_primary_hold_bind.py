@@ -42,6 +42,10 @@ from dayu.investment.domain.primary_hold_bind import (
     _decode_delivery,
     _hold_identity,
 )
+from dayu.investment.storage._provider_lifecycle_receipts import (
+    ProviderLifecycleSourceError,
+    _read_native_provider_send_authority,
+)
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_configured_pricing import PostgresConfiguredPricingStore
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
@@ -74,6 +78,7 @@ _ARC = "agent_run_correlations"
 _BUDGET_WRITE_SET = {_ACCOUNT, _HOLD, _EFFECT}
 _BIND_WRITE_SET = {*_BUDGET_WRITE_SET, _INVOCATION, _EVENT}
 _ISSUE_WRITE_SET = {_ARC, _INVOCATION, _EVENT}
+_Q32_SOURCE_CONFLICT = "PROVIDER_LIFECYCLE_SOURCE_CONFLICT"
 _EVENT_PREFIX = b"dayu.agent.invocation-binding/v1\0"
 _POLICY_SCHEMA = "investment.staged-primary-budget-policy"
 _GRANT_SCHEMA = "investment.staged-primary-hold-bind-grant"
@@ -682,6 +687,13 @@ def test_primary_hold_bind_native_ack_recovery_and_original_r3_issue(monkeypatch
                             bound.binding_fingerprint, bound.authorized_run.host_timeout_ms,
                         )
                         previous = _ISSUER._IssueCase(tenant, scope, case.claim, case.unit, case.arc, invocation, request)
+                        with owned.admin.begin() as conn:
+                            conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                            _B1._set_tenant(conn, tenant)
+                            with pytest.raises(ProviderLifecycleSourceError, match=_Q32_SOURCE_CONFLICT):
+                                _read_native_provider_send_authority(
+                                    conn, tenant, bound.invocation_id, bound.invocation_version, bound.intent_sha256,
+                                )
                         issued = original.issue_bound_agent_send_authority(scope, case.claim.lease, request=request)
                         assert issued.binding_fingerprint == bound.binding_fingerprint
                         after_issue = o18._snapshot(owned.admin)
@@ -690,6 +702,32 @@ def test_primary_hold_bind_native_ack_recovery_and_original_r3_issue(monkeypatch
                         assert actual.arc["send_authority_id"] == actual.invocation["send_authority_id"] == issued.send_authority_id
                         assert tuple(row["event_kind"] for row in actual.events) == ("BOUND", "SEND_AUTHORITY_ISSUED")
                         assert actual.events[0]["event_sha256"] == bound.binding_fingerprint
+                        issued_event = actual.events[1]
+                        issue_key = (tenant, bound.invocation_id, bound.invocation_version, bound.intent_sha256)
+                        with owned.app.begin() as conn:
+                            _B1._set_tenant(conn, tenant)
+                            with pytest.raises(ProviderLifecycleSourceError, match=_Q32_SOURCE_CONFLICT):
+                                _read_native_provider_send_authority(conn, *issue_key)
+                        with owned.admin.begin() as conn:
+                            conn.exec_driver_sql("SET LOCAL ROLE dayu_platform_function_owner")
+                            _B1._set_tenant(conn, uuid4())
+                            with pytest.raises(ProviderLifecycleSourceError, match=_Q32_SOURCE_CONFLICT):
+                                _read_native_provider_send_authority(conn, *issue_key)
+                            _B1._set_tenant(conn, tenant)
+                            with pytest.raises(ProviderLifecycleSourceError, match=_Q32_SOURCE_CONFLICT):
+                                _read_native_provider_send_authority(
+                                    conn, tenant, bound.invocation_id, bound.invocation_version, "0" * 64,
+                                )
+                            with pytest.raises(ProviderLifecycleSourceError, match=_Q32_SOURCE_CONFLICT):
+                                _read_native_provider_send_authority(
+                                    conn, tenant, bound.invocation_id, True, bound.intent_sha256,
+                                )
+                            retained = _read_native_provider_send_authority(conn, *issue_key)
+                        assert retained.result == issued
+                        assert retained.request_fingerprint == actual.arc["send_authority_request_fingerprint"]
+                        assert retained.event_bytes == issued_event["event_bytes"]
+                        assert retained.event_sha256 == issued_event["event_sha256"] == sha256(retained.event_bytes).hexdigest()
+                        assert retained.event_occurred_at == issued_event["occurred_at"] == actual.arc["send_authority_issued_at"]
                         history = PostgresPrimaryHoldBindStore(engine, (case.delivery,)).bind(
                             scope, case.claim.lease, correlation=case.correlation, static_plan=case.static_plan,
                         )

@@ -26,6 +26,12 @@ pytestmark = pytest.mark.integration
 _AUTHORITY_SHA256 = sha256(b"synthetic.consumed.arc").hexdigest()
 _CONFLICT = "PROVIDER_LIFECYCLE_SOURCE_CONFLICT"
 _Scope = tuple[UUID, UUID, int, str]
+_READ_PHYSICAL = text("""
+    SELECT r.*,r.xmin::text AS physical_xmin,r.ctid::text AS physical_ctid
+    FROM dayu_platform.model_provider_request_receipts r
+    WHERE tenant_id=:tenant AND invocation_id=:invocation
+    ORDER BY request_ordinal,lifecycle_ordinal
+""")
 _READ = text("""
     SELECT lifecycle_ordinal, host_lifecycle_state, raw_receipt_bytes, receipt_sha256, authority_fingerprint,
            host_manifest_root_sha256, provider_operation_identity_sha256, usage_classification
@@ -103,7 +109,20 @@ def test_private_lifecycle_import_replays_committed_success_without_duplicate_ro
         with pytest.raises(ProviderLifecycleSourceError, match=_CONFLICT):
             import_success_provider_lifecycle_receipts(conn, tenant, invocation, version, intent)
 
+    params = {"tenant": tenant, "invocation": invocation}
     with admin.connect() as writer, admin.connect() as observer:
+        with writer.begin() as transaction:
+            _set_owner(writer, tenant)
+            rolled_back = import_success_provider_lifecycle_receipts(writer, tenant, invocation, version, intent)
+            assert rolled_back.disposition == "INSERTED"
+            # 回到测试管理员读取物理列，继续保留同一写者尚未提交的行。
+            writer.exec_driver_sql("SET LOCAL ROLE NONE")
+            assert len(writer.execute(_READ_PHYSICAL, params).all()) == rolled_back.lifecycle_count
+            assert observer.execute(_READ_PHYSICAL, params).all() == []
+            observer.rollback()
+            transaction.rollback()
+        assert observer.execute(_READ_PHYSICAL, params).all() == []
+        observer.rollback()
         with writer.begin():
             _set_owner(writer, uuid4())
             with pytest.raises(ProviderLifecycleSourceError, match=_CONFLICT):
@@ -134,11 +153,16 @@ def test_private_lifecycle_import_replays_committed_success_without_duplicate_ro
             """), {"tenant": tenant, "sink": imported.sink_key_sha256}).scalar_one()
             envelope = parse_run_outcome_envelope_v1(raw)
             history = parse_receipt_set_v1(envelope.lifecycle_receipt_set_canonical_bytes)
+            physical_before = observer.execute(_READ_PHYSICAL, params).all()
+            assert len(physical_before) == imported.lifecycle_count
             _set_owner(observer, tenant)
             replay = import_success_provider_lifecycle_receipts(observer, tenant, invocation, version, intent)
+            observer.exec_driver_sql("SET LOCAL ROLE NONE")
+            assert observer.execute(_READ_PHYSICAL, params).all() == physical_before
             assert replay.disposition == "REPLAYED" and replay.lifecycle_count == imported.lifecycle_count
             assert replay.envelope_sha256 == imported.envelope_sha256 == envelope.envelope_sha256
             classifications = ("NO_USAGE_YET", "NO_USAGE_YET", "NO_USAGE_YET", "USAGE_CANDIDATE", "TERMINAL_USAGE")
+            _set_owner(observer, tenant)
             assert observer.execute(_READ, {"tenant": tenant, "invocation": invocation}).all() == [
                 (entry.lifecycle_ordinal, entry.receipt.lifecycle_state.value,
                  encode_run_provider_receipt_v1(entry.receipt), entry.receipt_sha256, _AUTHORITY_SHA256,
