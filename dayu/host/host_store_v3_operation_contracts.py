@@ -18,6 +18,7 @@ from dayu.contracts.agent_execution import (
     _read_authority_cbor_v1,
     _validate_observation_authority_v1,
 )
+from dayu.contracts.reply_outbox import ReplyOutboxState
 
 HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1: tuple[str, ...] = (
     "SCHEMA_VERIFY_V3",
@@ -3870,3 +3871,512 @@ def _decode_host_store_admin_transform_readback_v1(raw: bytes) -> _HostStoreAdmi
     reader.finish()
     _admin_transform_wire_require(_encode_host_store_admin_transform_readback_v1(value) == raw)
     return value
+
+
+_OUTBOX_ID = "EXACT_DELIVERY_ID"
+_OUTBOX_KEY = "EXACT_DELIVERY_KEY"
+_OUTBOX_LIST = "FILTERED_REPLY_OUTBOX"
+_OUTBOX_STATES = tuple(state.value for state in ReplyOutboxState)
+_OUTBOX_FAILED_STATES = (ReplyOutboxState.FAILED_RETRYABLE.value, ReplyOutboxState.FAILED_TERMINAL.value)
+_OUTBOX_ROWS_DOMAIN = b"DAYU_HOST_STORE_REPLY_OUTBOX_PUBLIC_ROWS_V1\0"
+_OUTBOX_ERROR_CAP = 65_536
+_OUTBOX_ROOT_WIDTH = len(_ZERO_HASH)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReplyOutboxReadByIdRequestV1:
+    """按未经改写的原持久 delivery_id 匹配一条记录。"""
+
+    delivery_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReplyOutboxReadByKeyRequestV1:
+    """按原有已规范化的 delivery_key 匹配一条记录。"""
+
+    delivery_key: str
+
+
+HostStoreReplyOutboxReadRequestV1 = HostStoreReplyOutboxReadByIdRequestV1 | HostStoreReplyOutboxReadByKeyRequestV1
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReplyOutboxListRequestV1:
+    """观察符合独立、可缺席筛选项的出站回复。"""
+
+    session_id: str | None = None
+    scene_name: str | None = None
+    state: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyOutboxReadRowV1:
+    """公开观察行的十二个字段，保留原主键、正文、时间和交付上下文。"""
+
+    delivery_id: str
+    delivery_key: str
+    session_id: str
+    scene_name: str
+    source_run_id: str
+    reply_content: str
+    state: str
+    delivery_attempt_count: int
+    last_error_message: str | None
+    created_at: str
+    updated_at: str
+    metadata: DeliveryContextV1
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplyOutboxObservationV1:
+    """公开行及与读取快照相联的 writer 观察。"""
+
+    rows: tuple[ReplyOutboxReadRowV1, ...]
+    rows_root_sha256: bytes
+    observed_writer_epoch: int
+    observed_writer_root_sha256: bytes
+
+    @property
+    def count(self) -> int:
+        """从实际有序记录得到条数。
+
+        Args:
+            无。
+        Returns:
+            当前不可变记录序列的长度。
+        Raises:
+            无。
+        """
+        return len(self.rows)
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReplyOutboxReadResponseV1(_ReplyOutboxObservationV1):
+    """精确匹配的一条或零条出站回复及同一快照观察。"""
+
+
+@dataclass(frozen=True, slots=True)
+class HostStoreReplyOutboxListResponseV1(_ReplyOutboxObservationV1):
+    """同一查询快照按原生顺序返回的完整出站回复观察。"""
+
+
+def _read_reply_outbox_text(reader: _ObservationReader, key: int, cap: int = _OBSERVATION_ID_CAP) -> str:
+    """核对固定键的原必填文本标量。
+
+    Args:
+        reader: 本次有界整数键读取器。
+        key: 下一个约定的键。
+        cap: UTF-8 原字节上限。
+    Returns:
+        未改写的原文本。
+    Raises:
+        HostStoreOperationReadError: 键、类型或长度不合。
+    """
+    value = reader.scalar(key, text_cap=cap)
+    if type(value) is not str:
+        raise HostStoreOperationReadError(reader.error_code)
+    return value
+
+
+def _read_reply_outbox_optional_text(reader: _ObservationReader, key: int, cap: int = _OBSERVATION_ID_CAP) -> str | None:
+    """核对固定键的原文本或明确的 null。
+
+    Args:
+        reader: 本次有界整数键读取器。
+        key: 下一个约定的键。
+        cap: UTF-8 原字节上限。
+    Returns:
+        未改写的原文本或合法缺席。
+    Raises:
+        HostStoreOperationReadError: 键、类型或长度不合。
+    """
+    value = reader.scalar(key, text_cap=cap)
+    if value is not None and type(value) is not str:
+        raise HostStoreOperationReadError(reader.error_code)
+    return value
+
+
+def encode_host_store_reply_outbox_read_request_v1(request: HostStoreReplyOutboxReadRequestV1) -> bytes:
+    """编码确定的 ID 或 key 选择。
+
+    Args:
+        request: 精确的单项读取请求类型。
+    Returns:
+        三键规范请求。
+    Raises:
+        HostStoreOperationReadError: 请求类型或选择值非法。
+    """
+    if type(request) is HostStoreReplyOutboxReadByIdRequestV1:
+        _request_id(request.delivery_id)
+        return _obs_map((1, _OUTBOX_ID, request.delivery_id))
+    if type(request) is HostStoreReplyOutboxReadByKeyRequestV1:
+        _request_id(request.delivery_key, pending=True)
+        return _obs_map((1, _OUTBOX_KEY, request.delivery_key))
+    raise HostStoreOperationReadError("INVALID_REQUEST")
+
+
+def decode_host_store_reply_outbox_read_request_v1(raw: bytes) -> HostStoreReplyOutboxReadRequestV1:
+    """从原字节读取闭合的单项选择并保留原始 ID。
+
+    Args:
+        raw: 本次有界精确请求。
+    Returns:
+        唯一选择的 ID 或 key 请求。
+    Raises:
+        HostStoreOperationReadError: 请求有语法、宽度、键序或选择值错误。
+    """
+    reader = _request_reader(raw)
+    size, tag = reader.envelope(3)
+    reader.require(size == 3 and tag in (_OUTBOX_ID, _OUTBOX_KEY))
+    value = _read_reply_outbox_text(reader, 2)
+    reader.finish()
+    _request_id(value, pending=tag == _OUTBOX_KEY)
+    if tag == _OUTBOX_ID:
+        return HostStoreReplyOutboxReadByIdRequestV1(value)
+    return HostStoreReplyOutboxReadByKeyRequestV1(value)
+
+
+def _validate_reply_outbox_list_request(request: HostStoreReplyOutboxListRequestV1) -> None:
+    """验证列表的三个独立过滤字段。
+
+    Args:
+        request: 保留原值的列表选择。
+    Returns:
+        无。每项保留确切的原文本或缺席。
+    Raises:
+        HostStoreOperationReadError: 请求类型、标识或状态不合。
+    """
+    _request_require(type(request) is HostStoreReplyOutboxListRequestV1)
+    _request_id(request.session_id, nullable=True, pending=True)
+    _request_id(request.scene_name, nullable=True, pending=True)
+    _validate_enum(request.state, _OUTBOX_STATES, optional=True, error_code="INVALID_REQUEST")
+
+
+def encode_host_store_reply_outbox_list_request_v1(request: HostStoreReplyOutboxListRequestV1) -> bytes:
+    """编码三个可选筛选项的精确请求。
+
+    Args:
+        request: 精确列表选择。
+    Returns:
+        包含三个值或明确 null 的规范请求。
+    Raises:
+        HostStoreOperationReadError: 原请求形状不合。
+    """
+    _validate_reply_outbox_list_request(request)
+    return _obs_map((1, _OUTBOX_LIST, request.session_id, request.scene_name, request.state))
+
+
+def decode_host_store_reply_outbox_list_request_v1(raw: bytes) -> HostStoreReplyOutboxListRequestV1:
+    """完整读回可缺席筛选项并核对原取值。
+
+    Args:
+        raw: 本次有界精确列表请求。
+    Returns:
+        三个原筛选项。
+    Raises:
+        HostStoreOperationReadError: 请求结构、类型或状态错误。
+    """
+    reader = _request_reader(raw)
+    reader.require(reader.envelope(5) == (5, _OUTBOX_LIST))
+    request = HostStoreReplyOutboxListRequestV1(
+        _read_reply_outbox_optional_text(reader, 2),
+        _read_reply_outbox_optional_text(reader, 3),
+        _read_reply_outbox_optional_text(reader, 4),
+    )
+    reader.finish()
+    _validate_reply_outbox_list_request(request)
+    return request
+
+
+def _reply_outbox_row_values(row: ReplyOutboxReadRowV1) -> tuple[_ObservationScalar, ...]:
+    """验证十二键的原业务行并返回嵌套上下文之前的十一项。
+
+    Args:
+        row: 本次公开的安全业务记录。
+    Returns:
+        原顺序、未经改写的十一个标量。
+    Raises:
+        HostStoreOperationReadError: 类型、状态、计数、错误或时间关系不合。
+    """
+    _schema_require(type(row) is ReplyOutboxReadRowV1)
+    _bounded_text(row.delivery_id, _OBSERVATION_ID_CAP, identifier=True)
+    for key in (row.delivery_key, row.session_id, row.scene_name, row.source_run_id):
+        _bounded_text(key, _OBSERVATION_ID_CAP, identifier=True, trimmed=True)
+    _bounded_text(row.reply_content, _OBSERVATION_LONG_TEXT_CAP, trimmed=True)
+    _validate_enum(row.state, _OUTBOX_STATES)
+    attempts = row.delivery_attempt_count
+    _schema_require(
+        _in_range(attempts, 0, _I64_MAX)
+        and ((attempts == 0) == (row.state == ReplyOutboxState.PENDING_DELIVERY.value))
+    )
+    error = row.last_error_message
+    if row.state in _OUTBOX_FAILED_STATES:
+        _bounded_text(error, _OUTBOX_ERROR_CAP)
+        _schema_require(error is not None and bool(error.strip()))
+    else:
+        _schema_require(error is None)
+    _validate_observation_time(row.created_at)
+    _validate_observation_time(row.updated_at)
+    _schema_require(datetime.fromisoformat(row.updated_at) >= datetime.fromisoformat(row.created_at))
+    return (row.delivery_id, row.delivery_key, row.session_id, row.scene_name, row.source_run_id, row.reply_content,
+            row.state, attempts, error, row.created_at, row.updated_at)
+
+
+def _read_reply_outbox_row(reader: _ObservationReader) -> ReplyOutboxReadRowV1:
+    """依实际十二键严格读取公开行。
+
+    Args:
+        reader: 本次响应的单一有界读取器。
+    Returns:
+        已核的原行及交付上下文。
+    Raises:
+        HostStoreOperationReadError: 原形状、值或字段关系有漂移。
+    """
+    reader.require(reader.count(5, 12) == 12)
+    delivery_id, delivery_key, session, scene, run_id = (_read_reply_outbox_text(reader, key) for key in range(5))
+    content = _read_reply_outbox_text(reader, 5, _OBSERVATION_LONG_TEXT_CAP)
+    state = _read_reply_outbox_text(reader, 6)
+    attempts = reader.scalar(7)
+    if type(attempts) is not int:
+        raise HostStoreOperationReadError(reader.error_code)
+    error = _read_reply_outbox_optional_text(reader, 8, _OUTBOX_ERROR_CAP)
+    created = _read_reply_outbox_text(reader, 9, _OBSERVATION_SHORT_TEXT_CAP)
+    updated = _read_reply_outbox_text(reader, 10, _OBSERVATION_SHORT_TEXT_CAP)
+    reader.key(11)
+    row = ReplyOutboxReadRowV1(delivery_id, delivery_key, session, scene, run_id, content, state, attempts,
+                              error, created, updated, _read_delivery(reader))
+    _reply_outbox_row_values(row)
+    return row
+
+
+def _append_reply_outbox_part(output: BytesIO, chunk: bytes, limit: int) -> None:
+    """在完整包预算内写入一段确切原编码。
+
+    Args:
+        output: 本次唯一主包缓冲。
+        chunk: 一个有单字段界的已编码片段。
+        limit: 含预留尾部之后可占用的最大字节。
+    Returns:
+        无。保留原写入顺序。
+    Raises:
+        HostStoreOperationReadError: 完整包会超过硬上限。
+    """
+    if output.tell() + len(chunk) > limit:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    output.write(chunk)
+
+
+def _append_reply_outbox_row(output: BytesIO, row: ReplyOutboxReadRowV1, limit: int) -> None:
+    """按字段追加规范公开行，以免超限行占用额外整段缓冲。
+
+    Args:
+        output: 本次唯一主包缓冲。
+        row: 同一次响应的实际原记录。
+        limit: 为原 footer 留出后可写的精确预算。
+    Returns:
+        无。十二键逐项写入，最后一键为八项交付上下文。
+    Raises:
+        HostStoreOperationReadError: 该行或整包不能形成精确响应。
+    """
+    values = _reply_outbox_row_values(row)
+    context = _delivery_values(row.metadata)
+    _append_reply_outbox_part(output, _header(5, len(values) + 1), limit)
+    for key, value in enumerate(values):
+        _append_reply_outbox_part(output, bytes((key,)), limit)
+        _append_reply_outbox_part(output, _obs_scalar(value), limit)
+    _append_reply_outbox_part(output, bytes((len(values),)) + _header(5, len(context)), limit)
+    for key, value in enumerate(context):
+        _append_reply_outbox_part(output, bytes((key,)), limit)
+        _append_reply_outbox_part(output, _obs_scalar(value), limit)
+
+
+def _accept_reply_outbox_order(
+    seen: set[str], previous: tuple[str, str] | None, row: ReplyOutboxReadRowV1,
+) -> tuple[str, str]:
+    """仅证明原主键唯一和两个可见时间键的降序。
+
+    Args:
+        seen: 本包已核的原主键。
+        previous: 前一行的原 updated_at、created_at。
+        row: 已验证的当前行。
+    Returns:
+        当前两个保留原 ASCII 字面值的时间键。
+    Raises:
+        HostStoreOperationReadError: 原主键重复或两级时间顺序漂移。
+    """
+    # 只比较两项 ASCII 时间；相等时第三键由实际 SQLite 编码决定。
+    ordering = row.updated_at, row.created_at
+    _schema_require(row.delivery_id not in seen and (previous is None or previous >= ordering))
+    seen.add(row.delivery_id)
+    return ordering
+
+
+def _reply_outbox_rows_root(count: int, array: memoryview) -> bytes:
+    """从同一输出或输入缓冲的完整原数组跨度计算公开根。
+
+    Args:
+        count: 实际测得的行数。
+        array: 包含原头在内的规范数组。
+    Returns:
+        原域分离的 32 字节摘要。
+    Raises:
+        无。上游限定引用长度和数量。
+    """
+    digest = sha256(_OUTBOX_ROWS_DOMAIN + count.to_bytes(8, "big") + len(array).to_bytes(8, "big"))
+    digest.update(array)
+    return digest.digest()
+
+
+def _pack_reply_outbox_observation_v1(
+    rows: Iterable[ReplyOutboxReadRowV1], count: int, epoch: int, writer_root: bytes,
+    *, maximum: int, expected_root: bytes | None = None,
+) -> bytes:
+    """在已知实际数量下保留原序并按完整包预算生成响应。
+
+    Args:
+        rows: 原有序记录或同一次观察中的逐行记录流。
+        count: 与原观察相同的准确条数。
+        epoch: 原 writer epoch。
+        writer_root: 原 writer receipt-chain head。
+        maximum: 本次单读或列表所允许的最大条数。
+        expected_root: 公开 encoder 必须复核的原数组根。
+    Returns:
+        含根和 writer 后缀的完整规范响应。
+    Raises:
+        HostStoreOperationReadError: 行、根、顺序、观察或整包超限。
+    """
+    if type(count) is int and count > _OBSERVATION_LIST_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    _schema_require(_in_range(count, 0, maximum))
+    _validate_run_observation(epoch, writer_root)
+    footer = b"\x04" + _encode_scalar(epoch) + b"\x05" + _encode_scalar(writer_root)
+    prefix = b"\x03" + _header(2, _OUTBOX_ROOT_WIDTH)
+    # 逐行预算先扣完整摘要与 writer 尾部，边界处也必须交付整个包。
+    limit = _OBSERVATION_RESPONSE_CAP - len(footer) - len(prefix) - _OUTBOX_ROOT_WIDTH
+    seen: set[str] = set()
+    previous: tuple[str, str] | None = None
+    with BytesIO() as output:
+        output.write(b"\xa6\x00\x01\x01" + _encode_scalar(count) + b"\x02")
+        array_start = output.tell()
+        output.write(_header(4, count))
+        for row in rows:
+            _schema_require(len(seen) < count)
+            _append_reply_outbox_row(output, row, limit)
+            previous = _accept_reply_outbox_order(seen, previous, row)
+        _schema_require(len(seen) == count)
+        with output.getbuffer() as view, view[array_start:] as array:
+            root = _reply_outbox_rows_root(count, array)
+        _schema_require(expected_root is None or (_is_bytes(expected_root, _OUTBOX_ROOT_WIDTH) and expected_root == root))
+        output.write(prefix + root + footer)
+        return output.getvalue()
+
+
+def _decode_reply_outbox_observation_v1(
+    raw: bytes, maximum: int,
+) -> tuple[tuple[ReplyOutboxReadRowV1, ...], bytes, int, bytes]:
+    """由原包读取确切行、根和 writer 观察。
+
+    Args:
+        raw: 完整规范响应字节。
+        maximum: 本次公开操作的计数上限。
+    Returns:
+        原有序行、公开数组根、writer epoch 和原 head。
+    Raises:
+        HostStoreOperationReadError: 包型、行数、原顺序、根或容量失配。
+    """
+    _schema_require(type(raw) is bytes)
+    if len(raw) > _OBSERVATION_RESPONSE_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    reader = _RunReader(raw)
+    reader.require(reader.count(5, 6) == 6)
+    version = reader.scalar(0)
+    reader.require(type(version) is int and version == 1)
+    count = reader.scalar(1)
+    if type(count) is not int:
+        raise HostStoreOperationReadError(reader.error_code)
+    if count > _OBSERVATION_LIST_CAP:
+        raise HostStoreOperationReadError("INTERNAL_INTEGRITY")
+    reader.require(0 <= count <= maximum)
+    reader.key(2)
+    array_start = reader.offset
+    reader.require(reader.count(4, maximum) == count)
+    seen: set[str] = set()
+    previous: tuple[str, str] | None = None
+    rows: list[ReplyOutboxReadRowV1] = []
+    for _ in range(count):
+        row = _read_reply_outbox_row(reader)
+        previous = _accept_reply_outbox_order(seen, previous, row)
+        rows.append(row)
+    array_end = reader.offset
+    root = reader.fixed_bytes(3, _OUTBOX_ROOT_WIDTH)
+    epoch = reader.scalar(4)
+    writer_root = reader.fixed_bytes(5, _OUTBOX_ROOT_WIDTH)
+    reader.finish()
+    if root is None or type(epoch) is not int or writer_root is None:
+        raise HostStoreOperationReadError(reader.error_code)
+    _validate_run_observation(epoch, writer_root)
+    with memoryview(raw) as view, view[array_start:array_end] as array:
+        reader.require(root == _reply_outbox_rows_root(count, array))
+    return tuple(rows), root, epoch, writer_root
+
+
+def encode_host_store_reply_outbox_read_response_v1(response: HostStoreReplyOutboxReadResponseV1) -> bytes:
+    """编码零或一条原公开记录及 writer 观察。
+
+    Args:
+        response: 本次单项查询的确切不可变响应。
+    Returns:
+        完整六键规范响应。
+    Raises:
+        HostStoreOperationReadError: 类型、条数、观察或根非法。
+    """
+    _schema_require(type(response) is HostStoreReplyOutboxReadResponseV1 and type(response.rows) is tuple)
+    _schema_require(_is_bytes(response.rows_root_sha256, _OUTBOX_ROOT_WIDTH))
+    return _pack_reply_outbox_observation_v1(
+        response.rows, response.count, response.observed_writer_epoch, response.observed_writer_root_sha256,
+        maximum=1, expected_root=response.rows_root_sha256,
+    )
+
+
+def decode_host_store_reply_outbox_read_response_v1(raw: bytes) -> HostStoreReplyOutboxReadResponseV1:
+    """读取精确单项响应并核原根。
+
+    Args:
+        raw: 完整规范响应。
+    Returns:
+        实际零或一条原行及 writer 观察。
+    Raises:
+        HostStoreOperationReadError: 原形状、条数、观察或根错误。
+    """
+    return HostStoreReplyOutboxReadResponseV1(*_decode_reply_outbox_observation_v1(raw, 1))
+
+
+def encode_host_store_reply_outbox_list_response_v1(response: HostStoreReplyOutboxListResponseV1) -> bytes:
+    """编码有界原列表及 writer 观察。
+
+    Args:
+        response: 本次列表的不可变响应。
+    Returns:
+        完整六键规范响应。
+    Raises:
+        HostStoreOperationReadError: 类型、条数、顺序、容量或根非法。
+    """
+    _schema_require(type(response) is HostStoreReplyOutboxListResponseV1 and type(response.rows) is tuple)
+    _schema_require(_is_bytes(response.rows_root_sha256, _OUTBOX_ROOT_WIDTH))
+    return _pack_reply_outbox_observation_v1(
+        response.rows, response.count, response.observed_writer_epoch, response.observed_writer_root_sha256,
+        maximum=_OBSERVATION_LIST_CAP, expected_root=response.rows_root_sha256,
+    )
+
+
+def decode_host_store_reply_outbox_list_response_v1(raw: bytes) -> HostStoreReplyOutboxListResponseV1:
+    """读取原顺序的完整列表并核公开根。
+
+    Args:
+        raw: 完整列表响应。
+    Returns:
+        同一次观察的原列表、原根和 writer 观察。
+    Raises:
+        HostStoreOperationReadError: 原数据、容量、顺序或根不合。
+    """
+    return HostStoreReplyOutboxListResponseV1(*_decode_reply_outbox_observation_v1(raw, _OBSERVATION_LIST_CAP))
