@@ -52,6 +52,7 @@ from dayu.contracts.official_launcher_evidence import (
     HostStoreQuiescenceCancellationV1,
     HostStoreQuiescenceMonotonicClockV1,
 )
+from dayu.contracts.reply_outbox import ReplyOutboxState
 from dayu.host.host_store_legacy_backup import (
     LegacyHostStoreBackup,
     _load_verified_preimage,
@@ -112,6 +113,9 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStorePendingTurnListRequestV1,
     HostStorePendingTurnReadRequestV1,
     HostStorePendingTurnReadResponseV1,
+    HostStoreReplyOutboxListRequestV1,
+    HostStoreReplyOutboxReadByIdRequestV1,
+    HostStoreReplyOutboxReadRequestV1,
     HostStoreRunListActiveForOwnerRequestV1,
     HostStoreRunListFilteredRequestV1,
     HostStoreRunListRequestV1,
@@ -125,9 +129,11 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreSessionReadResponseV1,
     LaneReadRowV1,
     PendingTurnReadRowV1,
+    ReplyOutboxReadRowV1,
     SessionReadRowV1,
     RunRecordV1,
     HostStoreOperationReadError,
+    HostStoreOperationReadErrorCode,
     HostStoreReadScalarV1,
     HostStoreSchemaVerifyRequestV3,
     HostStoreSchemaVerifyResponseV3,
@@ -158,6 +164,10 @@ from dayu.host.host_store_v3_operation_contracts import (
     _OBSERVATION_LIST_CAP,
     _OBSERVATION_LONG_TEXT_CAP,
     _OBSERVATION_SHORT_TEXT_CAP,
+    _OUTBOX_ERROR_CAP,
+    _pack_reply_outbox_observation_v1,
+    decode_host_store_reply_outbox_list_request_v1,
+    decode_host_store_reply_outbox_read_request_v1,
     _RUN_ACTIVE_STATES,
     _RUN_CANCEL_OPERATION,
     _RunCancelFirstCandidateV1,
@@ -8242,3 +8252,325 @@ def _hold_host_store_receipt_history_v1(
             connection.setlimit(limit, original_limit)
     # 对合法 ROTATING 仍执行 S1 正常物理退出与 inspector FINISH 重核。
     raise _HostStoreReceiptHistoryBusyError("ROTATING")
+
+
+_REPLY_OUTBOX_FROM = " FROM main.reply_outbox"
+_REPLY_OUTBOX_ID: _TextColumn = ("delivery_id", _OBSERVATION_ID_CAP)
+_REPLY_OUTBOX_CREATED: _TextColumn = ("created_at", _OBSERVATION_SHORT_TEXT_CAP)
+_REPLY_OUTBOX_UPDATED: _TextColumn = ("updated_at", _OBSERVATION_SHORT_TEXT_CAP)
+_REPLY_OUTBOX_ORDER = (_REPLY_OUTBOX_UPDATED, _REPLY_OUTBOX_CREATED, _REPLY_OUTBOX_ID)
+_REPLY_OUTBOX_TEXT: tuple[_TextColumn, ...] = (
+    _REPLY_OUTBOX_ID,
+    ("delivery_key", _OBSERVATION_ID_CAP),
+    ("session_id", _OBSERVATION_ID_CAP),
+    ("scene_name", _OBSERVATION_ID_CAP),
+    ("source_run_id", _OBSERVATION_ID_CAP),
+    ("reply_content", _OBSERVATION_LONG_TEXT_CAP),
+    ("state", _OBSERVATION_SHORT_TEXT_CAP),
+    _REPLY_OUTBOX_CREATED,
+    _REPLY_OUTBOX_UPDATED,
+    ("metadata_json", _OBSERVATION_LONG_TEXT_CAP),
+    ("last_error_message", _OUTBOX_ERROR_CAP),
+)
+_REPLY_OUTBOX_NULLABLE_TEXT = frozenset({len(_REPLY_OUTBOX_TEXT) - 1})
+_REPLY_OUTBOX_HAS_LEASE = (
+    ReplyOutboxState.DELIVERY_IN_PROGRESS.value,
+    ReplyOutboxState.DELIVERED.value,
+    ReplyOutboxState.FAILED_TERMINAL.value,
+)
+
+
+def _reply_outbox_snapshot_encoding(held: _HeldHostStoreReceiptHistorySnapshotV1) -> _NativeEncoding:
+    """用同一读根的登记游标确认真实 SQLite TEXT 编码。
+
+    Args:
+        held: 活动的同一物理快照。
+    Returns:
+        该数据库实际使用的确定编码。
+    Raises:
+        HostStoreOperationReadError: 已验证目录的编码不能解释。
+        sqlite3.Error: 真实 SQLite 查询失败。
+    """
+    with _history_cursor_v1(held) as cursor:
+        row: _PhysicalRow | None = cursor.execute("PRAGMA main.encoding").fetchone()
+    if row is not None and len(row) == 1 and type(row[0]) is str:
+        encoding = _ENCODING_NAMES.get(row[0])
+        if encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            return encoding
+    raise HostStoreOperationReadError("SCHEMA_DRIFT")
+
+
+def _reply_outbox_required_text(text: str | None) -> str:
+    """收窄已验物理 TEXT 的类型。
+
+    Args:
+        text: SQL 物理投影已按实际库编码读回的文本。
+    Returns:
+        未改写的原文本。
+    Raises:
+        HostStoreOperationReadError: 必填 TEXT 没有值。
+    """
+    if text is None:
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    return text
+
+
+def _reply_outbox_physical_row(row: _PhysicalRow, encoding: _NativeEncoding) -> ReplyOutboxReadRowV1:
+    """按真物理标量构造公开行，lease 只按 typeof 和原状态核对。
+
+    Args:
+        row: 十一项 TEXT 三列投影、原计数和一个 lease 类型。
+        encoding: 同次 SQLite 快照的已核物理编码。
+    Returns:
+        原业务十二项，保留原 ID、文案、时间与交付上下文。
+    Raises:
+        HostStoreOperationReadError: 原列类型、宽度、lease 或 JSON 漂移。
+    """
+    width = 3 * len(_REPLY_OUTBOX_TEXT)
+    _schema_require(len(row) == width + 2)
+    values = _read_physical_texts(row[:width], _REPLY_OUTBOX_TEXT, encoding, nullable_indexes=_REPLY_OUTBOX_NULLABLE_TEXT)
+    delivery_id, key, session, scene, run_id, content, state, created, updated, metadata = (
+        _reply_outbox_required_text(value) for value in values[:-1]
+    )
+    attempts, lease_storage = row[width:]
+    if type(attempts) is not int or lease_storage != ("text" if state in _REPLY_OUTBOX_HAS_LEASE else "null"):
+        raise HostStoreOperationReadError("SCHEMA_DRIFT")
+    return ReplyOutboxReadRowV1(
+        delivery_id, key, session, scene, run_id, content, state, attempts, values[-1],
+        created, updated, _read_delivery_metadata(metadata),
+    )
+
+
+def _reply_outbox_row_sql(encoding: _NativeEncoding) -> str:
+    """生成只含安全投影与 lease 类型的确定查询前缀。
+
+    Args:
+        encoding: 数据库的实际原生编码。
+    Returns:
+        可附加一个固定条件及参数的 SQL。
+    Raises:
+        无。
+    """
+    return (
+        "SELECT " + _observed_text_selection(_REPLY_OUTBOX_TEXT, encoding)
+        + ", delivery_attempt_count, typeof(lease_id)" + _REPLY_OUTBOX_FROM
+    )
+
+
+def _read_reply_outbox_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, request: HostStoreReplyOutboxReadRequestV1,
+) -> bytes:
+    """在已核同一快照中按一个精确选择读取零或一条公开记录。
+
+    Args:
+        held: 已拥有目录、代际、读事务与 W19 的原快照。
+        request: 经过固定 READ decoder 的原 ID 或原业务 key。
+    Returns:
+        精确单读编码与同一 W19 观察。
+    Raises:
+        HostStoreOperationReadError: 选中行或查询匹配不成立，或响应超限。
+        sqlite3.Error: 真实 SQLite 查询失败。
+    """
+    encoding = _reply_outbox_snapshot_encoding(held)
+    by_id = isinstance(request, HostStoreReplyOutboxReadByIdRequestV1)
+    if by_id:
+        lookup, clause = request.delivery_id, " WHERE delivery_id COLLATE BINARY=? LIMIT 2"
+    else:
+        lookup, clause = request.delivery_key, " WHERE delivery_key COLLATE BINARY=? LIMIT 2"
+    with _history_cursor_v1(held) as cursor:
+        row = _selected_one(cursor.execute(_reply_outbox_row_sql(encoding) + clause, (lookup,)))
+    records: tuple[ReplyOutboxReadRowV1, ...] = ()
+    if row is not None:
+        record = _reply_outbox_physical_row(row, encoding)
+        del row
+        _schema_require(lookup == (record.delivery_id if by_id else record.delivery_key))
+        records = (record,)
+    writer = held.writer
+    return _pack_reply_outbox_observation_v1(
+        records, len(records), writer.writer_epoch, writer.receipt_chain_head_sha256, maximum=1,
+    )
+
+
+def _reply_outbox_list_filter(request: HostStoreReplyOutboxListRequestV1) -> tuple[str, tuple[str, ...]]:
+    """把独立可缺席的三个筛选值绑定给同一原 SQL 选择。
+
+    Args:
+        request: 经过固定 LIST decoder 的三项。
+    Returns:
+        只用固定列名拼成的谓词和严格原值参数。
+    Raises:
+        无。
+    """
+    clauses: list[str] = []
+    parameters: list[str] = []
+    for column, value in (
+        ("session_id", request.session_id), ("scene_name", request.scene_name), ("state", request.state),
+    ):
+        if value is not None:
+            clauses.append(f"{column} COLLATE BINARY=?")
+            parameters.append(value)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(parameters)
+
+
+def _reply_outbox_order_sql(encoding: _NativeEncoding, filters: str) -> str:
+    """为原 BINARY 排序只提供有界时间和主键，并保留坏行 witness。
+
+    Args:
+        encoding: 当前实际数据库编码。
+        filters: 来自代码内三个封闭谓词的固定片段。
+    Returns:
+        有界排序并只投影选中主键和有效性 witness 的查询。
+    Raises:
+        无。
+    """
+    guards = tuple(_is_bounded_text_sql(column, cap, encoding) for column, cap in _REPLY_OUTBOX_ORDER)
+    # CASE 保留合法值的 SQLite TEXT 比较，坏值仍入选，按显式 witness 整次拒绝。
+    sort = ", ".join(
+        f"(CASE WHEN {guard} THEN {column} END) COLLATE BINARY {direction}"
+        for guard, (column, _), direction in zip(guards, _REPLY_OUTBOX_ORDER, ("DESC", "DESC", "ASC"), strict=True)
+    )
+    keys = _observed_text_selection((_REPLY_OUTBOX_ID,), encoding)
+    witness = " AND ".join(guards)
+    return f"SELECT {keys}, CASE WHEN {witness} THEN 1 ELSE 0 END{_REPLY_OUTBOX_FROM}{filters} ORDER BY {sort}{_LIMIT_LIST}"
+
+
+def _reply_outbox_list_rows(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, encoding: _NativeEncoding,
+    filters: str, parameters: tuple[str, ...],
+) -> Generator[ReplyOutboxReadRowV1, None, None]:
+    """用登记的排序和单行游标流式读取，保持原 SQL 的 BINARY 顺序。
+
+    Args:
+        held: 原持有的同一快照及 SQLite 根。
+        encoding: 已核实的原生编码。
+        filters: 本次已解析 LIST 的封闭筛选片段。
+        parameters: 共享给计数、排序、回读查询的原始筛选值。
+    Yields:
+        逐条读取的公开行。
+    Raises:
+        HostStoreOperationReadError: 排序 witness 或精确实体选中漂移。
+        sqlite3.Error: 原生查询或关闭失败。
+    """
+    row_sql = _reply_outbox_row_sql(encoding) + (
+        filters + " AND " if filters else " WHERE "
+    ) + "delivery_id COLLATE BINARY=? LIMIT 2"
+    with _history_cursor_v1(held) as keys, _history_cursor_v1(held) as rows:
+        keys.execute(_reply_outbox_order_sql(encoding, filters), parameters)
+        while (key_row := keys.fetchone()) is not None:
+            witness: _PhysicalRow = key_row
+            _schema_require(len(witness) == 4 and type(witness[3]) is int and witness[3] == 1)
+            (original,) = _read_physical_texts(witness[:3], (_REPLY_OUTBOX_ID,), encoding, nullable_indexes=frozenset())
+            key = _reply_outbox_required_text(original)
+            _bounded_text(key, _OBSERVATION_ID_CAP, identifier=True)
+            row = _selected_one(rows.execute(row_sql, (*parameters, key)))
+            if row is None:
+                raise HostStoreOperationReadError("SCHEMA_DRIFT")
+            record = _reply_outbox_physical_row(row, encoding)
+            _schema_require(record.delivery_id == key)
+            del row
+            yield record
+            del record
+
+
+def _list_reply_outbox_v1(
+    held: _HeldHostStoreReceiptHistorySnapshotV1, request: HostStoreReplyOutboxListRequestV1,
+) -> bytes:
+    """测有界计数，再从同一快照流式完成整个公开列表。
+
+    Args:
+        held: 已拥有目录、代际、读事务与 W19 的原快照。
+        request: 已解析的三个独立可缺席筛选项。
+    Returns:
+        完整列表、精确数组根和同一 W19 观察。
+    Raises:
+        HostStoreOperationReadError: 物理形状、计数、根或容量不合。
+        sqlite3.Error: 原生查询失败。
+    """
+    encoding = _reply_outbox_snapshot_encoding(held)
+    filters, parameters = _reply_outbox_list_filter(request)
+    count_sql = "SELECT COUNT(*) FROM (SELECT 1" + _REPLY_OUTBOX_FROM + filters + _LIMIT_LIST + ")"
+    with _history_cursor_v1(held) as cursor:
+        count = _observed_count(cursor.execute(count_sql, parameters), maximum=_OBSERVATION_LIST_CAP)
+    writer = held.writer
+    with closing(_HistoryIterationV1(held, _reply_outbox_list_rows(held, encoding, filters, parameters))) as records:
+        return _pack_reply_outbox_observation_v1(
+            records, count, writer.writer_epoch, writer.receipt_chain_head_sha256, maximum=_OBSERVATION_LIST_CAP,
+        )
+
+
+def _observe_reply_outbox_snapshot_v1(
+    workspace_root: str, request: HostStoreReplyOutboxReadRequestV1 | HostStoreReplyOutboxListRequestV1,
+    *, deadline_monotonic_ns: int,
+) -> bytes:
+    """仅在原物理读根健康退出后交付完整结果或固定域错误。
+
+    Args:
+        workspace_root: 当前 broker 绑定的真实 workspace。
+        request: 两个固定入口之一提前解码的闭合请求。
+        deadline_monotonic_ns: 覆盖读取及原物理退出的单调截止。
+    Returns:
+        本次真实快照的完整规范响应。
+    Raises:
+        HostStoreOperationReadError: 原读根正常结束后确认的固定业务错误。
+        ValueError: 原物理读根、锁、进程或收尾故障，优先于业务错误。
+    """
+    failure: HostStoreOperationReadErrorCode | None = None
+    result: bytes | None = None
+    with _hold_host_store_receipt_history_snapshot_v1(
+        workspace_root, deadline_monotonic_ns=deadline_monotonic_ns,
+    ) as held:
+        try:
+            if isinstance(request, HostStoreReplyOutboxListRequestV1):
+                result = _list_reply_outbox_v1(held, request)
+            else:
+                result = _read_reply_outbox_v1(held, request)
+        except HostStoreOperationReadError as error:
+            # 只留闭合诊断；原 S1 仍执行退出重核并保留任何物理错误的优先权。
+            match error.code:
+                case ("INVALID_REQUEST" | "SCHEMA_DRIFT" | "INTERNAL_INTEGRITY") as code:
+                    failure = code
+                case _:
+                    raise _HostStoreReceiptHistoryIntegrityError() from None
+    if failure is not None:
+        raise HostStoreOperationReadError(failure) from None
+    if result is None:
+        raise _HostStoreReceiptHistoryIntegrityError()
+    return result
+
+
+def _observe_host_store_reply_outbox_read_v1(
+    workspace_root: str, request_bytes: bytes, *, deadline_monotonic_ns: int,
+) -> bytes:
+    """解析 READ 的完整规范请求，再读取原物理工作区。
+
+    Args:
+        workspace_root: 真实的已绑定工作区。
+        request_bytes: 固定 READ 字节入口。
+        deadline_monotonic_ns: 原单调截止。
+    Returns:
+        同一快照零或一条安全公开记录的规范响应。
+    Raises:
+        HostStoreOperationReadError: 请求、业务行或响应错误。
+        ValueError: 原物理读根故障。
+    """
+    request = decode_host_store_reply_outbox_read_request_v1(request_bytes)
+    return _observe_reply_outbox_snapshot_v1(workspace_root, request, deadline_monotonic_ns=deadline_monotonic_ns)
+
+
+def _observe_host_store_reply_outbox_list_v1(
+    workspace_root: str, request_bytes: bytes, *, deadline_monotonic_ns: int,
+) -> bytes:
+    """解析 LIST 的完整规范请求，再读取原物理工作区。
+
+    Args:
+        workspace_root: 真实的已绑定工作区。
+        request_bytes: 固定 LIST 字节入口。
+        deadline_monotonic_ns: 原单调截止。
+    Returns:
+        同一快照原有序安全公开集合的规范响应。
+    Raises:
+        HostStoreOperationReadError: 请求、业务行或响应错误。
+        ValueError: 原物理读根故障。
+    """
+    request = decode_host_store_reply_outbox_list_request_v1(request_bytes)
+    return _observe_reply_outbox_snapshot_v1(workspace_root, request, deadline_monotonic_ns=deadline_monotonic_ns)
