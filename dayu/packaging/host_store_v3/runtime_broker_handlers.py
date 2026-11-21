@@ -21,6 +21,22 @@ from threading import Lock
 from typing import Callable, Generator, Iterator, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from dayu import process_liveness
+from dayu.contracts.agent_execution import (
+    ProviderLifecycleStateV1,
+    ProviderOperationIdentityStateV1,
+    ReceiptEntryV1,
+    RunProviderReceiptV1,
+    UsageKindV1,
+    UsageObservationV1,
+    encode_receipt_entry_v1,
+    encode_run_provider_receipt_v1,
+    encode_usage_observation_v1,
+    hash_run_provider_receipt_v1,
+    hash_usage_observation_v1,
+    parse_receipt_entry_v1,
+    parse_run_provider_receipt_v1,
+    provider_operation_identity_sha256_v1,
+)
 from dayu.contracts.host_store_v3_cutover_first_frame import (
     HOST_STORE_CUTOVER_CHALLENGE_BYTES_V1,
     HOST_STORE_CUTOVER_FIRST_FRAME_BYTES_V1,
@@ -55,11 +71,13 @@ from dayu.host.host_store_schema import (
     verify_host_store_v3_catalog,
 )
 from dayu.host.host_store_schema_fence import (
+    HostStoreSchemaFenceError,
     HostStoreSchemaFenceMode,
     HostStoreSchemaGenerationFence,
     acquire_host_store_schema_generation_fence,
 )
 from dayu.host.host_store_v3_cutover_protocol import (
+    HostStoreCutoverOuterErrorV2,
     HostStoreCutoverOuterReadyV2,
     _Binding,
     _child_binding,
@@ -104,6 +122,8 @@ from dayu.host.host_store_v3_operation_contracts import (
     HostStoreWriterStateReadRequestV1,
     HostStoreWriterStateReadResponseV1,
     WriterRecordV1,
+    _FIRST_SEND_OPERATION,
+    _HostStoreFirstSendIntentRequestV1,
     _I64_MAX,
     _MAX_UTC_US,
     _OBSERVATION_ID_CAP,
@@ -126,12 +146,14 @@ from dayu.host.host_store_v3_operation_contracts import (
     _RunReader,
     _bounded_text,
     _encode_scalar,
+    _first_send_request_wire_v1,
     _header,
     _host_store_admin_initialize_semantic_key_v1,
     _is_bytes,
     _obs_scalar,
     _runtime_slot_request_wire_v1,
     _runtime_slot_result_wire_v1,
+    _RUNTIME_SLOT_RESULT_DOMAIN,
     _run_map,
     _in_range,
     _pack_pending_turn_list_v1,
@@ -163,6 +185,7 @@ from dayu.host.host_store_v3_operation_contracts import (
 from dayu.host.host_store_v3_quiescence import (
     HOST_STORE_FILESYSTEM_LIMITS_V1,
     HostStoreMaintenanceScopeV1,
+    HostStoreMaintenancePersistenceError,
     _HeldMaintenanceScope,
     _hold_maintenance_scope,
     _stat_identity,
@@ -3946,7 +3969,7 @@ def _runtime_slot_read_receipt_v1(
 
 def _runtime_slot_verify_suffix_v1(
     connection: sqlite3.Connection, cursor: sqlite3.Cursor, first: HostStoreOperationReceiptV1, writer: WriterRecordV1,
-    archive: _SegmentScan,
+    archive: _SegmentScan, *, required: HostStoreOperationReceiptV1 | None = None,
 ) -> None:
     """从匹配回执连续重读至实际 OPEN writer 链头。
 
@@ -3956,6 +3979,7 @@ def _runtime_slot_verify_suffix_v1(
         first: 精确已验证的原匹配回执。
         writer: 当前读取到的真实完整 writer。
         archive: 已绑定同一 writer root 的原验证链。
+        required: 指定时，原连续后缀必须经过的精确后续回执。
     Returns:
         无，匹配收据和实际活段链头同属一个连续后缀。
     Raises:
@@ -3974,6 +3998,7 @@ def _runtime_slot_verify_suffix_v1(
         raise _HostStoreOpenAppendError()
     remaining = writer.writer_epoch - ordinal
     previous = first
+    seen_required = required is None
     with closing(_tuple_cursor(connection)) as tail:
         for index, raw in enumerate(tail.execute(_NO_IO_RECEIPT_SUFFIX, (writer.active_segment_id, ordinal, remaining + 1)), 1):
             following = _runtime_slot_read_receipt_v1(cursor, raw, archive)
@@ -3992,10 +4017,14 @@ def _runtime_slot_verify_suffix_v1(
                 or current_utc < prior_utc
             ):
                 raise _HostStoreOpenAppendError()
+            if following == required:
+                if current[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256] != prior[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256]:
+                    raise _HostStoreOpenAppendError()
+                seen_required = True
             previous = following
     last = previous.body.fields
     if (
-        last[_ReceiptKey.RECEIPT_ORDINAL] != writer.writer_epoch
+        not seen_required or last[_ReceiptKey.RECEIPT_ORDINAL] != writer.writer_epoch
         or bytes.fromhex(previous.receipt_sha256) != writer.receipt_chain_head_sha256
         or last[_ReceiptKey.POST_BOOT_ID] != writer.boot_id
         or last[_ReceiptKey.COMMITTED_AT_UTC_US] != writer.last_committed_utc_us
@@ -4021,6 +4050,36 @@ def _runtime_slot_applied_v1(receipt: HostStoreOperationReceiptV1) -> _HostStore
     )
 
 
+def _open_append_live_archive_v1(
+    cursor: sqlite3.Cursor, writer: WriterRecordV1, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+) -> _SegmentScan:
+    """在同一快照将已验证封档前缀锚定到活段第一条实际回执。
+
+    Args:
+        cursor: 已核验的事务游标。
+        writer: 当前同一快照中的正式 writer 读回。
+        prior: 由原 owner 核验的完整连续封档。
+    Returns:
+        供活段物理解析使用的同源前缀。
+    Raises:
+        _HostStoreOpenAppendError: 活段或其封档前缀失配。
+        HostStoreOperationReceiptSchemaError: 原封档字节未通过现有验证器。
+        sqlite3.Error: 实际读取失败。
+    """
+    if writer.receipt_rotation_state != _OPEN_APPEND_OPEN or writer.writer_epoch == 0:
+        raise _HostStoreOpenAppendError()
+    archive = _scan_from_prior(prior)
+    if (
+        archive.prior_root != writer.receipt_archive_root_sha256
+        or archive.segment_id != writer.active_segment_id
+        or archive.head.ordinal + 1 != writer.active_segment_first_receipt_ordinal
+        or cursor.execute(_NO_IO_OPEN_HEAD, (writer.active_segment_id, writer.active_segment_first_receipt_ordinal)).fetchall()
+        != [(writer.active_segment_first_receipt_ordinal, 1, archive.head.ordinal, archive.head.receipt_hash.hex(), archive.head.boot_id)]
+    ):
+        raise _HostStoreOpenAppendError()
+    return archive
+
+
 def _runtime_slot_replay_v1(
     connection: sqlite3.Connection, cursor: sqlite3.Cursor, request: HostStoreRuntimeSlotReserveRequestV1,
     writer: WriterRecordV1, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
@@ -4040,17 +4099,7 @@ def _runtime_slot_replay_v1(
         ValueError: 原请求与 A0 合同失配。
         sqlite3.Error: 实际读取失败。
     """
-    if writer.receipt_rotation_state != _OPEN_APPEND_OPEN or writer.writer_epoch == 0:
-        raise _HostStoreOpenAppendError()
-    archive = _scan_from_prior(prior)
-    if (
-        archive.prior_root != writer.receipt_archive_root_sha256
-        or archive.segment_id != writer.active_segment_id
-        or archive.head.ordinal + 1 != writer.active_segment_first_receipt_ordinal
-        or cursor.execute(_NO_IO_OPEN_HEAD, (writer.active_segment_id, writer.active_segment_first_receipt_ordinal)).fetchall()
-        != [(writer.active_segment_first_receipt_ordinal, 1, archive.head.ordinal, archive.head.receipt_hash.hex(), archive.head.boot_id)]
-    ):
-        raise _HostStoreOpenAppendError()
+    archive = _open_append_live_archive_v1(cursor, writer, prior)
     wire, _, semantic = _runtime_slot_request_wire_v1(request)
     if ("identity", _RUNTIME_SLOT_OPERATION, 1, semantic) in archive.keys:
         raise _HostStoreOpenAppendError()
@@ -4145,6 +4194,661 @@ def _execute_host_store_runtime_slot_reserve_v1(
         raise _HostStoreOpenAppendError() from None
     _persist_host_store_runtime_slot_reserve_v1(connection, projection)
     return _runtime_slot_applied_v1(projection.receipt)
+
+
+_FIRST_SEND_STATE = "SEND_INTENT_COMMITTED"
+_FIRST_SEND_LEAF_LIMIT = 8192
+_FIRST_SEND_ROOT_DOMAIN = b"DAYU_HOST_SEND_INTENT_BUSINESS_ROOT_V1\0"
+_FIRST_SEND_TX_DOMAIN = b"DAYU_HOST_SEND_INTENT_TRANSACTION_V1\0"
+_FIRST_SEND_ESCROW_STATE = _NO_IO_ESCROW_COLUMNS.index("state")
+_FIRST_SEND_ESCROW_VERSION = _NO_IO_ESCROW_COLUMNS.index("version")
+_FIRST_SEND_ESCROW_UPDATED = _NO_IO_ESCROW_COLUMNS.index("updated_at_utc_us")
+_FIRST_SEND_LEAF_COLUMNS = _NO_IO_ESCROW_COLUMNS[:12] + (
+    "request_ordinal", "lifecycle_ordinal", "lifecycle_state", "provider_operation_identity_state",
+    "provider_operation_id", "provider_operation_identity_sha256", "receipt_bytes", "receipt_sha256", "occurred_at_utc_us",
+)
+_FIRST_SEND_LEAF_READ = (
+    "SELECT " + ", ".join(_FIRST_SEND_LEAF_COLUMNS) + " FROM main.run_provider_receipts WHERE run_id=? LIMIT 2"
+)
+_FIRST_SEND_LEAF_INSERT = (
+    "INSERT INTO main.run_provider_receipts (" + ", ".join(_FIRST_SEND_LEAF_COLUMNS)
+    + ") VALUES (" + ", ".join("?" for _ in _FIRST_SEND_LEAF_COLUMNS) + ")"
+)
+_FIRST_SEND_ESCROW_CAS = (
+    "UPDATE main.run_outcome_escrows SET state=?, version=?, updated_at_utc_us=? WHERE "
+    + " AND ".join(column + " IS ?" for column in _NO_IO_ESCROW_COLUMNS)
+)
+_FIRST_SEND_BOUNDARY_ERRORS = (
+    OSError, sqlite3.Error, ValueError, HostStoreOperationReceiptSchemaError,
+    HostStoreCutoverOuterErrorV2, HostStoreSchemaFenceError, HostStoreMaintenancePersistenceError,
+)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstSendIntentSourceV1:
+    """原 NO_IO A0 和同源完整物理前像。"""
+
+    rows: _NoIoRows
+    live: _NoIoRows
+    request: HostStoreRuntimeSlotReserveRequestV1
+    receipt: HostStoreOperationReceiptV1
+
+
+def _first_send_provider_entry_v1(request: _HostStoreFirstSendIntentRequestV1, now: int) -> ReceiptEntryV1:
+    """使用原 provider 编解码构造首条未观察叶和完整 Entry。
+
+    Args:
+        request: 原逻辑请求及 client 指纹。
+        now: owner 实际采样的 UTC 微秒。
+    Returns:
+        可由原 C1 读取的完整类型 Entry。
+    Raises:
+        ValueError: 原 provider 类型、时钟或摘要不符合合同。
+    """
+    usage = UsageObservationV1(1, UsageKindV1.NOT_OBSERVED, None, None, None, None, None, None, None, None)
+    state = ProviderOperationIdentityStateV1.NOT_OBSERVED
+    leaf = RunProviderReceiptV1(
+        request.authority[3], 0, ProviderLifecycleStateV1.SEND_INTENT,
+        None if request.route_sha256 is None else request.route_sha256.hex(),
+        None if request.model_sha256 is None else request.model_sha256.hex(),
+        None if request.account_sha256 is None else request.account_sha256.hex(),
+        None, encode_usage_observation_v1(usage), hash_usage_observation_v1(usage), now,
+    )
+    return ReceiptEntryV1(
+        0, request.provider_request_fingerprint.hex(), state, provider_operation_identity_sha256_v1(state, None),
+        leaf, hash_run_provider_receipt_v1(leaf),
+    )
+
+
+def _first_send_physical_leaf_v1(escrow: _NoIoRow, entry: ReceiptEntryV1) -> _NoIoRow:
+    """投影原 12 列完整外键及首叶 9 列事实。
+
+    Args:
+        escrow: 真实 NO_IO 完整物理前像。
+        entry: 同一次 owner 时间生成的原完整 Entry。
+    Returns:
+        严格按现有 schema 列顺的 21 项。
+    Raises:
+        _HostStoreOpenAppendError: 原叶超出物理长度。
+    """
+    leaf = entry.receipt
+    raw = encode_run_provider_receipt_v1(leaf)
+    if not 1 <= len(raw) <= _FIRST_SEND_LEAF_LIMIT:
+        raise _HostStoreOpenAppendError()
+    return escrow[:12] + (
+        leaf.request_ordinal, entry.lifecycle_ordinal, leaf.lifecycle_state.value,
+        entry.provider_operation_identity_state.value, leaf.provider_request_id,
+        entry.provider_operation_identity_sha256, raw, entry.receipt_sha256, leaf.occurred_at_utc_us,
+    )
+
+
+def _first_send_escrow_after_v1(escrow: _NoIoRow, now: int) -> _NoIoRow:
+    """保留原 escrow 前像，仅投影 SEND 的三处赋值。
+
+    Args:
+        escrow: 完整原 NO_IO 物理前像。
+        now: 与首叶一致的 owner UTC。
+    Returns:
+        完整 escrow v1 后像。
+    Raises:
+        无。调用方核查原行和值。
+    """
+    fields = list(escrow)
+    fields[_FIRST_SEND_ESCROW_STATE] = _FIRST_SEND_STATE
+    fields[_FIRST_SEND_ESCROW_VERSION] = 1
+    fields[_FIRST_SEND_ESCROW_UPDATED] = now
+    return tuple(fields)
+
+
+def _first_send_business_root_v1(rows: _NoIoRows, leaf: _NoIoRow | None) -> bytes:
+    """按 20/24/21 全列物理投影派生首叶业务根。
+
+    Args:
+        rows: 同 run 的 runs 和 escrow 原行。
+        leaf: 首条 0/0 的完整读回或首次空前像。
+    Returns:
+        固定首叶业务域的 32 字节根。
+    Raises:
+        _HostStoreOpenAppendError: 行序、主键、列数或物理类型失配。
+    """
+    run, escrow = rows
+    if (
+        len(run) != len(_NO_IO_RUN_COLUMNS) or len(escrow) != len(_NO_IO_ESCROW_COLUMNS)
+        or type(run[0]) is not str or run[0] != escrow[0]
+        or (leaf is not None and (
+            len(leaf) != len(_FIRST_SEND_LEAF_COLUMNS) or leaf[0] != run[0] or leaf[12:14] != (0, 0)
+        ))
+    ):
+        raise _HostStoreOpenAppendError()
+    run_key = _obs_scalar(run[0])
+    groups = rows if leaf is None else (*rows, leaf)
+    keys = (b"\x81" + run_key, b"\x81" + run_key, b"\x83" + run_key + b"\x00\x00")
+    raw = _header(4, len(groups)) + b"".join(
+        b"\x83" + _header(0, group) + key + _header(4, len(row))
+        + b"".join(
+            _runtime_slot_physical_scalar_v1(value, owner_start=group == 1 and index == _NO_IO_OWNER_START_INDEX)
+            for index, value in enumerate(row)
+        )
+        for group, (row, key) in enumerate(zip(groups, keys), 1)
+    )
+    return sha256(_FIRST_SEND_ROOT_DOMAIN + len(groups).to_bytes(8, "big") + len(raw).to_bytes(8, "big") + raw).digest()
+
+
+def _first_send_payload_v1(
+    request: _HostStoreFirstSendIntentRequestV1, before: _NoIoRows, after: _NoIoRows, leaf: _NoIoRow, entry: ReceiptEntryV1,
+) -> tuple[tuple[bytes, bytes, bytes], tuple[bytes, bytes, str, bytes, bytes]]:
+    """生成首叶 A0 其业务请求和结果共同字段。
+
+    Args:
+        request: 完整原逻辑请求。
+        before: 原 NO_IO 完整物理前像。
+        after: 完整 SEND_INTENT 后像。
+        leaf: 完整首叶物理后像。
+        entry: 原逻辑结果对象。
+    Returns:
+        A0 keys 6..8 与 11..15。
+    Raises:
+        ValueError: 原编码类型或长度失配。
+        _HostStoreOpenAppendError: 业务物理行形状失配。
+    """
+    raw, digest, semantic = _first_send_request_wire_v1(request)
+    result = encode_receipt_entry_v1(entry)
+    operation = _FIRST_SEND_OPERATION.encode("ascii")
+    result_hash = sha256(
+        _RUNTIME_SLOT_RESULT_DOMAIN + len(operation).to_bytes(4, "big") + operation + (1).to_bytes(4, "big")
+        + len(result).to_bytes(4, "big") + result
+    ).digest()
+    return (
+        (digest, raw, semantic),
+        (_first_send_business_root_v1(before, None), _first_send_business_root_v1(after, leaf),
+         "APPLIED", result_hash, result),
+    )
+
+
+def _first_send_build_append_v1(
+    writer: WriterRecordV1, sample: HostStoreClockSampleV1,
+    wire: tuple[bytes, bytes, bytes], result: tuple[bytes, bytes, str, bytes, bytes],
+) -> _HostStoreOpenAppendProjectionV1:
+    """用原 A0 和 W19 过渡封装实际首叶。
+
+    Args:
+        writer: 同物理写根的已核持久前像。
+        sample: owner 已核当前启动与时钟。
+        wire: 经原逻辑请求生成的 A0 keys 6..8。
+        result: 经完整物理前后像生成的 A0 keys 11..15。
+    Returns:
+        规范 A0 及唯一相邻 writer 后像。
+    Raises:
+        _HostStoreOpenAppendError: 原 W19 无法推进。
+        HostStoreOperationReceiptSchemaError: 原 A0 封装失配。
+    """
+    if not 0 < writer.writer_epoch < _I64_MAX or writer.receipt_rotation_state != _OPEN_APPEND_OPEN:
+        raise _HostStoreOpenAppendError()
+    epoch = writer.writer_epoch + 1
+    count = writer.active_segment_receipt_count + 1
+    receipt = HostStoreReceiptArchiveSerializerV1.seal(HostStoreOperationReceiptBodyV1((
+        epoch, writer.active_segment_id, count, _FIRST_SEND_OPERATION, 1, "MUTATION",
+        *wire, writer.writer_epoch, epoch, *result, writer.activation_manifest_sha256,
+        *((None,) * (_ReceiptKey.PRIOR_BOOT_ID - _ReceiptKey.TRANSFORM_ID)),
+        writer.boot_id, sample.boot_id, sample.utc_us, writer.receipt_chain_head_sha256,
+    )))
+    receipt_digest = bytes.fromhex(receipt.receipt_sha256)
+    after = replace(
+        writer, writer_epoch=epoch, boot_id=sample.boot_id, last_committed_utc_us=sample.utc_us,
+        last_clock_monotonic_us=sample.monotonic_us,
+        last_transaction_sha256=_admin_digest(_FIRST_SEND_TX_DOMAIN, _run_map((1, receipt_digest, sample.monotonic_us))),
+        active_segment_receipt_count=count,
+        active_segment_canonical_byte_count=(
+            writer.active_segment_canonical_byte_count + len(HostStoreReceiptArchiveSerializerV1.encode_receipt(receipt))
+        ),
+        active_segment_archive_index_byte_count=(
+            writer.active_segment_archive_index_byte_count + HostStoreReceiptArchiveSerializerV1.measure_index_bytes(receipt)
+        ),
+        receipt_chain_head_sha256=receipt_digest,
+    )
+    return _HostStoreOpenAppendProjectionV1(before=writer, after=after, receipt=receipt)
+
+
+def _first_send_source_v1(
+    cursor: sqlite3.Cursor, request: _HostStoreFirstSendIntentRequestV1, archive: _SegmentScan,
+) -> _FirstSendIntentSourceV1:
+    """读回实际前驱 A0、原服务和首批业务全列。
+
+    Args:
+        cursor: 同一 SQLite 快照。
+        request: 原逻辑请求的 13 项和前驱定位。
+        archive: 已物理锚定的原 OPEN 链前缀。
+    Returns:
+        与原 A0 完全一致的 NO_IO 前像，以及当前业务行。
+    Raises:
+        _HostStoreOpenAppendError: 前驱或物理业务形状失配。
+        ValueError: 原文本、时钟或中立作用域失配。
+    """
+    rows = _runtime_slot_read_rows_v1(cursor, request.authority[3])
+    run = rows[0]
+    no_io = HostStoreRuntimeSlotReserveRequestV1(
+        authority=request.authority, service_type=cast(str, run[2]), scene_name=cast(str | None, run[3]),
+    )
+    _, _, semantic = _runtime_slot_request_wire_v1(no_io)
+    if ("identity", _RUNTIME_SLOT_OPERATION, 1, semantic) in archive.keys:
+        raise _HostStoreOpenAppendError()
+    matches = cursor.execute(_NO_IO_RECEIPT_MATCH, (_RUNTIME_SLOT_OPERATION, 1, semantic.hex())).fetchall()
+    if len(matches) != 1:
+        raise _HostStoreOpenAppendError()
+    original = _runtime_slot_read_receipt_v1(cursor, matches[0], archive)
+    fields = original.body.fields
+    if (
+        bytes.fromhex(original.receipt_sha256) != request.no_io_receipt_sha256
+        or fields[_ReceiptKey.RECEIPT_ORDINAL] != request.no_io_receipt_ordinal
+        or fields[_ReceiptKey.SEGMENT_ID] != archive.segment_id
+        or (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
+            fields[_ReceiptKey.OPERATION_CLASS]) != (_RUNTIME_SLOT_OPERATION, 1, "MUTATION")
+        or any(value is not None for value in fields[_ReceiptKey.TRANSFORM_ID:_ReceiptKey.PRIOR_BOOT_ID])
+    ):
+        raise _HostStoreOpenAppendError()
+    owner = OwnerIdentity(cast(int, run[14]), cast(float, run[15]), cast(str, run[16]))
+    created = cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+    before = _runtime_slot_no_io_rows_v1(no_io, owner, created)
+    wire, result = _runtime_slot_payload_v1(no_io, created, before)
+    if (
+        run != before[0] or fields[_ReceiptKey.REQUEST_SHA256:_ReceiptKey.PRE_WRITER_EPOCH] != wire
+        or fields[_ReceiptKey.PRE_BUSINESS_ROOT_SHA256:_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256] != result
+    ):
+        raise _HostStoreOpenAppendError()
+    return _FirstSendIntentSourceV1(rows=before, live=rows, request=no_io, receipt=original)
+
+
+def _first_send_read_leaf_v1(cursor: sqlite3.Cursor, run_id: str) -> _NoIoRow | None:
+    """读取同 run 唯一原物理首叶，拒绝不完整的后继状态。
+
+    Args:
+        cursor: 同 SQLite 快照中的读游标。
+        run_id: 精确中立 Host run。
+    Returns:
+        全 21 列或原无叶。
+    Raises:
+        _HostStoreOpenAppendError: 存在多个生命周期叶。
+    """
+    leaves = cursor.execute(_FIRST_SEND_LEAF_READ, (run_id,)).fetchall()
+    if len(leaves) > 1:
+        raise _HostStoreOpenAppendError()
+    return cast(_NoIoRow, leaves[0]) if leaves else None
+
+
+def _first_send_verify_applied_v1(
+    request: _HostStoreFirstSendIntentRequestV1, original: _FirstSendIntentSourceV1,
+    leaf: _NoIoRow | None, receipt: HostStoreOperationReceiptV1,
+) -> _HostStoreRuntimeSlotAppliedV1:
+    """逐字节验证实际首叶、A0、业务根和两个有序操作。
+
+    Args:
+        request: 原精确逻辑请求。
+        original: 已核原 NO_IO A0 与当前全列业务行。
+        leaf: SQLite 实际首叶。
+        receipt: 当前快照中已校验的 SEND A0。
+    Returns:
+        原结果字节和 A0 定位。
+    Raises:
+        _HostStoreOpenAppendError: 原前后像、首叶、定位或任一 A0 字节不合。
+        ValueError: 原首叶或 Entry 编解码失配。
+    """
+    fields = receipt.body.fields
+    now = cast(int, fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+    ordinal = cast(int, fields[_ReceiptKey.RECEIPT_ORDINAL])
+    original_utc = cast(int, original.receipt.body.fields[_ReceiptKey.COMMITTED_AT_UTC_US])
+    if (
+        leaf is None or not request.no_io_receipt_ordinal < ordinal or not original_utc <= now < request.authority[8]
+        or (fields[_ReceiptKey.OPERATION_ID], fields[_ReceiptKey.OPERATION_VERSION],
+            fields[_ReceiptKey.OPERATION_CLASS]) != (_FIRST_SEND_OPERATION, 1, "MUTATION")
+        or any(value is not None for value in fields[_ReceiptKey.TRANSFORM_ID:_ReceiptKey.PRIOR_BOOT_ID])
+    ):
+        raise _HostStoreOpenAppendError()
+    entry = _first_send_provider_entry_v1(request, now)
+    expected = _first_send_physical_leaf_v1(original.rows[1], entry)
+    after = (original.rows[0], _first_send_escrow_after_v1(original.rows[1], now))
+    wire, result = _first_send_payload_v1(request, original.rows, original.live, leaf, entry)
+    if (
+        original.live != after or leaf != expected
+        or parse_run_provider_receipt_v1(cast(bytes, leaf[18])) != entry.receipt
+        or parse_receipt_entry_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_RESULT_BYTES])) != entry
+        or fields[_ReceiptKey.REQUEST_SHA256:_ReceiptKey.PRE_WRITER_EPOCH] != wire
+        or fields[_ReceiptKey.PRE_BUSINESS_ROOT_SHA256:_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256] != result
+    ):
+        raise _HostStoreOpenAppendError()
+    return _runtime_slot_applied_v1(receipt)
+
+
+def _first_send_lookup_v1(
+    connection: sqlite3.Connection, cursor: sqlite3.Cursor, request: _HostStoreFirstSendIntentRequestV1,
+    writer: WriterRecordV1, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
+) -> tuple[_FirstSendIntentSourceV1, _HostStoreRuntimeSlotAppliedV1 | None]:
+    """从同一快照判定完整已提交重放或无首叶的精确 NO_IO 前像。
+
+    Args:
+        connection: 当前 broker SQLite 快照。
+        cursor: 同连接读游标。
+        request: 原首叶逻辑请求。
+        writer: 当前快照的原 W19。
+        prior: 同库已核验连续封档。
+    Returns:
+        原前驱和稳定结果。完整物理 NO_IO 且首叶空时结果为 None。
+    Raises:
+        _HostStoreOpenAppendError: 重复、归档目标、部分状态、前驱或同链证据不合。
+        ValueError: 原请求或原 provider 字节失配。
+    """
+    archive = _open_append_live_archive_v1(cursor, writer, prior)
+    _, _, semantic = _first_send_request_wire_v1(request)
+    if ("identity", _FIRST_SEND_OPERATION, 1, semantic) in archive.keys:
+        raise _HostStoreOpenAppendError()
+    matches = cursor.execute(_NO_IO_RECEIPT_MATCH, (_FIRST_SEND_OPERATION, 1, semantic.hex())).fetchall()
+    original = _first_send_source_v1(cursor, request, archive)
+    leaf = _first_send_read_leaf_v1(cursor, request.authority[3])
+    if not matches:
+        if leaf is not None or original.live != original.rows:
+            raise _HostStoreOpenAppendError()
+        _runtime_slot_verify_suffix_v1(connection, cursor, original.receipt, writer, archive)
+        return original, None
+    if len(matches) != 1:
+        raise _HostStoreOpenAppendError()
+    receipt = _runtime_slot_read_receipt_v1(cursor, matches[0], archive)
+    output = _first_send_verify_applied_v1(request, original, leaf, receipt)
+    _runtime_slot_verify_suffix_v1(connection, cursor, original.receipt, writer, archive, required=receipt)
+    if output.receipt_ordinal == writer.writer_epoch and writer.last_transaction_sha256 != _admin_digest(
+        _FIRST_SEND_TX_DOMAIN,
+        _run_map((1, bytes.fromhex(output.receipt_sha256), writer.last_clock_monotonic_us)),
+    ):
+        raise _HostStoreOpenAppendError()
+    return original, output
+
+
+@dataclass(slots=True, repr=False)
+class _FirstSendIntentFilesV1:
+    """持有首叶操作所用同一实际主库、围栏与 WAL 侧文件。"""
+
+    db: _HeldMaintenanceScope
+    fence: HostStoreSchemaGenerationFence
+    main: _Binding
+    sidecars: dict[str, _Binding] = field(default_factory=dict)
+    connections: dict[Literal["ro", "rw"], sqlite3.Connection] = field(default_factory=dict)
+
+    def recheck(self, *, bind_sidecars: bool = False) -> None:
+        """查证原目录、物理文件和活 generation。
+
+        Args:
+            bind_sidecars: 在 owner 建立 SQLite WAL 快照边界登记新侧文件。
+        Returns:
+            无。
+        Raises:
+            _HostStoreOpenAppendError: 作用域、日志模式或命名关系失配。
+            OSError: 已实持文件无法核对。
+        """
+        if self.fence._scope != self.db.scope:
+            raise _HostStoreOpenAppendError()
+        self.fence.recheck()
+        self.db.revalidate()
+        self.main.verify()
+        scope, parent = self.db.scope, self.db.parent_fd
+        try:
+            os.stat(scope.leaf_name + "-journal", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise _HostStoreOpenAppendError()
+        for suffix in ("-wal", "-shm"):
+            name = scope.leaf_name + suffix
+            binding = self.sidecars.get(name)
+            if binding is not None:
+                binding.verify()
+            elif bind_sidecars:
+                try:
+                    self.sidecars[name] = _child_binding(
+                        parent, name, scope.expected_uid, scope.expected_gid,
+                        directory=False, private=True, create=False,
+                    )
+                except FileNotFoundError:
+                    pass
+            else:
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise _HostStoreOpenAppendError()
+
+    def verify_connection(self, connection: sqlite3.Connection, mode: Literal["ro", "rw"]) -> None:
+        """将 SQLite 实际 main canonical filename 绑定至实持主文件。
+
+        Args:
+            connection: 由同一 holder 创建的真实 SQLite 连接。
+            mode: 此次连接唯一的 owner 用途。
+        Returns:
+            无。
+        Raises:
+            _HostStoreOpenAppendError: 连接非 owner 原连接、出现附库或物理路径漂移。
+        """
+        self.recheck()
+        if self.connections.get(mode) is not connection:
+            raise _HostStoreOpenAppendError()
+        cursor = _tuple_cursor(connection)
+        main = (0, "main", str(self.db.scope.canonical_db_path))
+        databases = cursor.execute("PRAGMA database_list").fetchall()
+        if (
+            len(self.sidecars) != 2 or databases not in ([main], [main, (1, "temp", "")])
+            or (len(databases) == 2 and cursor.execute("SELECT 1 FROM temp.sqlite_schema LIMIT 1").fetchone() is not None)
+            or cursor.execute("PRAGMA main.journal_mode").fetchone() != ("wal",)
+        ):
+            raise _HostStoreOpenAppendError()
+
+
+@contextmanager
+def _hold_host_store_first_send_intent_files_v1(
+    db: _HeldMaintenanceScope, fence: HostStoreSchemaGenerationFence,
+) -> Iterator[_FirstSendIntentFilesV1]:
+    """在原 owner 已开启的范围内持有同一主库和实际文件身份。
+
+    Args:
+        db: 实际已持父目录链及主库作用域。
+        fence: 同 scope 的原已持 schema generation 围栏。
+    Yields:
+        当前私有 holder。关闭前所有本次 SQLite 连接须已关闭。
+    Raises:
+        _HostStoreOpenAppendError: 原主文件或已持围栏失配。
+        OSError: 原库核对失败。
+    """
+    if type(db) is not _HeldMaintenanceScope or type(fence) is not HostStoreSchemaGenerationFence or db.leaf is None:
+        raise _HostStoreOpenAppendError()
+    fence.recheck()
+    db.revalidate()
+    scope = db.scope
+    main = _child_binding(
+        db.parent_fd, scope.leaf_name, scope.expected_uid, scope.expected_gid,
+        directory=False, private=True, create=False,
+    )
+    held = _FirstSendIntentFilesV1(db, fence, main)
+    try:
+        held.recheck(bind_sidecars=True)
+        yield held
+    finally:
+        _close_bindings([main, *held.sidecars.values()])
+
+
+@contextmanager
+def _open_host_store_first_send_intent_database_v1(
+    held: _FirstSendIntentFilesV1, *, mode: Literal["ro", "rw"],
+) -> Iterator[sqlite3.Connection]:
+    """由原 owner 新建物理读快照或首叶写根。
+
+    Args:
+        held: 同一已持真实主文件和 generation。
+        mode: 只读历史查证或独立写根。
+    Yields:
+        已开始物理 SQLite 事务的连接。根 COMMIT 由原 owner 完成。
+    Raises:
+        _HostStoreOpenAppendError: 连接重复、主库物理身份或运行模式不合。
+        sqlite3.Error: 打开或开始原生 SQLite 事务失败。
+    """
+    if type(held) is not _FirstSendIntentFilesV1 or mode not in ("ro", "rw") or mode in held.connections:
+        raise _HostStoreOpenAppendError()
+    held.recheck()
+    uri = f"{held.db.scope.canonical_db_path.as_uri()}?mode={mode}"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as connection:
+        if mode == "ro":
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+        else:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("BEGIN IMMEDIATE")
+        # 取第一条实际 SQLite 读，固定本连接此后的 snapshot 和 WAL/SHM。
+        _open_append_read_writer(_tuple_cursor(connection))
+        held.recheck(bind_sidecars=True)
+        held.connections[mode] = connection
+        try:
+            held.verify_connection(connection, mode)
+            yield connection
+        finally:
+            del held.connections[mode]
+
+
+def _persist_host_store_first_send_intent_v1(
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1,
+    writer: WriterRecordV1, original: _FirstSendIntentSourceV1, sample: HostStoreClockSampleV1,
+) -> _HostStoreRuntimeSlotAppliedV1:
+    """在一原保存点原子写首叶、escrow、A0 与 W19 并完整读回。
+
+    Args:
+        held: 原 owner 持有的同库与 generation。
+        connection: 原 owner 打开的已核 BEGIN IMMEDIATE。
+        request: 完整首叶逻辑输入。
+        writer: 此次真实已核 W19 前像。
+        original: 通过同库独立 COMMIT 快照核验的原 NO_IO 前像。
+        sample: 原 owner 当前已核验时钟。
+    Returns:
+        原 result bytes 和 A0 定位。根事务仍归 owner。
+    Raises:
+        _HostStoreOpenAppendError: 前像、DML、完整后像或物理文件失配。
+        _HostStoreOpenAppendConnectionUnusableError: 不能证明失败原子撤销。
+    """
+    now = sample.utc_us
+    if not cast(int, original.rows[1][_FIRST_SEND_ESCROW_UPDATED]) <= now < request.authority[8]:
+        raise _HostStoreOpenAppendError()
+    cursor = _runtime_slot_cursor_v1(connection)
+    entry = _first_send_provider_entry_v1(request, now)
+    rows = (original.rows[0], _first_send_escrow_after_v1(original.rows[1], now))
+    leaf = _first_send_physical_leaf_v1(original.rows[1], entry)
+    wire, result = _first_send_payload_v1(request, original.rows, rows, leaf, entry)
+    append = _first_send_build_append_v1(writer, sample, wire, result)
+    physical = HostStoreReceiptArchiveSerializerV1.project_physical_row(append.receipt)
+    before, after = _open_append_writer_values(writer), _open_append_writer_values(append.after)
+    run_id = request.authority[3]
+    entered = False
+    try:
+        cursor.execute(f"SAVEPOINT {_OPEN_APPEND_SAVEPOINT}")
+        entered = True
+        if (
+            _open_append_read_writer(cursor) != writer or _runtime_slot_read_rows_v1(cursor, run_id) != original.rows
+            or _first_send_read_leaf_v1(cursor, run_id) is not None
+        ):
+            raise _HostStoreOpenAppendError()
+        _open_append_execute_one(cursor, _FIRST_SEND_LEAF_INSERT, leaf)
+        _open_append_execute_one(cursor, _FIRST_SEND_ESCROW_CAS, (_FIRST_SEND_STATE, 1, now) + original.rows[1])
+        _open_append_execute_one(cursor, _OPEN_APPEND_RECEIPT_INSERT, physical)
+        _open_append_execute_one(cursor, _OPEN_APPEND_WRITER_CAS, after + before)
+        actual = replace(original, live=_runtime_slot_read_rows_v1(cursor, run_id))
+        applied = _first_send_verify_applied_v1(request, actual, _first_send_read_leaf_v1(cursor, run_id), append.receipt)
+        if _open_append_read_writer(cursor) != append.after:
+            raise _HostStoreOpenAppendError()
+        _open_append_read_receipt(cursor, append, physical)
+        held.verify_connection(connection, "rw")
+        cursor.execute(f"RELEASE {_OPEN_APPEND_SAVEPOINT}")
+    except BaseException as error:
+        if entered:
+            _open_append_unwind(connection, cursor)
+        elif not isinstance(error, sqlite3.Error) or not connection.in_transaction:
+            raise _HostStoreOpenAppendConnectionUnusableError() from None
+        if isinstance(error, (sqlite3.Error, HostStoreOperationReadError, HostStoreOperationReceiptSchemaError, ValueError)):
+            raise _HostStoreOpenAppendError() from None
+        raise
+    if not connection.in_transaction:
+        raise _HostStoreOpenAppendConnectionUnusableError()
+    return applied
+
+
+def _read_host_store_first_send_intent_v1(
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1, *,
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
+) -> _HostStoreRuntimeSlotAppliedV1 | None:
+    """在独立实际冷快照中读取稳定首叶结果，时钟过期仍可重放历史。
+
+    Args:
+        held: 此次同一真正持有的文件范围。
+        connection: 此 scope 实际开启的 mode=ro 快照。
+        request: 待读回的原精确首叶请求。
+        prior: 原 owner 已核同库连续归档。
+    Returns:
+        原 Entry 及 A0 定位。精确 NO_IO 尚无首叶时返回 None。
+    Raises:
+        _HostStoreOpenAppendError: 文件、快照、前像或已提交结果失配。
+    """
+    try:
+        held.verify_connection(connection, "ro")
+        _ensure_read_snapshot(connection)
+        cursor = _tuple_cursor(connection)
+        _, result = _first_send_lookup_v1(connection, cursor, request, _open_append_read_writer(cursor), prior)
+        held.verify_connection(connection, "ro")
+        return result
+    except _FIRST_SEND_BOUNDARY_ERRORS:
+        raise _HostStoreOpenAppendError() from None
+
+
+def _execute_host_store_first_send_intent_v1(
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1,
+    sample: HostStoreClockSampleV1, *, chain_boot_ids: frozenset[bytes],
+    prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
+) -> _HostStoreRuntimeSlotAppliedV1:
+    """先读取独立真实提交记录，再原子完成首次 SEND_INTENT。
+
+    Args:
+        held: 当前原 owner 持有的同源 scope。
+        connection: 该原 owner 创建的同库唯一写根。
+        request: 原完整首叶逻辑申请。
+        sample: 首次写所用的原 owner 时钟。
+        chain_boot_ids: 同 scope 的原已验证 boot 链集合。
+        prior: 同 scope 的原已验证连续封档。
+    Returns:
+        可由原 owner 提交的结果或已验证的无写历史结果。
+    Raises:
+        _HostStoreOpenAppendError: 根、同库独立快照、前像或后像失配。
+        _HostStoreOpenAppendConnectionUnusableError: 原保存点无法安全撤销。
+    """
+    try:
+        held.verify_connection(connection, "rw")
+        cursor = _runtime_slot_cursor_v1(connection)
+        writer = _open_append_read_writer(cursor)
+        original, replay = _first_send_lookup_v1(connection, cursor, request, writer, prior)
+        with _open_host_store_first_send_intent_database_v1(held, mode="ro") as reader:
+            held.verify_connection(reader, "ro")
+            _ensure_read_snapshot(reader)
+            read_cursor = _tuple_cursor(reader)
+            read_writer = _open_append_read_writer(read_cursor)
+            if read_writer != writer:
+                raise _HostStoreOpenAppendError()
+            cold_original, cold_replay = _first_send_lookup_v1(reader, read_cursor, request, read_writer, prior)
+            if (cold_original, cold_replay) != (original, replay):
+                raise _HostStoreOpenAppendError()
+            if cold_replay is None:
+                no_io = _read_host_store_runtime_slot_reserve_v1(reader, cold_original.request, prior=prior)
+                if no_io is None or (
+                    no_io.receipt_ordinal, bytes.fromhex(no_io.receipt_sha256),
+                ) != (request.no_io_receipt_ordinal, request.no_io_receipt_sha256):
+                    raise _HostStoreOpenAppendError()
+            held.verify_connection(reader, "ro")
+        held.verify_connection(connection, "rw")
+        if replay is not None:
+            return replay
+        _check_host_store_writer_clock_v1(writer, sample, chain_boot_ids=chain_boot_ids)
+        return _persist_host_store_first_send_intent_v1(held, connection, request, writer, original, sample)
+    except (*_FIRST_SEND_BOUNDARY_ERRORS, HostStoreWriterClockError):
+        raise _HostStoreOpenAppendError() from None
 
 
 _FIRST_ADMIN_INIT_LOCK = ".dayu_init.lock"

@@ -3412,3 +3412,143 @@ def _runtime_slot_result_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1, 
         + len(raw).to_bytes(4, "big") + raw
     ).digest()
     return raw, digest
+
+
+_FIRST_SEND_OPERATION = "OUTCOME_PROVIDER_RECEIPT_APPEND_V1"
+_FIRST_SEND_INVALID = "HOST_STORE_FIRST_SEND_INTENT_REQUEST_INVALID"
+_FIRST_SEND_REQUEST_DOMAIN = b"DAYU_HOST_SEND_INTENT_REQUEST_V1\0"
+_FIRST_SEND_KEY_DOMAIN = b"DAYU_HOST_SEND_INTENT_KEY_V1\0"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class _HostStoreFirstSendIntentRequestV1:
+    """首条 SEND_INTENT 的逻辑请求与已提交 NO_IO 定位。"""
+
+    authority: ProviderObservationAuthorityV1
+    provider_request_fingerprint: bytes
+    route_sha256: bytes | None
+    model_sha256: bytes | None
+    account_sha256: bytes | None
+    no_io_receipt_ordinal: int
+    no_io_receipt_sha256: bytes
+
+    def __post_init__(self) -> None:
+        """检查附带中立 authority 的精确结构。
+
+        Returns:
+            无。
+        Raises:
+            ValueError: 字段或原中立作用域失配。
+        """
+        _validate_observation_authority_v1(self.authority)
+        if (
+            _RUNTIME_SLOT_RUN.fullmatch(self.authority[3]) is None or self.authority[9] != 0
+            or not _is_bytes(self.provider_request_fingerprint, 32)
+            or any(v is not None and not _is_bytes(v, 32) for v in (
+                self.route_sha256, self.model_sha256, self.account_sha256,
+            ))
+            or not _in_range(self.no_io_receipt_ordinal, 1, _I64_MAX)
+            or not _is_bytes(self.no_io_receipt_sha256, 32)
+        ):
+            raise ValueError(_FIRST_SEND_INVALID)
+
+
+def _encode_host_store_first_send_intent_request_v1(request: _HostStoreFirstSendIntentRequestV1) -> bytes:
+    """编码首叶 phase0 闭合逻辑请求。
+
+    Args:
+        request: 中央 owner 使用的完整原逻辑请求。
+    Returns:
+        唯一确定性 CBOR 字节。
+    Raises:
+        ValueError: 请求形状、摘要或中立作用域失配。
+    """
+    if type(request) is not _HostStoreFirstSendIntentRequestV1:
+        raise ValueError(_FIRST_SEND_INVALID)
+    request.__post_init__()
+    return (
+        b"\xa3\x00\x01\x01\x00\x02\xa9\x00\x01\x01" + _authority_cbor_v1(request.authority)
+        + b"\x02\x00\x03" + _encode_scalar(request.provider_request_fingerprint)
+        + b"\x04" + _encode_scalar(request.route_sha256)
+        + b"\x05" + _encode_scalar(request.model_sha256)
+        + b"\x06" + _encode_scalar(request.account_sha256)
+        + b"\x07" + _encode_scalar(request.no_io_receipt_ordinal)
+        + b"\x08" + _encode_scalar(request.no_io_receipt_sha256)
+    )
+
+
+def _read_first_send_nullable_hash_v1(reader: _F0CborReader, key: int) -> bytes | None:
+    """读取首叶固定 32 字节或精确 null。
+
+    Args:
+        reader: 位于字段键前的原 CBOR 流。
+        key: 下一个固定键。
+    Returns:
+        完整摘要或 None。
+    Raises:
+        ValueError: 键、类型、长度或最短编码失配。
+    """
+    reader.key(key)
+    marker = reader.take(1)
+    if marker == b"\xf6":
+        return None
+    if marker != b"\x58" or reader.take(1) != b"\x20":
+        raise ValueError(_FIRST_SEND_INVALID)
+    return reader.take(32)
+
+
+def _decode_host_store_first_send_intent_request_v1(raw: bytes) -> _HostStoreFirstSendIntentRequestV1:
+    """按两个固定 map 的键序读取并校对规范首叶请求。
+
+    Args:
+        raw: 完整候选请求字节。
+    Returns:
+        结构闭合的逻辑请求。
+    Raises:
+        ValueError: 任一键、值、边界或原重编码不一致。
+    """
+    try:
+        reader = _F0CborReader(raw)
+        reader.map_size(3)
+        if (reader.unsigned(0), reader.unsigned(1)) != (1, 0):
+            raise ValueError()
+        reader.key(2)
+        reader.map_size(9)
+        if reader.unsigned(0) != 1:
+            raise ValueError()
+        reader.key(1)
+        authority = _read_authority_cbor_v1(reader)
+        if reader.unsigned(2) != 0:
+            raise ValueError()
+        request = _HostStoreFirstSendIntentRequestV1(
+            authority=authority,
+            provider_request_fingerprint=reader.binary(3, maximum=32, exact=32),
+            route_sha256=_read_first_send_nullable_hash_v1(reader, 4),
+            model_sha256=_read_first_send_nullable_hash_v1(reader, 5),
+            account_sha256=_read_first_send_nullable_hash_v1(reader, 6),
+            no_io_receipt_ordinal=reader.unsigned(7),
+            no_io_receipt_sha256=reader.binary(8, maximum=32, exact=32),
+        )
+        reader.finish()
+        if _encode_host_store_first_send_intent_request_v1(request) != raw:
+            raise ValueError()
+        return request
+    except ValueError:
+        raise ValueError(_FIRST_SEND_INVALID) from None
+
+
+def _first_send_request_wire_v1(request: _HostStoreFirstSendIntentRequestV1) -> tuple[bytes, bytes, bytes]:
+    """派生首叶逻辑请求原字节、请求域摘要和固定 0/0 语义键。
+
+    Args:
+        request: 完整原逻辑请求。
+    Returns:
+        原 bytes、请求 SHA、semantic SHA。
+    Raises:
+        ValueError: 请求不符合闭合合同。
+    """
+    raw = _encode_host_store_first_send_intent_request_v1(request)
+    run = request.authority[3].encode("utf-8")
+    digest = sha256(_FIRST_SEND_REQUEST_DOMAIN + len(raw).to_bytes(8, "big") + raw).digest()
+    semantic = sha256(_FIRST_SEND_KEY_DOMAIN + len(run).to_bytes(4, "big") + run + bytes(16)).digest()
+    return raw, digest, semantic
