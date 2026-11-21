@@ -1,6 +1,11 @@
 # Python 3.11 受控构建 / 开发 / CI / 发布公共锁定版本。
 # 基于当前已验证开发环境生成，平台特异依赖在各平台 lock 文件中补充。
 
+# HostCancel 固定合成 Ed25519 签名验证的测试依赖。
+PyNaCl==1.6.2
+cffi==2.1.1
+pycparser==3.12
+
 accelerate==1.13.0
 aiofiles==25.1.0
 aiohappyeyeballs==2.6.1

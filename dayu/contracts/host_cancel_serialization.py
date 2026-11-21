@@ -1,10 +1,12 @@
-"""Host 会话清理阶段的严格规范字节、业务根与原回执关联。"""
+"""Host 会话清理阶段、取消结果与关闭快照的规范字节。"""
 
 from collections.abc import Sequence
 from enum import IntEnum
 from hashlib import sha256
 from re import fullmatch
 from typing import NamedTuple
+
+from dayu.contracts.run import RunState
 
 _I64_MAX = (1 << 63) - 1
 _U64_MAX = (1 << 64) - 1
@@ -109,6 +111,75 @@ def _atom(value: _Atom) -> bytes:
     raise HostStoreSessionClearStageBodySchemaError()
 
 
+def _bounded_utf8(value: str, maximum: int, minimum: int = 1) -> bytes:
+    """检查原字符及 UTF-8 占用，避免为必然超限的文本编码。
+
+    Args:
+        value: 确切的原文本。
+        maximum: UTF-8 字节上限。
+        minimum: UTF-8 字节下限。
+    Returns:
+        已限界且未归一化的 UTF-8 字节。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原类型、UTF-8 或长度不符。
+    """
+    _require(type(value) is str and 0 < len(value) <= maximum)
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        raise HostStoreSessionClearStageBodySchemaError() from None
+    _require(minimum <= len(raw) <= maximum)
+    return raw
+
+
+def _wire_text(value: str, maximum: int, minimum: int = 1) -> bytes:
+    """以原最短文本头编码已限界的 UTF-8。
+
+    Args:
+        value: 原文本。
+        maximum: UTF-8 字节上限。
+        minimum: UTF-8 字节下限。
+    Returns:
+        规范 tstr。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原类型或字节宽度不符。
+    """
+    raw = _bounded_utf8(value, maximum, minimum)
+    return _head(3, len(raw)) + raw
+
+
+def _wire_bytes(value: bytes, minimum: int, maximum: int) -> bytes:
+    """复制前检查封闭格式所要求的精确 bytes 类型及长度。
+
+    Args:
+        value: 原 BLOB 字节。
+        minimum: 长度下限。
+        maximum: 长度上限。
+    Returns:
+        规范 bstr。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原类型或长度不符。
+    """
+    _require(type(value) is bytes and minimum <= len(value) <= maximum)
+    return _head(2, len(value)) + value
+
+
+def _wire_uint(value: int, minimum: int = 0, maximum: int = _U64_MAX) -> bytes:
+    """以最短形式编码严格限制的无符号整数。
+
+    Args:
+        value: 原整数。布尔不属于线整数。
+        minimum: 数值下限。
+        maximum: 数值上限。
+    Returns:
+        规范 uint。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原类型或数值不符。
+    """
+    _require(type(value) is int and minimum <= value <= maximum)
+    return _head(0, value)
+
+
 def _numeric_fields(values: Sequence[_Atom]) -> bytes:
     """编码从零起已知数值键及其原标量。
 
@@ -205,6 +276,16 @@ class _Reader:
             HostStoreSessionClearStageBodySchemaError: 键或输入边界非法。
         """
         self.key(key)
+        return self.take_null()
+
+    def take_null(self) -> bool:
+        """识别并消费当前位置的规范 null。
+
+        Returns:
+            是否读取了 null。
+        Raises:
+            无。其它原值留给其类型读取器。
+        """
         if self.raw[self.offset:self.offset + 1] == b"\xf6":
             self.offset += 1
             return True
@@ -641,6 +722,23 @@ def _decode_active_members_v1(raw: bytes) -> tuple[_ActiveMemberV1, ...]:
     reader = _Reader(raw, _MAX_MEMBER_BYTES)
     count = reader.argument(4)
     _require(count <= _MAX_MEMBERS)
+    members = _read_active_members(reader, count)
+    reader.finish()
+    return members
+
+
+def _read_active_members(reader: _Reader, count: int) -> tuple[_ActiveMemberV1, ...]:
+    """在当前位置读取已限界的成员数组内容，供阶段和结果共用。
+
+    Args:
+        reader: 已读原数组头的游标。
+        count: 原数组的实际成员数。
+    Returns:
+        原二进制顺序及精确版本的成员。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原状态、次序、范围或形状失配。
+    """
+    start = reader.offset
     members: list[_ActiveMemberV1] = []
     previous: bytes | None = None
     for _ in range(count):
@@ -654,7 +752,7 @@ def _decode_active_members_v1(raw: bytes) -> tuple[_ActiveMemberV1, ...]:
         _require(previous is None or previous < order)
         previous = order
         members.append(_ActiveMemberV1(state, run_id, version))
-    reader.finish()
+    _require(reader.offset - start + len(_head(4, count)) <= _MAX_MEMBER_BYTES)
     return tuple(members)
 
 
@@ -668,12 +766,21 @@ def _encode_active_members_v1(members: tuple[_ActiveMemberV1, ...]) -> bytes:
     Raises:
         HostStoreSessionClearStageBodySchemaError: 成员不具备闭合形状、非法次序或超界。
     """
-    _require(type(members) is tuple and len(members) <= _MAX_MEMBERS and all(type(item) is _ActiveMemberV1 for item in members))
-    raw = _head(4, len(members)) + b"".join(
-        b"\xa3" + _atom("state") + _atom(item.state)
-        + _atom("run_id") + _atom(item.run_id) + _atom("run_version") + _atom(item.run_version)
-        for item in members
-    )
+    _require(type(members) is tuple and len(members) <= _MAX_MEMBERS)
+    parts = [_head(4, len(members))]
+    previous: bytes | None = None
+    for item in members:
+        _require(type(item) is _ActiveMemberV1)
+        state = _wire_uint(item.state, 1, 3)
+        run_id = _bounded_utf8(item.run_id, 256)
+        version = _wire_uint(item.run_version)
+        _require(previous is None or previous < run_id)
+        previous = run_id
+        parts.append(
+            b"\xa3" + _atom("state") + state + _atom("run_id") + _head(3, len(run_id))
+            + run_id + _atom("run_version") + version,
+        )
+    raw = b"".join(parts)
     _require(_decode_active_members_v1(raw) == members)
     return raw
 
@@ -689,15 +796,28 @@ def _decode_terminal_proof_v1(raw: bytes) -> _TerminalProofV1:
         HostStoreSessionClearStageBodySchemaError: 形状、范围或尾随字节非法。
     """
     reader = _Reader(raw, 49)
+    proof = _read_terminal_proof(reader)
+    reader.finish()
+    return proof
+
+
+def _read_terminal_proof(reader: _Reader) -> _TerminalProofV1:
+    """在当前位置读取根和签名之外的原五项终态证明。
+
+    Args:
+        reader: 正处于一条原 proof 头部的游标。
+    Returns:
+        保留原线格式整数的终态证明。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原形状、类型或范围失配。
+    """
     reader.expect(b"\x85")
     ordinal = reader.value_bytes(2, 2)
     _require(1 <= int.from_bytes(ordinal, "big") <= _MAX_MEMBERS)
-    proof = _TerminalProofV1(
+    return _TerminalProofV1(
         ordinal, reader.value_uint(10, 7), reader.value_uint(_U64_MAX),
         reader.value_bytes(32, 32), reader.value_uint(2, 1),
     )
-    reader.finish()
-    return proof
 
 
 def _encode_terminal_proof_v1(proof: _TerminalProofV1) -> bytes:
@@ -711,7 +831,13 @@ def _encode_terminal_proof_v1(proof: _TerminalProofV1) -> bytes:
         HostStoreSessionClearStageBodySchemaError: 原值不合法。
     """
     _require(type(proof) is _TerminalProofV1)
-    raw = b"\x85" + b"".join(_atom(value) for value in proof)
+    raw = b"\x85" + b"".join((
+        _wire_bytes(proof.member_ordinal_be16, 2, 2),
+        _wire_uint(proof.terminal_state, 7, 10),
+        _wire_uint(proof.terminal_run_version),
+        _wire_bytes(proof.receipt_sha256, 32, 32),
+        _wire_uint(proof.disposition, 1, 2),
+    ))
     _require(_decode_terminal_proof_v1(raw) == proof)
     return raw
 
@@ -1791,3 +1917,724 @@ class HostStoreSessionClearStageBodyCodecV1:
         before, after = _business_views(draft, proof)
         _payload_echo(draft, fields, before, after, archive_evidence)
         return HostStoreSessionClearStageResultV1(body, ordinal, digest, post_epoch, body.post_business_root_sha256)
+
+
+# 成功结果与签名快照使用自己的线版本；S1a 的 SQLite i64 限制继续保留。
+_SNAPSHOT_ERROR = "HOST_CANCEL_CBOR_SNAPSHOT_SCHEMA_DRIFT"
+_OUTCOME_ERROR = "HOST_CANCEL_OUTCOME_CONTRACT_DRIFT"
+_MEMBER_ERROR = "SESSION_CANCEL_MEMBER_UNIVERSE_INVALID"
+_CAPACITY_ERROR = "SESSION_CANCEL_CBOR_CAPACITY_ORACLE_INVALID"
+_FIXTURE_ERROR = "HOST_CANCEL_CBOR_FIXTURE_DRIFT"
+_SNAPSHOT_DOMAIN = b"HostCancelClosedSessionSnapshotV1\x00"
+_SNAPSHOT_MAX_BYTES = 10558
+_RESULT_MAX_BYTES = 65536
+_RESULT_SCHEMA = "HostCancelSessionResultV1"
+_RESULT_FIELDS = 31
+_BITMAP_OCTETS = 20
+_CANCELLED_DISPOSITION = 2
+_ACTIVE_RUN_CODES = {RunState.CREATED: 1, RunState.QUEUED: 2, RunState.RUNNING: 3}
+_TERMINAL_RUN_CODES = {
+    RunState.SUCCEEDED: 7,
+    RunState.FAILED: 8,
+    RunState.CANCELLED: 9,
+    RunState.UNSETTLED: 10,
+}
+_ACTIVE_RUN_STATES = {code: state for state, code in _ACTIVE_RUN_CODES.items()}
+_TERMINAL_RUN_STATES = {code: state for state, code in _TERMINAL_RUN_CODES.items()}
+_FIXTURE_SNAPSHOT_SHA = bytes.fromhex("bdf9c7c9b3a0d152976429096bb12f10a7581e3eccbae9d8d5970ce80b993ccd")
+_CAPACITY_FIXTURES = (
+    (154, 64731, bytes.fromhex("389d7f6e6cf374a6dc2d07858ea97dccbde85978970ebbe903bed761c7752a0b")),
+    (155, 65075, bytes.fromhex("a1433723e8a06b6edb82366a8dcbd7cde7cc71e6ad1b5dc87ec57ecf342e3c6d")),
+    (156, 65419, bytes.fromhex("cf746661bdfc74d3226d8dbbf6416eefb2bdc60ddd4ad56ea1474bd3565f75c8")),
+)
+
+
+class HostCancelCborError(ValueError):
+    """取消线格式或容量失配，消息仅含固定诊断。"""
+
+
+class HostCancelActiveMemberV1(NamedTuple):
+    """生成清理屏障时冻结的一条 active Run 原状态及版本。"""
+
+    state: RunState
+    run_id: str
+    run_version: int
+
+
+class HostCancelTerminalProofV1(NamedTuple):
+    """一个原成员对应的终态及其结构化回执定位。"""
+
+    member_ordinal_be16: bytes
+    terminal_state: RunState
+    terminal_run_version: int
+    terminal_receipt_sha256: bytes
+    disposition: int
+
+
+class HostCancelClosedSessionSnapshotBodyV1(NamedTuple):
+    """平铺快照中按原键序排列的 27 个已签名字段。"""
+
+    state: str
+    source: str
+    created_at: str
+    scene_name: str | None
+    session_id: str
+    turn_count: int
+    signer_key_id: str
+    clear_generation: int
+    close_barrier_id: bytes
+    last_activity_at: str
+    signer_algorithm: int
+    archive_generation: int
+    sampling_peer_class: int
+    sampling_receipt_id: str
+    session_incarnation: int
+    last_question_preview: str | None
+    sampling_build_sha256: bytes
+    first_question_preview: str | None
+    sampling_receipt_sha256: bytes
+    sampling_recovery_fence: int | None
+    snapshot_schema_version: int
+    sampling_receipt_version: int
+    sampling_recovery_lease_id: bytes | None
+    archive_manifest_root_sha256: bytes
+    archive_readback_receipt_cbor: bytes
+    execution_delivery_context_cbor: bytes
+    execution_delivery_context_sha256: bytes
+
+
+class HostCancelClosedSessionSnapshotV1(NamedTuple):
+    """有原签名的快照结构，签发与密码验证归受信调用方。"""
+
+    body: HostCancelClosedSessionSnapshotBodyV1
+    signature: bytes
+
+
+class HostCancelSessionResultV1(NamedTuple):
+    """完整成功线格式，引用原快照字节和原业务回执。"""
+
+    schema_name: str
+    schema_version: int
+    result_kind: int
+    session_id: str
+    session_incarnation: int
+    clear_generation: int
+    authority_sha256: bytes
+    close_barrier_id: bytes
+    member_count: int
+    members: tuple[HostCancelActiveMemberV1, ...]
+    member_root: bytes
+    terminal_proofs: tuple[HostCancelTerminalProofV1, ...]
+    cancelled_bitmap: bytes
+    already_terminal_bitmap: bytes
+    terminal_root: bytes
+    close_prepare_receipt_ordinal: int
+    close_prepare_receipt_sha256: bytes
+    snapshot_locator: str
+    snapshot_sha256: bytes
+    snapshot_cbor: bytes
+    close_finalize_receipt_ordinal: int
+    close_finalize_receipt_sha256: bytes
+    pending_deleted_count: int
+    pending_root: bytes
+    outbox_deleted_count: int
+    outbox_root: bytes
+    replay_root: bytes
+    complete_receipt_ordinal: int
+    complete_receipt_sha256: bytes
+    post_writer_epoch: int
+    post_root: bytes
+
+
+_SNAPSHOT_BODY_KEYS = HostCancelClosedSessionSnapshotBodyV1._fields
+
+
+def _snapshot_field(reader: _Reader, key: str) -> None:
+    """读取快照的下一个固定文本键。
+
+    Args:
+        reader: 处于原键位置的快照游标。
+        key: 此位置唯一合法的原键。
+    Returns:
+        无。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 键字节不符。
+    """
+    reader.expect(_atom(key))
+
+
+def _snapshot_text(reader: _Reader, key: str, maximum: int) -> str:
+    """读取固定快照键所携带的原文本。
+
+    Args:
+        reader: 快照游标。
+        key: 固定快照键。
+        maximum: UTF-8 字节上界。
+    Returns:
+        原非空 UTF-8 文本。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 键、类型、宽度或 UTF-8 失配。
+    """
+    _snapshot_field(reader, key)
+    return reader.value_text(maximum)
+
+
+def _snapshot_nullable_text(reader: _Reader, key: str, maximum: int) -> str | None:
+    """读取可空且保留原字节的快照文本。
+
+    Args:
+        reader: 快照游标。
+        key: 固定的可空文本键。
+        maximum: 非空原值的 UTF-8 字节上界。
+    Returns:
+        原文本或 null。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 键、类型、宽度或 UTF-8 失配。
+    """
+    _snapshot_field(reader, key)
+    return None if reader.take_null() else reader.value_text(maximum)
+
+
+def _snapshot_bytes(reader: _Reader, key: str, low: int, high: int) -> bytes:
+    """读取固定快照键的有界原字节。
+
+    Args:
+        reader: 快照游标。
+        key: 固定快照键。
+        low: bstr 字节下界。
+        high: bstr 字节上界。
+    Returns:
+        完整原 bstr 内容。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 键、类型或长度失配。
+    """
+    _snapshot_field(reader, key)
+    return reader.value_bytes(low, high)
+
+
+def _snapshot_uint(reader: _Reader, key: str, low: int = 1, high: int = _U64_MAX) -> int:
+    """读取快照中有界且用原简式表示的 uint。
+
+    Args:
+        reader: 快照游标。
+        key: 固定快照键。
+        low: 允许的最小值。
+        high: 允许的最大值。
+    Returns:
+        精确原整数。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 键、类型或范围失配。
+    """
+    _snapshot_field(reader, key)
+    return reader.value_uint(high, low)
+
+
+def _read_snapshot(raw: bytes, *, signed: bool) -> tuple[HostCancelClosedSessionSnapshotBodyV1, bytes | None]:
+    """通过同一逐键读取器核带签名和自排除两个形状。
+
+    Args:
+        raw: 完整有界 CBOR，不含签名域前缀。
+        signed: 是否包含恰一组 signature 原键值。
+    Returns:
+        原签名正文及有符号分支的原 signature。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原字段或组合失配。
+    """
+    reader = _Reader(raw, _SNAPSHOT_MAX_BYTES)
+    reader.expect(_head(5, 28 if signed else 27))
+    state = _snapshot_text(reader, "state", 6)
+    source = _snapshot_text(reader, "source", 64)
+    signature = _snapshot_bytes(reader, "signature", 64, 64) if signed else None
+    created_at = _snapshot_text(reader, "created_at", 64)
+    scene_name = _snapshot_nullable_text(reader, "scene_name", 256)
+    session_id = _snapshot_text(reader, "session_id", 256)
+    turn_count = _snapshot_uint(reader, "turn_count", 0, 1_000_000)
+    signer_key_id = _snapshot_text(reader, "signer_key_id", 64)
+    _require(state == "closed" and len(signer_key_id.encode("utf-8")) == 64)
+    generation = _snapshot_uint(reader, "clear_generation")
+    barrier = _snapshot_bytes(reader, "close_barrier_id", 16, 16)
+    last_activity_at = _snapshot_text(reader, "last_activity_at", 64)
+    signer_algorithm = _snapshot_uint(reader, "signer_algorithm", 1, 1)
+    archive_generation = _snapshot_uint(reader, "archive_generation", 0)
+    sampling_peer_class = _snapshot_uint(reader, "sampling_peer_class", 1, 255)
+    sampling_receipt_id = _snapshot_text(reader, "sampling_receipt_id", 128)
+    incarnation = _snapshot_uint(reader, "session_incarnation")
+    last_preview = _snapshot_nullable_text(reader, "last_question_preview", 192)
+    sampling_build = _snapshot_bytes(reader, "sampling_build_sha256", 32, 32)
+    first_preview = _snapshot_nullable_text(reader, "first_question_preview", 192)
+    sampling_receipt_hash = _snapshot_bytes(reader, "sampling_receipt_sha256", 32, 32)
+    _snapshot_field(reader, "sampling_recovery_fence")
+    fence = None if reader.take_null() else reader.value_uint(_U64_MAX, 1)
+    schema_version = _snapshot_uint(reader, "snapshot_schema_version", 1, 1)
+    sampling_receipt_version = _snapshot_uint(reader, "sampling_receipt_version")
+    _snapshot_field(reader, "sampling_recovery_lease_id")
+    lease = None if reader.take_null() else reader.value_bytes(16, 16)
+    _require((fence is None) == (lease is None))
+    archive_root = _snapshot_bytes(reader, "archive_manifest_root_sha256", 32, 32)
+    archive_readback = _snapshot_bytes(reader, "archive_readback_receipt_cbor", 1, 212)
+    delivery_context = _snapshot_bytes(reader, "execution_delivery_context_cbor", 1, 8192)
+    delivery_hash = _snapshot_bytes(reader, "execution_delivery_context_sha256", 32, 32)
+    reader.finish()
+    body = HostCancelClosedSessionSnapshotBodyV1(
+        state, source, created_at, scene_name, session_id, turn_count, signer_key_id, generation, barrier,
+        last_activity_at, signer_algorithm, archive_generation, sampling_peer_class, sampling_receipt_id,
+        incarnation, last_preview, sampling_build, first_preview, sampling_receipt_hash, fence,
+        schema_version, sampling_receipt_version, lease, archive_root, archive_readback, delivery_context,
+        delivery_hash,
+    )
+    return body, signature
+
+
+def _encode_snapshot_map(body: HostCancelClosedSessionSnapshotBodyV1, signature: bytes | None) -> bytes:
+    """编码平铺快照并用同一严格读取器交叉检查。
+
+    Args:
+        body: 保持原键次序的有类型正文。
+        signature: 完整原签名，或前像唯一省略该键的 None。
+    Returns:
+        精确规范 map，前像不含域前缀。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 入参或任一原键组合失配。
+    """
+    _require(type(body) is HostCancelClosedSessionSnapshotBodyV1)
+    _require(type(body.state) is str and body.state == "closed")
+    _require((body.sampling_recovery_fence is None) == (body.sampling_recovery_lease_id is None))
+    parts = (
+        _wire_text(body.state, 6),
+        _wire_text(body.source, 64),
+        _wire_text(body.created_at, 64),
+        _wire_text(body.scene_name, 256) if body.scene_name is not None else b"\xf6",
+        _wire_text(body.session_id, 256),
+        _wire_uint(body.turn_count, 0, 1_000_000),
+        _wire_text(body.signer_key_id, 64, 64),
+        _wire_uint(body.clear_generation, 1),
+        _wire_bytes(body.close_barrier_id, 16, 16),
+        _wire_text(body.last_activity_at, 64),
+        _wire_uint(body.signer_algorithm, 1, 1),
+        _wire_uint(body.archive_generation),
+        _wire_uint(body.sampling_peer_class, 1, 255),
+        _wire_text(body.sampling_receipt_id, 128),
+        _wire_uint(body.session_incarnation, 1),
+        _wire_text(body.last_question_preview, 192) if body.last_question_preview is not None else b"\xf6",
+        _wire_bytes(body.sampling_build_sha256, 32, 32),
+        _wire_text(body.first_question_preview, 192) if body.first_question_preview is not None else b"\xf6",
+        _wire_bytes(body.sampling_receipt_sha256, 32, 32),
+        _wire_uint(body.sampling_recovery_fence, 1) if body.sampling_recovery_fence is not None else b"\xf6",
+        _wire_uint(body.snapshot_schema_version, 1, 1),
+        _wire_uint(body.sampling_receipt_version, 1),
+        _wire_bytes(body.sampling_recovery_lease_id, 16, 16) if body.sampling_recovery_lease_id is not None else b"\xf6",
+        _wire_bytes(body.archive_manifest_root_sha256, 32, 32),
+        _wire_bytes(body.archive_readback_receipt_cbor, 1, 212),
+        _wire_bytes(body.execution_delivery_context_cbor, 1, 8192),
+        _wire_bytes(body.execution_delivery_context_sha256, 32, 32),
+    )
+    pairs = tuple(zip(_SNAPSHOT_BODY_KEYS, parts, strict=True))
+    if signature is not None:
+        pairs = pairs[:2] + (("signature", _wire_bytes(signature, 64, 64)),) + pairs[2:]
+    raw = _head(5, len(pairs)) + b"".join(_atom(key) + value for key, value in pairs)
+    _require(_read_snapshot(raw, signed=signature is not None) == (body, signature))
+    return raw
+
+
+def _check_capacity(count: int) -> None:
+    """在任何成员循环前检查唯一冻结的容量上限。
+
+    Args:
+        count: 原闭合数组数或声明原值。
+    Returns:
+        无。
+    Raises:
+        HostCancelCborError: 数量超限。
+        HostStoreSessionClearStageBodySchemaError: 非原 uint。
+    """
+    _require(type(count) is int and count >= 0)
+    if count > _MAX_MEMBERS:
+        raise HostCancelCborError(_CAPACITY_ERROR)
+
+
+def _host_members(reader: _Reader) -> tuple[HostCancelActiveMemberV1, ...]:
+    """读取公共成员数组并映射到确切的活动状态。
+
+    Args:
+        reader: 原成员数组位置的游标。
+    Returns:
+        严格 UTF-8 二进制排序的原成员。
+    Raises:
+        HostCancelCborError: 容量或活动成员语义失配。
+    """
+    try:
+        count = reader.argument(4)
+        _check_capacity(count)
+        return tuple(
+            HostCancelActiveMemberV1(_ACTIVE_RUN_STATES[member.state], member.run_id, member.run_version)
+            for member in _read_active_members(reader, count)
+        )
+    except HostStoreSessionClearStageBodySchemaError:
+        raise HostCancelCborError(_MEMBER_ERROR) from None
+
+
+def _host_terminal(proof: _TerminalProofV1) -> HostCancelTerminalProofV1:
+    """将精确终态数值映射到运行状态并检查 disposition。
+
+    Args:
+        proof: 共用原格式已读取的单个 proof。
+    Returns:
+        保留其余原字节及分类的有类型 proof。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 本次取消和终态不一致。
+    """
+    state = _TERMINAL_RUN_STATES[proof.terminal_state]
+    _require(proof.disposition != _CANCELLED_DISPOSITION or state is RunState.CANCELLED)
+    return HostCancelTerminalProofV1(
+        proof.member_ordinal_be16, state, proof.terminal_run_version, proof.receipt_sha256, proof.disposition,
+    )
+
+
+def _verify_terminal_slots(result: HostCancelSessionResultV1) -> None:
+    """匹配序号、两个位图及全部实际成员的终态分类。
+
+    Args:
+        result: 各字段宽度均已核的结果。
+    Returns:
+        无。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 数量、proof slot 或 MSB 位图失配。
+    """
+    count = result.member_count
+    _require(len(result.members) == len(result.terminal_proofs) == count)
+    cancelled = bytearray(_BITMAP_OCTETS)
+    already_terminal = bytearray(_BITMAP_OCTETS)
+    for index, proof in enumerate(result.terminal_proofs):
+        _require(int.from_bytes(proof.member_ordinal_be16, "big") == index + 1)
+        bitmap = cancelled if proof.disposition == _CANCELLED_DISPOSITION else already_terminal
+        bitmap[index // 8] |= 1 << (7 - index % 8)
+    prefix = bytes((count % 8 or 8,))
+    _require(result.cancelled_bitmap == prefix + cancelled
+             and result.already_terminal_bitmap == prefix + already_terminal)
+
+
+def _encode_result_snapshot_fields(digest: bytes, raw: bytes) -> tuple[bytes, bytes]:
+    """按内嵌快照诊断编码两个长度已核的 bstr。
+
+    Args:
+        digest: 完整签名快照的原 SHA-256。
+        raw: 完整签名快照原字节。
+    Returns:
+        规范哈希字段与规范快照字段。
+    Raises:
+        HostCancelCborError: 两个快照字段类型或宽度失配。
+    """
+    try:
+        return _wire_bytes(digest, 32, 32), _wire_bytes(raw, 1, _SNAPSHOT_MAX_BYTES)
+    except HostStoreSessionClearStageBodySchemaError:
+        raise HostCancelCborError(_SNAPSHOT_ERROR) from None
+
+
+def _read_result_snapshot(reader: _Reader, identity: tuple[str, int, int, bytes]) -> tuple[bytes, bytes]:
+    """读取内嵌快照并核对完整自摘要及外部会话身份。
+
+    Args:
+        reader: 当前游标位于外层 snapshot_sha256。
+        identity: 外层 session/incarnation/generation/prepare barrier。
+    Returns:
+        原 32 字节摘要和含原签名的完整快照。
+    Raises:
+        HostCancelCborError: 内嵌快照形状、身份或摘要失配。
+    """
+    try:
+        digest = reader.value_bytes(32, 32)
+        raw = reader.value_bytes(1, _SNAPSHOT_MAX_BYTES)
+        body = HostCancelCborSerializerV1.decode_snapshot(raw).body
+        _require(sha256(raw).digest() == digest and identity == (
+            body.session_id, body.session_incarnation, body.clear_generation, body.close_barrier_id,
+        ))
+        return digest, raw
+    except HostStoreSessionClearStageBodySchemaError:
+        raise HostCancelCborError(_SNAPSHOT_ERROR) from None
+
+
+def _read_host_result(reader: _Reader) -> HostCancelSessionResultV1:
+    """读取原 31 项数组的成员、快照及聚合值。
+
+    Args:
+        reader: 已限制完整输入长度的结果游标。
+    Returns:
+        保留原字节与全部原值的结果。
+    Raises:
+        HostStoreSessionClearStageBodySchemaError: 原外层类型或关联失配。
+        HostCancelCborError: 容量、成员或内嵌快照错误。
+    """
+    reader.expect(_head(4, _RESULT_FIELDS))
+    schema = reader.value_text(len(_RESULT_SCHEMA))
+    version = reader.value_uint(1, 1)
+    kind = reader.value_uint(1, 1)
+    _require(schema == _RESULT_SCHEMA)
+    session_id = reader.value_text(256)
+    incarnation = reader.value_uint(_U64_MAX, 1)
+    generation = reader.value_uint(_U64_MAX, 1)
+    authority = reader.value_bytes(32, 32)
+    barrier = reader.value_bytes(16, 16)
+    count = reader.value_uint(_U64_MAX)
+    _check_capacity(count)
+    members = _host_members(reader)
+    member_root = reader.value_bytes(32, 32)
+    proof_count = reader.argument(4)
+    _check_capacity(proof_count)
+    _require(len(members) == proof_count == count)
+    proofs = tuple(_host_terminal(_read_terminal_proof(reader)) for _ in range(proof_count))
+    cancelled_bitmap = reader.value_bytes(21, 21)
+    already_bitmap = reader.value_bytes(21, 21)
+    terminal_root = reader.value_bytes(32, 32)
+    prepare_ordinal = reader.value_uint(_U64_MAX, 1)
+    prepare_hash = reader.value_bytes(32, 32)
+    locator = reader.value_text(512)
+    snapshot_hash, snapshot_raw = _read_result_snapshot(reader, (session_id, incarnation, generation, barrier))
+    result = HostCancelSessionResultV1(
+        schema, version, kind, session_id, incarnation, generation, authority, barrier, count,
+        members, member_root, proofs, cancelled_bitmap, already_bitmap, terminal_root,
+        prepare_ordinal, prepare_hash, locator, snapshot_hash, snapshot_raw,
+        reader.value_uint(_U64_MAX, 1), reader.value_bytes(32, 32), reader.value_uint(_U64_MAX),
+        reader.value_bytes(32, 32), reader.value_uint(_U64_MAX), reader.value_bytes(32, 32),
+        reader.value_bytes(32, 32), reader.value_uint(_U64_MAX, 1), reader.value_bytes(32, 32),
+        reader.value_uint(_U64_MAX, 1), reader.value_bytes(32, 32),
+    )
+    reader.finish()
+    _verify_terminal_slots(result)
+    return result
+
+
+class HostCancelCborSerializerV1:
+    """HostCancel 成员、终态、关闭快照和成功结果的唯一生产字节所有者。"""
+
+    @staticmethod
+    def encode_members(members: tuple[HostCancelActiveMemberV1, ...]) -> bytes:
+        """编码有类型、已经按原 run id 顺序排列的成员。
+
+        Args:
+            members: 冻结的活动成员 tuple。
+        Returns:
+            唯一的规范成员数组。
+        Raises:
+            HostCancelCborError: 活动成员失配或容量超限。
+        """
+        try:
+            _require(type(members) is tuple)
+            _check_capacity(len(members))
+            for member in members:
+                _require(type(member) is HostCancelActiveMemberV1 and type(member.state) is RunState
+                         and member.state in _ACTIVE_RUN_CODES)
+            return _encode_active_members_v1(tuple(
+                _ActiveMemberV1(_ACTIVE_RUN_CODES[member.state], member.run_id, member.run_version)
+                for member in members
+            ))
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_MEMBER_ERROR) from None
+
+    @staticmethod
+    def decode_members(raw: bytes) -> tuple[HostCancelActiveMemberV1, ...]:
+        """读取独立成员数组至 EOF。
+
+        Args:
+            raw: 成员数组的完整 CBOR。
+        Returns:
+            原二进制顺序的有类型成员。
+        Raises:
+            HostCancelCborError: 活动成员、原格式或容量失配。
+        """
+        try:
+            reader = _Reader(raw, _RESULT_MAX_BYTES)
+            members = _host_members(reader)
+            reader.finish()
+            return members
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_MEMBER_ERROR) from None
+
+    @staticmethod
+    def encode_terminal_proof(proof: HostCancelTerminalProofV1) -> bytes:
+        """编码一条原五项终态 proof。
+
+        Args:
+            proof: 原 terminal 状态及对应成员索引。
+        Returns:
+            唯一的原 proof 字节。
+        Raises:
+            HostCancelCborError: 终态、disposition 或格式失配。
+        """
+        try:
+            _require(type(proof) is HostCancelTerminalProofV1 and type(proof.terminal_state) is RunState
+                     and proof.terminal_state in _TERMINAL_RUN_CODES)
+            _require(proof.disposition != _CANCELLED_DISPOSITION or proof.terminal_state is RunState.CANCELLED)
+            return _encode_terminal_proof_v1(_TerminalProofV1(
+                proof.member_ordinal_be16, _TERMINAL_RUN_CODES[proof.terminal_state], proof.terminal_run_version,
+                proof.terminal_receipt_sha256, proof.disposition,
+            ))
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_OUTCOME_ERROR) from None
+
+    @staticmethod
+    def decode_terminal_proof(raw: bytes) -> HostCancelTerminalProofV1:
+        """读取一条原五项终态 proof 至 EOF。
+
+        Args:
+            raw: 单条完整规范 proof 候选。
+        Returns:
+            有类型且不改变原字段值的 proof。
+        Raises:
+            HostCancelCborError: 终态或格式失配。
+        """
+        try:
+            return _host_terminal(_decode_terminal_proof_v1(raw))
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_OUTCOME_ERROR) from None
+
+    @staticmethod
+    def encode_snapshot(snapshot: HostCancelClosedSessionSnapshotV1) -> bytes:
+        """编码含 signature 的固定 28 键快照。
+
+        Args:
+            snapshot: 完整已提供签名的结构快照。
+        Returns:
+            平铺且有规范键序的原字节。
+        Raises:
+            HostCancelCborError: 快照分支、类型或长度失配。
+        """
+        try:
+            _require(type(snapshot) is HostCancelClosedSessionSnapshotV1 and type(snapshot.signature) is bytes)
+            return _encode_snapshot_map(snapshot.body, snapshot.signature)
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_SNAPSHOT_ERROR) from None
+
+    @staticmethod
+    def decode_snapshot(raw: bytes) -> HostCancelClosedSessionSnapshotV1:
+        """读取精确 28 键快照结构，保留原签名供外层验证。
+
+        Args:
+            raw: 完整 signed snapshot 的原字节。
+        Returns:
+            原采样字段和原 signature。
+        Raises:
+            HostCancelCborError: 快照键序、类型、长度或分支失配。
+        """
+        try:
+            body, signature = _read_snapshot(raw, signed=True)
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_SNAPSHOT_ERROR) from None
+        if signature is None:
+            raise HostCancelCborError(_SNAPSHOT_ERROR)
+        return HostCancelClosedSessionSnapshotV1(body, signature)
+
+    @staticmethod
+    def snapshot_signature_preimage(body: HostCancelClosedSessionSnapshotBodyV1) -> bytes:
+        """形成直接交给原 Ed25519 签名者的 map(27) 前像。
+
+        Args:
+            body: 尚无签名且结构完备的快照正文。
+        Returns:
+            签名域、NUL 及准确省略 signature 键后的规范 CBOR。
+        Raises:
+            HostCancelCborError: 签名正文章节或字段非法。
+        """
+        try:
+            return _SNAPSHOT_DOMAIN + _encode_snapshot_map(body, None)
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_SNAPSHOT_ERROR) from None
+
+    @staticmethod
+    def encode_result(result: HostCancelSessionResultV1) -> bytes:
+        """编码固定 31 项成功结果并核完整关闭快照及终态集。
+
+        Args:
+            result: 结构完备且原成员按冻结顺序的聚合结果。
+        Returns:
+            带完整原 snapshot bstr 的规范成功结果。
+        Raises:
+            HostCancelCborError: 原外层、成员、快照或容量失配。
+        """
+        try:
+            _require(type(result) is HostCancelSessionResultV1 and type(result.terminal_proofs) is tuple)
+            _check_capacity(result.member_count)
+            _check_capacity(len(result.terminal_proofs))
+            if type(result.members) is not tuple:
+                raise HostCancelCborError(_MEMBER_ERROR)
+            _check_capacity(len(result.members))
+            _require(len(result.members) == len(result.terminal_proofs) == result.member_count)
+            _require(type(result.schema_name) is str and result.schema_name == _RESULT_SCHEMA)
+            snapshot_fields = _encode_result_snapshot_fields(result.snapshot_sha256, result.snapshot_cbor)
+            raw = b"".join((
+                _head(4, _RESULT_FIELDS),
+                _atom(_RESULT_SCHEMA),
+                _wire_uint(result.schema_version, 1, 1),
+                _wire_uint(result.result_kind, 1, 1),
+                _wire_text(result.session_id, 256),
+                _wire_uint(result.session_incarnation, 1),
+                _wire_uint(result.clear_generation, 1),
+                _wire_bytes(result.authority_sha256, 32, 32),
+                _wire_bytes(result.close_barrier_id, 16, 16),
+                _wire_uint(result.member_count, 0, _MAX_MEMBERS),
+                HostCancelCborSerializerV1.encode_members(result.members),
+                _wire_bytes(result.member_root, 32, 32),
+                _head(4, len(result.terminal_proofs)),
+                *(HostCancelCborSerializerV1.encode_terminal_proof(proof) for proof in result.terminal_proofs),
+                _wire_bytes(result.cancelled_bitmap, 21, 21),
+                _wire_bytes(result.already_terminal_bitmap, 21, 21),
+                _wire_bytes(result.terminal_root, 32, 32),
+                _wire_uint(result.close_prepare_receipt_ordinal, 1),
+                _wire_bytes(result.close_prepare_receipt_sha256, 32, 32),
+                _wire_text(result.snapshot_locator, 512),
+                *snapshot_fields,
+                _wire_uint(result.close_finalize_receipt_ordinal, 1),
+                _wire_bytes(result.close_finalize_receipt_sha256, 32, 32),
+                _wire_uint(result.pending_deleted_count),
+                _wire_bytes(result.pending_root, 32, 32),
+                _wire_uint(result.outbox_deleted_count),
+                _wire_bytes(result.outbox_root, 32, 32),
+                _wire_bytes(result.replay_root, 32, 32),
+                _wire_uint(result.complete_receipt_ordinal, 1),
+                _wire_bytes(result.complete_receipt_sha256, 32, 32),
+                _wire_uint(result.post_writer_epoch, 1),
+                _wire_bytes(result.post_root, 32, 32),
+            ))
+            _require(HostCancelCborSerializerV1.decode_result(raw) == result)
+            return raw
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_OUTCOME_ERROR) from None
+
+    @staticmethod
+    def decode_result(raw: bytes) -> HostCancelSessionResultV1:
+        """读取完整原成功结果并验证每个成员槽、快照引用和 EOF。
+
+        Args:
+            raw: 完整结果 CBOR 候选。
+        Returns:
+            有类型的原结果，不赋予签名信任或业务成功权限。
+        Raises:
+            HostCancelCborError: 容量、成员、快照或成功格式失配。
+        """
+        if type(raw) is bytes and len(raw) > _RESULT_MAX_BYTES:
+            raise HostCancelCborError(_CAPACITY_ERROR)
+        try:
+            return _read_host_result(_Reader(raw, _RESULT_MAX_BYTES))
+        except HostStoreSessionClearStageBodySchemaError:
+            raise HostCancelCborError(_OUTCOME_ERROR) from None
+
+    @staticmethod
+    def verify_capacity_fixtures(fixtures: tuple[bytes, bytes, bytes]) -> None:
+        """逐项核对原 n154/155/156 不可变容量夹具。
+
+        Args:
+            fixtures: 升序三份完整原结果。调用方负责通过已冻结来源取得。
+        Returns:
+            无。三份长度、摘要、成员数和规范字节均相同。
+        Raises:
+            HostCancelCborError: 任一夹具缺失、非规范或身份失配。
+        """
+        try:
+            _require(type(fixtures) is tuple and len(fixtures) == len(_CAPACITY_FIXTURES))
+            for raw, (count, size, digest) in zip(fixtures, _CAPACITY_FIXTURES, strict=True):
+                _require(type(raw) is bytes and len(raw) == size and sha256(raw).digest() == digest)
+                result = HostCancelCborSerializerV1.decode_result(raw)
+                _require(result.member_count == count and len(result.snapshot_cbor) == 10434
+                         and result.snapshot_sha256 == _FIXTURE_SNAPSHOT_SHA
+                         and HostCancelCborSerializerV1.encode_result(result) == raw)
+        except (HostCancelCborError, HostStoreSessionClearStageBodySchemaError):
+            raise HostCancelCborError(_FIXTURE_ERROR) from None
