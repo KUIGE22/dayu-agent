@@ -10,7 +10,7 @@ from json import dumps
 from secrets import token_hex
 from threading import Event
 from time import monotonic, sleep
-from typing import Never
+from typing import Never, ParamSpec, TypeVar
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,23 +25,32 @@ from dayu.investment.domain.identifiers import Principal, TenantId, TenantScope
 from dayu.investment.domain.jobs import (
     SHADOW_RESEARCH_CONTINUATION_DESCRIPTOR,
     AgentRunCorrelation,
+    AgentRunOutcomeCommitKeyV1,
     JobCancellationRequest,
     JobClaim,
+    JobCompletion,
     JobCorrelationInvariantError,
     JobDeadlineExceededError,
     JobEnqueueRequest,
-    JobHandlerDescriptor,
+    JobFailure,
     JobLeaseHandle,
     JobLeaseLostError,
     JobRepositoryFailureError,
     JobStateConflictError,
+    SafeJobErrorCode,
     build_canonical_document,
 )
 from dayu.investment.storage import postgres_jobs as jobs
 from dayu.investment.storage._b1_reserve_pilot import _B1ReservePilotAdmission, _B1ReservePilotIdentity
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.migrations import _f0_correlation_v2 as installed
-from dayu.services.job_service import JobExecutionRegistry, JobHandlerRegistry, JobService
+from dayu.investment.storage.protocols import BoundAgentSendAuthorityStoreRequestV1
+from dayu.services.job_service import (
+    JobExecutionRegistry,
+    JobHandlerRegistry,
+    JobService,
+    _map_run_record_to_observation,
+)
 from dayu.services.shadow_research_continuation import research_continuation_payload
 from tests.integration.investment import test_b0_f0_correlation_v2 as b1
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
@@ -56,6 +65,9 @@ from tests.integration.investment.conftest import (
 )
 from tests.integration.investment.o28_research_parent import _DESCRIPTOR, Row
 from tests.integration.investment.test_postgres_candidate_promotion_auth import SqlParameters, SqlScalar
+from tests.investment.test_agent_run_outcome_storage_contract import _lease as _outcome_lease
+from tests.investment.test_agent_run_outcome_storage_contract import _request as _outcome_request
+from tests.investment.test_agent_run_outcome_storage_contract import _scope as _outcome_scope
 
 pytestmark = pytest.mark.integration
 
@@ -634,25 +646,6 @@ def test_b1_pilot_rejects_unadopted_methods_before_session(monkeypatch: pytest.M
         scope, claim = _queue(pilot)
         corr = pilot.service.reserve_agent_run_correlation(scope, claim.lease)
         before = _snapshot(owned.admin)
-        blocked: dict[str, tuple[tuple[UUID | JobLeaseHandle | JobCancellationRequest | str | None, ...], dict[str, str | int | None | JobHandlerDescriptor]]] = {
-            "get_by_idempotency_key": ((), {"descriptor": _DESCRIPTOR, "idempotency_key": "synthetic"}),
-            "heartbeat": ((claim.lease,), {}),
-            "complete": ((claim.lease, None), {}),
-            "fail": ((claim.lease, None), {}),
-            "cancel": ((JobCancellationRequest(claim.job_id, "synthetic"),), {}),
-            "recover": ((), {}),
-            "get_agent_run_correlation": ((corr.id,), {}),
-            "list_expired_agent_run_correlations": ((), {}),
-            "list_governable_agent_runs": ((None,), {"limit": 1}),
-            "authorize_agent_run_start": ((claim.lease, corr.id), {}),
-            "reconcile_agent_run_terminal": ((corr.id, None), {}),
-            "recover_agent_run_after_no_host": ((corr.id, "a" * 64), {}),
-            "issue_bound_agent_send_authority": ((claim.lease,), {"request": None}),
-            "commit_agent_run_outcome": ((claim.lease, None), {}),
-            "read_agent_run_outcome": ((None,), {}),
-        }
-        assert {name for name, value in vars(jobs.PostgresJobStore).items()
-                if not name.startswith("_") and callable(value)} == {*blocked, "enqueue", "claim", "reserve_agent_run_correlation"}
         calls = len(pilot.accepted)
         legacy = jobs.PostgresJobStore(create_platform_session_factory(owned.app))
         checkouts: list[int] = []
@@ -666,22 +659,82 @@ def test_b1_pilot_rejects_unadopted_methods_before_session(monkeypatch: pytest.M
             try:
                 with pytest.raises(JobRepositoryFailureError):
                     legacy._reserve_agent_run_correlation_v2(scope, claim.lease)
-                _assert_blocked(pilot, scope, claim, corr, blocked)
+                _assert_blocked(pilot, scope, claim, corr)
             finally:
                 event.remove(owned.app.pool, "checkout", checkout)
         assert not statements and not checkouts and len(pilot.accepted) == calls
         assert _snapshot(owned.admin) == before
 
 
-def _assert_blocked(
-    pilot: _Pilot, scope: TenantScope, claim: JobClaim, corr: AgentRunCorrelation,
-    blocked: dict[str, tuple[tuple[UUID | JobLeaseHandle | JobCancellationRequest | str | None, ...],
-                             dict[str, str | int | None | JobHandlerDescriptor]]],
-) -> None:
-    """走真实旧 Store 和 Service 入口，确定拒绝发生在任何下一步之前。"""
-    for name, (args, kwargs) in blocked.items():
-        with pytest.raises(JobRepositoryFailureError):
-            getattr(pilot.store, name)(scope, *args, **kwargs)
+_BlockedParameters = ParamSpec("_BlockedParameters")
+_BlockedResult = TypeVar("_BlockedResult")
+
+
+def _blocked_store_call(
+    method: Callable[_BlockedParameters, _BlockedResult], /,
+    *args: _BlockedParameters.args, **kwargs: _BlockedParameters.kwargs,
+) -> str:
+    """以静态签名调用一个真实 store 方法，并记下被实际覆盖的方法名。
+
+    Args:
+        method: 待核验的 store 绑定方法。
+        *args: 该方法声明的位置参数。
+        **kwargs: 该方法声明的关键字参数。
+    Returns:
+        实际调用并拒绝的公开方法名。
+    Raises:
+        AssertionError: 该方法未按预期在仓储边界拒绝。
+    """
+    with pytest.raises(JobRepositoryFailureError):
+        method(*args, **kwargs)
+    return method.__name__
+
+
+def _assert_blocked(pilot: _Pilot, scope: TenantScope, claim: JobClaim, corr: AgentRunCorrelation) -> None:
+    """走真实旧 Store 和 Service 入口，确定拒绝发生在任何下一步之前。
+
+    Args:
+        pilot: 持有真实试点 store 与 Service 的原连接作用域。
+        scope: 当前合成工作单元的租户。
+        claim: 持有合成 lease 的原领取结果。
+        corr: 该 lease 实际绑定的 correlation。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 公开入口未全部覆盖，或原拒绝条件失效。
+    """
+    store, lease = pilot.store, claim.lease
+    outcome = _outcome_request()
+    outcome_scope = _outcome_scope(outcome)
+    observation = _map_run_record_to_observation(
+        correlation_id=corr.id, reserved_host_run_id=corr.reserved_host_run_id, record=None,
+    )
+    issue = BoundAgentSendAuthorityStoreRequestV1(
+        1, corr.id, corr.reserved_host_run_id, uuid4(), 1, "a" * 64, "b" * 64, 1_000,
+    )
+    observed = {
+        _blocked_store_call(store.get_by_idempotency_key, scope, descriptor=_DESCRIPTOR, idempotency_key="synthetic"),
+        _blocked_store_call(store.heartbeat, scope, lease),
+        _blocked_store_call(store.complete, scope, lease, JobCompletion(claim.payload)),
+        _blocked_store_call(store.fail, scope, lease, JobFailure(SafeJobErrorCode.HANDLER_REJECTED, False)),
+        _blocked_store_call(store.cancel, scope, JobCancellationRequest(claim.job_id, "synthetic")),
+        _blocked_store_call(store.recover, scope),
+        _blocked_store_call(store.get_agent_run_correlation, scope, corr.id),
+        _blocked_store_call(store.list_expired_agent_run_correlations, scope),
+        _blocked_store_call(store.list_governable_agent_runs, scope, None, limit=1),
+        _blocked_store_call(store.authorize_agent_run_start, scope, lease, corr.id),
+        _blocked_store_call(store.reconcile_agent_run_terminal, scope, corr.id, observation),
+        _blocked_store_call(store.recover_agent_run_after_no_host, scope, corr.id, observation.sha256),
+        _blocked_store_call(store.issue_bound_agent_send_authority, scope, lease, request=issue),
+        _blocked_store_call(store.commit_agent_run_outcome, outcome_scope, _outcome_lease(outcome), outcome),
+        _blocked_store_call(store.read_agent_run_outcome, outcome_scope, AgentRunOutcomeCommitKeyV1(
+            outcome_scope.tenant_id, outcome.sink_key_sha256,
+        )),
+    }
+    assert {name for name, value in vars(jobs.PostgresJobStore).items()
+            if not name.startswith("_") and callable(value)} == {
+        *observed, "enqueue", "claim", "reserve_agent_run_correlation",
+    }
     with pytest.raises(JobRepositoryFailureError):
         pilot.service.authorize_agent_run_start(scope, claim.lease, corr.id)
     with pytest.raises(JobRepositoryFailureError):

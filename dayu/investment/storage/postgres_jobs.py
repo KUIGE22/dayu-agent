@@ -26,7 +26,7 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Never, TypeAlias, TypeGuard, TypeVar, cast
+from typing import Literal, Never, TypeAlias, TypeGuard, TypeVar
 from uuid import UUID, uuid4
 
 from psycopg import Connection as PsycopgConnection
@@ -755,9 +755,9 @@ def _b1_native(value: _RowValue, expected: type[_B1Native]) -> _B1Native:
     Raises:
         JobRepositoryFailureError: 类型漂移。
     """
-    if type(value) is not expected:
+    if not isinstance(value, expected) or type(value) is not expected:
         raise JobRepositoryFailureError()
-    return cast(_B1Native, value)
+    return value
 
 
 def _b1_optional(value: _RowValue, expected: type[_B1Native]) -> _B1Native | None:

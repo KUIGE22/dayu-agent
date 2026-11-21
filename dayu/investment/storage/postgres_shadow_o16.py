@@ -7,9 +7,10 @@ from json import dumps
 from os import environ
 from re import fullmatch
 from sys import stderr
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID
 
+from psycopg import Error as PsycopgError
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -171,7 +172,16 @@ class CohortUnconfirmedError(ValueError):
     """新物理快照未确认本次原发布。"""
 
 
-def _sha256(value: object) -> bool:
+def _sha256(value: JsonValue) -> bool:
+    """判断原值是否为小写十六进制 SHA-256 摘要。
+
+    Args:
+        value: 原请求或物理回执中的候选值。
+    Returns:
+        仅合法的 64 位十六进制字符串返回 True。
+    Raises:
+        无。
+    """
     return isinstance(value, str) and fullmatch("[0-9a-f]{64}", value) is not None
 
 
@@ -342,9 +352,15 @@ def _cohort_operation(conn: Connection, request: CohortRequest, *, database: str
     conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, " + ("READ WRITE" if write else "READ ONLY"))
     if conn.exec_driver_sql("SELECT pg_catalog.current_database()").scalar_one() != database:
         raise ValueError("O16 物理连接与指定专用数据库不符")
-    disposition, payload = conn.execute(_COHORT_WRITE if write else _COHORT_READ, asdict(request)).one()
-    if disposition == "FOUND":
-        return CohortReadback("FOUND", _cohort_receipt(cast(JsonValue, payload), request.tenant_id))
+    row = conn.execute(_COHORT_WRITE if write else _COHORT_READ, asdict(request)).mappings().one()
+    if len(row) != 2 or set(row.keys()) != {"disposition", "receipt"}:
+        raise ValueError(_BAD_RECEIPT)
+    disposition: JsonValue = row["disposition"]
+    payload: JsonValue = row["receipt"]
+    if type(disposition) is not str:
+        raise ValueError(_BAD_RECEIPT)
+    if disposition == "FOUND" and type(payload) is dict:
+        return CohortReadback("FOUND", _cohort_receipt(payload, request.tenant_id))
     if payload is None and disposition in ("ABSENT", "CONFLICT"):
         return CohortReadback(disposition)
     raise ValueError(_BAD_RECEIPT)
@@ -360,14 +376,13 @@ def read_cohort(engine: Engine, request: CohortRequest, *, database: str) -> Coh
 def _possible_publication_race(exc: DBAPIError) -> bool:
     """只识别原材料化抛出的本次作用域竞争；其它异常均返回 False。"""
     cause = exc.orig
-    state = getattr(cause, "sqlstate", None)
-    if state not in ("40001", "23505"):
+    if not isinstance(cause, PsycopgError) or cause.sqlstate not in ("40001", "23505"):
         return False
-    diag = getattr(cause, "diag", None)
-    if getattr(diag, "message_primary", None) != _COHORT_COLLISION:
+    diag = cause.diag
+    if diag.message_primary != _COHORT_COLLISION:
         return False
-    return state == "40001" or (
-        getattr(diag, "schema_name", None), getattr(diag, "table_name", None), getattr(diag, "constraint_name", None),
+    return cause.sqlstate == "40001" or (
+        diag.schema_name, diag.table_name, diag.constraint_name,
     ) in _COHORT_UNIQUE_KEYS
 
 
@@ -394,7 +409,8 @@ def _write_once(engine: Engine, request: CohortRequest, *, database: str) -> Coh
         try:
             transaction.commit()
         except DBAPIError as exc:
-            state = getattr(exc.orig, "sqlstate", None)
+            cause = exc.orig
+            state = cause.sqlstate if isinstance(cause, PsycopgError) else None
             if not exc.connection_invalidated and not (isinstance(state, str) and state.startswith("08")):
                 raise
             conn.invalidate()
@@ -461,6 +477,8 @@ def main() -> int:
         command.add_argument("--source-roster-sha256", required=True)
         if operation == "approve-reference":
             command.add_argument("--decision-slot-id", type=UUID)
+        else:
+            command.set_defaults(decision_slot_id=None)
     for operation in ("read", "materialize"):
         command = commands.add_parser(operation)
         command.add_argument("--database", required=True)
@@ -482,7 +500,7 @@ def main() -> int:
             raise ValueError("审批 DSN 需要 PostgreSQL psycopg 驱动")
         request = ApprovalRequest(
             args.tenant_id, args.unit_id, args.unit_version, args.unit_sha256, args.content_sha256,
-            args.market_bytes_sha256, args.source_roster_sha256, getattr(args, "decision_slot_id", None),
+            args.market_bytes_sha256, args.source_roster_sha256, args.decision_slot_id,
         )
         engine = create_engine(url, hide_parameters=True, poolclass=NullPool, connect_args={"connect_timeout": 10})
         try:

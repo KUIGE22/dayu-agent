@@ -104,6 +104,7 @@ _PURE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
 _AGENT_F0_DOMAIN_PATH = "domain/agent_jobs.py"
 _INVOCATION_SLOT_DOMAIN_PATH = "domain/invocation_authority_slot.py"
 _NATIVE_PROPOSAL_DOMAIN_PATH = "domain/native_proposal_constructor.py"
+_CONFIGURED_PRICING_DOMAIN_PATH = "domain/configured_pricing.py"
 _BUY_DIGEST_STORAGE_PATH = "storage/_shadow_buy_digests.py"
 
 _AGENT_F0_ALLOWED_NEUTRAL_MODULES = frozenset(
@@ -222,7 +223,7 @@ def _forbidden_prefixes_for(file_path: Path) -> tuple[str, ...] | None:
     relative = _relative_to_investment(file_path)
     if relative == _AGENT_F0_DOMAIN_PATH:
         return _AGENT_F0_FORBIDDEN_IMPORT_PREFIXES
-    if relative in {_INVOCATION_SLOT_DOMAIN_PATH, _NATIVE_PROPOSAL_DOMAIN_PATH}:
+    if relative in {_INVOCATION_SLOT_DOMAIN_PATH, _NATIVE_PROPOSAL_DOMAIN_PATH, _CONFIGURED_PRICING_DOMAIN_PATH}:
         return _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES
     if (
         relative == "__init__.py"
@@ -295,7 +296,7 @@ def _collect_forbidden_imports_from_source(
     hits: list[str] = []
     is_agent_f0 = relative_path == _AGENT_F0_DOMAIN_PATH
     uses_canonical_json = relative_path in {
-        _INVOCATION_SLOT_DOMAIN_PATH, _NATIVE_PROPOSAL_DOMAIN_PATH, _BUY_DIGEST_STORAGE_PATH,
+        _INVOCATION_SLOT_DOMAIN_PATH, _NATIVE_PROPOSAL_DOMAIN_PATH, _BUY_DIGEST_STORAGE_PATH, _CONFIGURED_PRICING_DOMAIN_PATH,
     }
     allowed_neutral_modules = (
         _AGENT_F0_ALLOWED_NEUTRAL_MODULES
@@ -4161,18 +4162,36 @@ def test_invocation_slot_neutral_exception_does_not_leak_to_similar_paths(owner:
     ("relative", "prefixes"),
     [
         (_NATIVE_PROPOSAL_DOMAIN_PATH, _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES),
+        (_CONFIGURED_PRICING_DOMAIN_PATH, _INVOCATION_SLOT_FORBIDDEN_IMPORT_PREFIXES),
         (_BUY_DIGEST_STORAGE_PATH, _INFRA_FORBIDDEN_IMPORT_PREFIXES),
     ],
 )
 def test_c0_population_readers_admit_only_exact_neutral_codec(
     relative: str, prefixes: tuple[str, ...],
 ) -> None:
-    """以文件精确路径允许规范 codec，错误路径或其它上层导入时抛断言。"""
+    """仅允许精确 owner 导入绝对中立 C0 模块。
+
+    Args:
+        relative: 声明的 Investment owner 相对文件路径。
+        prefixes: 相应 owner 的现有禁止前缀。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 精确中立依赖被误拒绝或禁止依赖被放行。
+    """
     assert _forbidden_prefixes_for(_INVESTMENT_SRC / relative) == prefixes
     allowed = "from dayu.contracts.agent_canonical_json import CanonicalRecord"
     assert _collect_forbidden_imports_from_source(allowed, relative, prefixes) == []
-    assert _collect_forbidden_imports_from_source(allowed, relative + ".bak", prefixes)
-    for forbidden in ("from dayu import contracts", "import dayu.contracts.agent_execution", "import dayu.host"):
+    for unauthorized in (relative + ".bak", str(Path(relative).parent / "nested" / Path(relative).name)):
+        assert _collect_forbidden_imports_from_source(allowed, unauthorized, prefixes)
+    for forbidden in (
+        "from dayu import contracts",
+        "from dayu.contracts import agent_canonical_json",
+        "from ...contracts.agent_canonical_json import CanonicalRecord",
+        "import dayu.contracts.agent_canonical_json.child",
+        "import dayu.contracts.agent_execution",
+        "import dayu.host",
+    ):
         assert _collect_forbidden_imports_from_source(forbidden, relative, prefixes)
 
 
