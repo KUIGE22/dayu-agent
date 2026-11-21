@@ -32,6 +32,7 @@ from dayu.host.host_store_v3_operation_contracts import (
     encode_host_store_reply_outbox_read_response_v1,
 )
 
+from dayu.host import host_store_v3_operation_contracts as contract
 from dayu.host.host_store import HostStore
 from dayu.host.reply_outbox_store import SQLiteReplyOutboxStore
 from dayu.packaging.host_store_v3 import _receipt_history_files as receipt_files
@@ -1592,3 +1593,26 @@ def test_native_outbox_actual_full_response_capacity(workspace: Path, delta: int
         else:
             assert _native_list(workspace) == expected
         assert history._exclusive(path)
+
+
+def test_registration_outbox_members_reach_the_fixed_components(workspace: Path) -> None:
+    """将候选目录中的两项与真实只读入口及各自的独立原包核对。
+
+    Args:
+        workspace: 私有合成工作区。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 固定组件未交付完整公开字节或目录成员失配。
+    """
+    operation_ids = ("REPLY_OUTBOX_READ_V1", "REPLY_OUTBOX_LIST_V1")
+    assert tuple(operation for operation in contract._COMPILED_READ_IDS if operation in operation_ids) == operation_ids
+    assert not set(operation_ids).intersection(contract.missing_host_store_v3_operation_ids_v1())
+    row = replace(_ROW, delivery_id=" id ", state="delivered", delivery_attempt_count=1)
+    expected = _packet((_row_bytes(row),), epoch=0, head=_ZERO)[0]
+    with _native_outbox_stage(workspace) as (path, keeper):
+        _native_insert(keeper, row, lease=_NATIVE_LEASE_A)
+        read_raw = _native_read(workspace, HostStoreReplyOutboxReadByIdRequestV1(" id "))
+        list_raw = _native_list(workspace, HostStoreReplyOutboxListRequestV1(state="delivered"))
+        assert read_raw == list_raw == expected
+        assert _NATIVE_LEASE_A.encode() not in read_raw and history._exclusive(path)

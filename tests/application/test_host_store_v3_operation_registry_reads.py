@@ -193,25 +193,29 @@ def _replace_column(
     return (*values[:index], replacement, *values[index + 1:])
 
 
-def test_operation_ids_are_closed_and_nine_reads_are_compiled() -> None:
-    """用独立四类目录核对顺序及实际只读差集。
+def test_operation_ids_are_closed_and_eleven_reads_are_compiled() -> None:
+    """独立核对固定全目录、已编译成员和剩余操作的准确顺序。
 
     Args:
         无。
     Returns:
         无。
     Raises:
-        AssertionError: 任一缺项、重复、额外或重排。
+        AssertionError: 任一目录成员缺失、重复、额外或重排。
     """
+    compiled = (
+        "SCHEMA_VERIFY_V3", "WRITER_STATE_READ_V1", "RUN_READ_V1", "RUN_LIST_V1",
+        "SESSION_READ_V1", "SESSION_LIST_V1", "CONCURRENCY_READ_V1", "PENDING_TURN_READ_V1",
+        "PENDING_TURN_LIST_V1", "REPLY_OUTBOX_READ_V1", "REPLY_OUTBOX_LIST_V1",
+    )
     wanted = contract.HOST_STORE_V3_REQUIRED_OPERATION_IDS_V1
     assert type(wanted) is tuple and len(wanted) == len(set(wanted)) == 44
     assert wanted == _OPERATIONS
-    assert contract.missing_host_store_v3_operation_ids_v1() == tuple(
-        name for name in _OPERATIONS[2:] if name not in {
-            "RUN_READ_V1", "RUN_LIST_V1", "SESSION_READ_V1", "SESSION_LIST_V1", "CONCURRENCY_READ_V1",
-            "PENDING_TURN_READ_V1", "PENDING_TURN_LIST_V1",
-        }
-    )
+    assert contract._COMPILED_READ_IDS == compiled
+    assert tuple(name for name in _OPERATIONS if name in compiled) == compiled
+    missing = contract.missing_host_store_v3_operation_ids_v1()
+    assert len(missing) == 33
+    assert missing == tuple(name for name in _OPERATIONS if name not in compiled)
     assert tuple(filter(lambda symbol: symbol.startswith("RUN_"), wanted[:15])) == _OPERATIONS[2:4]
 
 

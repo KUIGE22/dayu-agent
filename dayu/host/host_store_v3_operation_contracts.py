@@ -70,6 +70,7 @@ _COMPILED_READ_IDS = (
     "SCHEMA_VERIFY_V3", "WRITER_STATE_READ_V1", "RUN_READ_V1", "RUN_LIST_V1",
     "SESSION_READ_V1", "SESSION_LIST_V1", "CONCURRENCY_READ_V1",
     "PENDING_TURN_READ_V1", "PENDING_TURN_LIST_V1",
+    "REPLY_OUTBOX_READ_V1", "REPLY_OUTBOX_LIST_V1",
 )
 
 HOST_STORE_WRITER_STATE_COLUMNS_V1: tuple[str, ...] = (
@@ -140,7 +141,7 @@ def missing_host_store_v3_operation_ids_v1() -> tuple[str, ...]:
     Args:
         无。目录和已编译成员均为代码内固定值。
     Returns:
-        当前缺失的 37 项操作 ID。
+        当前尚未编译的操作 ID，按固定目录的顺序。
     Raises:
         无。
     """
