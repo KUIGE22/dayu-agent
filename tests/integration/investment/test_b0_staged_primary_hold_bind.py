@@ -9,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from json import dumps, loads
-from pathlib import Path
 from queue import Queue
 from secrets import token_urlsafe
 from threading import Event
@@ -51,6 +50,7 @@ from dayu.investment.storage.protocols import BoundAgentSendAuthorityStoreReques
 from tests.integration.investment import test_b0_b1_typed_reserve_pilot as b1_pilot
 from tests.integration.investment import test_b0_experiment_cas_storage_guards as cas
 from tests.integration.investment import test_b0_staged_o18_configured_pricing as o18
+from utils.shadow_primary_hold_bind_assets import load_primary_hold_bind_installation
 
 pytestmark = pytest.mark.integration
 _ISSUER = b1_pilot.issuer
@@ -58,10 +58,6 @@ _PHASE = _ISSUER.phase
 _B1 = b1_pilot.b1
 _ARCHIVE = _ISSUER.archive
 _DESCRIPTOR = b1_pilot._DESCRIPTOR
-_ROOT = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114"
-_OWNERS = _ROOT / "staged-primary-hold-bind-owners.sql"
-_BRIDGE = _ROOT / "staged-primary-hold-bind.sql"
-_LITERAL_MARKER = "/* PRIMARY_HOLD_BIND_DELIVERY_LITERALS */"
 _LOG_SETTINGS = ("log_parameter_max_length", "log_parameter_max_length_on_error")
 _COMPOSED_PINS = {
     "relation_acl": (64, "aef54b726a9f593db5fdef65ce1d8e3e065a510430cf6842c73fbbea779a8b03"),
@@ -482,26 +478,18 @@ def _installed_deliveries(admin: Engine, deliveries: tuple[PrimaryHoldBindDelive
     Raises:
         AssertionError 或 DBAPIError: 原 renderer 或隔离权限安装不合法。
     """
-    tenant = deliveries[0].tenant_id
-    assert all(delivery.tenant_id == tenant for delivery in deliveries)
-    approved = sorted(deliveries, key=lambda item: (item.tenant_id, item.job_run_id, item.idempotency_key))
-    literals: list[str] = []
-    for delivery in approved:
-        raw = _json({
-            "tenant_id": tenant.hex, "job_run_id": delivery.job_run_id.hex, "definition_id": delivery.definition_id.hex,
-            "idempotency_key": delivery.idempotency_key, "registered_descriptor": _descriptor(delivery.registered_descriptor),
-            "job_payload": _doc(delivery.payload), "request_fingerprint": delivery.request_fingerprint,
-            "grant_document": _doc(delivery.grant), "grant_sha256": delivery.grant.sha256,
-        })
-        literals.append(f", pg_catalog.decode('{raw.hex()}','hex')")
-    command = _BRIDGE.read_text()
-    assert command.count(_LITERAL_MARKER) == 1
-    command = command.replace(_LITERAL_MARKER, "".join(literals))
-    login = _BIND_LOGIN_PREFIX + tenant.hex
+    assets = load_primary_hold_bind_installation(deliveries)
+    login = _BIND_LOGIN_PREFIX + assets.tenant_id.hex
     password = token_urlsafe(32)
     with admin.begin() as conn:
-        conn.exec_driver_sql(_OWNERS.read_text(), execution_options=_ARCHIVE._NO_PARAMETERS)
-        conn.exec_driver_sql(command, execution_options=_ARCHIVE._NO_PARAMETERS)
+        conn.exec_driver_sql(assets.owners_sql, execution_options=_ARCHIVE._NO_PARAMETERS)
+        conn.exec_driver_sql(assets.bridge_sql, execution_options=_ARCHIVE._NO_PARAMETERS)
+        live_sha = conn.exec_driver_sql("""
+            SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(prosrc,'UTF8')),'hex')
+            FROM pg_catalog.pg_proc
+            WHERE oid='dayu_platform._staged_primary_bind_deliveries_v1()'::regprocedure
+        """).scalar_one()
+        assert live_sha == assets.deliveries_prosrc_sha256
         conn.exec_driver_sql(
             f'CREATE ROLE "{login}" LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION '
             f"PASSWORD '{password}'"

@@ -32,6 +32,7 @@ from dayu.investment.domain.agent_jobs import encode_static_plan_body_v1
 from dayu.investment.storage import postgres_primary_hold_bind as storage
 from tests.integration.investment import test_b0_staged_primary_hold_bind as native
 from tests.integration.investment import conftest as native_fixture
+from utils.shadow_primary_hold_bind_assets import load_primary_hold_bind_installation
 
 pytestmark = pytest.mark.integration
 _CUTS = (
@@ -650,6 +651,7 @@ def test_primary_hold_bind_rejects_original_acl_and_rls_installer_drift(monkeypa
     with _prepared(monkeypatch) as (owned, case, directory_sha):
         baseline = native._ISSUER._catalog(owned.admin)
         before = native.o18._snapshot(owned.admin)
+        owners_sql = load_primary_hold_bind_installation((case.delivery,)).owners_sql
         mutations = (
             ("old_app_table_insert",
              "GRANT INSERT ON dayu_platform.agent_research_invocations TO dayu_platform_app"),
@@ -665,7 +667,7 @@ def test_primary_hold_bind_rejects_original_acl_and_rls_installer_drift(monkeypa
                     _disable_event_parent_insert_check(conn)
                 else:
                     conn.exec_driver_sql(mutation)
-                conn.exec_driver_sql(native._OWNERS.read_text(), execution_options=native._ARCHIVE._NO_PARAMETERS)
+                conn.exec_driver_sql(owners_sql, execution_options=native._ARCHIVE._NO_PARAMETERS)
             original = failure.value.orig
             assert isinstance(original, PsycopgError) and original.sqlstate == "55000"
             assert original.diag.message_primary in {

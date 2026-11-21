@@ -40,7 +40,12 @@ from tests.integration.investment import test_b0_shadow_o16_prerequisite_install
 from tests.integration.investment import test_b0_shadow_o16_q0_owner as q0
 from tests.integration.investment import test_b0_shadow_r21_cohort_approval as r21
 from tests.integration.investment import test_b0_shadow_research_continuation_worker as research
-from tests.integration.investment.o16_opening_map_fixture import OpeningLot, OpeningResourceIds, read_typed_opening_manifests
+from tests.integration.investment.o16_opening_map_fixture import (
+    OpeningLot,
+    OpeningResourceIds,
+    read_typed_funding_identity,
+    read_typed_opening_manifests,
+)
 from tests.integration.investment.o16_r21_mark_fixture import (
     R21MarkFixture,
     R21ReferenceFixture,
@@ -417,26 +422,31 @@ def _temporary_opening_permissions(conn: Connection) -> Iterator[None]:
 
 def _stage_opening(
     admin: Engine, tenant: UUID, scope: Row, inputs: tuple[_Inputs, ...], arms: tuple[Row, ...],
+    *, shared_opening_funding: bool = False,
 ) -> tuple[Row, ...]:
-    """为三臂生成 G02 与原开仓事实，通过 O44 写两次权威和同开仓 LOT 观察。"""
+    """为 scope 的三臂生成 G02 和原开仓事实，共用资金时保留三套独立资源。"""
     market = inputs[0].market
     eligible = tuple(item for item in inputs if item.price is not None)
     missing = tuple(item for item in inputs if item.price is None)
     portfolios: list[Row] = []
+    funding: dict[str, JsonValue] | None = None
     with admin.begin() as conn, _temporary_opening_permissions(conn):
         v6._tenant(conn, {"tenant": tenant})
+        common_clock = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one() if shared_opening_funding else None
         for arm, member, sale_quantity in zip(_ARMS, arms, (10, 4, 8), strict=True):
             assert isinstance(arm_id := member["arm_id"], UUID)
             lots: list[OpeningLot] = []
             if len(eligible) == 2:
-                lots.append(OpeningLot(uuid4(), uuid4(), sale_quantity, security_id=eligible[1].market.security_id))
-            if missing and (len(eligible) != 2 or arm == "Q0"):
+                quantity = 10 if shared_opening_funding else sale_quantity
+                lots.append(OpeningLot(uuid4(), uuid4(), quantity, security_id=eligible[1].market.security_id))
+            if missing and (shared_opening_funding or len(eligible) != 2 or arm == "Q0"):
                 lots.append(OpeningLot(uuid4(), uuid4(), 5, security_id=missing[0].market.security_id))
             ids = OpeningResourceIds(uuid4(), uuid4(), tuple(lots))
-            stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+            stamp = common_clock if shared_opening_funding else conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
             assert isinstance(stamp, datetime) and stamp < market.next_open_at
             portfolio = buy._seed_portfolio(
                 conn, scope, tenant, stamp, market, registered_arm_id=arm_id, registered_arm_code=arm, opening_ids=ids,
+                shared_funding=funding,
             )
             buy._seed_opening_lots(conn, portfolio, ids.lots, market.security_id, market.cutoff_at.date().isoformat(), stamp)
             manifests = read_typed_opening_manifests(conn, portfolio)
@@ -448,18 +458,22 @@ def _stage_opening(
             for lot in ids.lots:
                 economic._append(conn, portfolio, economic._OPENING, subject_kind="LOT", subject_id=lot.lot,
                                  overrides={"manifest": manifests[1], "operation_time": stamp})
+            if shared_opening_funding:
+                actual_funding = read_typed_funding_identity(conn, portfolio)
+                assert funding is None or funding == actual_funding
+                funding = actual_funding
             portfolios.append(portfolio)
     return tuple(portfolios)
 
 
 def _stage_cohort(
     admin: Engine, cold: Engine, reviewer: Engine, tenant: UUID, monkeypatch: pytest.MonkeyPatch,
-    prices: tuple[int | None, ...],
+    prices: tuple[int | None, ...], *, shared_opening_funding: bool = False,
 ) -> _Cohort:
     """构造并用真实受限审批 CLI 提交完整原始 cohort，返回实际合法的七键。"""
     policy, inputs = _stage_sources(admin, tenant, monkeypatch, prices)
     scope, members, arms = _stage_population(admin, tenant, policy, inputs)
-    portfolios = _stage_opening(admin, tenant, scope, inputs, arms)
+    portfolios = _stage_opening(admin, tenant, scope, inputs, arms, shared_opening_funding=shared_opening_funding)
     for member in members:
         for reference in (False, True):
             approved = r21._approval_cli(reviewer, member.approval(reference=reference), reference=reference)
@@ -547,6 +561,7 @@ def _observe(cold: Engine, cohort: _Cohort) -> _Committed:
 
 def _verify_published(
     cold: Engine, cohort: _Cohort, committed: _Committed, response: dict[str, JsonValue],
+    *, shared_opening_funding: bool = False,
 ) -> None:
     """对照 SQL 实物逐项比对产品回执、原数值支路和两份发行前像。"""
     assert len(committed.batches) == 3 and len(committed.artifacts) == 6
@@ -576,8 +591,9 @@ def _verify_published(
             assert isinstance(document, dict) and isinstance(unit_documents := document["units"], list)
             assert len(unit_documents) == count
             if count == 3:
-                sales = (10, 4, 8)[offset]
-                assert document["derived_nav_minor"] == (4000, 1800, 2600)[offset]
+                sales = 10 if shared_opening_funding else (10, 4, 8)[offset]
+                nav = 4000 if shared_opening_funding else (4000, 1800, 2600)[offset]
+                assert document["derived_nav_minor"] == nav
                 assert [(line["side"], line["delta_quantity"], line["required_cash_minor"]) for line in rows] == [
                     ("BUY", 2, 400), ("SELL", -sales, 207), ("HOLD", 0, 0),
                 ]
