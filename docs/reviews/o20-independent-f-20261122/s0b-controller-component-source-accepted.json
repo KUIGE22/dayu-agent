@@ -1,0 +1,57 @@
+{
+  "kind": "controller_O20_F_S0b_candidate_component_source_accepted",
+  "accepted_plan_base": "8245e38747bf277d46fecb44dbaa03d85361b28f",
+  "latest_independent_review_sha256": "027848db200a6c21d7e95ca1bc30650dd03cfa55affb4dc5823f189c2913838b",
+  "original_product_review_sha256": "8688fe5b6385be58c0608931761b3fea5553d413cf8ad9fa5efa73473e4dafa0",
+  "finding_states": {
+    "M-S0b-01": "已修复",
+    "M-S0b-02": "已修复",
+    "M-S0b-03": "已修复"
+  },
+  "component_open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "cohorts": {
+    "product_FS": 47,
+    "lifecycle_harness": 8,
+    "runner_model_r3_historical": 13,
+    "runner_strictaudit_current": 21,
+    "r3_13_included_in_r4_21_not_additive": true
+  },
+  "qualified_indexes": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/docs/reviews/o20-independent-f-20261122/s0b-final-inputs.json",
+      "sha256": "5ed2c50a2956a0d30621b2e3996f1df353d0e7501bd68c2a8370125f23b65474"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-inputs-r2.json",
+      "sha256": "c6ec8347e2942133111b2fb4ee73eb009c88a452458e2464e890a57dde72d1e5"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/final-inputs-r3.json",
+      "sha256": "5418c97e67f97a8ac1d3f5fb637103a0e836f7523a9bcdc8e738bd8451a3fc5e"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/final-inputs-r4.json",
+      "sha256": "7578cff622029b74e83787f21abead29eec6dabb22010f82121cc71d63f2f7c2"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/docs/reviews/o20-independent-f-20261122/s0b-strict-audit-r4-rereview-r1.md",
+      "sha256": "027848db200a6c21d7e95ca1bc30650dd03cfa55affb4dc5823f189c2913838b"
+    }
+  ],
+  "direct_current_worktree_file_pins_double_read_verified": 158,
+  "historical_working_source_snapshot_sections_not_current_live_pins": 6,
+  "historical_working_drafts_not_promoted_to_final_physical_authority": true,
+  "stage_paths_before_receipt": 164,
+  "aggregate_review_required_after_source_commit": true,
+  "commit_not_preclaimed": true,
+  "G1_G2_G3": {
+    "qualified": false,
+    "owner_destination": "approved subsequent S1/S2 and original source/deployment owners"
+  },
+  "real_F_service_or_O20_fourwrites_or_Q32_accepted": false,
+  "full_goal_complete": false
+}

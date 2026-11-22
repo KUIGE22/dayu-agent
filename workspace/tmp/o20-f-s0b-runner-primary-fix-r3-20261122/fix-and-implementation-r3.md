@@ -1,0 +1,13 @@
+# S0b M-S0b-02 runner r3 窄修交付
+
+原M-S0b-01按独立f555复审已CLOSED；本次仅新runner收尾聚合实现，M02待Root独立复审，不自accept。closed lifecycle controller e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc与finite child b33c1a8de4a3f5f1bc1692770352f3c8762563a1df31a8e3dffaeb915127a892保持逐字相同，execute未改。旧r2与旧产品全部保留。
+
+runner逐项尝试source-before/after、protected-before/after、audit枚举/每件fact及terminal写入。原EvidenceFailure对象单列引用；primary exception、context、raw引用、KNOWN/UNKNOWN lifecycle贯穿run，后继错误按实际发生顺序secondary，阶段带当前路径/IO操作。没有观察的record/null、相等性null、audit完整性false明确未知，不填健康默认。无早先primary时，首个实际IO错成为primary；工具成功后清理ctx保持空，不倒借上条成功PID。report写失败仍抛显式EvidenceFailure子载体，原carrier在original_carrier及cause，report_available=false，不虚构FileRecord。报告正文明确seal不自证/不由健康marker独立认定成功；部分写入不被补写或修metadata。
+
+正式唯一runner PID61009真实exit0；strict61010分析4源/error0/warning0，Ruff61018仅E9/F63/F7/F82为0，focused61019实际13pass/0.07秒，JUnit failure/error/skipped均0。source/protected before-after完整且相等。source4首次封定一次，之后未热改；formal只运行一次。working1类型错误原文保留，修working后working2的13通过属于实际新bytes，再冻结正式。
+
+13项全部直接调用runner.run，不只孤测Failures：原UNKNOWN配source/protected/audit/report独立故障4项、四种连续故障及secondary顺序1项、无先错时各类收尾故障4项、audit枚举失败1项、成功入口1项、初始source错仍收尾1项、KNOWN原raw保留且report不可用1项。嵌套工具阶段及输入carrier为测试侧受控模型，64001/65001是显式合成值，不是真实childPID、不是新UNKNOWN child资格。真实本轮进程只有实际验证工具及pytest；不改产品加runtime bypass。原M01的实际6child/old8和原产品47均只作历史cohort引用，不重跑、不改归属、不把本次13当它们的新验收。未运行coverage/444/3491。
+
+四个源、source creation、control/raw/report均沿closed exclusive：新OEXCL|NOFOLLOW heldFD先size0/flags0或64，若0则一次native64，再核size0/64才有ANYbody；0444、file/parent fsync及独立读回。source creation保存4份真实post-exclusive empty0/64与同inode最终pin；不假造initial/native分支或逐syscalltrace。工具自产XML/cache为未资格scratch，真实producer终态后新封JUnit snapshot；不修原工具产物metadata。
+
+新controller/child仅复制，实际改变源为focused_runner_r3.py和test_runner_r3.py；所有实际typed执行源4件在运行前保存并纳inputs。source/protected full9和ns用Python无损整数，未经JS Number。所有新文件只在本新root，未建/删workspace直属前缀，无Host/VM/peer/Clock/PG/network/真实服务或资金动作，无commit/后继gate/fullgoal完成。G1/G2/G3与历史来源/部署限制维持原owner边界。

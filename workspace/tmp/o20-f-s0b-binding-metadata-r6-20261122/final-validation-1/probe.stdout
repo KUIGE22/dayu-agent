@@ -1,0 +1,42 @@
+{
+  "kind": "S0b-R5-actual-test-caller-provenance",
+  "PID": 70730,
+  "argv": [
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/binding_probe_r5.py"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "executable": "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+  "version": "3.11.15 (main, Apr 14 2026, 14:45:51) [Clang 22.1.3 ]",
+  "safe_path": true,
+  "implicit_script_parent_excluded": true,
+  "resolver_checked_before_test_import": true,
+  "actual_sys_path": [
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/tests/services",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+    "/Volumes/\u5916\u90e8\u786c\u76d8/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python311.zip",
+    "/Volumes/\u5916\u90e8\u786c\u76d8/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python3.11",
+    "/Users/wsk/.local/share/uv/python/cpython-3.11-macos-aarch64-none/lib/python3.11/lib-dynload",
+    "/Users/wsk/workspace/dayu-agent/.venv/lib/python3.11/site-packages",
+    "__editable__.dayu_agent-0.1.4.finder.__path_hook__"
+  ],
+  "documented_resolver_paths": [
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122"
+  ],
+  "test_definition_import_path_added": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/tests/services",
+  "actual_test_file": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/tests/services/test_o20_f_record_store.py",
+  "actual_test_globals_h_module": "s0b_validation_controller",
+  "actual_test_globals_h_file": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+  "spec_origin": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+  "resolver_origin": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+  "body_sha256": "e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc",
+  "execute_module": "s0b_validation_controller",
+  "execute_code_filename": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+  "WORK": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+  "W": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "HARVEST_SECONDS": 1.0,
+  "probe_calls_fixture_execute_run_pytest_ACL_coverage": false,
+  "Service_package_loaded": false,
+  "PYTHONPATH": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services:/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122"
+}

@@ -1,0 +1,15 @@
+{
+  "kind": "controller_S0b_source_commit_hold_pending_current_caller_binding",
+  "historical_component_source_acceptance_sha256": "5213282f553115380bbcc2ee2ca98ad6e3b45984deaf828a2ef9c77928f44d95",
+  "triage_sha256": "0fb6b816d53f035f12b7be8718356366851a3de28d420ba5bd3a27d03c06577c",
+  "facts": [
+    "current README PYTHONPATH and test import still select original2e63 helper execute",
+    "new e9 body specificM01 fix does not alone establish current test caller binding",
+    "README pytest-only command omits required COVERAGE_FILE fixture metadata env"
+  ],
+  "source_and_review_history_preserved": true,
+  "staged163_files_not_committed": true,
+  "commit_authorized_until_binding_review": false,
+  "next_scope": "new canonical module filename with byteexact qualifiede9 body and README environment binding; no oldsource replacement",
+  "full_goal_complete": false
+}

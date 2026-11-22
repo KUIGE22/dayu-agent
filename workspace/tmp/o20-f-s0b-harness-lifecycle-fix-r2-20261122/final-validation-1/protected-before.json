@@ -1,0 +1,53 @@
+[
+  {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services/internal/o20_f_record_store.py",
+    "byte_count": 21993,
+    "sha256": "45bc3a3c307d1c01631bad3e836b8c19f852b6bca489992402bb049679390e2d",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106345942,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 21993,
+      "mtime_ns": 1795354524814742234,
+      "ctime_ns": 1795354524814750526,
+      "flags": 64
+    }
+  },
+  {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/tests/services/test_o20_f_record_store.py",
+    "byte_count": 23137,
+    "sha256": "d7765f9b329a604fb7717af66378ae91b3b7fb7e660050d1d46fa218581b8f19",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106345943,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 23137,
+      "mtime_ns": 1795354524815341569,
+      "ctime_ns": 1795354524815349195,
+      "flags": 64
+    }
+  },
+  {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-20261122/s0b_validation_controller.py",
+    "byte_count": 20826,
+    "sha256": "2e63d55368260307e4aa3d0fcacb1283acd341e42b93be80a75d9ef710169740",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106345944,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 20826,
+      "mtime_ns": 1795354524815730779,
+      "ctime_ns": 1795354524815739863,
+      "flags": 64
+    }
+  }
+]

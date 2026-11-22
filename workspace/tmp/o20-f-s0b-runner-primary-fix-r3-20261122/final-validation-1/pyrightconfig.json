@@ -1,0 +1,15 @@
+{
+  "include": [
+    "../source-final/lifecycle_controller_r2.py",
+    "../source-final/synthetic_child_r2.py",
+    "../source-final/focused_runner_r3.py",
+    "../source-final/test_runner_r3.py"
+  ],
+  "extraPaths": [
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final",
+    "/Users/wsk/workspace/dayu-agent/.venv/lib/python3.11/site-packages"
+  ],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.11",
+  "pythonPlatform": "Darwin"
+}

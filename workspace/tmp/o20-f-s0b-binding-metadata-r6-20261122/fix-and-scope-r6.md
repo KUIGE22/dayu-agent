@@ -1,0 +1,17 @@
+S0b M-S0B-R5-01 — R6 fix delivery
+
+本代仅修验证元数据耐久顺序。R5 caller-binding已成立，原canonical e9、N5 binding_probe_r5.py及README均保持原件/完整身份。原R5驱动省略逐命令result-seal，本代不热改该代，不补造历史文件，也不复制Popen capture循环；唯一新驱动 binding_driver_r6.py 直接复用 qualified canonical e9 h.execute 执行固定strict/Ruff/原N5 probe三工具。该调用权限由f23f…GO明确授予，probe自身仍不调用execute/run/fixture/pytest/ACL/coverage。
+
+逐命令时序：先durable source-before.json与protected-before.json；固定raw FD经e9 exclusive以空0或64核验，必要时仅新FD一次native64，之后才Popen；同一child实际wait，KNOWN才封流，独立close/fsync实际父和完整readback；e9将actual argv/cwd/env/PID/wait/raw完整CommandRecord封为 <name>-result.json，result-seal失败即抛原首错不返回成功。R6收到返回值后，同时持有两个各自open的NOFOLLOW FD完整读取该result，核前后full9/flags、regular/nlink1、named绑定、完整bytes/SHA，解析其元数据payload并逐字段与刚返回CommandRecord相等。只有这一步成功、且已知wait_rc=0，才进入子stdout语义parse。strict/probe stdout引用也再次同时双FD核等于该command raw记录后parse。Ruff不进行stdout语义parse，但相同result耐久及相等检查照常执行。metadata JSON解析与child stdout语义解析分开，不把最终terminal倒推为先前durability。
+
+当前命令上下文在调用前prepare-raw、返回后实际PID/rc的result-seal、非零wait检查及parse阶段分别保持；进入下一命令前才清除成功上下文。e9 EvidenceFailure经原Failures.add保留原primary/有序secondary、actualcontext/raw/lifecycle；后继source/protected各自尽力观察，terminal-write失败追加次错而不清掉首错。UNKNOWN raw遵循原e9不fchmod/fsync/fact seal、仅父ownedFD独立close的已闭合语义。该轮没有新故障注入或OS生命周期重验，不拿静态分析冒称新增M01动态资格。
+
+实际HOME=/Users/wsk完整保留在三条CommandRecord的env中，PYTHONPATH精确是服务目录+原N5。probe仍为既有N5实体，实际Python3.11.15 -P -B，safe_path=true；其PathFinder先仅两条声明路径解析，再正常加载原test定义。实际test.h、__file__/spec/execute code_filename/WORK均是N5，bodySHA=e9；未通过新driver目录、alias、伪__file__或-I来替代当前caller。N5canonical/probe/README、old2e63/olde9/N5driver、store/test/codec全部同时双独立FD读取完整身份，初始pin与before/after fullfacts相同。
+
+唯一working验证：driver70669真实exit0；strict70670、Ruff70673、probe70674均wait0，strict实际6源error/warning0，terminal7fa9b19647b79ab05dd0590c3c0a9a995ea5d7e03ae266816ef9852eadc5de9b。初始working草案未执行；prelaunch只读发现固定pin列表顺序不一致，保留该未运行源码，在working2新文件修正列表顺序，未有失败job/盲重跑或热改旧代。
+
+一次最终源封定后，唯一formal：driver70725真实exit0；strict70726/Ruff70729/probe70730均wait0。actual filesAnalyzed=6、generalDiagnostics为空、error/warning0；Ruff --no-cache --select E9,F63,F7,F82为0。精确include为N5canonical/N5probe/R6driver及原test/store/codec6源，路径相对config父，Node官方pyright/dist/index.js/Python3.11，无Any/object/cast/ignore或诊断抑制。formal terminal SHA3eb5a3353a433febdb2dee3cbfdaa5007e5041b482e8c9345a255c8c0f9067ed；strict-result SHA377a2bf7777712e2b70c74bd2088e2b413c8761091d147a54928d523ada7fb1b，ruff-result SHA0c8fe5ca18ece322b4cc0e6ca949c92cdda7ffc112fb83a9247efaa67777c3bc，probe-result SHA5eced8e45c773b0b89aa594884df566c70e54712a5cb32cf9e952e481e55720b。三件完整payload均等于真实返回值，结果文件由h.execute先耐久、R6再核后parse；精确actual命令与raw/stat/SHA在inputs。
+
+唯一新最终执行源SHA30c8a161bafa273cae926fa4931ec77c42426008745e45bcc93c725668deb8d4，与working2已验正文逐byte相同。实际首次OEXCL NOFOLLOW heldFD size0/flags0 → native return0 → size0/flags64，之后才正文，0444/fsync文件/close/actual parent fsync、同时双独立完整读回；见source-creation-r6.json c156644d0ca48d7e70f357149e8a0ab7d9bf68e0bb8f4fd6a69dd2c6f7aea851。control/report使用e9 seal后追加同时独立读，raw/result由原e9初生64协议及R6双FD核回；不以最终64取代首次写前顺序。外层物化为实际inline tool invocation，实际typed验证driver完整磁盘保存后才启动工具，不另造历史source。
+
+当前sourcecommit hold保持，R6独立复审pending，M01/M02/M03 specificclosed历史不变；本worker不自accept、不修改index/README或旧source、不commit/aggregate/push。未运行产品47/8/21、coverage、ACL/fixture、PG/Host/VM/Clock/peer/network/pip/export或任何业务服务；无新workspace前缀，不改变G1/G2/G3。仅本地静态与当前caller provenance，新raw不重归旧cohort或完整目标资格。所有session由本worker实际等待到terminal，现无live句柄。交付封盘后停止写入与运行。

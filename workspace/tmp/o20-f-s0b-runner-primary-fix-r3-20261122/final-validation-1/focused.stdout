@@ -1,0 +1,24 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.0.3, pluggy-1.6.0 -- /Users/wsk/workspace/dayu-agent/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final
+configfile: ../final-validation-1/pytest.ini
+collecting ... collected 13 items
+
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[source] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[protected] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[audit] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[terminal] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_combined_faults_preserve_order_and_all_attempts PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_first_cleanup_io_is_primary_without_old_success_context[source] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_first_cleanup_io_is_primary_without_old_success_context[protected] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_first_cleanup_io_is_primary_without_old_success_context[audit] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_first_cleanup_io_is_primary_without_old_success_context[terminal] PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_audit_enumeration_unknown_still_attempts_terminal PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_direct_entry_success_retains_observed_report_contract TERMINAL working passed 13 sha aa3d95cd999db90b2971c7469520c08398fd81d1110d86bba3d22d85362c47ae
+PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_initial_source_failure_still_observes_remaining_and_reports PASSED
+workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py::test_known_original_raw_is_not_lost_when_terminal_unavailable PASSED
+
+- generated xml file: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/final-validation-1/generated-pytest.xml -
+============================== 13 passed in 0.07s ==============================

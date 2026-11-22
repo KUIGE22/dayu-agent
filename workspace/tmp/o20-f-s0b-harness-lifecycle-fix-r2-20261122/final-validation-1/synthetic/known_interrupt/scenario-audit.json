@@ -1,0 +1,58 @@
+{
+  "scenario": "interrupt",
+  "actual_pid": 58439,
+  "actual_argv": [
+    "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+    "-I",
+    "-B",
+    "-S",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+    "short",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/known_interrupt/release"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "failed_context": {
+    "name": "probe",
+    "argv": [
+      "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+      "-I",
+      "-B",
+      "-S",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+      "short",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/known_interrupt/release"
+    ],
+    "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+    "actual_PID": 58439,
+    "wait_rc": null,
+    "phase": "wait"
+  },
+  "primary": {
+    "stage": "launch/wait",
+    "error_type": "KeyboardInterrupt",
+    "errno": null,
+    "message": "first wait"
+  },
+  "secondary": [],
+  "lifecycle_at_controller_return": {
+    "successful_Popen_returned": true,
+    "actual_PID": 58439,
+    "terminal_state": "KNOWN",
+    "actual_wait_rc": 0,
+    "bounded_harvest_attempted": true,
+    "raw_paths": [
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/known_interrupt/probe.stdout",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/known_interrupt/probe.stderr"
+    ],
+    "unsealed_raw_paths": [],
+    "parent_owned_close_attempted_independently": true
+  },
+  "wait_calls_at_controller_return": [
+    null,
+    1.0
+  ],
+  "seal_calls_while_unknown": [],
+  "parent_closer_attempts": [],
+  "later_test_cleanup_rc": null,
+  "later_cleanup_does_not_reclassify_controller_unknown": true
+}

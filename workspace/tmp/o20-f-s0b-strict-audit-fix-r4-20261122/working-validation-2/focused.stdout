@@ -1,0 +1,33 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.0.3, pluggy-1.6.0 -- /Users/wsk/workspace/dayu-agent/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working
+configfile: ../working-validation-2/pytest.ini
+collecting ... collected 21 items
+
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[source] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[protected] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[audit] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[terminal] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_combined_faults_preserve_order_and_all_attempts PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[source] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[protected] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[audit] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[terminal] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_audit_enumeration_unknown_still_attempts_terminal PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_direct_entry_success_retains_observed_report_contract TERMINAL working passed 21 sha 43de16ca35cf312ce3da3bbe3ed34be829ad9e37687c9329e9bf4e924bc4e6ce
+PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_initial_source_failure_still_observes_remaining_and_reports PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_known_original_raw_is_not_lost_when_terminal_unavailable PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_bottom_scandir_eacces_is_not_silent_complete[False] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_bottom_scandir_eacces_is_not_silent_complete[True] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_mid_iterator_error_keeps_partial_children_and_accessible_sibling PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_per_entry_stat_failure_does_not_skip_other_entries PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_valid_real_nested_tree_is_fully_observed TERMINAL working passed 21 sha 8be1772e51ab6fe96028885350c0d77a8d46852e8ad2b9df2672434f6177ed81
+PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_symlink_boundary_is_not_followed_or_reported_complete PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_iterator_and_owned_fd_close_errors_are_both_secondary PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_actual_synthetic_root_open_error_is_explicit_unknown PASSED
+
+- generated xml file: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-2/generated-pytest.xml -
+============================== 21 passed in 0.12s ==============================

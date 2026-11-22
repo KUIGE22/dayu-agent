@@ -1,0 +1,22 @@
+{
+  "gate": "fix",
+  "finding": "M-S0B-R5-01",
+  "decision": "accepted",
+  "source_review": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/docs/reviews/o20-independent-f-20261122/s0b-canonical-binding-r5-code-data-review-r1.md",
+  "review_sha256": "417caa8cf720609339054828b55c25bbe3ad02ac69a9be19ceb3778b068f7cdb",
+  "worktree": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "new_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122",
+  "allowed_changes": [
+    "New finite R6 driver and validation artifacts/reports only; canonical N5 helper/probe and current README unchanged."
+  ],
+  "requirements": [
+    "Reuse qualified canonical e9 h.execute for fixed Node strict, selected Ruff, N5 binding_probe_r5 only. This explicitly permits driver h.execute for these three tools; probe itself must not call execute/run/fixture/pytest/ACL/coverage.",
+    "h.execute must persist per-command result before returning; verify durable result payload/reference equals actual returned command record before parsing child stdout. Preserve actual argv/env/cwd/PID/wait/raw.",
+    "Keep actual HOME; PYTHONPATH services+N5; probe -P -B, not -I. Strict includes canonical/probe/new driver plus original test/store/codec six sources, relative config includes, official Node Pyright; Ruff --no-cache --select E9,F63,F7,F82.",
+    "Protect actual store/test/codec/old helpers/README full9 flags SHA before/after; source-before durable before launch. Known nonzero checked before semantic parse; preserve EvidenceFailure primary/ordered secondary/current context/lifecycle; UNKNOWN raw never sealed.",
+    "Fresh working namespace then once formal; freeze sources before tools, empty FD native flags64 before body, 0444 fsync file+actual parent, simultaneous independent full readbacks. Preserve old generations and staged index.",
+    "No product tests47/8/21, coverage, ACL, business, PG, VM, Host, Clock, peer, network, pip or export. No hot edit old files or metadata repair. Stop failure and report; no commit/aggregate/push."
+  ],
+  "source_commit_hold": "remains until independent rereview",
+  "residual_owner": "Root controls later source commit/aggregate; G1/G2/G3 unchanged"
+}

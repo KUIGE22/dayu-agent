@@ -1,0 +1,30 @@
+{
+  "kind": "controller_S0b_finite_canonical_helper_binding_r5_implementation",
+  "triage_sha256": "0fb6b816d53f035f12b7be8718356366851a3de28d420ba5bd3a27d03c06577c",
+  "new_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+  "canonical_module_basename": "s0b_validation_controller.py",
+  "required_body_sha256": "e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc",
+  "allowed_changes": [
+    "byteexact realcanonical file copied qualified e9 to newroot no wrapper alias moduleshack or fakefile",
+    "tests/README.md only S0b entry canonicalPYTHONPATH and required COVERAGE_FILE explicit freshmanual context",
+    "new saved typed static/import provenance probe and finite raw/control/evidence docs in newroot"
+  ],
+  "requirements": [
+    "do not alter original2e63 oldhelper e9copies store or testsource d7765f9b...; no re-run old47 old8 old21 or coverage",
+    "README actual reproduction command choose real coverage run with branch source internal.o20_f_record_store and fresh manual evidence dir undernewroot; no claim barepytest generates coverage",
+    "future fixture evidence h.WORK in newcanonical parent explicitlyapproved private namespace; inputs unaffected original47 oldcohort remainshistorical",
+    "verify resolver and freshreal import provenance actual existingtestmodule global h points realcanonical newmodule file SHAe9; normal __file__ no sys.modules aliases; import only no fixture/execute/run/pytest/ACL/coverage calls",
+    "static all actual changed/new helper/probe and actual test dependency configuration exact source counts/noAny no object cast ignore; Node officialindex relative include paths",
+    "all actual verification/probe source saved emptyFD64 beforeANYbody before spawn; stdoutstderr rawFD before Popen actualPID wait durable beforeparse",
+    "original stagedgit index not modified byworker; Root will restage README/newevidence after independentreview",
+    "working candidate then final once failureSTOP, current existing README workingtext maychange only approved paragraph newcanonical files sourceclosed beforeimport",
+    "full futurequalification G1G2G3 unchanged, no new runtimeauth or service/source publication"
+  ],
+  "prohibited": [
+    "commit push PR gitindex changes",
+    "product47 or any actual business service Host VM Clock peer PG network",
+    "overwrite oldqualified source or repair oldmetadata",
+    "claim completegoal or sourceaccepted integration before review"
+  ],
+  "full_goal_complete": false
+}

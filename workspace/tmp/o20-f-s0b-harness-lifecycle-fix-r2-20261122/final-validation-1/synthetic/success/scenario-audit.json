@@ -1,0 +1,23 @@
+{
+  "scenario": "success",
+  "actual_pid": 58449,
+  "actual_argv": [
+    "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+    "-I",
+    "-B",
+    "-S",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+    "short",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/success/release"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "failed_context": null,
+  "primary": null,
+  "secondary": [],
+  "lifecycle_at_controller_return": null,
+  "wait_calls_at_controller_return": [],
+  "seal_calls_while_unknown": [],
+  "parent_closer_attempts": [],
+  "later_test_cleanup_rc": null,
+  "later_cleanup_does_not_reclassify_controller_unknown": true
+}
