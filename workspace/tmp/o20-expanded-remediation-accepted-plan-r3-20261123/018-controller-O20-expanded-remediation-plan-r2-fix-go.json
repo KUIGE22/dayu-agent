@@ -1,0 +1,49 @@
+{
+  "kind": "Root-O20-expanded-remediation-plan-r2-fix-GO",
+  "gate": "plan-fix-only",
+  "review": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-review-r1.md",
+    "sha256": "678246955aab7c6370395ac51c43d699964b3ce120d3f695bf223260532c4519"
+  },
+  "accepted_findings": [
+    "M-O20-EXP-PLAN-01",
+    "M-O20-EXP-PLAN-02",
+    "L-O20-EXP-PLAN-03"
+  ],
+  "allow_new_directory": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2",
+  "allow_new_files": [
+    "symbol-map.json",
+    "type-decisions.json",
+    "inputs.json",
+    "plan.md",
+    "fix.md"
+  ],
+  "decisions": [
+    "Fix recursive TypeAlias to exact Python3.11 ordinary-import-valid forward references in recursive list/dict parameters. Preserve complete JSON domain, all8 C1 expected annotations, runtime guards/serialization/error order.",
+    "Before first ordinary import of fixed N5 and selected candidate/tool modules, bind actual permitted standard route, expected source full pins, active cache route and preloaded module policy. No deletion/repair of old caches or modules, no fake loaders/modules, no new general import framework. Fresh package context remains a Root implementation prerequisite; precise finite closure and fixture rejection cases must be in plan. Imported module metadata alone does not prove executed pinned code; -B alone does not forbid reads.",
+    "Only new occurrence action+binding_map_id is authoritative for current four-body overlay; make old counts/exact_changes/rule fields explicitly historical or make all current fields consistent. Preserve18 qualified MAP plus original HISTORY_POISONED1 and extra EB26, exact tokens/AST and owner identities.",
+    "Existing593 targets/49source closure,604 and141 raw classifications,C1 exact8,oldfailed A/E40,51/52 future counts and no product/B/runtime acceptance remain unchanged. No extra rename/type cleanup or owner expansion.",
+    "Use acyclic map/type -> inputs -> plan -> fix publication or equivalent with only closed predecessor references, no future/self hash. Keep complete actual empty FD initial/beforebody numerical observations for every new artifact, no retrospective invented values."
+  ],
+  "forbidden": [
+    "product/tool implementation",
+    "compiler/tests/target import or execution",
+    "old mutation",
+    "package seed copying or newexecution run",
+    "Host/Clock/peer/VM/PG/network",
+    "Git mutation/push/PR"
+  ],
+  "completion": "Five frozen new artifacts, actual hashes/bytes/creation facts, per-finding decisions and no material questions or exact blockers; stop for independent rereview.",
+  "before_ANYbody": {
+    "dev": 16777232,
+    "ino": 106489257,
+    "mode": 33152,
+    "uid": 501,
+    "gid": 20,
+    "nlink": 1,
+    "size": 0,
+    "mtime_ns": 1795385726005834700,
+    "ctime_ns": 1795385726005924867,
+    "flags": 64
+  }
+}

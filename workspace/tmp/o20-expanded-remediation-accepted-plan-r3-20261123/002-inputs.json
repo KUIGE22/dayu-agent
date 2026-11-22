@@ -1,0 +1,366 @@
+{
+  "GO": {
+    "byte_count": 3023,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-plan-r3-cache-absence-addendum-go.json",
+    "sha256": "3a667fe972db13373887f7af1b1362235eb1f50f06f977951f1ad601046d81e5",
+    "stat": {
+      "ctime_ns": 1795386914115703749,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106491075,
+      "mode": 33060,
+      "mtime_ns": 1795386914115688624,
+      "nlink": 1,
+      "size": 3023,
+      "uid": 501
+    }
+  },
+  "M01_L03": "closed in independent R2 review, not modified here",
+  "M02": "missing-ancestor branch addressed, pending independent R3 rereview",
+  "additional_three_named_vectors": [
+    {
+      "case": "active cache leaf missing while actual parent exists and is safe",
+      "expected": "existing parent is nearest held ancestor; first missing component=leaf, suffix has one component; same parent/full9/security/names and leaf ENOENT immediately before import; legal source body once",
+      "id": "IMPORT11"
+    },
+    {
+      "case": "actual default N5 route with missing __pycache__ parent",
+      "expected": "hold exact existing N5 source parent; NOFOLLOW stat __pycache__ at sameFD gives ENOENT; suffix=[__pycache__,actual tag/opt cache leaf] from actual cache_from_source; same ancestor/missing fact rechecked; legal body once",
+      "id": "IMPORT12"
+    },
+    {
+      "case": "actual permitted nondefault prefix has deeper first missing ancestor and multi-component suffix",
+      "expected": "traverse only existing safe components from Root-pinned safe anchor; first ENOENT + all remaining intermediate components/final leaf retained; same held/named ancestor/missing/fullsuffix immediately rechecked; legal body once; no creation",
+      "id": "IMPORT13"
+    }
+  ],
+  "closed_predecessor_birth_facts": [
+    {
+      "before_ANYbody": {
+        "ctime_ns": 1795387256255631802,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106491491,
+        "mode": 33152,
+        "mtime_ns": 1795387256255551885,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "initial": {
+        "ctime_ns": 1795387256255574177,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106491491,
+        "mode": 33152,
+        "mtime_ns": 1795387256255551885,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_argument_types": [
+        "ctypes.c_int held regularFD",
+        "ctypes.c_uint32 64"
+      ],
+      "native_before": {
+        "ctime_ns": 1795387256255574177,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106491491,
+        "mode": 33152,
+        "mtime_ns": 1795387256255551885,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_fchflags64_calls": 1,
+      "native_returncode": 0,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/plan.md",
+      "prior_durable_intent": false,
+      "raw_observation": "BIRTH_INITIAL/BIRTH_BEFORE_ANYBODY actual tool stdout immediately before body; no old facts reconstructed",
+      "retrospective_actual_observations": true
+    }
+  ],
+  "count_derivation": {
+    "actual_executed": 0,
+    "additional3": 3,
+    "original10": 10,
+    "sum": 13,
+    "uniqueIDs": 13
+  },
+  "creation_before_ANYbody": {
+    "before_ANYbody": {
+      "ctime_ns": 1795387256256193346,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106491492,
+      "mode": 33152,
+      "mtime_ns": 1795387256256125846,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "initial": {
+      "ctime_ns": 1795387256256151096,
+      "dev": 16777232,
+      "flags": 0,
+      "gid": 20,
+      "ino": 106491492,
+      "mode": 33152,
+      "mtime_ns": 1795387256256125846,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "native_argument_types": [
+      "ctypes.c_int held regularFD",
+      "ctypes.c_uint32 64"
+    ],
+    "native_before": {
+      "ctime_ns": 1795387256256151096,
+      "dev": 16777232,
+      "flags": 0,
+      "gid": 20,
+      "ino": 106491492,
+      "mode": 33152,
+      "mtime_ns": 1795387256256125846,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "native_fchflags64_calls": 1,
+    "native_returncode": 0,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/inputs.json",
+    "prior_durable_intent": false,
+    "raw_observation": "BIRTH_INITIAL/BIRTH_BEFORE_ANYBODY actual tool stdout immediately before body; no old facts reconstructed",
+    "retrospective_actual_observations": true
+  },
+  "current_actions": "readonly JSON/text/integer metadata + 3 new docs; no source implementation/compiler/targetimport/test/cachewalk/cache_from_source/seedcopy/executionroot/cache-module-old-Git-Host-peer-network changes",
+  "current_closed_R3_plan": {
+    "byte_count": 15613,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/plan.md",
+    "sha256": "b76083b748da6d234021c3f951559783ca534b14c21287e7f6023a51eb5adf5b",
+    "stat": {
+      "ctime_ns": 1795387256255762303,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106491491,
+      "mode": 33060,
+      "mtime_ns": 1795387256255746136,
+      "nlink": 1,
+      "size": 15613,
+      "uid": 501
+    }
+  },
+  "effective_precedence": "R3 plan only missing-cache-ancestor override > unchanged R2 plan/map/type; R2 inputs inherited closed references; fix explanatory only. R1 only as explicitly retained by R2, no superseded old rule revival.",
+  "existing_refusal_case_branch_applicability": {
+    "IMPORT05": "NOFOLLOW symlink/permission/IO refusal also at ancestors, not leaf-only",
+    "IMPORT08": "appeared first-missing directory or ancestor identity/security/names drift rejects without rebase even leaf absent"
+  },
+  "future_observations_not_claimed": true,
+  "goal_complete": false,
+  "immutable_active_R2_roles": {
+    "fix.md": {
+      "byte_count": 4204,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/fix.md",
+      "sha256": "8c64ed7a2753f8ee9b4091a263cca4dbe6f5f5d8fad4c79622fc74d3b88cd800",
+      "stat": {
+        "ctime_ns": 1795386510771799231,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490522,
+        "mode": 33060,
+        "mtime_ns": 1795386510771790647,
+        "nlink": 1,
+        "size": 4204,
+        "uid": 501
+      }
+    },
+    "inputs.json": {
+      "byte_count": 14239,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/inputs.json",
+      "sha256": "4aa5e00eb589f1c5a7903c774827223bf1b98bc0de15b5acf69ee7e8a31d6f34",
+      "stat": {
+        "ctime_ns": 1795386510771312103,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490520,
+        "mode": 33060,
+        "mtime_ns": 1795386510771302811,
+        "nlink": 1,
+        "size": 14239,
+        "uid": 501
+      }
+    },
+    "plan.md": {
+      "byte_count": 17981,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/plan.md",
+      "sha256": "e5369c3afc29fa7ae33d50457b94fca41c9a9086308579616bf73b1a191140fe",
+      "stat": {
+        "ctime_ns": 1795386510771583938,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490521,
+        "mode": 33060,
+        "mtime_ns": 1795386510771573855,
+        "nlink": 1,
+        "size": 17981,
+        "uid": 501
+      }
+    },
+    "symbol-map.json": {
+      "byte_count": 2113307,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/symbol-map.json",
+      "sha256": "edcae4ea80235494f75e572a26ef4eefca896cce2d97083500af6ab0a316bfa7",
+      "stat": {
+        "ctime_ns": 1795386510767169288,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490518,
+        "mode": 33060,
+        "mtime_ns": 1795386510767143663,
+        "nlink": 1,
+        "size": 2113307,
+        "uid": 501
+      }
+    },
+    "type-decisions.json": {
+      "byte_count": 227117,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/type-decisions.json",
+      "sha256": "4f4ba24dbe19829d5046d44267e3ece4b87c02853b6ad152f904076ae9c269ba",
+      "stat": {
+        "ctime_ns": 1795386510770765392,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490519,
+        "mode": 33060,
+        "mtime_ns": 1795386510770755142,
+        "nlink": 1,
+        "size": 227117,
+        "uid": 501
+      }
+    }
+  },
+  "independent_R2_review": {
+    "byte_count": 8529,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-rereview-r2.md",
+    "sha256": "c605956f9b7237fa408b9d3c56809bfc20a15daacf5e606253bc55b896fb1df2",
+    "stat": {
+      "ctime_ns": 1795386860597043826,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106491022,
+      "mode": 33060,
+      "mtime_ns": 1795386860597027368,
+      "nlink": 1,
+      "size": 8529,
+      "uid": 501
+    }
+  },
+  "kind": "O20 R3 cache missing ancestor bounded addendum inputs",
+  "material_decision": {
+    "byte_count": 1961,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-missing-cache-ancestor-plan-decision.json",
+    "sha256": "27689f884e0b4644525d042bd2d8d4781cb2adf4ce801c6b0ceb67eb599649c3",
+    "stat": {
+      "ctime_ns": 1795386788565823449,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106490950,
+      "mode": 33060,
+      "mtime_ns": 1795386788565810949,
+      "nlink": 1,
+      "size": 1961,
+      "uid": 501
+    }
+  },
+  "missing_ancestor_contract": {
+    "current": "plan only; no actual target cache walk/cache_from_source/target import/fixture run or future absence observation",
+    "first_missing": "exact basename/index/actual ENOENT; retain full unresolved suffix including missing component and final filename",
+    "inputs": "same actual cache_from_source absolute path + actual prefix/tag/optimization and fixed permitted route; no arbitrary path/CLI/root",
+    "nearest_safe_existing_ancestor": "last securely verified actual held directory before first ENOENT, not fabricated FD or later-created directory",
+    "recheck": "never walk from a new ancestor or descend into an appeared directory. Same held chain/named frames/security/names and same missing component at same FD; added ancestor even if leaf still absent is STOP, no rebase.",
+    "record_fields": {
+      "cache_route": "actual source/full cache path, actual prefix/cachetag/optimize/dont_write_bytecode",
+      "existing_chain": "ordered actual component/path/parent relation + each full9/flags/security/names + real FD owner slot; FD numbers are observations, not persistent reusable authority",
+      "first_missing": "basename/index/exact single-component NOFOLLOW syscall on held parentFD/actual ENOENT",
+      "immediate_recheck": "same actual computed path, entire held/named chain, full9/flags/security/names and same single-component ENOENT",
+      "nearest_ancestor": "same last verified chain entry and actual heldFD retained through immediate pre-import/post-check",
+      "post_import": "same original R2 post guard on source/route/cache absence; all owned FD close attempts independent, primary and ordered secondary preserved",
+      "root_anchor": "actual path + full9/flags/security/exact names and held/named identity",
+      "unresolved_suffix": "complete ordered list from first missing through final cache leaf; join to nearest ancestor must reconstruct actual computed full path exactly"
+    },
+    "reject": "any symlink, nondirectory intermediate object, EACCES/EIO/anything except ENOENT, ancestor/route/full9/security/names drift or active leaf present -> STOP; no cache read/create/repair/fakeFD/new ancestor promotion",
+    "scope": "only actual missing-cache-ancestor branch; all other R2 import/source/security/validation rules remain",
+    "shape": "finite private missing-ancestor branch in already planned V/VT/P source preflight only; no new general walker/loader/framework/root API/new source",
+    "start": "Root preflight-pinned safe existing directory on exact cache route; source parent separately stays bound; do not assume all cache parents exist",
+    "walk": "single-component stat(dir_fd=current heldFD,follow_symlinks=False); existing directory then O_DIRECTORY|O_NOFOLLOW open, immediately register ownedFD and full named/held identity/security/names; retain verified chain; only first actual ENOENT stops traversal"
+  },
+  "planned_named_vector_count": 13,
+  "preparation_observation": "One transient JavaScript script-assembly attempt had no retained memory prefix and failed before execution; reconstructed local in-memory preparer, no filesystem or target effect.",
+  "preserved_original10_exact": [
+    {
+      "case": "owned fresh source, standard correct route/cache absent/preloaded absent -> ordinary import once, actual body marker once; post pins/route/cache exact",
+      "id": "IMPORT01",
+      "nature": "real owned standard-source fixture, not Host/e9 replacement qualification"
+    },
+    {
+      "case": "ordinary import owned real module first, then request first-import gate -> reject even valid-looking file/codefilename/hash, marker not run again; no sys.modules deletion or fake attributes",
+      "id": "IMPORT02"
+    },
+    {
+      "case": "fixed private PathFinder correct but normal route selects another real owned source -> reject before its target body, preserve both route facts",
+      "id": "IMPORT03"
+    },
+    {
+      "case": "computed active cache any present regular bytes -> reject BEFORE bytecode read/target import; cache bytes untouched, no need to create executable valid pyc",
+      "id": "IMPORT04"
+    },
+    {
+      "case": "active cache symlink/dangling-link/directory or lstat EACCES/EIO -> exact refusal/primary/errno, no body/fallback/repair",
+      "id": "IMPORT05"
+    },
+    {
+      "case": "fresh child actual nondefault pycache_prefix, with declared ordinary optimize0 route -> gate computes true active path, refuses a sentinel there; do not test only hardcoded __pycache__",
+      "id": "IMPORT06"
+    },
+    {
+      "case": "candidate package __init__ or tool parent resolves old/unlisted source, or app namespace is preloaded by normal real owned import -> reject before new body; no old target import",
+      "id": "IMPORT07"
+    },
+    {
+      "case": "post-gate source/cache/normal-route drift or custom/nonstandard loader -> reject before use, all independent observations/closers attempted and original primary preserved",
+      "id": "IMPORT08"
+    },
+    {
+      "case": "plain exact VT/P current-entry exception is confined to that file with parent-before facts; arbitrary preloaded candidate/h cannot claim current entry or current-PID reuse",
+      "id": "IMPORT09"
+    },
+    {
+      "case": "successful ordinary V initialization followed by normal repeat import returns same V/h instances without second bootstrap; stale preloaded h without actual first-import observation rejects",
+      "id": "IMPORT10"
+    }
+  ],
+  "unchanged_scope": {
+    "C1_exact_fields": 8,
+    "combined_bindings": 593,
+    "future_E_only": 51,
+    "future_final_only": 52,
+    "missing_diagnostics": 604,
+    "source_allowlist": 49,
+    "type_diagnostics": 141
+  }
+}

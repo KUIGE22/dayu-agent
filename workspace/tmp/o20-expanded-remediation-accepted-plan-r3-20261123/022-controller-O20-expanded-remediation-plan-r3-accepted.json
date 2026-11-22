@@ -1,0 +1,1216 @@
+{
+  "kind": "Root-O20-expanded-remediation-plan-r3-accepted",
+  "gate": "accepted-plan-only",
+  "open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "material_gaps": 0,
+  "active_addendum": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/plan.md",
+      "bytes": 15613,
+      "sha256": "b76083b748da6d234021c3f951559783ca534b14c21287e7f6023a51eb5adf5b",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491491,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 15613,
+        "mtime_ns": 1795387256255746136,
+        "ctime_ns": 1795387256255762303,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/inputs.json",
+      "bytes": 16055,
+      "sha256": "6795bb15c1b8423c54ded76db6b7de5ce46cc1076f949733e4d828817fb770a6",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491492,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 16055,
+        "mtime_ns": 1795387256256462681,
+        "ctime_ns": 1795387256256474140,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/fix.md",
+      "bytes": 3559,
+      "sha256": "8104cbae63d26fe49d65ae401d85878c19de8dc0e2d8d9771277b1517ec70b33",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491493,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 3559,
+        "mtime_ns": 1795387256256721349,
+        "ctime_ns": 1795387256256731516,
+        "flags": 64
+      }
+    }
+  ],
+  "effective_original_R2_map": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/symbol-map.json",
+    "bytes": 2113307,
+    "sha256": "edcae4ea80235494f75e572a26ef4eefca896cce2d97083500af6ab0a316bfa7",
+    "full_stat": {
+      "dev": 16777232,
+      "ino": 106490518,
+      "mode": 33060,
+      "uid": 501,
+      "gid": 20,
+      "nlink": 1,
+      "size": 2113307,
+      "mtime_ns": 1795386510767143663,
+      "ctime_ns": 1795386510767169288,
+      "flags": 64
+    }
+  },
+  "effective_original_R2_type": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/type-decisions.json",
+    "bytes": 227117,
+    "sha256": "4f4ba24dbe19829d5046d44267e3ece4b87c02853b6ad152f904076ae9c269ba",
+    "full_stat": {
+      "dev": 16777232,
+      "ino": 106490519,
+      "mode": 33060,
+      "uid": 501,
+      "gid": 20,
+      "nlink": 1,
+      "size": 227117,
+      "mtime_ns": 1795386510770755142,
+      "ctime_ns": 1795386510770765392,
+      "flags": 64
+    }
+  },
+  "review": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-rereview-r3.md",
+    "bytes": 6255,
+    "sha256": "cf737ff7c0a812624fd594a9d9df63e0f457cb8892d8b448d2518e9c2f0d84e2",
+    "full_stat": {
+      "dev": 16777232,
+      "ino": 106491696,
+      "mode": 33060,
+      "uid": 501,
+      "gid": 20,
+      "nlink": 1,
+      "size": 6255,
+      "mtime_ns": 1795387409644957696,
+      "ctime_ns": 1795387409644977071,
+      "flags": 64
+    }
+  },
+  "unique_direct_refs": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-plan-r3-cache-absence-addendum-go.json",
+      "bytes": 3023,
+      "sha256": "3a667fe972db13373887f7af1b1362235eb1f50f06f977951f1ad601046d81e5",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491075,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 3023,
+        "mtime_ns": 1795386914115688624,
+        "ctime_ns": 1795386914115703749,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3/plan.md",
+      "bytes": 15613,
+      "sha256": "b76083b748da6d234021c3f951559783ca534b14c21287e7f6023a51eb5adf5b",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491491,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 15613,
+        "mtime_ns": 1795387256255746136,
+        "ctime_ns": 1795387256255762303,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/fix.md",
+      "bytes": 4204,
+      "sha256": "8c64ed7a2753f8ee9b4091a263cca4dbe6f5f5d8fad4c79622fc74d3b88cd800",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490522,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 4204,
+        "mtime_ns": 1795386510771790647,
+        "ctime_ns": 1795386510771799231,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/inputs.json",
+      "bytes": 14239,
+      "sha256": "4aa5e00eb589f1c5a7903c774827223bf1b98bc0de15b5acf69ee7e8a31d6f34",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490520,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 14239,
+        "mtime_ns": 1795386510771302811,
+        "ctime_ns": 1795386510771312103,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/plan.md",
+      "bytes": 17981,
+      "sha256": "e5369c3afc29fa7ae33d50457b94fca41c9a9086308579616bf73b1a191140fe",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490521,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 17981,
+        "mtime_ns": 1795386510771573855,
+        "ctime_ns": 1795386510771583938,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/symbol-map.json",
+      "bytes": 2113307,
+      "sha256": "edcae4ea80235494f75e572a26ef4eefca896cce2d97083500af6ab0a316bfa7",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490518,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 2113307,
+        "mtime_ns": 1795386510767143663,
+        "ctime_ns": 1795386510767169288,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/type-decisions.json",
+      "bytes": 227117,
+      "sha256": "4f4ba24dbe19829d5046d44267e3ece4b87c02853b6ad152f904076ae9c269ba",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490519,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 227117,
+        "mtime_ns": 1795386510770755142,
+        "ctime_ns": 1795386510770765392,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-rereview-r2.md",
+      "bytes": 8529,
+      "sha256": "c605956f9b7237fa408b9d3c56809bfc20a15daacf5e606253bc55b896fb1df2",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106491022,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 8529,
+        "mtime_ns": 1795386860597027368,
+        "ctime_ns": 1795386860597043826,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-missing-cache-ancestor-plan-decision.json",
+      "bytes": 1961,
+      "sha256": "27689f884e0b4644525d042bd2d8d4781cb2adf4ce801c6b0ceb67eb599649c3",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106490950,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 1961,
+        "mtime_ns": 1795386788565810949,
+        "ctime_ns": 1795386788565823449,
+        "flags": 64
+      }
+    }
+  ],
+  "source49_original_pins": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/contracts/agent_execution.py",
+      "bytes": 215091,
+      "sha256": "6998e84de0673fb6020852df387536954254b608ef2ed0b279eded91a6b32d45",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449242,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 215091,
+        "mtime_ns": 1795368983605291209,
+        "ctime_ns": 1795368984043531248,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store.py",
+      "bytes": 19941,
+      "sha256": "ec1a7e9739c59b2a62c5b74360f8a3ed26946f5391995313eee27bcc83533607",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449532,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 19941,
+        "mtime_ns": 1795368983678621960,
+        "ctime_ns": 1795368984383596199,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_backup.py",
+      "bytes": 17872,
+      "sha256": "73dabf06556ea3ef29a107bb2d4a4cfbb957695a5f9e5523a213e3d1e41c3c99",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449533,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 17872,
+        "mtime_ns": 1795368983678981046,
+        "ctime_ns": 1795368984384566997,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_content.py",
+      "bytes": 12652,
+      "sha256": "23ec93bd75743f39746987a1c29257b7f5d66a82082a1aa7ea799e31de756c92",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449534,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 12652,
+        "mtime_ns": 1795368983679165006,
+        "ctime_ns": 1795368984385513545,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_normalization.py",
+      "bytes": 6410,
+      "sha256": "6cfe3c0a9ec3681144076a3fe914cbb2c668fdbdb09c04c8e5dbe8266ca7b350",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449535,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 6410,
+        "mtime_ns": 1795368983679723259,
+        "ctime_ns": 1795368984386489177,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_normalization_receipt.py",
+      "bytes": 11062,
+      "sha256": "8eac2f91408240058d853bd27b42fad8276f5ffd6464a64de514ccd6cdf89b81",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449536,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 11062,
+        "mtime_ns": 1795368983679985053,
+        "ctime_ns": 1795368984387431017,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_preflight.py",
+      "bytes": 18858,
+      "sha256": "42fb4dd9f3692830e85715df0cf16afd77464c940b8c607712f1449f1b3154e8",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449537,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 18858,
+        "mtime_ns": 1795368983680287513,
+        "ctime_ns": 1795368984388371148,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_legacy_rebuild.py",
+      "bytes": 19111,
+      "sha256": "d957266c4a9c1934b8792b7231165bd95ab1e7e336906e20d8c02fd0ca086e4e",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449538,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 19111,
+        "mtime_ns": 1795368983680669933,
+        "ctime_ns": 1795368984389334321,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_schema.py",
+      "bytes": 89521,
+      "sha256": "78de2d9505231c1e49e0329c1c51172c9342d2b8c510538369692f221fd45be2",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449539,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 89521,
+        "mtime_ns": 1795368983681132061,
+        "ctime_ns": 1795368984390296370,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_schema_fence.py",
+      "bytes": 22767,
+      "sha256": "6f172f3127735d0df202c04c7cc8b3231d2aa461b92cb59f2209f870602b6e74",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449540,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 22767,
+        "mtime_ns": 1795368983682088817,
+        "ctime_ns": 1795368984391268376,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_v3_cutover_protocol.py",
+      "bytes": 164614,
+      "sha256": "175f51ff85971b4f851d8f8195e1659329bddd023bde88acc93bf238c78e65e9",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449541,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 164614,
+        "mtime_ns": 1795368983683181700,
+        "ctime_ns": 1795368984393751018,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_v3_operation_contracts.py",
+      "bytes": 167199,
+      "sha256": "8b8917882a9155b8113ea701595c23d265762b44ee999d4575f471be6c4d047d",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449542,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 167199,
+        "mtime_ns": 1795368983685342839,
+        "ctime_ns": 1795368984394743733,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/host/host_store_v3_quiescence.py",
+      "bytes": 205057,
+      "sha256": "72ece94cf734c8d4a84a99797580913588e86af0e9eef74f73f8b393860207c4",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449543,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 205057,
+        "mtime_ns": 1795368983687410062,
+        "ctime_ns": 1795368984395803324,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/packaging/host_store_v3/_receipt_history_fd_worker.py",
+      "bytes": 22605,
+      "sha256": "f059f4e24863e2314c28d1841a82b981723066f4fe7bdf42852f724dc8b5219e",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449740,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 22605,
+        "mtime_ns": 1795368983815908899,
+        "ctime_ns": 1795368984658256160,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/packaging/host_store_v3/_receipt_history_files.py",
+      "bytes": 23287,
+      "sha256": "b19ba3e5a1107d7aeb0f371b42958c49d0781366b3c637de8ad3664f3ac50b85",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449741,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 23287,
+        "mtime_ns": 1795368983816199776,
+        "ctime_ns": 1795368984659598252,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/packaging/host_store_v3/receipt_archive.py",
+      "bytes": 117541,
+      "sha256": "d82b2a67a7b0d89cf1e06e9296ddff6fa386364d08b7a0fd86346ebcd4dd1975",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449748,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 117541,
+        "mtime_ns": 1795368983821269602,
+        "ctime_ns": 1795368984672186797,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/packaging/host_store_v3/runtime_broker_handlers.py",
+      "bytes": 414010,
+      "sha256": "fd602c3113c53d3bee326647c9e8d5978cd52a926f5cc90567de4974f78514d7",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449750,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 414010,
+        "mtime_ns": 1795368983824953336,
+        "ctime_ns": 1795368984674795023,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/dayu/process_liveness.py",
+      "bytes": 165258,
+      "sha256": "9b4cf9af055599d9394b1242f4138b2592fe3cf253e44a4e8e3763142ecd75f5",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106449759,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 165258,
+        "mtime_ns": 1795368983827736063,
+        "ctime_ns": 1795368984687614778,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_run_cancel_request.py",
+      "bytes": 40710,
+      "sha256": "e10c51d3dbe76ff40f4b1d9131852c7e2648d78abe48bb572fe97468be0e60a5",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451667,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 40710,
+        "mtime_ns": 1795368984413334402,
+        "ctime_ns": 1795368987747354173,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_legacy_backup.py",
+      "bytes": 9509,
+      "sha256": "0bde954cd51bb106d225258e12c91336cff01dff5c06a72b8234ccf13b7f736a",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451669,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 9509,
+        "mtime_ns": 1795368984413745530,
+        "ctime_ns": 1795368987749537021,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_admin_transforms.py",
+      "bytes": 37674,
+      "sha256": "78161c541acd1fed3f2a754d277e635d78d17963b029fc805c484ec7f964b0c8",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451675,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 37674,
+        "mtime_ns": 1795368984415819169,
+        "ctime_ns": 1795368987756468777,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_connection_admission.py",
+      "bytes": 111622,
+      "sha256": "279e603d74ffb3b2c17ab1e77a07e63101602005d730fe77ce6ef34aa5ad7d86",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451677,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 111622,
+        "mtime_ns": 1795368984417439805,
+        "ctime_ns": 1795368987759485506,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_cutover_protocol.py",
+      "bytes": 120540,
+      "sha256": "0d7a1b82ac1781b1920e298aadcdb9728860c08b7ce166544583618748526fa4",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451678,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 120540,
+        "mtime_ns": 1795368984418334936,
+        "ctime_ns": 1795368987761298977,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_first_admin_preimage.py",
+      "bytes": 145220,
+      "sha256": "bd6a2f921f49b034f54d465d314062aa28ed56d5c3b2d8f281d035268a729bcb",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451679,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 145220,
+        "mtime_ns": 1795368984419712362,
+        "ctime_ns": 1795368987763101947,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_first_send_intent_owner.py",
+      "bytes": 22963,
+      "sha256": "864278ad31f4fd469c1bb3c87f2fe370d561e4dd96302eec8da17a267a6886e2",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451680,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 22963,
+        "mtime_ns": 1795368984420181282,
+        "ctime_ns": 1795368987764208288,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_first_send_intent_projection.py",
+      "bytes": 9369,
+      "sha256": "31eb1920c151403063e54fa7057c582bd625ae006ab23572660595c555ad7491",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451681,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 9369,
+        "mtime_ns": 1795368984421007913,
+        "ctime_ns": 1795368987765195962,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_maintenance_scope.py",
+      "bytes": 13865,
+      "sha256": "df082cb9568ec481f86ed0492539ac0f625b3f541998639eff62fb81c5bc2902",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451683,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 13865,
+        "mtime_ns": 1795368984421637334,
+        "ctime_ns": 1795368987766991182,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_observation_reads.py",
+      "bytes": 44524,
+      "sha256": "149a72f1f0fd63b6960d0a32379b5daf090c43d4c534a90654fe47eb77d7e536",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451685,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 44524,
+        "mtime_ns": 1795368984423625389,
+        "ctime_ns": 1795368987771312337,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_operation_registry_reads.py",
+      "bytes": 32890,
+      "sha256": "4d55a7f6a0d2babcdfedb3febbbd4c41cb0a4a5e1f899cbaf5a50d4dff514c28",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451686,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 32890,
+        "mtime_ns": 1795368984423873974,
+        "ctime_ns": 1795368987772374761,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_quiescence.py",
+      "bytes": 93169,
+      "sha256": "456941062bba5948c02be585a3d38c44d79b822082ad4bf91ba97c1b32d31e66",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451687,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 93169,
+        "mtime_ns": 1795368984424330811,
+        "ctime_ns": 1795368987773299017,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_quiescence_evidence_recovery.py",
+      "bytes": 172652,
+      "sha256": "00dac42b569ff330ebe418b95c43bdd41bfd8cd0bbc4e21b579d89056ab366b4",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451688,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 172652,
+        "mtime_ns": 1795368984426162490,
+        "ctime_ns": 1795368987774312649,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_archive.py",
+      "bytes": 101972,
+      "sha256": "e88344e8f50c8e1956450ce9e0372954ee470c3f2dbb0d1b07646d6597310cca",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451689,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 101972,
+        "mtime_ns": 1795368984427058329,
+        "ctime_ns": 1795368987776200121,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_history_owner.py",
+      "bytes": 79504,
+      "sha256": "4ab956e48f2648c7efe5712dcb5c27d5d83431ddbb782b576addb08fa624d6d2",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451690,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 79504,
+        "mtime_ns": 1795368984428760633,
+        "ctime_ns": 1795368987778009466,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_history_owner_oracle.py",
+      "bytes": 20547,
+      "sha256": "d4a760894eab088642cccaec8aa4fdd2289b13c7baf38e5be3fbc5fb2432ba47",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451691,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 20547,
+        "mtime_ns": 1795368984429127802,
+        "ctime_ns": 1795368987779871812,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_reply_outbox_reads.py",
+      "bytes": 82985,
+      "sha256": "0218b4a30b1d955fcc42fcf66164fd13f79b9817c41db2acac4f6f7e06510a21",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451692,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 82985,
+        "mtime_ns": 1795368984429944141,
+        "ctime_ns": 1795368987781790659,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_run_cancel_body.py",
+      "bytes": 22334,
+      "sha256": "6c5765fa662781e279b88c79212073e537353724b8b36e18eeaf1d12c0845366",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451693,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 22334,
+        "mtime_ns": 1795368984430385894,
+        "ctime_ns": 1795368987782717248,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_run_observation.py",
+      "bytes": 40522,
+      "sha256": "170b7c2402cd44cd942ae76d46840004020d91ea42350e5a12b157b68ead1632",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451694,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 40522,
+        "mtime_ns": 1795368984430863439,
+        "ctime_ns": 1795368987783630546,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_runtime_slot_owner.py",
+      "bytes": 34121,
+      "sha256": "c00390707093b2fa6178d1f1eb0ecb2edcfd403a6ecccbc870ac08a2b322cc4a",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451695,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 34121,
+        "mtime_ns": 1795368984431439276,
+        "ctime_ns": 1795368987787726949,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_runtime_slot_projection.py",
+      "bytes": 7171,
+      "sha256": "c0c65fd91ae3a5140f95931cdc121acc77e9a09a27340bd61de03fc693ef94e3",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451696,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 7171,
+        "mtime_ns": 1795368984431605360,
+        "ctime_ns": 1795368987788939208,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_schema.py",
+      "bytes": 27409,
+      "sha256": "3a12693014e7fd93093a9b547a9057e9bd3940d4a888911a3e614ea38eabcd87",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451697,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 27409,
+        "mtime_ns": 1795368984432059822,
+        "ctime_ns": 1795368987790815346,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_schema_fence.py",
+      "bytes": 27505,
+      "sha256": "235aa07695a1f3a861916bd1a081ac9b59797b73466f8393166c5d0a5cb14e5f",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451698,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 27505,
+        "mtime_ns": 1795368984432291698,
+        "ctime_ns": 1795368987791753977,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_send_intent_commit_capture.py",
+      "bytes": 37336,
+      "sha256": "811cb76d8d00fa65864e674a35680bd8ffe693d80e239b2755e54c4777175dc6",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451699,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 37336,
+        "mtime_ns": 1795368984432547075,
+        "ctime_ns": 1795368987792756317,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_writer_clock.py",
+      "bytes": 21011,
+      "sha256": "8918b22bb5d9f6bea23569b59c119bf9f2f7993f14844599ff0ce2d79e41cf74",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451702,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 21011,
+        "mtime_ns": 1795368984433886334,
+        "ctime_ns": 1795368987796748720,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/cli/workspace_migrations/test_host_store_v3_cutover_client.py",
+      "bytes": 28760,
+      "sha256": "49d6a6fc4f94cec9066d656ead180b9f3ef69361e968d5f617d779bd5e2ec6c7",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106451781,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 28760,
+        "mtime_ns": 1795368984455920568,
+        "ctime_ns": 1795368987909335532,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/packaging/test_host_store_v3_cutover_bootstrap.py",
+      "bytes": 26283,
+      "sha256": "4654c04047db10a88487c6a856a304a16bddf09457adac45ebcf9cb11e2c3168",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106452485,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 26283,
+        "mtime_ns": 1795368984664056491,
+        "ctime_ns": 1795368988930652023,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/packaging/test_host_store_v3_package_distribution.py",
+      "bytes": 97665,
+      "sha256": "cd4720fcfa71cded4b3c58ae38047c166f1528c7311f8537d0aa6cd5d9161c25",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106452487,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 97665,
+        "mtime_ns": 1795368984665347667,
+        "ctime_ns": 1795368988932889830,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/packaging/test_host_store_v3_quiescence_process_inventory.py",
+      "bytes": 199452,
+      "sha256": "142efc1157218b2e9361867da5c8e6027af66f8f88710e2ba45b53d8cd2fe82f",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106452488,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 199452,
+        "mtime_ns": 1795368984666642092,
+        "ctime_ns": 1795368988935216346,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/packaging/test_host_store_v3_runtime_broker_handlers.py",
+      "bytes": 45628,
+      "sha256": "aa28ca09c904776a525187ca41de9bbd8a182b42634277d9a828bd6a180d45ae",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106452490,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 45628,
+        "mtime_ns": 1795368984667879767,
+        "ctime_ns": 1795368988937186526,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/test_process_liveness.py",
+      "bytes": 101279,
+      "sha256": "84bf2b78c5e114531c0f3c4d4a724f03e68586ba6f6e4d219744890edf457f8f",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 106452506,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 101279,
+        "mtime_ns": 1795368984674397479,
+        "ctime_ns": 1795368988963295413,
+        "flags": 64
+      }
+    }
+  ],
+  "authority_seal": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-source-erratum-native.4yrsechz/final-source-refreeze.json",
+    "bytes": 8428,
+    "sha256": "501a170286097ae088d22e53275bd8ecfebdfb064be37c392b07ef6af433bc13",
+    "full_stat": {
+      "dev": 16777232,
+      "ino": 105277092,
+      "mode": 33060,
+      "uid": 501,
+      "gid": 20,
+      "nlink": 1,
+      "size": 8428,
+      "mtime_ns": 1795266115225801912,
+      "ctime_ns": 1795266115427154742,
+      "flags": 64
+    }
+  },
+  "authority5": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/quant-agent-shadow-trading-design.md",
+      "bytes": 1975350,
+      "sha256": "6feb0ec20c47b81efcec0be27bfb3831bf6ae1a7521d51fb5c3871604f9ee82a",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 105275493,
+        "mode": 33188,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 1975350,
+        "mtime_ns": 1795265748438934091,
+        "ctime_ns": 1795265801781416023,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-source-erratum-native.4yrsechz/promotion-stage.json",
+      "bytes": 2479,
+      "sha256": "d09e61e1a00946f363ff3c71e8441189e7bc27301ec503913436182e063a9fe0",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 105275494,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 2479,
+        "mtime_ns": 1795265748441621676,
+        "ctime_ns": 1795265748681906663,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-source-erratum-native.4yrsechz/promotion-stage.directory-sync.json",
+      "bytes": 914,
+      "sha256": "183857e9da815679cbca66b099009ec600c7018c946fb03939ae50c1f2403bab",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 105275495,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 914,
+        "mtime_ns": 1795265748442918594,
+        "ctime_ns": 1795265748687525250,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-source-erratum-native.4yrsechz/candidate-authority-6feb.md",
+      "bytes": 1975350,
+      "sha256": "6feb0ec20c47b81efcec0be27bfb3831bf6ae1a7521d51fb5c3871604f9ee82a",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 105270954,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 1975350,
+        "mtime_ns": 1795264834050720797,
+        "ctime_ns": 1795264834344365119,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-source-erratum-native.4yrsechz/original-authority-89c.md",
+      "bytes": 1975092,
+      "sha256": "89c7c4aa5afc9c3ebfad0e638f7610fcd68f8eecfcbb66c11bd7c15799779a81",
+      "full_stat": {
+        "dev": 16777232,
+        "ino": 105266868,
+        "mode": 33060,
+        "uid": 501,
+        "gid": 20,
+        "nlink": 1,
+        "size": 1975092,
+        "mtime_ns": 1795263979162630012,
+        "ctime_ns": 1795263979368935432,
+        "flags": 64
+      }
+    }
+  ],
+  "baseline_commit": "3f00754a7c42decc6e6b2bdab028b923b8c9abc1",
+  "planned_import_vectors": 13,
+  "new_baseline_target_count": 51,
+  "future_final_target_count": 52,
+  "prior_E40_actual_errors": 1643,
+  "actual_new_baseline_or_implementation": false,
+  "seed_copy_GO": false,
+  "B_or_Host_or_full_business_GO": false
+}

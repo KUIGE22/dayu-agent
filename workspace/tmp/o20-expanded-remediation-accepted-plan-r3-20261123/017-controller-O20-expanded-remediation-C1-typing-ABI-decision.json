@@ -1,0 +1,25 @@
+{
+  "kind": "Root-O20-expanded-remediation-C1-typing-ABI-decision",
+  "parent_GO_sha256": "1016aaa1e5deeb3dcb9e9f2906d08d6d76b8ab8d04fcd10d9f7e57806aa0b865",
+  "gate": "plan-only",
+  "decision": "Accept explicit C1 typing ABI amendment for exactly eight raw unvalidated fields in the two identified readback DTOs to HostStoreJsonValueV1 and exactly corresponding eight expected annotation strings in tests/application/test_host_store_v3_quiescence.py:_C1_EXPECTED_HOST_DTO_FIELDS.",
+  "conditions": [
+    "Plan enumerates exact eight old/new annotations, definitions, caller closure and expected-matrix anchors.",
+    "Preserve field names/order, enum fields, validated authority/scope annotations, encoder body, runtime accepted/rejected sets and error order.",
+    "No claim of unchanged typing ABI. No broad expectation rewrite or weakened runtime guard.",
+    "Local TypeGuard only truthful original isinstance narrowing, no new facade or validation route; enumerate material extra owners."
+  ],
+  "implementation_GO": false,
+  "before_ANYbody_full_stat": [
+    16777232,
+    106484870,
+    33152,
+    501,
+    20,
+    1,
+    0,
+    1795383551506922933,
+    1795383551507007975,
+    64
+  ]
+}

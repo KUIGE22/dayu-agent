@@ -1,0 +1,419 @@
+{
+  "GO": {
+    "byte_count": 2996,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-expanded-remediation-plan-r2-fix-go.json",
+    "sha256": "3123b1b6f14d9f34cd28f8ee10c9f273b9d4581b39d65a83286c6aea99bbaa97",
+    "stat": {
+      "ctime_ns": 1795385726006017576,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106489257,
+      "mode": 33060,
+      "mtime_ns": 1795385726006004701,
+      "nlink": 1,
+      "size": 2996,
+      "uid": 501
+    }
+  },
+  "R1_source_and_other_inputs": "unchanged frozen references inherited from R1 inputs.json; no new current refresh of197 sources or future cache/seed observations claimed",
+  "accepted_findings_only": [
+    "M-O20-EXP-PLAN-01",
+    "M-O20-EXP-PLAN-02",
+    "L-O20-EXP-PLAN-03"
+  ],
+  "closed_predecessor_birth_facts": [
+    {
+      "before_ANYbody": {
+        "ctime_ns": 1795386510744700914,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490518,
+        "mode": 33152,
+        "mtime_ns": 1795386510744620163,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "initial": {
+        "ctime_ns": 1795386510744643622,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106490518,
+        "mode": 33152,
+        "mtime_ns": 1795386510744620163,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_argument_types": [
+        "ctypes.c_int held regularFD",
+        "ctypes.c_uint32 64"
+      ],
+      "native_before": {
+        "ctime_ns": 1795386510744643622,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106490518,
+        "mode": 33152,
+        "mtime_ns": 1795386510744620163,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_failure_contract": "return -1 -> original errno, STOP before body; no retry/cleanup metadata repair",
+      "native_fchflags64_calls": 1,
+      "native_returncode": 0,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/symbol-map.json",
+      "prior_durable_intent": false,
+      "raw_observation": "BIRTH_INITIAL and BIRTH_BEFORE_ANYBODY printed to actual tool stdout before this first body; not retrofitted R1 facts",
+      "retrospective_actual_observation": true
+    },
+    {
+      "before_ANYbody": {
+        "ctime_ns": 1795386510768943882,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106490519,
+        "mode": 33152,
+        "mtime_ns": 1795386510768866798,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "initial": {
+        "ctime_ns": 1795386510768895465,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106490519,
+        "mode": 33152,
+        "mtime_ns": 1795386510768866798,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_argument_types": [
+        "ctypes.c_int held regularFD",
+        "ctypes.c_uint32 64"
+      ],
+      "native_before": {
+        "ctime_ns": 1795386510768895465,
+        "dev": 16777232,
+        "flags": 0,
+        "gid": 20,
+        "ino": 106490519,
+        "mode": 33152,
+        "mtime_ns": 1795386510768866798,
+        "nlink": 1,
+        "size": 0,
+        "uid": 501
+      },
+      "native_failure_contract": "return -1 -> original errno, STOP before body; no retry/cleanup metadata repair",
+      "native_fchflags64_calls": 1,
+      "native_returncode": 0,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/type-decisions.json",
+      "prior_durable_intent": false,
+      "raw_observation": "BIRTH_INITIAL and BIRTH_BEFORE_ANYBODY printed to actual tool stdout before this first body; not retrofitted R1 facts",
+      "retrospective_actual_observation": true
+    }
+  ],
+  "creation_before_ANYbody": {
+    "before_ANYbody": {
+      "ctime_ns": 1795386510771050810,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106490520,
+      "mode": 33152,
+      "mtime_ns": 1795386510770999226,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "initial": {
+      "ctime_ns": 1795386510771020143,
+      "dev": 16777232,
+      "flags": 0,
+      "gid": 20,
+      "ino": 106490520,
+      "mode": 33152,
+      "mtime_ns": 1795386510770999226,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "native_argument_types": [
+      "ctypes.c_int held regularFD",
+      "ctypes.c_uint32 64"
+    ],
+    "native_before": {
+      "ctime_ns": 1795386510771020143,
+      "dev": 16777232,
+      "flags": 0,
+      "gid": 20,
+      "ino": 106490520,
+      "mode": 33152,
+      "mtime_ns": 1795386510770999226,
+      "nlink": 1,
+      "size": 0,
+      "uid": 501
+    },
+    "native_failure_contract": "return -1 -> original errno, STOP before body; no retry/cleanup metadata repair",
+    "native_fchflags64_calls": 1,
+    "native_returncode": 0,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/inputs.json",
+    "prior_durable_intent": false,
+    "raw_observation": "BIRTH_INITIAL and BIRTH_BEFORE_ANYBODY printed to actual tool stdout before this first body; not retrofitted R1 facts",
+    "retrospective_actual_observation": true
+  },
+  "current_actions": [
+    "read old four complete files/review/GO/fixedN5/current existing stdlib/R8 text with simultaneous independent NOFOLLOW complete readbacks",
+    "stdlib JSON/AST arithmetic for recursive forward-reference syntax and current four-body derived counts",
+    "only5 new plan files; no target import/compile/eval/tests/implementation/packagecopy/cache or module mutation"
+  ],
+  "current_closed_symbol_map": {
+    "byte_count": 2113307,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/symbol-map.json",
+    "sha256": "edcae4ea80235494f75e572a26ef4eefca896cce2d97083500af6ab0a316bfa7",
+    "stat": {
+      "ctime_ns": 1795386510767169288,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106490518,
+      "mode": 33060,
+      "mtime_ns": 1795386510767143663,
+      "nlink": 1,
+      "size": 2113307,
+      "uid": 501
+    }
+  },
+  "current_closed_type_decisions": {
+    "byte_count": 227117,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r2/type-decisions.json",
+    "sha256": "4f4ba24dbe19829d5046d44267e3ece4b87c02853b6ad152f904076ae9c269ba",
+    "stat": {
+      "ctime_ns": 1795386510770765392,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106490519,
+      "mode": 33060,
+      "mtime_ns": 1795386510770755142,
+      "nlink": 1,
+      "size": 227117,
+      "uid": 501
+    }
+  },
+  "fresh_runtime_and_seed": "future Root prerequisite. Current stdlib/helper text reads do not constitute run permission or future cache absence.",
+  "goal_complete": false,
+  "installed_stdlib_readonly_evidence": [
+    {
+      "byte_count": 68962,
+      "path": "/Volumes/外部硬盘/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python3.11/importlib/_bootstrap_external.py",
+      "sha256": "7c9a59da1b351a226a092b1e1671cf9935255f2c22d593a138c8938dec7e399e",
+      "stat": {
+        "ctime_ns": 1787895101394934283,
+        "dev": 16777240,
+        "flags": 0,
+        "gid": 20,
+        "ino": 319589,
+        "mode": 33188,
+        "mtime_ns": 1777362604000000000,
+        "nlink": 1,
+        "size": 68962,
+        "uid": 501
+      }
+    },
+    {
+      "byte_count": 48223,
+      "path": "/Volumes/外部硬盘/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python3.11/importlib/_bootstrap.py",
+      "sha256": "2aa31b7369a9725ce893fed35e33a2ffb1c908ecc7411a34d7975cb25a28f695",
+      "stat": {
+        "ctime_ns": 1787895101394484277,
+        "dev": 16777240,
+        "flags": 0,
+        "gid": 20,
+        "ino": 319587,
+        "mode": 33188,
+        "mtime_ns": 1777362604000000000,
+        "nlink": 1,
+        "size": 48223,
+        "uid": 501
+      }
+    },
+    {
+      "byte_count": 12717,
+      "path": "/Volumes/外部硬盘/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python3.11/importlib/util.py",
+      "sha256": "a1f26649b3409cc90627d3657dd8d38d159bd7e7a2ce34ecca1297119701f608",
+      "stat": {
+        "ctime_ns": 1787895101396506804,
+        "dev": 16777240,
+        "flags": 0,
+        "gid": 20,
+        "ino": 319595,
+        "mode": 33188,
+        "mtime_ns": 1777362604000000000,
+        "nlink": 1,
+        "size": 12717,
+        "uid": 501
+      }
+    },
+    {
+      "byte_count": 880,
+      "path": "/Volumes/外部硬盘/wsk-data/runtime/uv-tools/python/cpython-3.11.15-macos-aarch64-none/lib/python3.11/importlib/machinery.py",
+      "sha256": "d045cd7ecf2a12b6ecbfbef79eb114e87ef2ebd756f5b705f73e6f3266e3dede",
+      "stat": {
+        "ctime_ns": 1787895101395406414,
+        "dev": 16777240,
+        "flags": 0,
+        "gid": 20,
+        "ino": 319591,
+        "mode": 33188,
+        "mtime_ns": 1777362604000000000,
+        "nlink": 1,
+        "size": 880,
+        "uid": 501
+      }
+    }
+  ],
+  "kind": "O20 bounded plan FIX R2 actual immutable inputs",
+  "old_R1_authority_files": {
+    "inputs.json": {
+      "byte_count": 161199,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/inputs.json",
+      "sha256": "b2124e1d591114aa03483525d11c8daceaa2013bd5a5afa7327fbfb518cb1554",
+      "stat": {
+        "ctime_ns": 1795385112955957309,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106487611,
+        "mode": 33060,
+        "mtime_ns": 1795385112955947809,
+        "nlink": 1,
+        "size": 161199,
+        "uid": 501
+      }
+    },
+    "plan.md": {
+      "byte_count": 21144,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/plan.md",
+      "sha256": "0cdc7628cef59e9b75de78af46c976f1797438d39d9009d4986e527e14429e96",
+      "stat": {
+        "ctime_ns": 1795385112956258602,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106487612,
+        "mode": 33060,
+        "mtime_ns": 1795385112956250727,
+        "nlink": 1,
+        "size": 21144,
+        "uid": 501
+      }
+    },
+    "symbol-map.json": {
+      "byte_count": 2079419,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/symbol-map.json",
+      "sha256": "7a0b9a434beed3a700d3d643a426d5b639837a46fa132389a487a57a016845b3",
+      "stat": {
+        "ctime_ns": 1795385112949729149,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106487609,
+        "mode": 33060,
+        "mtime_ns": 1795385112949701482,
+        "nlink": 1,
+        "size": 2079419,
+        "uid": 501
+      }
+    },
+    "type-decisions.json": {
+      "byte_count": 211513,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/type-decisions.json",
+      "sha256": "6fc68d532f21ceb46bb0688bf3affedea68774b7fa2b653fd7d26936ab82e5b2",
+      "stat": {
+        "ctime_ns": 1795385112953490962,
+        "dev": 16777232,
+        "flags": 64,
+        "gid": 20,
+        "ino": 106487610,
+        "mode": 33060,
+        "mtime_ns": 1795385112953475878,
+        "nlink": 1,
+        "size": 211513,
+        "uid": 501
+      }
+    }
+  },
+  "old_stops_and_failures": "all old R1/A/E40/raw/pins and0/2/1 review remain immutable; new plan is not accepted yet",
+  "preparation_observation": "A read-only alias AST assertion initially assumed traversal order of list/dict nodes; corrected by matching exact Name list/dict, no files or target execution before correction.",
+  "qualified_N5_e9_exact_unchanged": {
+    "byte_count": 23059,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+    "sha256": "e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc",
+    "stat": {
+      "ctime_ns": 1795362144608964032,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106433399,
+      "mode": 33060,
+      "mtime_ns": 1795362144608950198,
+      "nlink": 1,
+      "size": 23059,
+      "uid": 501
+    }
+  },
+  "reference_R8_import_section_only": {
+    "byte_count": 28424,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/r8/stable-source-export-operation-aggregate-fix-plan-r4/plan.md",
+    "sha256": "975888928cba1551de2e039c1d2f5376d881aeb5a7e3562a91e2929c7ecb6e0f",
+    "stat": {
+      "ctime_ns": 1795385269102132468,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106488608,
+      "mode": 33060,
+      "mtime_ns": 1795385269102119426,
+      "nlink": 1,
+      "size": 28424,
+      "uid": 501
+    }
+  },
+  "review": {
+    "byte_count": 11560,
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-review-r1.md",
+    "sha256": "678246955aab7c6370395ac51c43d699964b3ce120d3f695bf223260532c4519",
+    "stat": {
+      "ctime_ns": 1795385649452952136,
+      "dev": 16777232,
+      "flags": 64,
+      "gid": 20,
+      "ino": 106489165,
+      "mode": 33060,
+      "mtime_ns": 1795385649452939677,
+      "nlink": 1,
+      "size": 11560,
+      "uid": 501
+    }
+  },
+  "unchanged_scope": {
+    "C1_fields": 8,
+    "combined_bindings": 593,
+    "future_E_count": 51,
+    "future_final_count": 52,
+    "missing_diagnostics": 604,
+    "new_owners": 220,
+    "source_allowlist": 49,
+    "type_diagnostics": 141
+  }
+}
