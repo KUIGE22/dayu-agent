@@ -1,0 +1,22 @@
+{
+  "type": "controller-B1-aggregate-accepted-local-only",
+  "base": "505c4338d25640d2d37efc399d8a510443992cd3",
+  "accepted_slice": "15d40ba2de05222f32f89af8185f800dd6bbb2ef",
+  "accepted_slice_tree": "84aff95299a1affc9d645af925658ece6c4d18ff",
+  "aggregate_report": "docs/reviews/b1-isolated-install-recovery-acl-20261122/aggregate-review-r1.md",
+  "aggregate_sha256": "a24d779da290f2fd87bdfd97754abb3504185f76988425f43581a90fbf89def7",
+  "open_HML": [
+    0,
+    0,
+    0
+  ],
+  "native_scope": "B1 component 16 passed / 0 failed / 0 skipped; original issuer/no-send complete suites not separately rerun",
+  "native_acceptance_sha256": "551eb59256d0a18ab1c7994c42f2d552950ff9caefd41809bface97c00ccf8f0",
+  "cosmetic_exception_sha256": "bbad89c10437aadb2bf20068e453c9750e96893afda09a85e76459f9e2bbe769",
+  "source_unchanged": true,
+  "residuals_owner_and_destination": "aggregate-review-r1.md Residual Risk; controller and original successor unit owners",
+  "local_gate": "ready-to-open-draft-PR; no external action authorized or requested",
+  "full_goal_complete": false,
+  "Host_A2_or_peer_qualification": false,
+  "O20_four_writes_implemented": false
+}
