@@ -1,0 +1,100 @@
+{
+  "native_receipt_sha256": "5e62ef72d47934e9c23e3d92c00027094eb41970568f123564423fd7d7d976ed",
+  "raw_login_evidence": {
+    "reader": [
+      "staged_o20_job_recovery",
+      "staged_o20_job_recovery",
+      82,
+      "dayu_shadow_v6_52592e95f7128",
+      24054
+    ],
+    "relay": [
+      "staged_o20_host_relay",
+      "staged_o20_host_relay",
+      83,
+      "dayu_shadow_v6_52592e95f7128",
+      24053
+    ]
+  },
+  "login_evidence_sha256": "6d85f4e16bac1c925d53227b047daf01acf54e5c910a484610def4fbcaa9c79d",
+  "login_evidence_path": "basetemp/test_registration_acl_and_reco0/native-login-evidence.json",
+  "three_witnesses": {
+    "column_update": {
+      "path": "basetemp/test_install_rejects_existing_0/existing-acl-install-rejection.json",
+      "sha256": "ef4de7fc17474b61e5b13e59f60596d3a1c99753cef4195498e4dcc56ddb1606",
+      "observation": {
+        "both_roles_and_schema_absent": true,
+        "case": "column_update",
+        "effective_permissions": [
+          "B1_ACL_WITNESS staged_o20_host_relay 24062 1 0 0 0",
+          "B1_ACL_WITNESS staged_o20_job_recovery 24063 1 0 0 0"
+        ],
+        "fixture_table_oid": 24053,
+        "q29_oid": 18425,
+        "role_oids": {
+          "staged_o20_host_relay": 24062,
+          "staged_o20_job_recovery": 24063
+        },
+        "same_original_guards": true,
+        "same_preexisting_acls": true,
+        "server_diagnostic": [
+          "55000",
+          "B1_INSTALL_ACL_INVALID"
+        ]
+      }
+    },
+    "table_select": {
+      "path": "basetemp/test_install_rejects_existing_1/existing-acl-install-rejection.json",
+      "sha256": "4b794b36c4f3bbb7b02a190f54cba22c127f69945f302ba88655bf677f0bf38d",
+      "observation": {
+        "both_roles_and_schema_absent": true,
+        "case": "table_select",
+        "effective_permissions": [
+          "B1_ACL_WITNESS staged_o20_host_relay 24062 0 0 1 0",
+          "B1_ACL_WITNESS staged_o20_job_recovery 24063 0 0 1 0"
+        ],
+        "fixture_table_oid": 24053,
+        "q29_oid": 18425,
+        "role_oids": {
+          "staged_o20_host_relay": 24062,
+          "staged_o20_job_recovery": 24063
+        },
+        "same_original_guards": true,
+        "same_preexisting_acls": true,
+        "server_diagnostic": [
+          "55000",
+          "B1_INSTALL_ACL_INVALID"
+        ]
+      }
+    },
+    "sequence_usage": {
+      "path": "basetemp/test_install_rejects_existing_2/existing-acl-install-rejection.json",
+      "sha256": "9389f655e561b19c94d2af17ad9099941447db2b8b039007d9463719366ea002",
+      "observation": {
+        "both_roles_and_schema_absent": true,
+        "case": "sequence_usage",
+        "effective_permissions": [
+          "B1_ACL_WITNESS staged_o20_host_relay 24062 0 0 0 1",
+          "B1_ACL_WITNESS staged_o20_job_recovery 24063 0 0 0 1"
+        ],
+        "fixture_table_oid": 24053,
+        "q29_oid": 18425,
+        "role_oids": {
+          "staged_o20_host_relay": 24062,
+          "staged_o20_job_recovery": 24063
+        },
+        "same_original_guards": true,
+        "same_preexisting_acls": true,
+        "server_diagnostic": [
+          "55000",
+          "B1_INSTALL_ACL_INVALID"
+        ]
+      }
+    }
+  },
+  "xml_sha256": "cedf3954d11b527972fec0b6994972c1205f331fe2735aa9302bf8203d8c0700",
+  "source_equality_sha256": "6caf6b84a208e2788f80cda7ec9363c17710e78bea2756a6684e28b8c884c11c",
+  "q29_state_fault_injected": false,
+  "first_attempt_preserved_sha256": "7c23323c21011173293c0bff664e3a928326b7235972b1ae8d1073e0dedb9be1",
+  "scope": "B1 fixture rights and rollback only; Host A2, consumer and downstream qualifications remain open."
+}

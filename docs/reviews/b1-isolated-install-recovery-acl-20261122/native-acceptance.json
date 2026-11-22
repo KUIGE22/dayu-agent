@@ -1,0 +1,404 @@
+{
+  "status": "OBSERVED_COMPLETE_PENDING_CONTROLLER",
+  "pytest_exit": 0,
+  "collected_xml_cases": 16,
+  "passed": 16,
+  "skipped": 0,
+  "cases": [
+    {
+      "case": "test_registration_acl_and_recovery",
+      "seconds": "4.195",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_effective_access_and_immutability",
+      "seconds": "3.906",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_admission_lineage_and_revocation",
+      "seconds": "3.844",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_distinct_lock_and_cancel_diagnostics",
+      "seconds": "28.796",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_revocation_lock_order[True]",
+      "seconds": "3.820",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_revocation_lock_order[False]",
+      "seconds": "3.877",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_concurrent_next_admission",
+      "seconds": "3.880",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_scoped_missing_parent_and_denial_priority",
+      "seconds": "3.871",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_b1_install_denials_and_ddl_rollback",
+      "seconds": "3.721",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_recreated_reader_oid_is_denied",
+      "seconds": "3.898",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_refusal_precedes_business_lock",
+      "seconds": "3.913",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_concurrent_first_admission",
+      "seconds": "3.866",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_growing_floor_needs_independent_fixture_observation",
+      "seconds": "3.766",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_install_rejects_existing_public_data_privileges[column_update]",
+      "seconds": "3.760",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_install_rejects_existing_public_data_privileges[table_select]",
+      "seconds": "3.734",
+      "result": [
+        "passed"
+      ]
+    },
+    {
+      "case": "test_install_rejects_existing_public_data_privileges[sequence_usage]",
+      "seconds": "3.552",
+      "result": [
+        "passed"
+      ]
+    }
+  ],
+  "reports": [],
+  "diagnostic_files": [
+    {
+      "path": "basetemp/test_admission_lineage_and_rev0/admission-manifest.json",
+      "sha256": "cbfe64f6e1c78573464ce4505444ab41c905566a953487207f59d0ce38d43a6d",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_admission_lineage_and_rev0/post-install-catalog.json",
+      "sha256": "8dbce4c01eb349659505a3658afa8ed125c26b2dc2457e0cfaa6e69fddb3a4c7",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_admission_lineage_and_rev0/pre-install-catalog.json",
+      "sha256": "38abec17dc818dcc4abb8dcca0f9616e1869b0eb0269ee81a4ffdb24d5eab0aa",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_admission_lineage_and_rev0/scope-manifest.json",
+      "sha256": "f9e02774b11e91f0dfd915e1b4294cb08650921abc0c5f982fc3d22b8f050e39",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_concurrent_first_admissio0/admission-manifest.json",
+      "sha256": "1ee7093e3d9731e91a71d5e4a9cc4915af16a1e979e6dbec3871e7891b3602bf",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_concurrent_first_admissio0/post-install-catalog.json",
+      "sha256": "65b540f903e3f89ad18b6565ea9aa4aafdcfa57ef13432665b65f6f80287692b",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_concurrent_first_admissio0/pre-install-catalog.json",
+      "sha256": "78272ccfacd9053e4c28ed360b391620ad518708c1716382922e711b27e79ec1",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_concurrent_first_admissio0/scope-manifest.json",
+      "sha256": "556d3cc0455d75bd724d15ced706975d22bce6e5abc49c1ce85437babccb9f7e",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_concurrent_next_admission0/admission-manifest.json",
+      "sha256": "ced81cd784ab034dd156c998f56337e09d1be035e65d7715ccc0e9933c442eee",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_concurrent_next_admission0/post-install-catalog.json",
+      "sha256": "960afde727355026edc7f7a0f9cd42b3a561d985ccf97d9e698968e404fe3ff5",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_concurrent_next_admission0/pre-install-catalog.json",
+      "sha256": "4f922536ee7eefac9c6564ac95bd434bf2c242bffa76d47a9c2e1ba0e4dc699b",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_concurrent_next_admission0/scope-manifest.json",
+      "sha256": "4af48b72902372792b68275b516052e99ba83ce8b20f8be754470aa34a0c010b",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_distinct_lock_and_cancel_0/admission-manifest.json",
+      "sha256": "976d41f7906871f0c1eb8c783cdc2b7d5309ea4188987da07299a27293fcbf31",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_distinct_lock_and_cancel_0/post-install-catalog.json",
+      "sha256": "6443afe64511890f8898df59fbfe7dc9ed413640073f07cf9c4519240d9d32cc",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_distinct_lock_and_cancel_0/pre-install-catalog.json",
+      "sha256": "146d179ee6463d8278e9c145e31b27e6433db5c5fa6c3cc97c211c78cdd69c41",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_distinct_lock_and_cancel_0/scope-manifest.json",
+      "sha256": "3d30eb59b377ebc13eb41548c248855ae62d157c3ad2d266b8e2a6c8c8c0faf0",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_effective_access_and_immu0/admission-manifest.json",
+      "sha256": "df377daa5e49db1e04fc0052c4e53e30e0ac50db3d4c64a9390e8f58af85762d",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_effective_access_and_immu0/post-install-catalog.json",
+      "sha256": "7d662dfa36c5b2fff2117e567ae345ba2eb5da6306e6403d5b3099ec2777247c",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_effective_access_and_immu0/pre-install-catalog.json",
+      "sha256": "e18d3b1df4f154345dafad61de9b9f45842552433d41fe309763f2b04d874f47",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_effective_access_and_immu0/scope-manifest.json",
+      "sha256": "4d63cdfa5b30a7484fa032576e8a565ee562c9e84645aa4a3cb83579ad9a4878",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_growing_floor_needs_indep0/admission-manifest.json",
+      "sha256": "05ffcb19407f727c6e9eb8c69b3e926eedbea4bcb229f99396cd5fcdbc423f26",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_growing_floor_needs_indep0/post-install-catalog.json",
+      "sha256": "a5498377fe940143f84c861c972ae8d37745d2bba76981caad9f8c68989c86a6",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_growing_floor_needs_indep0/pre-install-catalog.json",
+      "sha256": "f7ad945b654288f9ac555003d8f75ad59602b894e2785b651257752e1d88942a",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_growing_floor_needs_indep0/scope-manifest.json",
+      "sha256": "4bd8fc9231dff88a04f432e80ac791c55997b60caaf9a911007198280e2ef29f",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_install_rejects_existing_0/existing-acl-install-rejection.json",
+      "sha256": "ef4de7fc17474b61e5b13e59f60596d3a1c99753cef4195498e4dcc56ddb1606",
+      "bytes": 446
+    },
+    {
+      "path": "basetemp/test_install_rejects_existing_1/existing-acl-install-rejection.json",
+      "sha256": "4b794b36c4f3bbb7b02a190f54cba22c127f69945f302ba88655bf677f0bf38d",
+      "bytes": 445
+    },
+    {
+      "path": "basetemp/test_install_rejects_existing_2/existing-acl-install-rejection.json",
+      "sha256": "9389f655e561b19c94d2af17ad9099941447db2b8b039007d9463719366ea002",
+      "bytes": 447
+    },
+    {
+      "path": "basetemp/test_recreated_reader_oid_is_d0/admission-manifest.json",
+      "sha256": "2192fdde466f1ce037840be4312257783e4c20d17cbcebbe111ba133683e237c",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_recreated_reader_oid_is_d0/post-install-catalog.json",
+      "sha256": "da274a777a45d2a397def106c5336d659f2cb3e4fb44067b071c4a62433f6cbf",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_recreated_reader_oid_is_d0/pre-install-catalog.json",
+      "sha256": "3c202b0d5ad8bfb1501b95ae561ad32ce84ada59f2b51975ec5b509b8bfe2457",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_recreated_reader_oid_is_d0/scope-manifest.json",
+      "sha256": "cbcc9bae68b83b8bf21014f1459bdd67495df84274b5c08fdbfc32149465eceb",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_refusal_precedes_business0/admission-manifest.json",
+      "sha256": "8ad16a3f883af91637ad6c1e61349a674d57243955de80dca5bee4b68d18edc2",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_refusal_precedes_business0/post-install-catalog.json",
+      "sha256": "a40f262aed10fd1b7b5eb4478fc091d6738c361873ce9fa9b8c2d94ddbeed4e6",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_refusal_precedes_business0/pre-install-catalog.json",
+      "sha256": "14ef8771723c60edd9b4e0eb2f4f3eeb4d16ae362fd1453c71563384825711fe",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_refusal_precedes_business0/scope-manifest.json",
+      "sha256": "a481b5a953ca9dfc3d61b4872c315a66305e06afa5e67b41e3385fa1b605ac89",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_registration_acl_and_reco0/admission-manifest.json",
+      "sha256": "358cfb1435e58def03acd8763383b36b972ed0ade9484e9a6757f04ea306e845",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_registration_acl_and_reco0/native-login-evidence.json",
+      "sha256": "6d85f4e16bac1c925d53227b047daf01acf54e5c910a484610def4fbcaa9c79d",
+      "bytes": 213
+    },
+    {
+      "path": "basetemp/test_registration_acl_and_reco0/post-install-catalog.json",
+      "sha256": "18503acd31dcbd1f40c68573ab86070277ce9afb83bf62aefa39770d74ad759a",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_registration_acl_and_reco0/pre-install-catalog.json",
+      "sha256": "982ea1547799f83b564384919da8d373622134bdcabc6f4323e0cf839ae57393",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_registration_acl_and_reco0/scope-manifest.json",
+      "sha256": "62df0105447d0c0102f6d6008f8d894f42a407d10aaefe5916e8c821e5a980f6",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Fal0/admission-manifest.json",
+      "sha256": "78ad252db6720a604204ff3b412d565ffeba8ef88889d210e57e6411ef56f327",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Fal0/post-install-catalog.json",
+      "sha256": "c8cf86b963b1906d9f8ed4b92b865cb247f9ae129e3c603380446fd362a09808",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Fal0/pre-install-catalog.json",
+      "sha256": "23ab8a481b41d4bf617c3cb6501b486a89717143b3f932f1f2c6bd0603665142",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Fal0/scope-manifest.json",
+      "sha256": "8a69705534dd875498c7eb3b7784e81b3117ba664ec1b03ddca86d6978dc456b",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Tru0/admission-manifest.json",
+      "sha256": "1b702a96d43f639771b11622408f62929a48aa1ca9fdb251547235a4a0d0e267",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Tru0/post-install-catalog.json",
+      "sha256": "bd9b1b8908b549b158fd946c9e3a911e108db7af2b8d76b76015b88ba2917bfe",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Tru0/pre-install-catalog.json",
+      "sha256": "8ab01e3ef4952c75fe90ca147a62602116aef8903dbd2f212ad7821e6c286db0",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_revocation_lock_order_Tru0/scope-manifest.json",
+      "sha256": "14cf4a89afebaea6e279273cc1f8b2959530660a097b09c3c261eb2338e6d5f8",
+      "bytes": 271
+    },
+    {
+      "path": "basetemp/test_scoped_missing_parent_and0/admission-manifest.json",
+      "sha256": "ec050977d9238d39a46084dad62ca5ec85edde3c05478459e998e2831fcf4c47",
+      "bytes": 1056
+    },
+    {
+      "path": "basetemp/test_scoped_missing_parent_and0/post-install-catalog.json",
+      "sha256": "89772c6649d2feb1ae736c3a262672a9464fd392bcc07527aaba6ef9e0297427",
+      "bytes": 35475
+    },
+    {
+      "path": "basetemp/test_scoped_missing_parent_and0/pre-install-catalog.json",
+      "sha256": "0181b39aef391e030ba13000fc22d314f465fa071a8773f7c30e7e90c5c1358d",
+      "bytes": 14986
+    },
+    {
+      "path": "basetemp/test_scoped_missing_parent_and0/scope-manifest.json",
+      "sha256": "b88370031533cec00ad49fd1e4ec3f5d5f5f4ebcde690bcf495d07078902483c",
+      "bytes": 271
+    }
+  ],
+  "xml_sha256": "cedf3954d11b527972fec0b6994972c1205f331fe2735aa9302bf8203d8c0700",
+  "raw_log_sha256": "761b289842444dc5d20d60cf43539e62392d67798c411733a166d6d46090c9ed",
+  "source_pre": "6caf6b84a208e2788f80cda7ec9363c17710e78bea2756a6684e28b8c884c11c",
+  "source_post": "6caf6b84a208e2788f80cda7ec9363c17710e78bea2756a6684e28b8c884c11c",
+  "sources_identical": true,
+  "resource_pre": {
+    "containers": "",
+    "networks": ""
+  },
+  "resource_post": {
+    "containers": "",
+    "networks": ""
+  },
+  "resources_returned": true,
+  "events_sha256": "8bce9b36c3423a31570706def70c3568a1a8e30ea74d42e3287501d12b8f5d51",
+  "attempts": 1,
+  "actual_Q29_state_fault_injected": false,
+  "host_A2": false,
+  "consumer_four_writes": false,
+  "full_goal_complete": false
+}
