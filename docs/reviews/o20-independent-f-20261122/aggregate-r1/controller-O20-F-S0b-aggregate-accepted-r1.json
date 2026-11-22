@@ -1,0 +1,37 @@
+{
+  "gate": "accepted aggregate deepreview",
+  "review": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-independent-f-S0b-aggregate-review-r1.md",
+    "sha256": "b6588ac98730f8a8f4d79f105b7660a6a3b648aa89e9188c7c08ab5a5b8900a2",
+    "stat9": [
+      16777232,
+      106439971,
+      501,
+      20,
+      33060,
+      1,
+      7359,
+      1795365163987457082,
+      1795365163987473415
+    ],
+    "flags": 64
+  },
+  "accepted_base": "8245e38747bf277d46fecb44dbaa03d85361b28f",
+  "accepted_HEAD": "99588af4670f3e82198ed2b83257e069f1e66b5e",
+  "accepted_tree": "ace4e33957f225b8240ec0366294bc36e54269fb",
+  "open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "scope": "217 paths candidate S0b store/test/validation evidence only",
+  "local_readiness": true,
+  "external_push_PR_merge_authorized": false,
+  "next_gate": "S1 original-F decoder/origin contract prerequisites G1/G2; S2 original trusted owner deployment G3, separate approved plan required",
+  "residual_owners": {
+    "Root source integration": "G1 original Host/A2 relay exact source-backed ABI; G2 history closure export/canonical decoder",
+    "Root deployment": "G3 native trusted opener/profile UID/OID permissions",
+    "business integration": "O20 atomic four writes/Q32/full same cohort"
+  },
+  "whole_goal_complete": false
+}
