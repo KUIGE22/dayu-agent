@@ -1,0 +1,23 @@
+{
+  "gate": "narrow plan fix only",
+  "source_review": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-review-r1.md",
+  "source_review_sha256": "c9387bbdee166827fd6fa6c6d4909c292a3e549888c3cea33d264d41d3f30fdf",
+  "decisions": {
+    "M-O20-F-PLAN-01": "accepted",
+    "M-O20-F-PLAN-02": "accepted"
+  },
+  "allowed_new_docs": [
+    "qa/o20-canonical-f-decoder-plan-r1/plan-r2.md",
+    "qa/o20-canonical-f-decoder-plan-r1/actual-inputs-r2.json",
+    "qa/o20-canonical-f-decoder-plan-r1/fix-r2.md"
+  ],
+  "requirements": [
+    "M01 exact intrinsic relation authority.issued <= NO_IO.committedUTC <= SEND.committedUTC < authority.expiry plus original scalarUTC limits; no realtimeClock/lease/Host call. Error code/block/firsterror order explicit. Synthetic issued-1 reject, issued equality pass, expiry equalityreject all re-encode original Body/leaf/hashes so rejection attributable to time relation.",
+    "M02 existing controller/test explicitly prerequisite within A; A final8codefiles (fiveexisting+codecaccess test+controller/test), B final10(+decoder/test). No newframework or upstreamcodec behavior.",
+    "A initial baseline only currentoriginalcodec dependencies, no not-yet-Bcandidate import; B guard adds actualcandidate. Enumerate each stage precise sourceguard/strict include+actualcounts/pytest/newsource coverage line ANDbranch>=80 excluded0, controller/test available and frozen before any required tool execution. Explain baseline-stage scope if differs from finalA8; no fake constantcount.",
+    "Keep all six renamebodies/callers/5existingfile limit, original semantic vectors/importeffecttrap/noAny/object/cast/ignore/compatwrapper, actualstrict0 requirements and baselinefailureSTOP. No oldHost/sqliteapps runtime or unrelated3491/444/47/68 reruns.",
+    "Full canonical8blocks271796/12fields91B/data/auth split unchanged except missing originaltimebound. G1/G2/G3/4writes/Q32/fullcohort remainopen; originalpeerSTOP unchanged.",
+    "OldR1/report/pins unchanged; create only newplanningdocs with emptyFD64-beforebody/444/fsyncfileparent/independentfullread. No implementation/import/parser/tests/Host/DB/VM/peer/network/worktree/index/commit. Stop for independentrereview."
+  ],
+  "whole_goal_complete": false
+}
