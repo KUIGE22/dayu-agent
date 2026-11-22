@@ -1,0 +1,49 @@
+{
+  "accepted_scope": "Private S0a typed candidate codec and S0b own-temp finite FS algorithm exact contracts. Not full independent F store or authenticated history loader. Separate assigned slice GO required.",
+  "artifact_pins": {
+    "controller-O20-F-architecture-direction-and-contract-planning-go.json": "04857df839cd2f77d75a0e91214f790f3d734a0cdfb93ec78611da15e305c2a7",
+    "controller-O20-F-contract-M1-M2-fix-decisions-go.json": "424befb4ffd172fd8e468166241e1443f196a19d9a9a23d1497d1f22db324e8c",
+    "qa/o20-independent-f-contract-refinement-plan-r1/actual-inputs-r2.json": "349bcd8e030757cdfeed30f601681bf4f985a73770807be8f98611a0fd251053",
+    "qa/o20-independent-f-contract-refinement-plan-r1/fix-r2.md": "54f3e545739e7e1b86563c0ba797e1990bd7abc871e3685e63743ca2a6863d19",
+    "qa/o20-independent-f-contract-refinement-plan-r1/plan-r2.md": "8e6479251c6fb3d94f9a4c760203d612e85359dd81054c6af2b515ee1e92f149",
+    "qa/o20-independent-f-contract-refinement-plan-rereview-r2.md": "0dbae25c7433fa3ff48452ccdb055e4f9a4f53e3bb509c93a933457826b5dc7a",
+    "qa/o20-independent-f-contract-refinement-plan-review-r1.md": "7eee3aaaa57303c80b83e6efce4d815502ea7886cb91efa8ccd06c1019b73b0d"
+  },
+  "authority": "Original Q pinned files; Git0644 byte-identical archival copies separate inode and not physical source authorities.",
+  "baseline": "dbfb970689f704d570fd18635105e7b8b842f6cb",
+  "branch": "codex/o16-o20-independent-f-20261122",
+  "created_utc": "2026-11-22T10:59:25.990875+00:00",
+  "creation": {
+    "fd": 4,
+    "flags_before_body": 64,
+    "initial_flags": 0,
+    "pid": 37565
+  },
+  "decision": {
+    "M1": "closed in R2: readonly observation never historical durability",
+    "M2": "closed in R2: exact refs and declared-role coverage",
+    "open_H_M_L": [
+      0,
+      0,
+      0
+    ]
+  },
+  "full_goal_complete": false,
+  "gate": "accepted-plan-for-S0a-S0b-finite-components-only",
+  "kind": "controller-accepted-O20-F-S0-component-plan",
+  "not_authorized": [
+    "production F put/history success",
+    "Host/A2/peer qualification retry or alternative",
+    "actual F daemon/socket/root/profile installation",
+    "PG consume four writes/Q32",
+    "runtime/private Host/VM/SSH/Clock/source publication"
+  ],
+  "original_F_271796_12fields_91B_binding_unchanged": true,
+  "remaining_hard_prerequisites": {
+    "G1": "Actual original trusted B2 authenticated same-session F delivery exact ABI/evidence absent; original peer STOP unchanged.",
+    "G2": "Actual required Host/install/origin/floor/full closure and accepted exact exporter/offline verifier ABI absent.",
+    "G3": "Actual formal deployment/profile/root/socket/UID/GID/OID/DB identities and acceptance absent."
+  },
+  "source5_original90_guard_receipt_sha256": "c2403a3a78a1dae1556e123c52127d7c90f5e1e98b4a99d2715188b1ce53df85",
+  "worktree": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-worktree-20261122"
+}
