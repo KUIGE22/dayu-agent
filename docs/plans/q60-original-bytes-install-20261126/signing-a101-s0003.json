@@ -1,0 +1,143 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a101:s0003",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          10199,
+          10245
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._project_staged_o29_treatment_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            1096,
+            18028
+          ],
+          "sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a101:s0003",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          10424,
+          10468
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._read_staged_o29_assessment_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            1096,
+            18028
+          ],
+          "sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a101:s0003",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0011",
+    "a015:p0012",
+    "a015:p0013",
+    "a015:p0014",
+    "a015:p0015",
+    "a015:p0024",
+    "a015:p0025",
+    "a015:p0041",
+    "a015:p0042",
+    "a015:p0043",
+    "a015:p0067",
+    "a015:p1456",
+    "a015:p1475",
+    "a015:p1476",
+    "a101:s0001",
+    "a101:s0002",
+    "a102:s0001",
+    "a000:s1481",
+    "a000:s1791",
+    "a000:s1794"
+  ],
+  "source": {
+    "asset_bytes": 42081,
+    "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+    "kind": "original_byte_selector",
+    "selector": [
+      1096,
+      18028
+    ],
+    "sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73",
+    "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+  },
+  "source_sha256": "a205c7b4b09194ab7ef92e0deb566f095ed4ef3236670ac8c735f351076c9f73",
+  "status": "待交付",
+  "target": "function:dayu_platform._staged_o26_proposal_expected_v1(dayu_platform.quant_decision_batches,pg_catalog.text,pg_catalog.timestamptz,pg_catalog.bool)"
+}

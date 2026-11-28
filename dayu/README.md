@@ -1351,3 +1351,31 @@ sequenceDiagram
 - `Service` 直接构造 `AsyncAgent`
 
 那通常说明边界已经偏离当前架构。
+
+O20 首 SEND 的跨存储边界保持相同分层：Host 提交后冷读只交付公共事实；Service 将其与独立登记、
+原路由核对后交给 relay 仓储，确认不可变投影已提交或精确重放后，才调用原治理消费写员。
+Service 不持 SQL、Engine 或 DSN，Host 不依赖投资存储。relay 与消费提交未知分别通过原输入换连接重放、
+原操作只读恢复处理；没有确认时停止，不补造新操作或授予额外 ACL。原消费写员由上层按窄协议注入，
+该接口不提供绕过原 owner-only 消费准入的生产登录。
+
+真人会话同样不由公开可构造的主体或普通 bearer 自报：Service 的独立 authority adapter 验证单个已配置
+OIDC issuer、固定 RS256 签名与完整动作挑战，每次新取 JWKS 和断言状态；存储只接收摘要化的验证事实。
+owner 预置 subject 绑定，独立 verifier 登录登记会话，原 app 在原 Q60 授权内原子写确认和动作历史。
+M3 经 init 的独立 Alembic 组件安装：接受原 `0008_candidate_intake`，也接受经原 F0 协议完整核验的
+`0010_agent_run_outcomes` 真实 I 前沿；不改原平台版本，不采纳仅有同名 head 的数据库。
+后者必须具备 owner anchor、真实 P/B/F/E/I、持久 attempt 及逐项相符的实库目录。
+M3 版本表位于 `dayu_human_session_v1.alembic_version`，其组件根为 `0009_human_sessions`；安装不依赖 Q60/Q68/Q69。
+M3 不向原平台新增表、函数、权限或跨 schema FK；仅 owner 可调用的映射入口显式核验原 actor。
+登记和提交时探测原 Q60 表/函数、核对原 writer 权威和完整输入/简报版本摘要，缺失或漂移即拒绝，不补造目标。
+schema 安装和 adapter 存在都不会自动启用 UI 或 production composition，也不证明完整 Q60 已具备正式部署路径。
+
+真人配置完整启用后，ordinary/queue startup 的同一 provider 增加 `human_decisions`，默认组合仍是原四项。
+配置与 provider/DSN 形状先于任何 queue/Host/Fins/PG 副作用校验；保留 S3 只读准入先行，实际 app/verifier 身份和同库只读准入
+先于 Fins 工作区恢复与 Host 构造。app 引擎复用原平台 owner，独立 verifier 与 HTTP client 由同一个生命周期栈逆序关闭。
+业务 Service 只持 authority/仓储协议，不持 engine/session 或进程内授权缓存。
+`challenge → verify → record` 分离验证登记和原子动作：数据库在任何原业务写入前逐字段比较独立 verifier 持久事实，公开 DTO 和普通 bearer 本身不能伪造该事实。
+重验同断言返回原核验时刻，不延长有效期；同操作的新挑战追加不可变替代关系，旧未决会话不能再提交，过期不锁死操作。
+进程重启可携原已登记事实继续 `record`，已提交历史经 `read` 核验；不重新签发或静默更换 operation/session。
+OIDC 新鲜度只按非未来且至多五分钟的 `iat`，不把历史登录 `auth_time` 当作本次签发；会话截止为 token 与挑战截止的较早值。
+独立 `prepare_human_decision_runtime(environment)` 装配同一套 Service，不启动 Host/Fins/Redis，不安装 schema；调用方必须关闭返回 owner。
+这不代表 O20 生产消费已接通：Host 冷读出口与 relay/consume 编排已有局部验证，但生产写员/调用者装配仍未完成。

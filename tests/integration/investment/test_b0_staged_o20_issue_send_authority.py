@@ -189,7 +189,8 @@ def _install_issuer(admin: Engine, *, original_writers: bool = True) -> None:
 def _seed_case(
     admin: Engine, app: Engine, *, timeout_ms: int = 5_000, bounded_lease: bool = False,
     deadline_seconds: int = 120, seed_bound: bool = True, seed_hold: bool = True, legacy: bool = False,
-    later_history: bool = False,
+    later_history: bool = False, seed_research_source: Callable[[Connection, Row, Row], None] | None = None,
+    open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None = None, existing_tenant: UUID | None = None,
 ) -> _IssueCase:
     """从原真实租户 Job/ARC 生成合成 BOUND 前驱和真领取。
 
@@ -203,20 +204,43 @@ def _seed_case(
         seed_hold: 是否准备原 HOLD 分录。
         legacy: 保留不活动的合成历史 ARC 初始形状。
         later_history: 保留可验证的真实后继尝试。
+        seed_research_source: 在绑定前补齐同一单元的合成研究来源。
+        open_portfolio: 可选原生开仓写入器。
+        existing_tenant: 在既有租户下建立独立实验。
     Returns:
         保存了真实领取的发行测试场景。
     Raises:
         AssertionError: 任一原始前驱、物理形状或实际领取不正确。
     """
-    portfolio, opening = genesis._parents_and_genesis(admin)
+    portfolio, opening = genesis._parents_and_genesis(admin, existing_tenant=existing_tenant)
     tenant = portfolio["tenant_id"]
     assert type(tenant) is UUID
     with admin.begin() as conn:
         phase.snapshots._set_tenant(conn, tenant)
         genesis._insert(conn, genesis._PORTFOLIO, portfolio)
-        genesis._insert(conn, genesis._RECEIPT, opening)
+        if open_portfolio is None:
+            genesis._insert(conn, genesis._RECEIPT, opening)
+        else:
+            portfolio, _ = open_portfolio(conn, portfolio)
         unit, _ = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
+        if seed_research_source is not None:
+            seed_research_source(conn, portfolio, unit)
         phase._set_batch_phase(conn, unit, "FROZEN")
+    return _bind_issue_case(
+        admin, app, unit, timeout_ms=timeout_ms, bounded_lease=bounded_lease,
+        deadline_seconds=deadline_seconds, seed_bound=seed_bound, seed_hold=seed_hold,
+        legacy=legacy, later_history=later_history,
+    )
+
+
+def _bind_issue_case(
+    admin: Engine, app: Engine, unit: Row, *, timeout_ms: int = 5_000, bounded_lease: bool = False,
+    deadline_seconds: int = 120, seed_bound: bool = True, seed_hold: bool = True, legacy: bool = False,
+    later_history: bool = False,
+) -> _IssueCase:
+    """参数为隔离引擎、原单元与租约/绑定选项；返回原研究 Job 的签发申请；构造或谱系失配时抛异常。"""
+    tenant = unit["tenant_id"]
+    assert isinstance(tenant, UUID)
     if bounded_lease:
         # 仅用已准入的原描述符取得短租约和历史尝试。测试不运行续接 worker。
         synthetic_source = uuid4()

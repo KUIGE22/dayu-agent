@@ -1,0 +1,22 @@
+{
+  "targeted_module": {
+    "errors": 0,
+    "warnings": 0
+  },
+  "full": {
+    "filesAnalyzed": 1473,
+    "errorCount": 305,
+    "warningCount": 0,
+    "informationCount": 0,
+    "timeInSec": 84.494
+  },
+  "baseline_excluding_only_new_module": {
+    "filesAnalyzed": 1472,
+    "errorCount": 305,
+    "warningCount": 0,
+    "informationCount": 0,
+    "timeInSec": 67.469
+  },
+  "diagnostics_identical": true,
+  "added_diagnostics": 0
+}

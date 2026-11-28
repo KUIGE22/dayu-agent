@@ -118,11 +118,43 @@ def _commit_policy(
     assert {row["artifact_id"]: row for row in rows} == {row["artifact_id"]: row for row in published}
 
     locator = {**scope, **o08._artifact_locator(plan.aggregate)}
+    sealed_at, = (
+        row["sealed_at"] for row in rows if str(row["artifact_id"]) == str(locator["artifact_id"])
+    )
+    assert isinstance(sealed_at, datetime)
+    # Give the isolated VM clock room to recover after a sampled 181 ms backward step.
+    approval_floor = sealed_at + timedelta(milliseconds=250)
     with monkeypatch.context() as patch:
         patch.setattr(reviewers, "_ROLE", o08._REVIEWER)
         with reviewers._reviewer(admin) as reviewer, reviewer.begin() as conn:
             v6._tenant(conn, locator)
+            conn.execute(text("""
+                SELECT pg_catalog.pg_sleep(
+                    greatest(0, least(2, extract(epoch FROM
+                        (CAST(:floor AS timestamptz) - pg_catalog.clock_timestamp()))))
+                )
+            """), {"floor": approval_floor})
+            assert conn.execute(text("""
+                SELECT pg_catalog.clock_timestamp() >= CAST(:floor AS timestamptz)
+            """), {"floor": approval_floor}).scalar_one() is True, "O08 fixture database clock did not catch up"
             assert conn.execute(o08._APPROVE, plan.approval).rowcount == 1
+    with admin.begin() as conn:
+        timing = conn.execute(text("""
+            SELECT a.created_at, a.sealed_at, review.approved_at,
+                   encode(sha256(a.inline_bytes), 'hex') = review.aggregate_raw_sha256,
+                   encode(sha256(a.producer_receipt_bytes), 'hex') =
+                       (review.aggregate_identity->>'producer_receipt_sha256')
+            FROM dayu_o08_policy_source.approvals_v1 review
+            JOIN dayu_platform.quant_artifacts a ON (a.tenant_id, a.artifact_id, a.artifact_version)
+                = (review.tenant_id, :artifact_id, :artifact_version)
+            WHERE (review.tenant_id, review.policy_snapshot_id, review.policy_snapshot_version)
+                = (:tenant_id, :policy_snapshot_id, :policy_snapshot_version)
+        """), locator).one()
+        created_at, sealed_at, approved_at, raw_matches, receipt_matches = timing
+        assert created_at <= sealed_at <= approved_at, (
+            f"O08 aggregate created_at={created_at!s}, sealed_at={sealed_at!s}, approved_at={approved_at!s}"
+        )
+        assert raw_matches is True and receipt_matches is True, "O08 aggregate bytes differ from approved digests"
     with system.staged_system_engine(admin) as executor:
         with executor.execution_options(isolation_level="REPEATABLE READ").begin() as conn:
             v6._tenant(conn, locator)

@@ -99,6 +99,10 @@ from dayu.investment.storage.postgres_schedules import PostgresScheduleStore
 from dayu.investment.storage.postgres_sources import PostgresSourceSyncRepository
 from dayu.investment.storage.postgres_workspace_import import PostgresWorkspaceImportRepository
 from dayu.services._shadow_execution_worker import ShadowExecutionWorkerGateway
+from dayu.services._human_decision_preparation import (
+    PreparedHumanDecisionRuntime, admit_human_decisions, build_human_decision_runtime,
+)
+from dayu.services.human_decision_service import HUMAN_DECISION_SERVICE_NAME
 from dayu.services._shadow_settlement_worker import ShadowSettlementWorkerGateway
 from dayu.services.concurrency_lanes import SERVICE_DEFAULT_LANE_CONFIG
 from dayu.services.conversation_policy_reader import ConversationPolicyReader
@@ -643,6 +647,7 @@ class _PlatformPreparation:
     session_factory: sessionmaker[Session]
     identity_repository: PostgresIdentityRepository
     identity_service: InvestmentIdentityService
+    human_decisions: PreparedHumanDecisionRuntime | None = None
 
 
 def _prepare_production_platform_dependencies(
@@ -666,6 +671,7 @@ def _prepare_production_platform_dependencies(
         PlatformSettingsError: DSN 环境变量缺失或为空时抛出。
     """
 
+    human_admission = admit_human_decisions(settings, os.environ)
     dsn = _read_postgres_dsn(settings)
     engine: Engine | None = None
     try:
@@ -678,6 +684,8 @@ def _prepare_production_platform_dependencies(
             source_repository=repository,
             owned_engine=engine,
         )
+        human_runtime = (None if human_admission is None
+                         else build_human_decision_runtime(human_admission, application=engine))
     except PlatformCompositionError:
         if engine is not None:
             engine.dispose()
@@ -691,6 +699,7 @@ def _prepare_production_platform_dependencies(
         session_factory=session_factory,
         identity_repository=repository,
         identity_service=service,
+        human_decisions=human_runtime,
     )
 
 
@@ -798,6 +807,7 @@ def _build_production_services_provider(
         source_service=source_service,
         job_service=job_service,
         schedule_service=schedule_service,
+        human_decisions=preparation.human_decisions,
     )
 
 
@@ -818,6 +828,7 @@ class _ProductionServicesProvider:
         source_service: InvestmentSourcesService,
         job_service: JobService,
         schedule_service: ScheduleService,
+        human_decisions: PreparedHumanDecisionRuntime | None = None,
     ) -> None:
         """初始化 provider。
 
@@ -838,6 +849,7 @@ class _ProductionServicesProvider:
         self._source_service = source_service
         self.job_service = job_service
         self.schedule_service = schedule_service
+        self._human_decisions = human_decisions
 
     def provide_services(self) -> Mapping[str, PlatformServiceProtocol]:
         """返回 production Service 映射。
@@ -852,12 +864,15 @@ class _ProductionServicesProvider:
             无。
         """
 
-        return {
+        services: dict[str, PlatformServiceProtocol] = {
             _INVESTMENT_IDENTITY_SERVICE_NAME: self._identity_service,
             _INVESTMENT_SOURCES_SERVICE_NAME: self._source_service,
             DURABLE_JOBS_SERVICE_NAME: self.job_service,
             DURABLE_SCHEDULES_SERVICE_NAME: self.schedule_service,
         }
+        if self._human_decisions is not None:
+            services[HUMAN_DECISION_SERVICE_NAME] = self._human_decisions.service
+        return services
 
 
 def _default_provider_or_fail(
@@ -903,6 +918,11 @@ def _default_provider_or_fail(
         if queue_admission.queue_settings is None:
             raise PlatformCompositionError("durable platform 缺少 queue admission")
         preparation = _prepare_production_platform_dependencies(settings)
+        if preparation.human_decisions is not None:
+            resources = ExitStack()
+            resources.callback(preparation.identity_service.close)
+            resources.callback(preparation.human_decisions.close)
+            return None, resources, preparation
         return None, preparation.identity_service, preparation
     raise PlatformCompositionError("development 平台启用必须显式注入组合提供者，禁止用 PostgreSQL 冒充 in-memory")
 
@@ -1340,6 +1360,25 @@ def _build_s3_store_from_settings(env: Mapping[str, str], settings: PlatformSett
     return store
 
 
+def prepare_human_decision_runtime(environment: Mapping[str, str] = os.environ) -> PreparedHumanDecisionRuntime:
+    """独立装配真人动作公共 Service，不启动 Host/Fins/Redis，也不运行 schema 迁移。
+
+    Args:
+        environment: 显式部署环境，使用正式配置名；缺省真人功能关闭。
+    Returns:
+        只公开窄 Service 与幂等 close 的唯一 owner；禁用时为显式 unavailable。
+    Raises:
+        PlatformSettingsError: 部分配置、provider、角色或数据库 URL 不符，资源尚未创建。
+        PlatformCompositionError: 当前数据库/权限准入失败，全部自持资源已关闭。
+    """
+    settings = load_platform_settings(environment)
+    admission = admit_human_decisions(settings, environment)
+    try:
+        return build_human_decision_runtime(admission)
+    except Exception:
+        raise PlatformCompositionError("HUMAN_SESSION_RUNTIME_ADMISSION_FAILED") from None
+
+
 def prepare_host_runtime_dependencies(
     *,
     workspace_root: Path,
@@ -1375,6 +1414,9 @@ def prepare_host_runtime_dependencies(
     """
 
     platform_settings = load_platform_settings(os.environ)
+    admit_human_decisions(platform_settings, os.environ)
+    if platform_settings.human_session_enabled and platform_provider is not None:
+        raise PlatformCompositionError("HUMAN_SESSION_CUSTOM_PROVIDER_NOT_ADMITTED")
     if platform_settings.profile is PlatformDeploymentProfile.INTEGRATION:
         raise PlatformSettingsError("ordinary startup 不接受 integration profile")
     queue_settings = (
@@ -1441,6 +1483,7 @@ def prepare_platform_queue_runtime_dependencies(
     """
 
     platform_settings = load_platform_settings(os.environ)
+    admit_human_decisions(platform_settings, os.environ)
     if not platform_settings.enabled:
         raise PlatformSettingsError("platform queue runtime 要求平台启用")
     if platform_settings.profile not in (
@@ -1547,7 +1590,11 @@ def _prepare_host_runtime_after_queue_admission(
     platform_preparation: _PlatformPreparation | None = None
     job_service: JobService | None = None
     schedule_service: ScheduleService | None = None
+    resolved_provider: PlatformCompositionProviderProtocol | None = None
     try:
+        if platform_settings.human_session_enabled:
+            if request.platform_provider is not None:
+                raise PlatformCompositionError("HUMAN_SESSION_CUSTOM_PROVIDER_NOT_ADMITTED")
         # queue admission 已先完成；此后才允许 read-only path resolution。
         # path resolution 也属于构造期，因此必须在 failure-close 边界内。
         paths = resolve_startup_paths(
@@ -1555,12 +1602,16 @@ def _prepare_host_runtime_after_queue_admission(
             config_root=request.config_root,
         )
         # S14-CTRL-05 固定顺序：load settings -> resolve paths -> S3 admission/head ->
-        # lease + build_fs_repository_set(recovery) -> provider preparation -> Host ->
+        # M3 启用时先做 provider 的只读准入，再 lease + filesystem recovery；默认顺序不变。
         # 阶段 2 services provider -> composition -> startup recovery。
         # S3 admission 在任何 provider/workspace/HostStore side effect 之前完成。
         s3_active = _should_build_s3_store(platform_settings)
         if s3_active:
             s3_store = _build_s3_store_from_settings(os.environ, platform_settings)
+            if platform_settings.human_session_enabled:
+                resolved_provider, owned_lifecycle, platform_preparation = _default_provider_or_fail(
+                    platform_settings, queue_admission, None,
+                )
             lease = acquire_writer_lease(paths.workspace_root)
             lease_registration = _OwnedS3LeaseRegistration(lease)
             repository_set = build_fs_repository_set(
@@ -1569,11 +1620,10 @@ def _prepare_host_runtime_after_queue_admission(
             )
         else:
             repository_set = None
-        resolved_provider, owned_lifecycle, platform_preparation = _default_provider_or_fail(
-            platform_settings,
-            queue_admission,
-            request.platform_provider,
-        )
+        if platform_preparation is None:
+            resolved_provider, owned_lifecycle, platform_preparation = _default_provider_or_fail(
+                platform_settings, queue_admission, request.platform_provider,
+            )
         shadow_gateway = None
         if request.shadow_execution_worker:
             if platform_preparation is None:
@@ -1708,16 +1758,17 @@ def _prepare_host_runtime_after_queue_admission(
             lease_registration.register()
         return prepared
     except Exception:
-        if lifecycle_registration is not None:
-            lifecycle_registration.close()
-        elif owned_lifecycle is not None:
-            owned_lifecycle.close()
-        if lease_registration is not None:
-            lease_registration.close()
-        if s3_store is not None:
-            s3_store.close()
-        queue_admission.close()
-        raise
+        with ExitStack() as cleanup:
+            cleanup.callback(queue_admission.close)
+            if s3_store is not None:
+                cleanup.callback(s3_store.close)
+            if lease_registration is not None:
+                cleanup.callback(lease_registration.close)
+            if lifecycle_registration is not None:
+                cleanup.callback(lifecycle_registration.close)
+            elif owned_lifecycle is not None:
+                cleanup.callback(owned_lifecycle.close)
+            raise
 
 
 def prepare_workspace_import_dependencies() -> PreparedWorkspaceImportDependencies:
@@ -1820,10 +1871,12 @@ def prepare_host_admin_dependencies(
 __all__ = [
     "PreparedHostAdminDependencies",
     "PreparedHostRuntimeDependencies",
+    "PreparedHumanDecisionRuntime",
     "PreparedPlatformQueueRuntime",
     "PreparedWorkspaceImportDependencies",
     "prepare_host_admin_dependencies",
     "prepare_host_runtime_dependencies",
+    "prepare_human_decision_runtime",
     "prepare_platform_queue_runtime_dependencies",
     "prepare_scene_execution_acceptance_preparer",
     "prepare_workspace_import_dependencies",

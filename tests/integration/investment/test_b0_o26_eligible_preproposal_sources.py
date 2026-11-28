@@ -45,6 +45,7 @@ from dayu.investment.storage._shadow_execution_issue import IssuedShadowExecutio
 from dayu.investment.storage._shadow_execution_runtime import complete_shadow_execution_job, execute_claimed_shadow_request
 from dayu.investment.storage.db import create_platform_session_factory
 from dayu.investment.storage.postgres_jobs import PostgresJobStore
+from tests.integration.investment.db_clock_fixture import wait_clock_after
 from tests.integration.investment import o08_native_buy_policy_parents as policy_parents
 from tests.integration.investment import o08_native_buy_execution_fixture as buy_fixture
 from tests.integration.investment import o11_buy_veto_fixture as o11
@@ -356,6 +357,15 @@ _MATERIALIZE_O29 = text("""
         :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
         :unit_id,:unit_version,:unit_sha256,:candidate_id,:security_id)
 """)
+_O29_BINDING_SOURCE_AT = text("""
+    SELECT max(created_at) FROM dayu_platform.unit_primary_treatment_bindings
+    WHERE (tenant_id,experiment_id,experiment_version,experiment_config_sha256,
+           decision_batch_id,decision_batch_version,decision_batch_sha256,
+           unit_id,unit_version,unit_sha256,candidate_id,security_id)
+        = (:tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
+           :decision_batch_id,:decision_batch_version,:decision_batch_sha256,
+           :unit_id,:unit_version,:unit_sha256,:candidate_id,:security_id)
+""")
 _MATERIALIZE_O16_COHORT = text("""
     SELECT * FROM dayu_platform._materialize_staged_o16_cohort_baselines_v1(
         :tenant_id,:experiment_id,:experiment_version,:experiment_config_sha256,
@@ -619,7 +629,11 @@ def _stage_preproposal(
             decision_slot = slots["Q0"]["decision_slot_id"]
         lineage = {**portfolio, **scope}
         pkeys = {key: policy[key] for key in original_scope._POLICY_KEY}
-        opening_time = stamp if protected_execution_inputs else conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        if protected_execution_inputs:
+            opening_time = stamp
+        else:
+            assert isinstance(policy_sealed_at := policy["sealed_at"], datetime)
+            opening_time = wait_clock_after(conn, max(stamp, policy_sealed_at))
         assert isinstance(opening_time, datetime) and stamp <= opening_time
         operation_manifests = None
         if opening_ids is not None:
@@ -1939,6 +1953,7 @@ def _verify_mixed_o26_o27(
                 v6._tenant(retry, arm_args)
                 assert [dict(row) for row in retry.execute(_BUILD_MIXED_PROPOSAL, {**arm_args, "range_start": 1}).mappings()] == rows[1:]
                 assert not retry.execute(_BUILD_MIXED_PROPOSAL, {**arm_args, "range_start": 3}).all()
+        prior_sealed_ats: list[datetime] = []
         for draft in drafts[:2]:
             with rr.begin() as sealer:
                 v6._tenant(sealer, draft)
@@ -1946,6 +1961,8 @@ def _verify_mixed_o26_o27(
                 assert (sealed["state"], sealed["ineligible_count"], sealed["finalization_state"], sealed["receipt_id"]) == (
                     "SEALED", 1, "PENDING", None,
                 )
+                assert isinstance(sealed["sealed_at"], datetime)
+                prior_sealed_ats.append(sealed["sealed_at"])
         with admin.begin() as installer:
             installer.exec_driver_sql("""
                 CREATE FUNCTION dayu_platform._probe_o26_mixed_receipt() RETURNS trigger
@@ -1987,6 +2004,7 @@ def _verify_mixed_o26_o27(
                 patch.setattr(executor.dialect, "do_commit", lose_ack)
                 with pytest.raises(OSError, match=ack), sealer.begin():
                     v6._tenant(sealer, scope)
+                    wait_clock_after(sealer, max(prior_sealed_ats))
                     final = dict(sealer.execute(_SEAL_MIXED_PROPOSAL, drafts[-1]).mappings().one())
             sealer.invalidate()
         assert final["state"] == final["finalization_state"] == "SEALED" and final["receipt_id"] is not None
@@ -2948,6 +2966,22 @@ def _authorize_mixed_opening(admin: Engine, monkeypatch: pytest.MonkeyPatch, pro
             assert len(writer.execute(_APPROVE_G02, params).scalar_one())==64
     with admin.begin() as reader:
         v6._tenant(reader, proposal)
+        approval = reader.execute(text("""
+            SELECT a.approved_at, pg_catalog.statement_timestamp() AS observed_at,
+                   a.approval_sha256 = dayu_g02_funding._approval_sha256_v1(a) AS digest_matches,
+                   (a.policy_snapshot_id,a.policy_snapshot_version,a.policy_snapshot_sha256)
+                     = (e.policy_snapshot_id,e.policy_snapshot_version,e.policy_snapshot_sha256) AS policy_matches
+            FROM dayu_g02_funding.approvals_v1 AS a
+            JOIN dayu_platform.quant_experiments AS e
+                USING (tenant_id,experiment_id,experiment_version,experiment_config_sha256)
+            WHERE a.review_id=:review AND a.tenant_id=:tenant_id
+        """), params).one()
+        assert approval.digest_matches is True and approval.policy_matches is True, (
+            "G02 funding approval digest or policy differs from the original source"
+        )
+        assert approval.approved_at <= approval.observed_at, (
+            f"G02 approval approved_at={approval.approved_at!s}, observed_at={approval.observed_at!s}"
+        )
         resource_ids: set[str] = set()
         for portfolio in portfolios:
             plan = reader.execute(text("""
@@ -3712,6 +3746,9 @@ def _verify_o29_on_published_o16(
                     =(:tenant_id,:policy_snapshot_id,:policy_snapshot_version,:policy_snapshot_sha256)
             """), unit).scalar_one()
             assert isinstance(cap, int)
+        with admin.begin() as reader:
+            source_at = reader.execute(_O29_BINDING_SOURCE_AT, unit).scalar_one()
+        assert isinstance(source_at, datetime)
         first: list[Row] = []
         commit = executor.dialect.do_commit
         ack = "synthetic O29 treatment commit acknowledgement loss"
@@ -3728,6 +3765,8 @@ def _verify_o29_on_published_o16(
                 patch.setattr(executor.dialect, "do_commit", lose_ack)
                 with pytest.raises(OSError, match=ack), writer.begin():
                     v6._tenant(writer, unit)
+                    # O29 内部要求首次物化时刻不早于绑定 created_at；虚拟机时钟会小幅回跳，先等库钟追平。
+                    wait_clock_after(writer, source_at)
                     first.extend(dict(row) for row in writer.execute(_MATERIALIZE_O29, unit).mappings())
             writer.invalidate()
         q65 = ("dayu_platform.treatment_lines",)
@@ -4526,10 +4565,12 @@ def test_r21_rejects_opening_map_cash_uuid_that_differs_from_native_ledger(
     def unrelated_cash_map(
         conn: Connection, portfolio: Row, ids: OpeningResourceIds, stamp: datetime,
         security: UUID, market_date: str, *, balance: int,
+        shared_funding: dict[str, JsonValue] | None = None,
     ) -> Row:
         """在清单首写时替换现金 UUID，返回完整重算的合成工件键，存储失败时传播异常。"""
         return stage_typed_opening_map(
-            conn, portfolio, replace(ids, cash=unrelated_account), stamp, security, market_date, balance=balance,
+            conn, portfolio, replace(ids, cash=unrelated_account), stamp, security, market_date,
+            balance=balance, shared_funding=shared_funding,
         )
 
     with monkeypatch.context() as patch:

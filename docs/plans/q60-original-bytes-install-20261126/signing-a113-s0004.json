@@ -1,0 +1,140 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [],
+    "reference_scope_unresolved": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.SubLink.subselect.SelectStmt.fromClause[0].JoinExpr.quals.A_Expr.rexpr",
+        "confidence": "unresolved",
+        "consumer": "a113:s0004",
+        "detail": "regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 50178,
+          "asset_sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b",
+          "kind": "original_byte_selector",
+          "selector": [
+            3801,
+            5443
+          ],
+          "sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql"
+        }
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.SubLink.subselect.SelectStmt.whereClause.BoolExpr.args[7].A_Expr.rexpr.CaseExpr.defresult.A_ArrayExpr.elements[0].TypeCast.arg",
+        "confidence": "unresolved",
+        "consumer": "a113:s0004",
+        "detail": "regrole",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 50178,
+          "asset_sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b",
+          "kind": "original_byte_selector",
+          "selector": [
+            3801,
+            5443
+          ],
+          "sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql"
+        }
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "confidence": "unresolved",
+        "consumer": "a113:s0004",
+        "detail": "to_regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 50178,
+          "asset_sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b",
+          "kind": "original_byte_selector",
+          "selector": [
+            3801,
+            5443
+          ],
+          "sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql"
+        }
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "confidence": "unresolved",
+        "consumer": "a113:s0004",
+        "detail": "to_regrole",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 50178,
+          "asset_sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b",
+          "kind": "original_byte_selector",
+          "selector": [
+            3801,
+            5443
+          ],
+          "sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql"
+        }
+      }
+    ]
+  },
+  "id": "a113:s0004",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "动态范围未闭合；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a113:s0003"
+  ],
+  "source": {
+    "asset_bytes": 50178,
+    "asset_sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b",
+    "kind": "original_byte_selector",
+    "selector": [
+      3801,
+      5443
+    ],
+    "sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+    "source": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql"
+  },
+  "source_sha256": "dd562b3ab9481fc9602203caf56b5be42896e9ebc670c64bdf09eec7643a7494",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform._assert_p09_brief_pause_profile_v4()"
+}

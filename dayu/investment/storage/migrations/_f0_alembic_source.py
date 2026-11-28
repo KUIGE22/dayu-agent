@@ -42,13 +42,14 @@ _CONTEXT_MANAGERS = {
     "_f0_alembic_operation.py": ("f0_alembic_operation",),
     "_f0_migration_attempt.py": ("_attempt_directory",),
     "_migration_authority_anchor.py": ("open_authority_anchor",),
+    "_f0_extension_scope.py": ("declared_f0_extension_scope",),
 }
 
 # 每项为相对路径、冻结字节数和 SHA-256，按逻辑使用顺序绑定至尝试文件。
 _ENVIRONMENT: tuple[tuple[str, int, str], ...] = (
     ("env.py", 14683, "9a56780d5f08bd949f9af4c7005cdb81d4392c963f3927a6523af97a14e4f296"),
     ("_f0_alembic_admission.py", 8761, "f7e57af3657280b0048f4d395acba4db7a0f3a6620b6de56f2b7f81986a2e8fc"),
-    ("_migration_lock.py", 6603, "67b91943cfbd21445447d291593275f9150a49a2c51af12cfc0e8ea2e52bd461"),
+    ("_migration_lock.py", 6907, "5ad4ce4590f277d77f57c073a585e6526fb870a2b370f35e1a0070bc24776dd9"),
 )
 _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("f0_versions/0010_agent_run_outcomes.py", 1010, "157bb9756033af43e8debac0b73e24e700e36dbd739c989dc45df03f64f8b9ae"),
@@ -56,7 +57,7 @@ _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("_f0_alembic_operation.py", 13447, "2807e09593d12818474a99cd1ddf207e432cc314d70a6ac9c06b7b9e9cf26fd5"),
     ("_f0_install_authority.py", 12586, "58095cfe2c31279218c58a30c9753787cbb36d80cdf899f05830618a97fdae3b"),
     ("_f0_prepare_migration_attempt.py", 9372, "8f0b8e11710796c067fa647a9b18aacd9abeee34bc9dac3f9320f34d0ac3043b"),
-    ("_f0_migration_attempt.py", 26637, "594e131bef6a73e585bb396152dabec56b928ec34b9986c1da8dfaa842763d9d"),
+    ("_f0_migration_attempt.py", 27019, "d78394bb04b924305070076149a8ee86e0520edeb544024bf253e85d667b1bf9"),
     ("_f0_migration_preimage.py", 8041, "23148f8c11f84e22080c71de56b16327d89bfaf2a9ece05871fbd545fc6824f5"),
     ("_f0_reconcile_install.py", 5964, "51a59720a567deee913575c6f3226c53afcdca3ff2c4e287118224041a58fa88"),
     ("_f0_retire_authority.py", 15968, "c88be7c9c86f927d2d6e8faf3626a00c7ba0748086e7efdef313bd466cde68b4"),
@@ -65,7 +66,7 @@ _CALLBACK: tuple[tuple[str, int, str], ...] = (
     ("_migration_authority_provision.py", 8728, "03a727e8a3946e61f7d0e7816fff1f644edb442d62d1fa9f9ad3f4e7872b916f"),
     ("_migration_authority_anchor.py", 11383, "0e6e1209f1ec469b9a2eb3eb05f72933666ecb85fa32a03282ac5a8f06d49b01"),
     ("_migration_authority_catalog.py", 13065, "2a37123eb8134592f90be591d9b3000f9c960911aeac8f4a898ab965b2f6a193"),
-    ("_migration_authority_roles.py", 12928, "a9db919e9befb259c5be0bc505d442b3c938d1344b983b1af1b263e8fef27984"),
+    ("_migration_authority_roles.py", 13219, "c01325d77b17761a708aad2fea3a386122d412eecd0252beb34c47c2fb2ab0ca"),
 )
 _ORACLE: tuple[tuple[str, int, str], ...] = (
     ("_f0_empty_start.py", 5185, "b43a26f2ef613122378d7213c7da4d3e5eb56965b6f37ff1a65cee1ee6f4e01c"),
@@ -84,14 +85,17 @@ _ORACLE: tuple[tuple[str, int, str], ...] = (
     ("_f0_baseline_later_keys.py", 16397, "1a8c73b6f7265b1083b0b94815f05b3595124e08a7cdb28f8735f9cb6189bbc6"),
     ("_f0_baseline_policies.py", 3130, "9a2dac024a9845efcc8e115ce974bbf22902f224391b66d9cd02ed593a5d86d0"),
     ("_f0_baseline_receipt.py", 10452, "53f44fd542f47009d9229a952fbd7ba77290009677071e74bdacc05be0fcfda9"),
-    ("_f0_baseline_relations.py", 17245, "c2339e8cfa765ce35c918916f32325abdc07f7146a8bed5ff383a9e31d5a528e"),
+    ("_f0_baseline_relations.py", 17463, "90f51db812519ac6584a1da6c07103aec3007d5b45916d38b354174a37eac40e"),
     ("_f0_baseline_routine_expected.py", 8273, "299777c0ba4e41f0713f12b6f88ac709265d81a5e7ad6e14fab53ade053811f6"),
     ("_f0_baseline_routines.py", 8227, "26bc6a132e10d46fd4877024c2efe2d3795fa2ef8c0c9b8af91657c2d94b6343"),
     ("_f0_arc_slots.py", 18277, "f95ec6ee5ea495efccfc3f33c94d5c24cad92b7bc1a553007b0bab961f8cbd86"),
     ("_f0_installed_arc.py", 19484, "d4a480264aa900e5d265cd89b5bdd216ad668875d1c00703d941f5829ffabc65"),
-    ("_f0_installed_receipt.py", 19180, "3bb62b3501be2ec3efd034eead610a351cbc1780be242909ff30d091c7e0a367"),
+    ("_f0_installed_receipt.py", 19580, "559056cfe98a5ae7597b3f9ae56680670dcfcceffffba2225812371a7d50c399"),
     ("_f0_outcome_catalog.py", 31034, "a97bd762cd3db12f21ef6e2681376a8e79c2978340f4855c37bd66b65b1c5f20"),
     ("_f0_retired_endpoint.py", 6925, "196a98a6aadebd6c144b51ca864eb6a5ef57c791c1297b97037fc8375a78da2b"),
+    ("_f0_extension_manifest.py", 7514, "7c6f22996e9eaa1e91e38c2d2ce40dc8e49ce413e259ccb0aefd19684554a566"),
+    ("_f0_extension_catalog.py", 17044, "de672c673baf1481e150a3ee477d9f44f99926fb538bacd73c88c9e41252f1dc"),
+    ("_f0_extension_scope.py", 12429, "cc3cef989b692faffb0f33e2d21b5fc969a491c30a75dcbb922708788722cdf4"),
 )
 _BODY: tuple[tuple[str, int, str], ...] = (
     ("_f0_upgrade_ddl.py", 5589, "6773bcfeb626503839e384c14042156eee19fe2b03420d825a73536afcc3fc1f"),

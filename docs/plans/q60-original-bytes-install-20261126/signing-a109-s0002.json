@@ -1,0 +1,162 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/7/PLpgSQL_stmt_if/then_body/0/PLpgSQL_stmt_fors/query/PLpgSQL_expr.larg.fromClause[0].JoinExpr.larg.RangeFunction.functions[0].List.items[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a109:s0002",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._read_brief_scalar_threshold_observations_v2",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 10100,
+          "asset_sha256": "a5efd70c9af25494dabff1dea07cc683306dcea602164c3660275ad897644ddf",
+          "kind": "original_byte_selector",
+          "selector": [
+            1326,
+            9517
+          ],
+          "sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-evidence.sql"
+        },
+        "statement_sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/7/PLpgSQL_stmt_if/then_body/0/PLpgSQL_stmt_fors/query/PLpgSQL_expr.SelectStmt.larg.fromClause[0].JoinExpr.larg.RangeFunction.functions[0].List.items[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a109:s0002",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._read_brief_scalar_threshold_observations_v2",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 10100,
+          "asset_sha256": "a5efd70c9af25494dabff1dea07cc683306dcea602164c3660275ad897644ddf",
+          "kind": "original_byte_selector",
+          "selector": [
+            1326,
+            9517
+          ],
+          "sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-evidence.sql"
+        },
+        "statement_sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a109:s0002",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          4543,
+          4601
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._read_brief_scalar_threshold_observations_v2",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 10100,
+          "asset_sha256": "a5efd70c9af25494dabff1dea07cc683306dcea602164c3660275ad897644ddf",
+          "kind": "original_byte_selector",
+          "selector": [
+            1326,
+            9517
+          ],
+          "sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-evidence.sql"
+        },
+        "statement_sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a109:s0002",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0055",
+    "a015:p0070",
+    "a015:p0074",
+    "a087:s0020",
+    "a095:s0001",
+    "a107:s0004",
+    "a109:s0001",
+    "a111:s0003",
+    "a000:s1671"
+  ],
+  "source": {
+    "asset_bytes": 10100,
+    "asset_sha256": "a5efd70c9af25494dabff1dea07cc683306dcea602164c3660275ad897644ddf",
+    "kind": "original_byte_selector",
+    "selector": [
+      1326,
+      9517
+    ],
+    "sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6",
+    "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-evidence.sql"
+  },
+  "source_sha256": "d20725a7b7acf05e77335d6ababfac419193627ca0c19109e54fcef20ad72ca6",
+  "status": "待交付",
+  "target": "function:dayu_platform._read_p09_brief_precedence_evidence_v2(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar)"
+}

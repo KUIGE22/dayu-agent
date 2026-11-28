@@ -259,7 +259,9 @@ _READ_RESULT_PARENT = text("""
            q.sink_key_sha256, q.envelope_sha256 AS generic_envelope_sha256,
            q.result_document_sha256 AS generic_result_document_sha256,
            q.original_invocation_attempt_id, q.completing_attempt_id, q.host_outcome,
-           q.result_document_bytes AS result_bytes, q.committed_at
+           q.result_document_bytes AS result_bytes, q.committed_at,
+           r.state AS parent_state, r.created_at AS parent_created_at,
+           q.committed_at>=r.created_at AS parent_time_ordered
     FROM dayu_platform.agent_research_invocations r
     JOIN dayu_platform.agent_run_outcome_commits q ON (
         q.tenant_id, q.sink_key_sha256, q.job_run_id, q.correlation_id, q.reserved_host_run_id,
@@ -270,13 +272,19 @@ _READ_RESULT_PARENT = text("""
     )
     WHERE (r.tenant_id, r.invocation_id, r.invocation_version, r.intent_sha256)
         = (:tenant_id, :invocation_id, :invocation_version, :intent_sha256)
-      AND r.state='BOUND_HOLD_COMMITTED' AND q.committed_at>=r.created_at
 """)
 
 
 def seed_invocation_result(conn: Connection, invocation: Row, *, usage_observation_sha256: str | None = None) -> Row:
     """参数为管理连接和 Q29 键。复制同一真实 Q01 的原字节并插入合成 Q31，外键错误时传播异常。"""
-    parent: Row = dict(conn.execute(_READ_RESULT_PARENT, invocation).mappings().one())
+    row = conn.execute(_READ_RESULT_PARENT, invocation).mappings().one_or_none()
+    assert row is not None, "Missing exact Q29/O01 research parents"
+    parent: Row = dict(row)
+    assert parent.pop("parent_state") == "BOUND_HOLD_COMMITTED", "Unexpected Q29 parent state"
+    created_at = parent.pop("parent_created_at")
+    assert parent.pop("parent_time_ordered") is True, (
+        f"O01 committed_at={parent['committed_at']!s} precedes Q29 created_at={created_at!s}"
+    )
     raw = parent["result_bytes"]
     assert isinstance(raw, bytes) and len(raw) <= 65_536
     if usage_observation_sha256 is None:

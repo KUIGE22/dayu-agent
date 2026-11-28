@@ -1435,7 +1435,6 @@ class HostStoreQuiescenceEvidenceOwnerV2:
                 or digest != _e_text(row, "state_sha256")
                 or record.predecessor_state_sha256 != _e_text(row, "predecessor_state_sha256")
                 or key_sha != _e_text(row, "attempt_key_sha256")
-                or binding is None
                 or binding.binding_sha256 != _e_text(row, "binding_sha256")
             ):
                 raise _recovery("STATE_KEY_CONFLICT")

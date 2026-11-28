@@ -12,115 +12,49 @@ from sqlalchemy import Connection, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from dayu.investment.domain.agent_jobs import SuccessfulProviderLifecycleV1, project_success_provider_lifecycle_v1
+from dayu.investment.domain.invocation_authority_slot import InvocationAuthoritySlotError, InvocationAuthoritySlotV1
 from dayu.investment.domain.jobs import AgentRunOutcomeCommitRecordV1, JobRepositoryFailureError
-from dayu.investment.storage.postgres_agent_outcomes import _FIELDS, decode_agent_run_outcome_row
+from dayu.investment.storage._o20_consumed_send_intent_binding import (
+    ConsumedSendIntentBindingError,
+    ConsumedSendIntentHostCaptureV1,
+    verify_consumed_send_intent_binding_v1,
+)
+from dayu.investment.storage._o20_recovery_reader import O20RecoveryEvidenceV1
+from dayu.investment.storage.postgres_agent_outcomes import AGENT_RUN_OUTCOME_ROW_FIELDS, decode_agent_run_outcome_row
 from dayu.investment.storage.protocols import ProviderSendAuthorityStoreResultV1, verify_provider_send_authority_fingerprint_v1
 
 _ADAPTER_SHA256 = sha256(b"DAYU_O21_C1_SUCCESS_LIFECYCLE_IMPORT_CANDIDATE_V1").hexdigest()
 _ERROR = "PROVIDER_LIFECYCLE_SOURCE_CONFLICT"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _Field: TypeAlias = UUID | bytes | str | int | datetime | None
-_KEY = "tenant_id=:tenant AND invocation_id=:invocation AND invocation_version=:version AND intent_sha256=:intent"
-_INVOCATION_SOURCE_FIELDS = (
-    "tenant_id", "invocation_id", "invocation_version", "intent_sha256", "role", "state", "job_run_id", "correlation_id",
-    "reserved_host_run_id", "sink_key_sha256", "binding_fingerprint", "original_invocation_attempt_id",
-    "original_invocation_attempt_fence", "original_invocation_attempt_token_sha256", "send_authority_id",
-    "send_authority_fence", "send_authority_issued_at", "send_authority_expires_at", "send_authority_request_fingerprint",
-    "send_authority_fingerprint", "authority_sink_key_sha256", "start_dispatch_version",
-)
-_OWNER_SCOPE = """
-    current_user='dayu_platform_function_owner'
-    AND pg_catalog.current_setting('app.tenant_id',true)=CAST(:tenant AS text)
-    AND pg_catalog.current_setting('session_replication_role')='origin'
-    AND pg_catalog.current_setting('transaction_read_only')='off'
-    AND pg_catalog.current_setting('transaction_isolation')='read committed'
-"""
-_ADMIT = text(f"SELECT {_OWNER_SCOPE}")
-_ARC_JOIN = """
-    JOIN dayu_platform.agent_run_correlations a ON (
-        a.tenant_id,a.job_run_id,a.id,a.reserved_host_run_id,a.original_invocation_attempt_id,
-        a.original_invocation_attempt_fence,a.original_invocation_attempt_token_sha256,a.send_authority_id,
-        a.send_authority_fence,a.send_authority_issued_at,a.send_authority_expires_at,a.send_authority_request_fingerprint,
-        a.send_authority_fingerprint,a.sink_key_sha256,a.start_dispatch_version
-    )=(i.tenant_id,i.job_run_id,i.correlation_id,i.reserved_host_run_id,i.original_invocation_attempt_id,
-        i.original_invocation_attempt_fence,i.original_invocation_attempt_token_sha256,i.send_authority_id,
-        i.send_authority_fence,i.send_authority_issued_at,i.send_authority_expires_at,i.send_authority_request_fingerprint,
-        i.send_authority_fingerprint,i.authority_sink_key_sha256,i.start_dispatch_version)
-"""
-_LOCK = text(f"""
-    SELECT pg_catalog.pg_current_xact_id()::text
-    FROM (SELECT i.invocation_id FROM dayu_platform.agent_research_invocations i WHERE {_KEY} FOR UPDATE) AS locked
-""")
-_SOURCE = text(f"""
-    SELECT {', '.join('q.' + field for field in _FIELDS)}, i.binding_fingerprint, i.send_authority_fingerprint,
-           r.usage_observation_sha256
-    FROM (SELECT {', '.join(_INVOCATION_SOURCE_FIELDS)} FROM dayu_platform.agent_research_invocations WHERE {_KEY}) i
+_LIFECYCLE_PROJECTION = text(f"""
+    SELECT {', '.join('q.' + field for field in AGENT_RUN_OUTCOME_ROW_FIELDS)},
+           i.binding_fingerprint, i.send_authority_fingerprint, r.usage_observation_sha256
+    FROM dayu_platform.agent_research_invocations i
     JOIN dayu_platform.agent_research_invocation_results r USING (tenant_id, invocation_id, invocation_version, intent_sha256)
-    JOIN dayu_platform.agent_run_outcome_commits q ON (
-        q.tenant_id,q.job_run_id,q.correlation_id,q.reserved_host_run_id,q.sink_key_sha256,
-        q.original_invocation_attempt_id,q.original_invocation_attempt_fence,q.original_invocation_attempt_token_sha256,
-        q.completing_attempt_id,q.envelope_sha256,q.result_document_sha256
-    )=(i.tenant_id,i.job_run_id,i.correlation_id,i.reserved_host_run_id,i.sink_key_sha256,
-        i.original_invocation_attempt_id,i.original_invocation_attempt_fence,i.original_invocation_attempt_token_sha256,
-        r.completing_attempt_id,r.generic_envelope_sha256,r.generic_result_document_sha256)
-    {_ARC_JOIN}
-    WHERE i.role='PRIMARY' AND i.state IN ('SEND_AUTHORITY_CONSUMED','OUTCOME_COMMITTED')
-      AND a.send_authority_state='CONSUMED' AND i.authority_sink_key_sha256=i.sink_key_sha256
-      AND r.original_invocation_attempt_id=i.original_invocation_attempt_id AND r.sink_key_sha256=i.sink_key_sha256
-      AND r.host_outcome='RESULT_COMMITTED' AND q.host_outcome=r.host_outcome AND r.result_bytes=q.result_document_bytes
-      AND r.consumption_disposition='USABLE' AND pg_catalog.pg_current_xact_id_if_assigned()::text=:transaction_id
-      AND ({_OWNER_SCOPE})
+    JOIN dayu_platform.agent_run_outcome_commits q ON
+        (q.tenant_id,q.sink_key_sha256)=(i.tenant_id,i.sink_key_sha256)
+    WHERE i.tenant_id=:tenant AND i.invocation_id=:invocation
+      AND i.invocation_version=:version AND i.intent_sha256=:intent
 """)
-_NATIVE_ISSUER = text(f"""
-    SELECT a.id AS correlation_id, a.reserved_host_run_id, a.send_authority_id, a.send_authority_fence,
-           a.send_authority_issued_at, a.send_authority_expires_at, a.send_authority_request_fingerprint,
-           a.start_dispatch_version, i.sink_key_sha256, i.binding_fingerprint, a.send_authority_fingerprint,
-           e.event_sha256, e.occurred_at,
-           CASE WHEN pg_catalog.octet_length(e.event_bytes)=pg_catalog.octet_length(f.expected_frame)
-                THEN CASE WHEN e.event_bytes=f.expected_frame
-                               AND pg_catalog.encode(pg_catalog.sha256(f.expected_frame),'hex')=e.event_sha256
-                          THEN e.event_bytes END
-           END AS event_bytes
-    FROM (SELECT {', '.join(_INVOCATION_SOURCE_FIELDS)}, row_version
-          FROM dayu_platform.agent_research_invocations WHERE {_KEY}) i
-    {_ARC_JOIN}
-    JOIN dayu_platform.agent_research_invocation_events e ON
-        (e.tenant_id,e.invocation_id,e.invocation_version,e.intent_sha256)
-        =(i.tenant_id,i.invocation_id,i.invocation_version,i.intent_sha256)
-    CROSS JOIN LATERAL (
-        SELECT dayu_platform.provider_send_authority_encoder_v1(
-            a.send_authority_request_fingerprint::text,1,a.id,a.reserved_host_run_id,
-            a.send_authority_id,a.send_authority_fence,
-            (EXTRACT(EPOCH FROM a.send_authority_expires_at)*1000000)::bigint,a.start_dispatch_version,
-            i.sink_key_sha256::text,i.binding_fingerprint::text,
-            (EXTRACT(EPOCH FROM a.send_authority_issued_at)*1000000)::bigint
-        ) AS expected_frame
-    ) f
-    WHERE i.role='PRIMARY' AND i.authority_sink_key_sha256=i.sink_key_sha256
-      AND a.send_authority_fence=1 AND a.start_dispatch_version=0
-      AND a.send_authority_issued_at>=timestamptz '1970-01-01 00:00:00+00'
-      AND a.send_authority_issued_at<a.send_authority_expires_at
-      AND a.send_authority_expires_at<=timestamptz '9999-12-31 23:59:59.999999+00'
-      AND (
-           (a.send_authority_state='ISSUED' AND i.state='SEND_AUTHORITY_ISSUED' AND i.row_version=1)
-           OR (a.send_authority_state='CONSUMED' AND (
-                (i.state='SEND_AUTHORITY_CONSUMED' AND i.row_version>=2)
-                OR (i.state='OUTCOME_COMMITTED' AND i.row_version>=3)
-           ))
-      )
-      AND e.event_ordinal=1 AND e.event_kind='SEND_AUTHORITY_ISSUED'
-      AND e.event_sha256=a.send_authority_fingerprint AND e.occurred_at=a.send_authority_issued_at
-      AND pg_catalog.pg_current_xact_id_if_assigned()::text=:transaction_id
-      AND ({_OWNER_SCOPE})
+_NATIVE_ISSUER = text("""
+    SELECT * FROM dayu_platform.lock_q32_native_issuer_v1(:tenant,:invocation,:version,:intent)
 """)
-_READ = text(f"""
-    SELECT * FROM dayu_platform.model_provider_request_receipts WHERE {_KEY}
-    ORDER BY request_ordinal, lifecycle_ordinal
+_INSERT_COLUMNS = """
+    tenant_id, invocation_id, invocation_version, intent_sha256,
+    request_ordinal, lifecycle_ordinal, host_lifecycle_state, normalized_lifecycle_code,
+    usage_classification, adapter_version, adapter_sha256, host_manifest_root_sha256,
+    sink_key_sha256, binding_fingerprint, authority_fingerprint, provider_operation_identity_state,
+    provider_operation_id, provider_operation_identity_sha256, raw_receipt_bytes, receipt_sha256,
+    occurred_at
+"""
+_IMPORT = text("""
+    SELECT dayu_platform.import_provider_lifecycle_receipts_v1(
+        :tenant,:invocation,:version,:intent_bytes,CAST(:rows AS jsonb)
+    )
 """)
-_INSERT = text("""
-    INSERT INTO dayu_platform.model_provider_request_receipts
-    SELECT * FROM pg_catalog.jsonb_populate_recordset(NULL::dayu_platform.model_provider_request_receipts, CAST(:rows AS jsonb))
-""")
+_INSERTED = 1
+_REPLAYED = 0
 
 
 class ProviderLifecycleSourceError(ValueError):
@@ -138,7 +72,7 @@ class ProviderLifecycleReceiptImport:
 
 
 @dataclass(frozen=True, slots=True)
-class _LockedProviderLifecycleSource:
+class _ProviderLifecycleProjection:
     """原 invocation 锁下验证的 C1 提交、成功投影及持久关联摘要。"""
 
     original: AgentRunOutcomeCommitRecordV1
@@ -157,42 +91,16 @@ class _NativeProviderSendAuthority:
     event_bytes: bytes
     event_sha256: str
     event_occurred_at: datetime
+    original_slot: InvocationAuthoritySlotV1
 
 
-def _lock_provider_invocation(
+def _read_success_provider_projection(
     conn: Connection, tenant: UUID, invocation: UUID, version: int, intent_sha256: str,
-) -> str:
-    """按精确 invocation 键取得原 owner 事务行锁，返回 PostgreSQL xact ID。
+) -> _ProviderLifecycleProjection:
+    """在调用方事务中读取原 C1 和 Q32 解码输入，源准入与取锁由 SQL 导入函数负责。
 
     Args:
-        conn: 由调用方开启且保持至读回或写入结束的同一 owner 事务。
-        tenant: 当前数据库会话声明的租户。
-        invocation: 原调用 ID。
-        version: 原调用版本。
-        intent_sha256: 原意图摘要。
-    Returns:
-        获得行锁的 PostgreSQL xact ID。
-    Raises:
-        ProviderLifecycleSourceError: 事务、租户或原调用失配。
-    """
-    if not conn.in_transaction() or conn.get_isolation_level() != "READ COMMITTED":
-        raise ProviderLifecycleSourceError(_ERROR)
-    keys = {"tenant": tenant, "invocation": invocation, "version": version, "intent": intent_sha256}
-    if conn.execute(_ADMIT, {"tenant": tenant}).scalar_one() is not True:
-        raise ProviderLifecycleSourceError(_ERROR)
-    transaction_id = conn.execute(_LOCK, keys).scalar_one_or_none()
-    if type(transaction_id) is not str:
-        raise ProviderLifecycleSourceError(_ERROR)
-    return transaction_id
-
-
-def _read_locked_success_provider_source(
-    conn: Connection, tenant: UUID, invocation: UUID, version: int, intent_sha256: str,
-) -> _LockedProviderLifecycleSource:
-    """取得精确 invocation 锁后，在同一事务读取原 C1 和 Q32 投影。
-
-    Args:
-        conn: 持续到导入结束的原 owner 事务连接。
+        conn: 持续到导入结束的应用事务连接。
         tenant: 当前数据库会话声明的租户。
         invocation: 原调用 ID。
         version: 原调用版本。
@@ -200,21 +108,20 @@ def _read_locked_success_provider_source(
     Returns:
         经独立验证的 C1、成功生命周期投影和持久关联摘要。
     Raises:
-        ProviderLifecycleSourceError: 原结果、投影、用量摘要或所有者事务失配。
+        ProviderLifecycleSourceError: 原结果、解码投影或用量摘要失配。
     """
     keys = {"tenant": tenant, "invocation": invocation, "version": version, "intent": intent_sha256}
-    transaction_id = _lock_provider_invocation(conn, tenant, invocation, version, intent_sha256)
-    source = conn.execute(_SOURCE, {**keys, "transaction_id": transaction_id}).mappings().one_or_none()
+    source = conn.execute(_LIFECYCLE_PROJECTION, keys).mappings().one_or_none()
     if source is None:
         raise ProviderLifecycleSourceError(_ERROR)
     try:
-        original = decode_agent_run_outcome_row({key: source[key] for key in _FIELDS})
+        original = decode_agent_run_outcome_row({key: source[key] for key in AGENT_RUN_OUTCOME_ROW_FIELDS})
         lifecycle = project_success_provider_lifecycle_v1(original)
     except (JobRepositoryFailureError, ValueError):
         raise ProviderLifecycleSourceError(_ERROR) from None
     if lifecycle.terminal_usage_sha256 != source["usage_observation_sha256"]:
         raise ProviderLifecycleSourceError(_ERROR)
-    return _LockedProviderLifecycleSource(
+    return _ProviderLifecycleProjection(
         original, lifecycle, source["binding_fingerprint"], source["send_authority_fingerprint"],
         source["usage_observation_sha256"],
     )
@@ -243,7 +150,7 @@ def _read_native_provider_send_authority(
     """按精确 invocation 键锁下读取原 Q29/ARC 发行及 Q30 ordinal 1。
 
     Args:
-        conn: 供原 owner 核验历史发行的同一可写事务。
+        conn: 通过受限函数核验历史发行的同一可写事务。
         tenant: 当前数据库会话声明的租户。
         invocation: 原调用 ID。
         version: 原调用版本。
@@ -261,9 +168,8 @@ def _read_native_provider_send_authority(
         raise ProviderLifecycleSourceError(_ERROR)
     keys = {"tenant": tenant, "invocation": invocation, "version": version, "intent": intent_sha256}
     try:
-        transaction_id = _lock_provider_invocation(conn, tenant, invocation, version, intent_sha256)
         # ARC/Q29/Q30 使用同一语句快照。原发行先锁 ARC，再锁 invocation。
-        row = conn.execute(_NATIVE_ISSUER, {**keys, "transaction_id": transaction_id}).mappings().one_or_none()
+        row = conn.execute(_NATIVE_ISSUER, keys).mappings().one_or_none()
         if row is None:
             raise ProviderLifecycleSourceError(_ERROR)
         result = ProviderSendAuthorityStoreResultV1(
@@ -273,6 +179,16 @@ def _read_native_provider_send_authority(
             start_dispatch_version=row["start_dispatch_version"], sink_key_sha256=row["sink_key_sha256"],
             binding_fingerprint=row["binding_fingerprint"], authority_fingerprint=row["send_authority_fingerprint"],
             transaction_now_utc_us=_utc_microseconds(row["send_authority_issued_at"]),
+        )
+        original_slot = InvocationAuthoritySlotV1(
+            schema_version=1,
+            tenant_id=row["tenant_id"],
+            job_run_id=row["job_run_id"],
+            correlation_id=result.correlation_id,
+            reserved_host_run_id=result.reserved_host_run_id,
+            original_invocation_attempt_id=row["original_invocation_attempt_id"],
+            original_invocation_attempt_fence=row["original_invocation_attempt_fence"],
+            original_invocation_attempt_token_sha256=row["original_invocation_attempt_token_sha256"],
         )
         request_fingerprint = row["send_authority_request_fingerprint"]
         raw = row["event_bytes"]
@@ -285,23 +201,164 @@ def _read_native_provider_send_authority(
             or _utc_microseconds(occurred) != result.transaction_now_utc_us
         ):
             raise ProviderLifecycleSourceError(_ERROR)
-    except (SQLAlchemyError, JobRepositoryFailureError, OverflowError):
+    except (SQLAlchemyError, JobRepositoryFailureError, InvocationAuthoritySlotError, OverflowError):
         raise ProviderLifecycleSourceError(_ERROR) from None
-    return _NativeProviderSendAuthority(result, request_fingerprint, raw, event_sha256, occurred)
+    return _NativeProviderSendAuthority(result, request_fingerprint, raw, event_sha256, occurred, original_slot)
+
+
+_CONSUMED_BINDING_SOURCE = text("""
+    SELECT *
+    FROM dayu_o20_api.read_consumed_send_intent_binding_v1(
+        :tenant, :invocation, :version, :intent
+    ) AS binding
+    WHERE pg_catalog.octet_length(binding.event_bytes) BETWEEN 1 AND :budget
+""")
+
+
+def _read_verified_q32_consumption_source(
+    conn: Connection,
+    evidence: O20RecoveryEvidenceV1,
+    expected_host: ConsumedSendIntentHostCaptureV1,
+    max_q30_bytes: int,
+) -> _ProviderLifecycleProjection:
+    """在原调用锁下核对消费前驱并返回本次锁下原 C1。"""
+    q30 = evidence.binding.q30
+    source = _read_success_provider_projection(
+        conn, q30.tenant_id, q30.invocation_id, q30.invocation_version, q30.intent_sha256,
+    )
+    issuer = _read_native_provider_send_authority(
+        conn, q30.tenant_id, q30.invocation_id, q30.invocation_version, q30.intent_sha256,
+    )
+    if (
+        issuer.event_bytes != evidence.issued_event_bytes
+        or issuer.result != evidence.issuer
+        or issuer.request_fingerprint != evidence.issuer_request_fingerprint
+        or issuer.original_slot != evidence.original_slot
+    ):
+        raise ProviderLifecycleSourceError(_ERROR)
+    current = conn.execute(_CONSUMED_BINDING_SOURCE, {
+        "tenant": q30.tenant_id,
+        "invocation": q30.invocation_id,
+        "version": q30.invocation_version,
+        "intent": q30.intent_sha256,
+        "budget": max_q30_bytes,
+    }).one_or_none()
+    host = evidence.binding.host
+    if current is None or tuple(current) != (
+        evidence.dispatch_event_bytes, q30.event_sha256, evidence.dispatch_occurred_at,
+        evidence.f_transport_sha256, evidence.origin_sha256,
+        host.writer_binding_sha256, host.operation_receipt_ordinal, host.operation_receipt_sha256,
+        host.request_sha256, host.result_sha256, host.writer_epoch, host.post_root_sha256,
+        host.request_ordinal, host.lifecycle_ordinal, host.provider_request_fingerprint,
+        host.send_intent_receipt_bytes, host.send_intent_receipt_sha256,
+    ):
+        raise ProviderLifecycleSourceError(_ERROR)
+    try:
+        verify_consumed_send_intent_binding_v1(
+            q30, evidence.dispatch_event_bytes, evidence.binding, expected_host, source.original,
+            expected_issuer=issuer.result, issuer_request_fingerprint=issuer.request_fingerprint,
+            max_q30_bytes=max_q30_bytes,
+        )
+    except ConsumedSendIntentBindingError as error:
+        raise ProviderLifecycleSourceError(_ERROR) from error
+    return source
+
+
+def verify_locked_q32_consumption_source_v1(
+    conn: Connection,
+    evidence: O20RecoveryEvidenceV1,
+    expected_host: ConsumedSendIntentHostCaptureV1,
+    *,
+    max_q30_bytes: int,
+) -> None:
+    """在原调用锁下核对持久消费证据和独立 Host 投影。"""
+    _read_verified_q32_consumption_source(conn, evidence, expected_host, max_q30_bytes)
+
+
+def import_verified_o20_provider_lifecycle_receipts_v1(
+    conn: Connection,
+    evidence: O20RecoveryEvidenceV1,
+    expected_host: ConsumedSendIntentHostCaptureV1,
+    *,
+    max_q30_bytes: int,
+) -> ProviderLifecycleReceiptImport:
+    """同一应用事务中核验 O20 并导入 Q32。调用方负责 F 来源认证。"""
+    source = _read_verified_q32_consumption_source(conn, evidence, expected_host, max_q30_bytes)
+    q30 = evidence.binding.q30
+    return _write_locked_provider_lifecycle_receipts(
+        conn, q30.tenant_id, q30.invocation_id, q30.invocation_version, q30.intent_sha256, source,
+    )
+
+
+_O20_BINDING_INSTALLATION = text("""
+    SELECT
+        pg_catalog.to_regclass('dayu_platform.staged_o20_consumed_send_intent_bindings_v1') IS NOT NULL,
+        pg_catalog.to_regprocedure(
+            'dayu_o20_api.read_consumed_send_intent_binding_v1(uuid,uuid,bigint,text)'
+        ) IS NOT NULL
+""")
+_O20_BINDING_PRESENT = text("""
+    SELECT EXISTS (
+        SELECT 1 FROM dayu_o20_api.read_consumed_send_intent_binding_v1(
+            :tenant, :invocation, :version, :intent
+        )
+    )
+""")
 
 
 def import_success_provider_lifecycle_receipts(
     conn: Connection, tenant: UUID, invocation: UUID, version: int, intent_sha256: str,
 ) -> ProviderLifecycleReceiptImport:
-    """以私有 owner 事务导入原 C1 成功结果。完整精确重放返回相同摘要，漂移时拒绝。
+    """以应用事务解码 C1，并经受限函数完成 Q32 首写或精确重放。
 
-    本候选仅写 Q32。C1 解析器和数据库分别验证原结果和父键，调用方保持
-    同一 READ COMMITTED 事务直到提交。适配器摘要标识本候选的固定转换规则。
+    Args:
+        conn: 调用方负责提交的 READ COMMITTED 事务连接。
+        tenant: 宿主注入会话的租户。
+        invocation: 原调用 ID。
+        version: 原调用版本。
+        intent_sha256: 原意图的十六进制摘要。
+    Returns:
+        未提交的候选回执；完整历史相同则返回 REPLAYED。
+    Raises:
+        ProviderLifecycleSourceError: 解码、SQL 准入、写入或历史比对失败，或已存在 O20 绑定。
+    """
+    try:
+        with conn.begin_nested():
+            source = _read_success_provider_projection(conn, tenant, invocation, version, intent_sha256)
+            receipt = _write_locked_provider_lifecycle_receipts(conn, tenant, invocation, version, intent_sha256, source)
+            # SQL 函数持有 Q29 行锁至外层事务结束，消费绑定此时不能并发出现。
+            binding_table_installed, binding_reader_installed = conn.execute(_O20_BINDING_INSTALLATION).one()
+            if binding_table_installed != binding_reader_installed:
+                raise ProviderLifecycleSourceError(_ERROR)
+            if binding_reader_installed and conn.execute(_O20_BINDING_PRESENT, {
+                "tenant": tenant, "invocation": invocation, "version": version, "intent": intent_sha256,
+            }).scalar_one():
+                raise ProviderLifecycleSourceError(_ERROR)
+            return receipt
+    except SQLAlchemyError as error:
+        raise ProviderLifecycleSourceError(_ERROR) from error
+
+
+def _write_locked_provider_lifecycle_receipts(
+    conn: Connection, tenant: UUID, invocation: UUID, version: int, intent_sha256: str,
+    source: _ProviderLifecycleProjection,
+) -> ProviderLifecycleReceiptImport:
+    """将 C1 投影编码为 JSONB，交给 SQL 唯一真源取锁、准入、写入和回读。
+
+    Args:
+        conn: 调用方负责提交的原事务连接。
+        tenant: 当前租户。
+        invocation: 原调用 ID。
+        version: 原调用版本。
+        intent_sha256: 原意图摘要。
+        source: 由 C1 解码器核对的生命周期投影。
+    Returns:
+        INSERTED 或 REPLAYED 的候选回执，不代表已提交。
+    Raises:
+        ProviderLifecycleSourceError: JSONB 调用、数据库准入或返回码失配。
     """
     keys = {"tenant": tenant, "invocation": invocation, "version": version, "intent": intent_sha256}
-    source = _read_locked_success_provider_source(conn, tenant, invocation, version, intent_sha256)
     lifecycle = source.lifecycle
-    expected: list[dict[str, _Field]] = []
     insert_rows: list[dict[str, _Field]] = []
     for entry in lifecycle.entries:
         raw = entry.raw_receipt_bytes
@@ -320,17 +377,17 @@ def import_success_provider_lifecycle_receipts(
             "raw_receipt_bytes": raw, "receipt_sha256": entry.receipt_sha256,
             "occurred_at": _EPOCH + timedelta(microseconds=entry.occurred_at_utc_us),
         }
-        expected.append(row)
         insert_rows.append({**row, "raw_receipt_bytes": "\\x" + raw.hex()})
-    existing = [dict(row) for row in conn.execute(_READ, keys).mappings()]
-    if existing:
-        if existing != expected:
-            raise ProviderLifecycleSourceError(_ERROR)
-        return ProviderLifecycleReceiptImport("REPLAYED", lifecycle.sink_key_sha256, lifecycle.envelope_sha256, len(expected))
-
-    with conn.begin_nested():
-        if conn.execute(_INSERT, {"rows": dumps(insert_rows, default=str)}).rowcount != len(expected):
-            raise ProviderLifecycleSourceError(_ERROR)
-        if [dict(row) for row in conn.execute(_READ, keys).mappings()] != expected:
-            raise ProviderLifecycleSourceError(_ERROR)
-    return ProviderLifecycleReceiptImport("INSERTED", lifecycle.sink_key_sha256, lifecycle.envelope_sha256, len(expected))
+    try:
+        with conn.begin_nested():
+            result = conn.execute(_IMPORT, {
+                **keys, "intent_bytes": bytes.fromhex(intent_sha256), "rows": dumps(insert_rows, default=str),
+            }).scalar_one()
+    except (SQLAlchemyError, ValueError) as error:
+        raise ProviderLifecycleSourceError(_ERROR) from error
+    if result not in (_INSERTED, _REPLAYED):
+        raise ProviderLifecycleSourceError(_ERROR)
+    return ProviderLifecycleReceiptImport(
+        "INSERTED" if result == _INSERTED else "REPLAYED",
+        lifecycle.sink_key_sha256, lifecycle.envelope_sha256, len(insert_rows),
+    )

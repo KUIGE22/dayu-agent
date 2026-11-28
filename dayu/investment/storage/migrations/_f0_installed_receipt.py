@@ -52,6 +52,7 @@ from dayu.investment.storage.migrations._f0_outcome_catalog import F0OutcomeCata
 from dayu.investment.storage.migrations._f0_predecessor import _LOCK_PARENTS
 from dayu.investment.storage.migrations._migration_authority_carrier import _F0_REVISION
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
+from dayu.investment.storage.migrations._f0_extension_scope import original_f0_platform_rows
 
 _DRIFT = "F0_INSTALLED_CATALOG_CONFLICT"
 _ARC = "agent_run_correlations"
@@ -181,7 +182,7 @@ def _check_preserved_catalog(
     }
     version_seen = False
     outcome_seen = False
-    for row in connection.execute(_RELATIONS, {"retired_arc": True}):
+    for row in original_f0_platform_rows(connection, connection.execute(_RELATIONS, {"retired_arc": True}).all()):
         (
             namespace, namespace_oid, namespace_owner, namespace_acl,
             name, kind, relation_oid, rowtype_oid, owner_oid, enabled, forced,
@@ -189,6 +190,9 @@ def _check_preserved_catalog(
             table_acl, _, internal_triggers_bound,
         ) = row
         if admissible is not True or internal_triggers_bound is not True:
+            raise PlatformMigrationAdmissionError(_DRIFT)
+        if (type(name) is not str or type(enabled) is not bool or type(forced) is not bool
+                or type(relation_oid) is not int or type(rowtype_oid) is not int or type(owner_oid) is not int):
             raise PlatformMigrationAdmissionError(_DRIFT)
         if namespace == "public":
             if version_seen or (

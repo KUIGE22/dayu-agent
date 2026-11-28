@@ -1,0 +1,764 @@
+{
+  "category": "原DCL",
+  "evidence_template": {
+    "effective_acl_membership": null,
+    "execution_population": null,
+    "final_population": null,
+    "later_created_explicit_revokes": null,
+    "oid_signature_owner": null,
+    "original_source_and_creation_order": [
+      "external:original-0010-real-I-and-M3-0009",
+      "a017:s0001",
+      "a022:s0001"
+    ],
+    "raw_acl_grantor_option": null
+  },
+  "id": "a023:s0031",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "creation_order",
+    "effective_acl",
+    "execution_population",
+    "final_population",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "original_sql": "\nREVOKE ALL ON ALL FUNCTIONS IN SCHEMA dayu_shadow_execution FROM PUBLIC,dayu_platform_app,dayu_platform_audit,dayu_platform_system_executor;",
+  "probe": {
+    "after": {
+      "pg_attribute": {
+        "full_sha256": "caab65b9cfc37fd666e8e466cfa32806276b2b41fcb669d756efce090ac7fa04",
+        "rows": null
+      },
+      "pg_auth_members": {
+        "full_sha256": "49b152f38bc4a46bd211ae1aa2fad30d166e9a16a9bc897ed9328c37c1a999ca",
+        "rows": [
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10226",
+            "roleid": "3374",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10227",
+            "roleid": "3375",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10228",
+            "roleid": "3377",
+            "set_option": true
+          }
+        ]
+      },
+      "pg_class": {
+        "full_sha256": "c349e953b21326353b679d958aad35810809a55205dd0bb4f2d436dccf840156",
+        "rows": null
+      },
+      "pg_constraint": {
+        "full_sha256": "bee977eff2e112dc4480d4474a8012cd98f7612a05416650148a119f661f6c0f",
+        "rows": null
+      },
+      "pg_default_acl": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_depend": {
+        "full_sha256": "8b3ab679bd9454909a227c5937ae30032b256875992a561fd72b8fe0275b7879",
+        "rows": [
+          {
+            "classid": "1255",
+            "deptype": "n",
+            "objid": "16402",
+            "objsubid": 0,
+            "refclassid": "2615",
+            "refobjid": "16401",
+            "refobjsubid": 0
+          },
+          {
+            "classid": "1255",
+            "deptype": "n",
+            "objid": "16403",
+            "objsubid": 0,
+            "refclassid": "2615",
+            "refobjid": "16401",
+            "refobjsubid": 0
+          }
+        ]
+      },
+      "pg_extension": {
+        "full_sha256": "9a172072c7ac7967ce1a76caee2beae9cf70cae943b54d743c000bbe20882189",
+        "rows": [
+          {
+            "extcondition": null,
+            "extconfig": null,
+            "extname": "plpgsql",
+            "extnamespace": "11",
+            "extowner": "10",
+            "extrelocatable": false,
+            "extversion": "1.0",
+            "oid": "13564"
+          }
+        ]
+      },
+      "pg_index": {
+        "full_sha256": "d25c2a84e7429e19345e64df21ef3e35b9d2a3d975d1a9dab5028fdf18093079",
+        "rows": null
+      },
+      "pg_namespace": {
+        "full_sha256": "d631a1fe88f0b5dcb5efac688c04d02b9c63232d19299d04e23ff3a5778dcad8",
+        "rows": [
+          {
+            "nspacl": null,
+            "nspname": "dayu_shadow_execution",
+            "nspowner": "10",
+            "oid": "16401"
+          }
+        ]
+      },
+      "pg_policy": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_proc": {
+        "full_sha256": "cf0f770eb3a1744e4df9cdaf612477557e169698bd4f3e563f2c0caf50ca1b5e",
+        "rows": [
+          {
+            "oid": "16402",
+            "proacl": [
+              "postgres=X/postgres"
+            ],
+            "proallargtypes": null,
+            "proargdefaults": null,
+            "proargmodes": null,
+            "proargnames": null,
+            "proargtypes": [
+              "23"
+            ],
+            "probin": null,
+            "proconfig": null,
+            "procost": 100,
+            "proisstrict": false,
+            "prokind": "f",
+            "prolang": "14",
+            "proleakproof": false,
+            "proname": "f",
+            "pronamespace": "16401",
+            "pronargdefaults": 0,
+            "pronargs": 1,
+            "proowner": "10",
+            "proparallel": "u",
+            "proretset": false,
+            "prorettype": "23",
+            "prorows": 0,
+            "prosecdef": false,
+            "prosqlbody": null,
+            "prosrc": "SELECT $1",
+            "prosupport": "-",
+            "protrftypes": null,
+            "provariadic": "0",
+            "provolatile": "v"
+          },
+          {
+            "oid": "16403",
+            "proacl": [
+              "postgres=X/postgres"
+            ],
+            "proallargtypes": null,
+            "proargdefaults": null,
+            "proargmodes": null,
+            "proargnames": null,
+            "proargtypes": [
+              "25"
+            ],
+            "probin": null,
+            "proconfig": null,
+            "procost": 100,
+            "proisstrict": false,
+            "prokind": "f",
+            "prolang": "14",
+            "proleakproof": false,
+            "proname": "f",
+            "pronamespace": "16401",
+            "pronargdefaults": 0,
+            "pronargs": 1,
+            "proowner": "10",
+            "proparallel": "u",
+            "proretset": false,
+            "prorettype": "25",
+            "prorows": 0,
+            "prosecdef": false,
+            "prosqlbody": null,
+            "prosrc": "SELECT $1",
+            "prosupport": "-",
+            "protrftypes": null,
+            "provariadic": "0",
+            "provolatile": "v"
+          }
+        ]
+      },
+      "pg_roles": {
+        "full_sha256": "d510fdd255e24f5e7949963d68fb0f40db12af96cc58cf7706d7e70331f7b8c6",
+        "rows": [
+          {
+            "oid": "16398",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_app",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          },
+          {
+            "oid": "16399",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_audit",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          },
+          {
+            "oid": "16400",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_system_executor",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          },
+          {
+            "oid": "10",
+            "rolbypassrls": true,
+            "rolcanlogin": true,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": true,
+            "rolcreaterole": true,
+            "rolinherit": true,
+            "rolname": "postgres",
+            "rolpassword": "********",
+            "rolreplication": true,
+            "rolsuper": true,
+            "rolvaliduntil": null
+          }
+        ]
+      },
+      "pg_shdepend": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_trigger": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_type": {
+        "full_sha256": "de4dab1943de7d4d141d97717832418ce3b82dca1b5a7a78fff7485e610d70b6",
+        "rows": null
+      }
+    },
+    "before": {
+      "pg_attribute": {
+        "full_sha256": "caab65b9cfc37fd666e8e466cfa32806276b2b41fcb669d756efce090ac7fa04",
+        "rows": null
+      },
+      "pg_auth_members": {
+        "full_sha256": "49b152f38bc4a46bd211ae1aa2fad30d166e9a16a9bc897ed9328c37c1a999ca",
+        "rows": [
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10226",
+            "roleid": "3374",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10227",
+            "roleid": "3375",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10228",
+            "roleid": "3377",
+            "set_option": true
+          }
+        ]
+      },
+      "pg_class": {
+        "full_sha256": "c349e953b21326353b679d958aad35810809a55205dd0bb4f2d436dccf840156",
+        "rows": null
+      },
+      "pg_constraint": {
+        "full_sha256": "bee977eff2e112dc4480d4474a8012cd98f7612a05416650148a119f661f6c0f",
+        "rows": null
+      },
+      "pg_default_acl": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_depend": {
+        "full_sha256": "7b7ee3318473886121b92c23dbbeacb8d163d516de8982fe95837caa80c287a0",
+        "rows": null
+      },
+      "pg_extension": {
+        "full_sha256": "9a172072c7ac7967ce1a76caee2beae9cf70cae943b54d743c000bbe20882189",
+        "rows": [
+          {
+            "extcondition": null,
+            "extconfig": null,
+            "extname": "plpgsql",
+            "extnamespace": "11",
+            "extowner": "10",
+            "extrelocatable": false,
+            "extversion": "1.0",
+            "oid": "13564"
+          }
+        ]
+      },
+      "pg_index": {
+        "full_sha256": "d25c2a84e7429e19345e64df21ef3e35b9d2a3d975d1a9dab5028fdf18093079",
+        "rows": null
+      },
+      "pg_namespace": {
+        "full_sha256": "0876bfddd364be6b15c1d2e96478799047a8eec01cd50d8bb6caade405a22e31",
+        "rows": null
+      },
+      "pg_policy": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_proc": {
+        "full_sha256": "160d0fdf191b8feca0f0152d51cd8bc7e6998d64a859ba63f6933423a1917000",
+        "rows": null
+      },
+      "pg_roles": {
+        "full_sha256": "ce44686917d521ffd37f9871295cb5bd3d57d2fc9830dc113b5fb8f8e60ea494",
+        "rows": [
+          {
+            "oid": "10",
+            "rolbypassrls": true,
+            "rolcanlogin": true,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": true,
+            "rolcreaterole": true,
+            "rolinherit": true,
+            "rolname": "postgres",
+            "rolpassword": "********",
+            "rolreplication": true,
+            "rolsuper": true,
+            "rolvaliduntil": null
+          }
+        ]
+      },
+      "pg_shdepend": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_trigger": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_type": {
+        "full_sha256": "de4dab1943de7d4d141d97717832418ce3b82dca1b5a7a78fff7485e610d70b6",
+        "rows": null
+      }
+    },
+    "catalog_delta": {
+      "pg_attribute": {
+        "added": [],
+        "removed": []
+      },
+      "pg_auth_members": {
+        "added": [],
+        "removed": []
+      },
+      "pg_class": {
+        "added": [],
+        "removed": []
+      },
+      "pg_constraint": {
+        "added": [],
+        "removed": []
+      },
+      "pg_default_acl": {
+        "added": [],
+        "removed": []
+      },
+      "pg_depend": {
+        "added": [
+          {
+            "classid": "1255",
+            "deptype": "n",
+            "objid": "16402",
+            "objsubid": 0,
+            "refclassid": "2615",
+            "refobjid": "16401",
+            "refobjsubid": 0
+          },
+          {
+            "classid": "1255",
+            "deptype": "n",
+            "objid": "16403",
+            "objsubid": 0,
+            "refclassid": "2615",
+            "refobjid": "16401",
+            "refobjsubid": 0
+          }
+        ],
+        "removed": []
+      },
+      "pg_extension": {
+        "added": [],
+        "removed": []
+      },
+      "pg_index": {
+        "added": [],
+        "removed": []
+      },
+      "pg_namespace": {
+        "added": [
+          {
+            "nspacl": null,
+            "nspname": "dayu_shadow_execution",
+            "nspowner": "10",
+            "oid": "16401"
+          }
+        ],
+        "removed": []
+      },
+      "pg_policy": {
+        "added": [],
+        "removed": []
+      },
+      "pg_proc": {
+        "added": [
+          {
+            "oid": "16402",
+            "proacl": [
+              "postgres=X/postgres"
+            ],
+            "proallargtypes": null,
+            "proargdefaults": null,
+            "proargmodes": null,
+            "proargnames": null,
+            "proargtypes": [
+              "23"
+            ],
+            "probin": null,
+            "proconfig": null,
+            "procost": 100,
+            "proisstrict": false,
+            "prokind": "f",
+            "prolang": "14",
+            "proleakproof": false,
+            "proname": "f",
+            "pronamespace": "16401",
+            "pronargdefaults": 0,
+            "pronargs": 1,
+            "proowner": "10",
+            "proparallel": "u",
+            "proretset": false,
+            "prorettype": "23",
+            "prorows": 0,
+            "prosecdef": false,
+            "prosqlbody": null,
+            "prosrc": "SELECT $1",
+            "prosupport": "-",
+            "protrftypes": null,
+            "provariadic": "0",
+            "provolatile": "v"
+          },
+          {
+            "oid": "16403",
+            "proacl": [
+              "postgres=X/postgres"
+            ],
+            "proallargtypes": null,
+            "proargdefaults": null,
+            "proargmodes": null,
+            "proargnames": null,
+            "proargtypes": [
+              "25"
+            ],
+            "probin": null,
+            "proconfig": null,
+            "procost": 100,
+            "proisstrict": false,
+            "prokind": "f",
+            "prolang": "14",
+            "proleakproof": false,
+            "proname": "f",
+            "pronamespace": "16401",
+            "pronargdefaults": 0,
+            "pronargs": 1,
+            "proowner": "10",
+            "proparallel": "u",
+            "proretset": false,
+            "prorettype": "25",
+            "prorows": 0,
+            "prosecdef": false,
+            "prosqlbody": null,
+            "prosrc": "SELECT $1",
+            "prosupport": "-",
+            "protrftypes": null,
+            "provariadic": "0",
+            "provolatile": "v"
+          }
+        ],
+        "removed": []
+      },
+      "pg_roles": {
+        "added": [
+          {
+            "oid": "16398",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_app",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          },
+          {
+            "oid": "16399",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_audit",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          },
+          {
+            "oid": "16400",
+            "rolbypassrls": false,
+            "rolcanlogin": false,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": false,
+            "rolcreaterole": false,
+            "rolinherit": false,
+            "rolname": "dayu_platform_system_executor",
+            "rolpassword": "********",
+            "rolreplication": false,
+            "rolsuper": false,
+            "rolvaliduntil": null
+          }
+        ],
+        "removed": []
+      },
+      "pg_shdepend": {
+        "added": [],
+        "removed": []
+      },
+      "pg_trigger": {
+        "added": [],
+        "removed": []
+      },
+      "pg_type": {
+        "added": [],
+        "removed": []
+      }
+    },
+    "restored": {
+      "pg_attribute": {
+        "full_sha256": "caab65b9cfc37fd666e8e466cfa32806276b2b41fcb669d756efce090ac7fa04",
+        "rows": null
+      },
+      "pg_auth_members": {
+        "full_sha256": "49b152f38bc4a46bd211ae1aa2fad30d166e9a16a9bc897ed9328c37c1a999ca",
+        "rows": [
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10226",
+            "roleid": "3374",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10227",
+            "roleid": "3375",
+            "set_option": true
+          },
+          {
+            "admin_option": false,
+            "grantor": "10",
+            "inherit_option": true,
+            "member": "3373",
+            "oid": "10228",
+            "roleid": "3377",
+            "set_option": true
+          }
+        ]
+      },
+      "pg_class": {
+        "full_sha256": "c349e953b21326353b679d958aad35810809a55205dd0bb4f2d436dccf840156",
+        "rows": null
+      },
+      "pg_constraint": {
+        "full_sha256": "bee977eff2e112dc4480d4474a8012cd98f7612a05416650148a119f661f6c0f",
+        "rows": null
+      },
+      "pg_default_acl": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_depend": {
+        "full_sha256": "7b7ee3318473886121b92c23dbbeacb8d163d516de8982fe95837caa80c287a0",
+        "rows": null
+      },
+      "pg_extension": {
+        "full_sha256": "9a172072c7ac7967ce1a76caee2beae9cf70cae943b54d743c000bbe20882189",
+        "rows": [
+          {
+            "extcondition": null,
+            "extconfig": null,
+            "extname": "plpgsql",
+            "extnamespace": "11",
+            "extowner": "10",
+            "extrelocatable": false,
+            "extversion": "1.0",
+            "oid": "13564"
+          }
+        ]
+      },
+      "pg_index": {
+        "full_sha256": "d25c2a84e7429e19345e64df21ef3e35b9d2a3d975d1a9dab5028fdf18093079",
+        "rows": null
+      },
+      "pg_namespace": {
+        "full_sha256": "0876bfddd364be6b15c1d2e96478799047a8eec01cd50d8bb6caade405a22e31",
+        "rows": null
+      },
+      "pg_policy": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_proc": {
+        "full_sha256": "160d0fdf191b8feca0f0152d51cd8bc7e6998d64a859ba63f6933423a1917000",
+        "rows": null
+      },
+      "pg_roles": {
+        "full_sha256": "ce44686917d521ffd37f9871295cb5bd3d57d2fc9830dc113b5fb8f8e60ea494",
+        "rows": [
+          {
+            "oid": "10",
+            "rolbypassrls": true,
+            "rolcanlogin": true,
+            "rolconfig": null,
+            "rolconnlimit": -1,
+            "rolcreatedb": true,
+            "rolcreaterole": true,
+            "rolinherit": true,
+            "rolname": "postgres",
+            "rolpassword": "********",
+            "rolreplication": true,
+            "rolsuper": true,
+            "rolvaliduntil": null
+          }
+        ]
+      },
+      "pg_shdepend": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_trigger": {
+        "full_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "rows": null
+      },
+      "pg_type": {
+        "full_sha256": "de4dab1943de7d4d141d97717832418ce3b82dca1b5a7a78fff7485e610d70b6",
+        "rows": null
+      }
+    },
+    "root_rollback_exact": true,
+    "scope": "synthetic_isolated_not_original_frontier",
+    "sql_sha256": "16db96b078aa808a759273f205eaf869539eb102f818470c80fe65bf1803c7d2",
+    "sqlstates": [
+      "00000"
+    ],
+    "stderr": ""
+  },
+  "reason": "原DCL签名/来源已封存；真实执行时全集、owner及有效权限未取得；合成通配/成员语义不能替代原前沿。",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001",
+    "a022:s0001"
+  ],
+  "source": {
+    "asset_bytes": 9237,
+    "asset_sha256": "5050bca2eed30ae51b36ca7cb7a565a978b409623f070283426dff5c5978a963",
+    "kind": "original_byte_selector",
+    "selector": [
+      8325,
+      8466
+    ],
+    "sha256": "54d6581dd5013000869d9e83f75aa89dbcf8268d424651debdacbea9962e76fb",
+    "source": "../full88-next-business-owner-existing22-corrective-runtime-v6-20261026/dayu/investment/storage/sql/shadow_execution/007_grants.sql"
+  },
+  "source_sha256": "54d6581dd5013000869d9e83f75aa89dbcf8268d424651debdacbea9962e76fb",
+  "status": "仍拒绝",
+  "target": "grant:a023:s0031"
+}

@@ -203,7 +203,7 @@ def test_o01_native_commit_read_and_exact_replay(
         written = dict(conn.execute(_COMMIT, request).mappings().one())
         committed = written.pop("committed_at")
         assert isinstance(committed, datetime)
-        assert written == {key: request[key] for key in postgres_agent_outcomes._FIELDS[:-1]}
+        assert written == {key: request[key] for key in postgres_agent_outcomes.AGENT_RUN_OUTCOME_ROW_FIELDS[:-1]}
     with app.begin() as conn:
         b1._set_tenant(conn, parents.tenant)
         assert conn.exec_driver_sql("SELECT pg_catalog.pg_backend_pid()").scalar_one() != first_backend

@@ -57,6 +57,10 @@ from dayu.investment.composition import (
     PlatformServiceProtocol,
 )
 from dayu.investment.config import (
+    _HUMAN_SESSION_REQUIRED_ENV_NAMES,
+    DAYU_O20_PROFILE_SCHEMA_ENV,
+    DAYU_O20_HOST_RELAY_DSN_ENV,
+    DAYU_O20_PREAL_IDENTITY_FILE_ENV,
     DAYU_PLATFORM_AUTH_KEY_ENV,
     DAYU_PLATFORM_ENABLED_ENV,
     DAYU_PLATFORM_OBJECT_STORAGE_ENV,
@@ -130,6 +134,14 @@ _ResultT = TypeVar("_ResultT")
 
 _ESCAPE_CALL_NAMES: frozenset[str] = frozenset({"cast", "getattr", "hasattr"})
 _ESCAPE_NAME_IDS: frozenset[str] = frozenset({"Any", "object"})
+
+
+@pytest.fixture(autouse=True)
+def _isolate_optional_human_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """参数为补丁；隔离开发机可选真人/O20 环境，保持原默认四项测试零真实 verifier 连接；无返回或预期异常。"""
+    for name in (*_HUMAN_SESSION_REQUIRED_ENV_NAMES, DAYU_O20_PROFILE_SCHEMA_ENV,
+                 DAYU_O20_HOST_RELAY_DSN_ENV, DAYU_O20_PREAL_IDENTITY_FILE_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _bare(cls: type[_T]) -> _T:

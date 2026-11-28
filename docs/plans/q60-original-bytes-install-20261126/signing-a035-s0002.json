@@ -1,0 +1,119 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/datums/4/PLpgSQL_var/default_val/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "column_path": [],
+        "confidence": "native_registry_literal_syntax_not_oid_binding",
+        "consumer": "a035:s0002",
+        "creator_candidates": [
+          "a127:s0002"
+        ],
+        "decoded_character_range": null,
+        "hard_creation_reference": false,
+        "kind": "role",
+        "name": "dayu_shadow_buy_intent_writer",
+        "phase": "runtime_body_lookup",
+        "presence_implies_creation_predecessor": false,
+        "presence_requirement": true,
+        "reason": "registry_literal:regrole",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "statement_sha256": "b2b840761d84ab441c4c594b2d2968529b2daa0fc29ea24dda36e3f9ad631674"
+      }
+    ],
+    "external_preconditions": [],
+    "reference_scope_unresolved": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/1/PLpgSQL_stmt_execsql/sqlstmt/PLpgSQL_expr.SelectStmt.fromClause[0].JoinExpr.larg.JoinExpr.quals.A_Expr.rexpr",
+        "confidence": "unresolved",
+        "consumer": "a035:s0002",
+        "detail": "regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 30329,
+          "asset_sha256": "84ea0b25daab6db4bf05d8265f828cd100f37b6ae7bc5e5dbef40d1b9f780d27",
+          "kind": "original_byte_selector",
+          "selector": [
+            23083,
+            25640
+          ],
+          "sha256": "b2b840761d84ab441c4c594b2d2968529b2daa0fc29ea24dda36e3f9ad631674",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-deployment-pin.sql"
+        }
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "confidence": "unresolved",
+        "consumer": "a035:s0002",
+        "detail": "to_regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 30329,
+          "asset_sha256": "84ea0b25daab6db4bf05d8265f828cd100f37b6ae7bc5e5dbef40d1b9f780d27",
+          "kind": "original_byte_selector",
+          "selector": [
+            23083,
+            25640
+          ],
+          "sha256": "b2b840761d84ab441c4c594b2d2968529b2daa0fc29ea24dda36e3f9ad631674",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-deployment-pin.sql"
+        }
+      }
+    ]
+  },
+  "id": "a035:s0002",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "动态范围未闭合；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001",
+    "a035:s0001"
+  ],
+  "source": {
+    "asset_bytes": 30329,
+    "asset_sha256": "84ea0b25daab6db4bf05d8265f828cd100f37b6ae7bc5e5dbef40d1b9f780d27",
+    "kind": "original_byte_selector",
+    "selector": [
+      23083,
+      25640
+    ],
+    "sha256": "b2b840761d84ab441c4c594b2d2968529b2daa0fc29ea24dda36e3f9ad631674",
+    "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-deployment-pin.sql"
+  },
+  "source_sha256": "b2b840761d84ab441c4c594b2d2968529b2daa0fc29ea24dda36e3f9ad631674",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution._verify_buy_producer_deployment_v1()"
+}

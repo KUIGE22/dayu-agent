@@ -34,7 +34,7 @@ _F0SqlRow: TypeAlias = Row[tuple[_F0Scalar, ...]]
 _F0Row: TypeAlias = _F0SqlRow | Mapping[str, _F0Scalar]
 _F0Bind: TypeAlias = UUID | str | int | bytes
 
-_FIELDS = (
+AGENT_RUN_OUTCOME_ROW_FIELDS = (
     "tenant_id",
     "sink_key_sha256",
     "job_run_id",
@@ -55,7 +55,7 @@ _FIELDS = (
     "result_document_sha256",
     "committed_at",
 )
-_SELECT_COLUMNS = ",".join("o." + name for name in _FIELDS)
+_SELECT_COLUMNS = ",".join("o." + name for name in AGENT_RUN_OUTCOME_ROW_FIELDS)
 _COMMIT_SQL = (
     f"SELECT {_SELECT_COLUMNS} FROM dayu_platform.commit_agent_run_outcome_v1("
     "CAST(:tenant_id AS pg_catalog.uuid),CAST(:sink_key_sha256 AS pg_catalog.text),"
@@ -229,7 +229,7 @@ def decode_agent_run_outcome_row(row: _F0Row) -> AgentRunOutcomeCommitRecordV1:
         JobRepositoryFailureError: 列集、nominal 值、C2 或 C1 关系非法。
     """
     mapping = row._mapping if isinstance(row, Row) else row
-    if tuple(mapping) != _FIELDS:
+    if tuple(mapping) != AGENT_RUN_OUTCOME_ROW_FIELDS:
         raise JobRepositoryFailureError()
     try:
         record = AgentRunOutcomeCommitRecordV1(

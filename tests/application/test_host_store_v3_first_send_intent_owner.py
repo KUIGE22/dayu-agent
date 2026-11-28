@@ -37,7 +37,7 @@ _EVIDENCE_TABLES = (
     "runs", "run_outcome_escrows", "run_provider_receipts", "host_store_operation_receipts", "host_store_writer_state",
 )
 _DML = (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
-_Request = contract._HostStoreFirstSendIntentRequestV1
+_Request = contract.HostStoreFirstSendIntentRequestV1
 _Rows = list[tuple[str | int | bytes | float | None, ...]]
 _Snapshot = tuple[_Rows, ...]
 
@@ -261,7 +261,7 @@ def test_first_send_atomic_commit_lost_ack_and_interleaved_cold_replay(staged: _
         assert original == replay and cold.total_changes == 0 and not observed
         entry = parse_receipt_entry_v1(replay.result_bytes)
         assert (entry.lifecycle_ordinal, entry.request_fingerprint, entry.receipt_sha256) == (0, "70" * 32, leaf[19])
-        assert contract._decode_host_store_first_send_intent_request_v1(cast(bytes, after[3][-1][7])) == request
+        assert contract.decode_host_store_first_send_intent_request_v1(cast(bytes, after[3][-1][7])) == request
         assert replay.receipt_ordinal == cast(int, after[3][-1][0])
     assert _cold_snapshot(store) == final
 
@@ -498,7 +498,7 @@ def test_first_send_cold_replay_rejects_spliced_entry_and_unordered_chain(staged
                 candidate = replace(
                     request, no_io_receipt_ordinal=send_ordinal, no_io_receipt_sha256=bytes.fromhex(source.receipt_sha256),
                 )
-                raw, digest, semantic = contract._first_send_request_wire_v1(candidate)
+                raw, digest, semantic = contract.first_send_request_wire_v1(candidate)
                 early = _rewrite_a0(_a0(mutation, send_ordinal), no_io_ordinal, wire=(digest, raw, semantic))
                 mutation.execute(
                     "DELETE FROM main.host_store_operation_receipts WHERE receipt_ordinal IN (?,?)", (no_io_ordinal, send_ordinal),

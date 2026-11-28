@@ -35,7 +35,7 @@ _USAGE = (
 )
 
 
-def _request() -> contract._HostStoreFirstSendIntentRequestV1:
+def _request() -> contract.HostStoreFirstSendIntentRequestV1:
     """构成合成逻辑请求及原独立 NO_IO 回执定位。
 
     Returns:
@@ -43,7 +43,7 @@ def _request() -> contract._HostStoreFirstSendIntentRequestV1:
     Raises:
         ValueError: 测试身份不符合原合同。
     """
-    return contract._HostStoreFirstSendIntentRequestV1(
+    return contract.HostStoreFirstSendIntentRequestV1(
         authority=no_io._request().authority, provider_request_fingerprint=b"p" * 32, route_sha256=b"r" * 32,
         model_sha256=None, account_sha256=b"a" * 32, no_io_receipt_ordinal=4, no_io_receipt_sha256=_NO_IO_SHA,
     )
@@ -59,8 +59,8 @@ def test_first_send_independent_request_leaf_entry_roots_and_transaction_wire() 
     """
     request, source = _request(), no_io._request()
     assert no_io._REQUEST.endswith(_NO_IO_TAIL)
-    assert contract._decode_host_store_first_send_intent_request_v1(_REQUEST) == request
-    raw, digest, semantic = contract._first_send_request_wire_v1(request)
+    assert contract.decode_host_store_first_send_intent_request_v1(_REQUEST) == request
+    raw, digest, semantic = contract.first_send_request_wire_v1(request)
     assert raw == _REQUEST and len(raw) == 415
     assert digest.hex() == "be75e8b8842b14d99f5d386edca941a3a2f8f8bb8cd6a54179cbedeebada16ee"
     assert semantic.hex() == "e591941927f69b7bd08fe5d2e1ce33bd3f8823df9e30f015c29578483d35c596"
@@ -130,7 +130,7 @@ def test_first_send_phase_zero_decoder_refuses_noncanonical_or_wrong_shape(raw: 
         AssertionError: 候选没有被拒绝。
     """
     with pytest.raises(ValueError, match=contract._FIRST_SEND_INVALID):
-        contract._decode_host_store_first_send_intent_request_v1(raw)
+        contract.decode_host_store_first_send_intent_request_v1(raw)
 
 
 def test_first_send_distinct_optional_digest_facts_and_stable_semantic_key() -> None:
@@ -146,9 +146,9 @@ def test_first_send_distinct_optional_digest_facts_and_stable_semantic_key() -> 
         original, route_sha256=None, model_sha256=bytes(32), account_sha256=None,
         provider_request_fingerprint=bytes(32),
     )
-    current, initial = contract._first_send_request_wire_v1(alternate), contract._first_send_request_wire_v1(original)
+    current, initial = contract.first_send_request_wire_v1(alternate), contract.first_send_request_wire_v1(original)
     assert current[:2] != initial[:2] and current[2] == initial[2]
-    assert contract._decode_host_store_first_send_intent_request_v1(current[0]) == alternate
+    assert contract.decode_host_store_first_send_intent_request_v1(current[0]) == alternate
     leaf = broker._first_send_provider_entry_v1(alternate, no_io._NOW + 1).receipt
     assert (leaf.route_sha256, leaf.model_sha256, leaf.account_sha256) == (None, "00" * 32, None)
 

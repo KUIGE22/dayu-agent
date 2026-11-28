@@ -32,12 +32,15 @@ class MigrationLockWitness:
     _driver: PsycopgConnection = field(repr=False, compare=False)
 
 
-def _require_driver(connection: Connection, *, root_transaction: bool) -> PsycopgConnection:
+def _require_driver(
+    connection: Connection, *, root_transaction: bool, allow_savepoint: bool = False,
+) -> PsycopgConnection:
     """确认根事务和真实非自动提交的 psycopg 连接。
 
     Args:
         connection: 当前 Alembic 连接。
         root_transaction: 是否要求已开启 SQLAlchemy 根事务。
+        allow_savepoint: 是否允许在该根事务的保存点内读取。
 
     Returns:
         同一个 psycopg 物理连接。
@@ -50,7 +53,7 @@ def _require_driver(connection: Connection, *, root_transaction: bool) -> Psycop
         connection.closed
         or connection.invalidated
         or connection.in_transaction() != root_transaction
-        or connection.in_nested_transaction()
+        or (connection.in_nested_transaction() and not allow_savepoint)
     ):
         raise PlatformMigrationAdmissionError(_DRIVER_NOT_IDLE)
     driver = connection.connection.driver_connection
@@ -138,12 +141,15 @@ def acquire_migration_lock(connection: Connection) -> MigrationLockWitness:
     return witness
 
 
-def assert_migration_lock(connection: Connection, witness: MigrationLockWitness) -> None:
+def assert_migration_lock(
+    connection: Connection, witness: MigrationLockWitness, *, allow_savepoint: bool = False,
+) -> None:
     """在提交前核对同一物理连接、根事务及唯一排他锁。
 
     Args:
         connection: 现有 Alembic 根事务连接。
         witness: 本次获取锁时记录的回执。
+        allow_savepoint: 允许在释放保存点前校验原顶层事务及排他锁。
 
     Returns:
         无。
@@ -153,7 +159,7 @@ def assert_migration_lock(connection: Connection, witness: MigrationLockWitness)
         DBAPIError: 数据库操作失败，调用方负责事务终态。
     """
 
-    driver = _require_driver(connection, root_transaction=True)
+    driver = _require_driver(connection, root_transaction=True, allow_savepoint=allow_savepoint)
     if driver is not witness._driver:
         raise PlatformMigrationAdmissionError(_IDENTITY_INVALID)
     actual, total, exclusive = _probe(connection, driver)

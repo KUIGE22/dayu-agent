@@ -12,6 +12,7 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from dayu.investment.domain.evidence import JsonValue
+from tests.integration.investment.db_clock_fixture import wait_clock_after
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_snapshot_storage_guards as snapshots
@@ -473,8 +474,7 @@ def attach_native_buy_policy_parents(
             source = unit_policy if market_quote is None else _read_artifact(writer, policy, market_quote)
             knowledge = None if market_quote is None else _quote_knowledge(policy, source)
             _seed_security(writer, security_id, currency)
-            stamp = writer.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-            assert isinstance(stamp, datetime) and stamp >= policy_sealed_at
+            stamp = wait_clock_after(writer, policy_sealed_at)
             if retained_evidence is not None:
                 assert retained_evidence["tenant_id"] == tenant
                 validate_retained_m1_bundle(writer, retained_evidence, security_id, stamp)

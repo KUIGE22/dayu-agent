@@ -27,6 +27,7 @@ from dayu.contracts.agent_canonical_json import (
 from dayu.contracts.agent_execution import (
     HostInvocationOutcomeV1,
     ProviderLifecycleStateV1,
+    ProviderObservationAuthorityV1,
     ProviderOperationIdentityStateV1,
     ProviderSendAuthorityV1,
     ReceiptEntryV1,
@@ -2603,6 +2604,7 @@ def project_success_provider_lifecycle_v1(original: AgentRunOutcomeCommitRecordV
 
 
 __all__ = [
+    "O20ProjectionRegistrationV1",
     "SuccessfulProviderLifecycleEntryV1",
     "SuccessfulProviderLifecycleV1",
     "project_success_provider_lifecycle_v1",
@@ -2663,3 +2665,37 @@ __all__ = [
     "AgentRunDirectiveCodeV1",
     "AgentRunDirectiveV1",
 ]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class O20ProjectionRegistrationV1:
+    """独立登记与原路由的纯值；构造本身不证明来源或数据库授权。"""
+
+    ledger_id: UUID
+    admission_id: UUID
+    expected_authority: ProviderObservationAuthorityV1
+
+
+def verify_send_intent_leaf_v1(
+    receipt_bytes: bytes, receipt_sha256: str, *, request_ordinal: int,
+) -> str | None:
+    """核对首 SEND_INTENT 叶的原字节、摘要、生命周期与请求序号。
+
+    Args:
+        receipt_bytes: 首叶的原编码字节。
+        receipt_sha256: 首叶的十六进制摘要。
+        request_ordinal: 预期的请求序号。
+    Returns:
+        首叶声明的 run_id；任一项不符时返回 None。
+    Raises:
+        ValueError: 原字节无法按运行回执契约解析。
+    """
+    receipt = parse_run_provider_receipt_v1(receipt_bytes)
+    if (
+        encode_run_provider_receipt_v1(receipt) != receipt_bytes
+        or hash_run_provider_receipt_v1(receipt) != receipt_sha256
+        or receipt.lifecycle_state is not ProviderLifecycleStateV1.SEND_INTENT
+        or receipt.request_ordinal != request_ordinal
+    ):
+        return None
+    return receipt.run_id

@@ -1,7 +1,17 @@
 -- Bind an authenticated application acknowledgement to the exact published
 -- Q60 decision, through the existing Q68 human action authority.
-CREATE ROLE dayu_published_brief_ack_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
-    NOREPLICATION NOBYPASSRLS;
+DO $ack_owner$
+BEGIN
+ IF NOT EXISTS(SELECT FROM pg_catalog.pg_roles WHERE rolname='dayu_published_brief_ack_owner') THEN
+  CREATE ROLE dayu_published_brief_ack_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+   NOREPLICATION NOBYPASSRLS;
+ END IF;
+ IF NOT EXISTS(SELECT FROM pg_catalog.pg_roles r WHERE r.rolname='dayu_published_brief_ack_owner'
+   AND NOT(r.rolcanlogin OR r.rolinherit OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+   AND NOT EXISTS(SELECT FROM pg_catalog.pg_auth_members m WHERE r.oid IN(m.member,m.roleid)))
+ THEN RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='PUBLISHED_BRIEF_ACK_OWNER_INVALID'; END IF;
+END;
+$ack_owner$;
 GRANT USAGE ON SCHEMA dayu_shadow_execution,dayu_platform TO dayu_published_brief_ack_owner;
 GRANT SELECT ON dayu_shadow_execution.human_review_actions,dayu_platform.human_decision_briefs
     TO dayu_published_brief_ack_owner;

@@ -1,0 +1,99 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a132:s0029",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          2066,
+          2107
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_ineligible_identity.uuid_generate_v5",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 22622,
+          "asset_sha256": "32c9f55c046a665954894a02d3c80ea8133534e8ae6eaefad54f02665500aea5",
+          "kind": "original_byte_selector",
+          "selector": [
+            15097,
+            21684
+          ],
+          "sha256": "3beea84ed12dc74c3f0b4b9f06d5a115144e0cc4d87fb448fd03f27e8d1ade61",
+          "source": "docs/plans/shadow-execution-owner-20261114/staged-ledger-safety-incident.sql"
+        },
+        "statement_sha256": "3beea84ed12dc74c3f0b4b9f06d5a115144e0cc4d87fb448fd03f27e8d1ade61"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a132:s0029",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0082",
+    "a015:p0083",
+    "a015:p0084",
+    "a015:p0086",
+    "a089:s0006",
+    "a089:s0016",
+    "a089:s0021",
+    "a089:s0026",
+    "a132:s0024",
+    "a132:s0025",
+    "a134:s0001",
+    "a000:s1481"
+  ],
+  "source": {
+    "asset_bytes": 22622,
+    "asset_sha256": "32c9f55c046a665954894a02d3c80ea8133534e8ae6eaefad54f02665500aea5",
+    "kind": "original_byte_selector",
+    "selector": [
+      15097,
+      21684
+    ],
+    "sha256": "3beea84ed12dc74c3f0b4b9f06d5a115144e0cc4d87fb448fd03f27e8d1ade61",
+    "source": "docs/plans/shadow-execution-owner-20261114/staged-ledger-safety-incident.sql"
+  },
+  "source_sha256": "3beea84ed12dc74c3f0b4b9f06d5a115144e0cc4d87fb448fd03f27e8d1ade61",
+  "status": "待交付",
+  "target": "function:dayu_platform.append_staged_ledger_safety_incident_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar)"
+}

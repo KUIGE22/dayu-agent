@@ -20,6 +20,7 @@ import pytest
 
 from dayu.contracts.agent_execution import parse_receipt_entry_v1
 from dayu.host import host_store_v3_operation_contracts as contract
+from dayu.host.host_send_projection import HostSendCommitScopeV1
 from dayu.packaging.host_store_v3 import receipt_archive as archive
 from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
 from tests.application import test_host_store_v3_first_admin_preimage as first
@@ -44,9 +45,9 @@ _LIMIT_NS = 15_000_000_000
 _ARCHIVE = "operation-receipts-v1"
 _LOCK = ".host_store_schema_generation.lock"
 _DML = frozenset((sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE))
-_Origin = broker._FirstSendCommitScopeObservationV1
+_Origin = HostSendCommitScopeV1
 _Capture = broker._FirstSendCommitCaptureV1
-_Request = contract._HostStoreFirstSendIntentRequestV1
+_Request = contract.HostStoreFirstSendIntentRequestV1
 _A0 = archive.HostStoreOperationReceiptV1
 
 _CHILD_KEEPER = """
@@ -63,6 +64,7 @@ import json, os, sys
 from pathlib import Path
 from time import monotonic_ns, sleep
 from dayu.host import host_store_v3_operation_contracts as contract
+from dayu.host.host_send_projection import HostSendCommitScopeV1
 from dayu.packaging.host_store_v3 import runtime_broker_handlers as broker
 p, ticket = sys.argv[1:]
 o, request, expected_inode = json.loads(ticket)
@@ -70,8 +72,8 @@ for key in ("scope_sha256", "slot_sha256", "database_observation_sha256", "catal
             "activation_manifest_sha256", "defining_sha256"):
     o[key] = bytes.fromhex(o[key])
 result = broker._capture_host_store_first_send_commit_v1(
-    p, broker._FirstSendCommitScopeObservationV1(**o),
-    contract._decode_host_store_first_send_intent_request_v1(bytes.fromhex(request)),
+    p, HostSendCommitScopeV1(**o),
+    contract.decode_host_store_first_send_intent_request_v1(bytes.fromhex(request)),
     deadline_monotonic_ns=monotonic_ns()+15000000000,
 )
 path = broker.build_host_store_default_path(Path(p))
@@ -230,7 +232,25 @@ def test_commit_capture_open_actual(native_first_admin: first._NativeFirstAdmin)
         origin = _observe(store)
         with pytest.raises(_INVALID):
             _capture(store, origin, request)
+        public_reader = broker.HostStoreFirstSendCommitCaptureReaderV1(str(store.workspace), origin)
+        with pytest.raises(_INVALID):
+            public_reader.capture(request, deadline_monotonic_ns=monotonic_ns() + _LIMIT_NS)
         assert _commit_send(store, request) == origin
+        public = public_reader.capture(request, deadline_monotonic_ns=monotonic_ns() + _LIMIT_NS)
+        original = _capture(store, origin, request)
+        leaf = parse_receipt_entry_v1(original.send.result_bytes)
+        assert public.scope == origin and public.authority == original.authority
+        assert public.operation_receipt_ordinal == public.writer_epoch == original.send.ordinal
+        assert public.operation_receipt_sha256 == original.send.receipt_sha256.hex()
+        assert public.request_sha256 == original.send.request_sha256.hex()
+        assert public.result_sha256 == original.send.result_sha256.hex()
+        assert public.post_root_sha256 == original.send.post_business_root_sha256.hex()
+        assert public.provider_request_fingerprint == original.provider_request_fingerprint.hex()
+        assert public.request_ordinal == leaf.receipt.request_ordinal
+        assert public.lifecycle_ordinal == leaf.lifecycle_ordinal
+        assert public.send_intent_receipt_bytes == original.first_leaf_bytes
+        assert public.send_intent_receipt_sha256 == original.first_leaf_sha256
+        assert "first_leaf_bytes" not in repr(public)
         before = send._snapshot(observer)
         got = _capture(store, origin, request)
         assert send._snapshot(observer) == before
@@ -256,7 +276,7 @@ def test_commit_capture_open_actual(native_first_admin: first._NativeFirstAdmin)
         stamp = store.source.stat()
         flat = asdict(origin)
         flat = {key: val.hex() if type(val) is bytes else val for key, val in flat.items()}
-        ticket = json.dumps((flat, contract._encode_host_store_first_send_intent_request_v1(request).hex(),
+        ticket = json.dumps((flat, contract.encode_host_store_first_send_intent_request_v1(request).hex(),
                              [stamp.st_dev, stamp.st_ino]))
         cold = subprocess.run(
             (sys.executable, "-B", "-c", _CHILD_CAPTURE, str(store.workspace), ticket),
@@ -477,7 +497,7 @@ from tests.application import test_host_store_v3_first_admin_preimage as first
 from tests.application import test_host_store_v3_first_send_intent_owner as send
 workspace = Path(sys.argv[1])
 path = broker.build_host_store_default_path(workspace)
-request = contract._decode_host_store_first_send_intent_request_v1(bytes.fromhex(sys.argv[2]))
+request = contract.decode_host_store_first_send_intent_request_v1(bytes.fromhex(sys.argv[2]))
 with closing(sqlite3.connect(path)) as observer:
     writer = first._writer(observer)
 store = send._Store(workspace, path, writer)
@@ -508,7 +528,7 @@ def test_commit_capture_uncommitted_other_process(native_first_admin: first._Nat
     store = _store(native_first_admin)
     with _process_keeper(store), history._keeper(store.source) as observer:
         request = _commit_no_io(store)
-        wire = contract._encode_host_store_first_send_intent_request_v1(request).hex()
+        wire = contract.encode_host_store_first_send_intent_request_v1(request).hex()
         with subprocess.Popen(
             (sys.executable, "-B", "-c", _CHILD_WRITER, str(store.workspace), wire),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

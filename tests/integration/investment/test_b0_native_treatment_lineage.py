@@ -606,6 +606,30 @@ def seed_retained_a2_fill(
             assert calculation.treated_target_quantity == stored["treated_target_quantity"]
             assert calculation.treatment_reason.value == stored["treatment_reason"]
         _assert_proposal(observer, proposal, _stored_treatment(observer, rows[2]))
+    history, fill, obligation, before_settlement = _fill_retained_proposal(
+        admin, app, proposal, stage_t1_parent=stage_t1_parent, pending_owner=pending_owner,
+    )
+    return RetainedA2Fill(chain, portfolios, proposal, history, fill, obligation, before_settlement)
+
+
+def _fill_retained_proposal(
+    admin: Engine, app: Engine, proposal: Row, *,
+    stage_t1_parent: Callable[[Connection, Row, Row, tuple[Row, ...]], None] | None = None,
+    pending_owner: o15.PendingT1OwnerFixture | None = None,
+) -> tuple[admission.AdmissionHistory, Row, Row, Row]:
+    """用原账本写入器发行并成交一份已封存的 A2 提案。
+
+    Args:
+        admin: admin 引擎，用于安装与检查原对象。
+        app: app 引擎，用于执行受限调用。
+        proposal: 已封存的 A2 提案行。
+        stage_t1_parent: 可选的 T1 父链安装回调。
+        pending_owner: 可选的 PendingT1 夹具所有者。
+    Returns:
+        准入历史与相关原行元组。
+    Raises:
+        AssertionError: 原写入路径返回与预期不符。
+    """
     params = _issue_retained_proposal(admin, app, proposal)
     history = _admit_with_original_ledger(admin, params)
     _assert_retained_ledger(admin, app, history)
@@ -632,7 +656,7 @@ def seed_retained_a2_fill(
             pending_owner=pending_owner,
         )
         assert (fill["quantity"], fill["price_minor"], fill["notional_minor"]) == (2, 20, 40)
-    return RetainedA2Fill(chain, portfolios, proposal, history, fill, obligation, before_settlement)
+    return history, fill, obligation, before_settlement
 
 
 def seed_retained_a2_execution(
@@ -642,6 +666,25 @@ def seed_retained_a2_execution(
     """完成已入队 A2 的原 O15 结算并验证终态重放。"""
     staged = seed_retained_a2_fill(admin, app, stage_t1_parent=stage_t1_parent)
     obligation = staged.obligation
+    settled = _settle_retained_fill(admin, obligation, staged.admission)
+    return RetainedA2Execution(
+        staged.chain, staged.portfolios, staged.proposal, staged.admission, staged.fill, obligation,
+        staged.before_settlement, settled,
+    )
+
+
+def _settle_retained_fill(admin: Engine, obligation: Row, history: admission.AdmissionHistory) -> str:
+    """结清原生 T1 义务，并独立核对账本与重放结果。
+
+    Args:
+        admin: admin 引擎，用于结清与独立复核。
+        obligation: 原生 T1 义务行。
+        history: 准入历史，用于比对结清结果。
+    Returns:
+        结清后产生的持久标识。
+    Raises:
+        AssertionError: 账本或重放结果与预期不符。
+    """
     with admin.begin() as conn:
         o15._assert_order_at_cas(conn)
         settled = o15._settle(conn, obligation)
@@ -665,17 +708,14 @@ def seed_retained_a2_execution(
             JOIN dayu_platform.shadow_cash_accounts c USING (tenant_id, portfolio_id, portfolio_version)
             JOIN dayu_platform.shadow_reservations r ON r.tenant_id=c.tenant_id AND r.cash_account_id=c.cash_account_id
             WHERE l.tenant_id=:tenant_id AND l.lot_id=:lot_id AND r.reservation_id=:reservation_id
-        """), {**obligation, "reservation_id": staged.admission.reservation["reservation_id"]}).one() == (
+        """), {**obligation, "reservation_id": history.reservation["reservation_id"]}).one() == (
             2, 2, 20, 960, 0, "CONSUMED", 40, 0,
         )
         committed = o15._snapshot(conn, obligation)
         assert o15._settle(conn, obligation) == settled
         assert o15._snapshot(conn, obligation) == committed
         conn.exec_driver_sql("DROP TRIGGER fixture_o15_receipts_before_head ON dayu_platform.shadow_portfolios")
-    return RetainedA2Execution(
-        staged.chain, staged.portfolios, staged.proposal, staged.admission, staged.fill, obligation,
-        staged.before_settlement, settled,
-    )
+    return settled
 
 
 def test_retained_caution_assessment_drives_shared_treatment_on_both_arms(

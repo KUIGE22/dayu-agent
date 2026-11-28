@@ -46,6 +46,8 @@ streamlit==1.49.0
 PyNaCl==1.6.2
 cffi==2.1.1
 pycparser==3.12
+cryptography==50.0.2
+PyJWT==2.15.1
 mypy==1.20.1
 pyright==1.1.408
 ruff==0.15.11

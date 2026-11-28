@@ -19,7 +19,9 @@ _MAGIC = b'DO20FIPC'
 _VERSION = 1
 _HEADER = 30
 _PARENT = 88
-_F_MAX = 271796
+# 候选 F 与原定义 wrapper 的字节上限：F 编码、解码与存储共享的唯一真源。
+F_MAX_BYTES = 271796
+WRAPPER_MAX_BYTES = 131072
 _MANIFEST_MAX = 65536
 _ITEM_MAX = 256
 _ITEM_BYTES_MAX = 16777216
@@ -27,9 +29,9 @@ _TOTAL_BYTES_MAX = 67108864
 _I64_MAX = (1 << 63) - 1
 _U32_MAX = (1 << 32) - 1
 _I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1
-_REQUEST_MAX = _PARENT + 4 + _F_MAX
-_PUT_RESPONSE_MAX = 1 + _PARENT + 4 + _F_MAX + 64
-_LOAD_RESPONSE_MAX = _PARENT + 4 + _F_MAX + 4 + _MANIFEST_MAX + 64
+_REQUEST_MAX = _PARENT + 4 + F_MAX_BYTES
+_PUT_RESPONSE_MAX = 1 + _PARENT + 4 + F_MAX_BYTES + 64
+_LOAD_RESPONSE_MAX = _PARENT + 4 + F_MAX_BYTES + 4 + _MANIFEST_MAX + 64
 _HEX = re.compile(r'[0-9a-f]{64}')
 _SCHEMA = 'DAYU_O20_F_ORIGIN_ARCHIVE_V1'
 
@@ -294,7 +296,7 @@ class OpaqueStoredCandidateV1:
         """参数为候选字段；返回空；形状/摘要不符抛错，无IO或来源授予。"""
         _require(type(self.parent) is BusinessParentV1 and type(self.disposition) is PublicationDisposition,
                  'stored candidate types')
-        _bytes(self.f_bytes, 1, _F_MAX)
+        _bytes(self.f_bytes, 1, F_MAX_BYTES)
         _bytes(self.origin_sha256, 32, 32)
         _bytes(self.f_transport_sha256, 32, 32)
         _require(sha256(self.f_bytes).digest() == self.f_transport_sha256, 'stored candidate F digest')
@@ -313,7 +315,7 @@ class OpaqueObservedCandidateV1:
     def __post_init__(self) -> None:
         """参数来自观察候选；返回空；缺件/错序/摘要或读事实失配抛候选错误。"""
         _require(type(self.parent) is BusinessParentV1, 'observed parent type')
-        _bytes(self.f_bytes, 1, _F_MAX)
+        _bytes(self.f_bytes, 1, F_MAX_BYTES)
         _bytes(self.f_transport_sha256, 32, 32)
         _bytes(self.origin_sha256, 32, 32)
         _require(sha256(self.f_bytes).digest() == self.f_transport_sha256, 'observed F digest')
@@ -653,7 +655,7 @@ def decode_origin_manifest_v1(raw: bytes) -> OriginManifestCandidateV1:
     _number(row['schema_version'], 1, 1)
     parent = _parent_json(row['parent'])
     f = _mapping(row['f_identity'], {'byte_count', 'transport_sha256'})
-    count, digest = _number(f['byte_count'], 1, _F_MAX), _hex(f['transport_sha256'])
+    count, digest = _number(f['byte_count'], 1, F_MAX_BYTES), _hex(f['transport_sha256'])
     registration = _registration(row['registration'])
     definitions = _array(row['definition'])
     _require(len(definitions) == 3, 'three definitions required')
@@ -716,7 +718,7 @@ def encode_request_frame_v1(request: Request) -> bytes:
     """参数为请求候选；返回唯一分帧原文；类型/长度不符抛候选错误。"""
     if isinstance(request, PutCandidateRequestV1):
         _require(type(request) is PutCandidateRequestV1, 'exact PUT request type')
-        payload = _encode_parent(request.parent) + len(_bytes(request.f_bytes, 1, _F_MAX)).to_bytes(4, 'big') + request.f_bytes
+        payload = _encode_parent(request.parent) + len(_bytes(request.f_bytes, 1, F_MAX_BYTES)).to_bytes(4, 'big') + request.f_bytes
         return _frame(FrameKind.PUT, request.request_id, payload)
     _require(type(request) is LoadHistoryRequestV1, 'exact LOAD request type')
     return _frame(FrameKind.LOAD, request.request_id, _encode_parent(request.parent))
@@ -729,7 +731,7 @@ def decode_request_frame_v1(raw: bytes) -> Request:
         return LoadHistoryRequestV1(request_id, _decode_parent(payload))
     _require(len(payload) >= _PARENT + 4, 'PUT missing length')
     size = int.from_bytes(payload[_PARENT:_PARENT + 4], 'big')
-    _integer(size, 1, _F_MAX)
+    _integer(size, 1, F_MAX_BYTES)
     _require(len(payload) == _PARENT + 4 + size, 'PUT exact segment length')
     return PutCandidateRequestV1(request_id, _decode_parent(payload[:_PARENT]), payload[_PARENT + 4:])
 
@@ -737,7 +739,7 @@ def decode_request_frame_v1(raw: bytes) -> Request:
 def _validate_put(value: PutCandidateResponseV1) -> None:
     """参数为put回复候选；返回空；字段/摘要错误抛候选错误，不证明barrier。"""
     _require(type(value.disposition) is PublicationDisposition, 'put disposition')
-    _bytes(value.f_bytes, 1, _F_MAX)
+    _bytes(value.f_bytes, 1, F_MAX_BYTES)
     _bytes(value.f_transport_sha256, 32, 32)
     _bytes(value.origin_manifest_sha256, 32, 32)
     _require(sha256(value.f_bytes).digest() == value.f_transport_sha256, 'F transport digest')
@@ -745,7 +747,7 @@ def _validate_put(value: PutCandidateResponseV1) -> None:
 
 def _validate_load(value: LoadCandidateResponseV1) -> None:
     """参数为只读回复候选；返回空；字节/manifest/父键失配抛候选错误。"""
-    _bytes(value.f_bytes, 1, _F_MAX)
+    _bytes(value.f_bytes, 1, F_MAX_BYTES)
     _bytes(value.f_transport_sha256, 32, 32)
     _bytes(value.origin_manifest_sha256, 32, 32)
     origin = decode_origin_manifest_v1(value.origin_manifest)
@@ -798,7 +800,7 @@ def decode_response_frame_v1(raw: bytes, expected_request_id: UUID) -> Response:
     _require(len(payload) >= offset + _PARENT + 4 + 64, 'response segment missing')
     parent = _decode_parent(payload[offset:offset + _PARENT])
     size = int.from_bytes(payload[offset + _PARENT:offset + _PARENT + 4], 'big')
-    _integer(size, 1, _F_MAX)
+    _integer(size, 1, F_MAX_BYTES)
     start = offset + _PARENT + 4
     _require(start + size + 64 <= len(payload), 'response F truncated')
     f_bytes = payload[start:start + size]

@@ -27,6 +27,8 @@ from dayu.cli.workspace_migrations.host_store_strip_max_output_tokens import (
     migrate_host_store_strip_max_output_tokens,
 )
 from dayu.cli.workspace_migrations.platform_jobs import migrate_platform_jobs
+from dayu.cli.workspace_migrations.human_sessions import migrate_human_sessions
+from dayu.cli.workspace_migrations.o20_profile_schema import migrate_o20_profile_schema
 from dayu.cli.workspace_migrations.run_json_write_chapter_lane import (
     migrate_run_json_add_write_chapter_lane,
 )
@@ -90,3 +92,7 @@ def apply_all_workspace_migrations(*, base_dir: Path, config_dir: Path) -> None:
 
     if migrate_platform_jobs():
         print("✓ 工作区迁移: 平台库已升级到最新 Alembic head（durable jobs schema）")
+    if migrate_human_sessions():
+        print("✓ 工作区迁移: M3 独立 schema 已升级并核验，原平台 head 不变")
+    if migrate_o20_profile_schema():
+        print("✓ 工作区迁移: P-REAL O20 profile 已按签发身份安装并核验")

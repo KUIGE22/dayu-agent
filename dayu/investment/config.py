@@ -37,6 +37,22 @@ DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH_ENV = "DAYU_PLATFORM_SCHEMA_AUTHORITY
 DAYU_PLATFORM_OBJECT_STORAGE_ENV = "DAYU_PLATFORM_OBJECT_STORAGE"
 DAYU_PLATFORM_REDIS_ENV = "DAYU_PLATFORM_REDIS_URL"
 DAYU_PLATFORM_AUTH_KEY_ENV = "DAYU_PLATFORM_AUTH_KEY"
+DAYU_HUMAN_SESSION_VERIFIER_DSN_ENV = "DAYU_HUMAN_SESSION_VERIFIER_DSN"
+DAYU_HUMAN_SESSION_AUTHORITY_ID_ENV = "DAYU_HUMAN_SESSION_AUTHORITY_ID"
+DAYU_HUMAN_SESSION_ISSUER_ENV = "DAYU_HUMAN_SESSION_ISSUER"
+DAYU_HUMAN_SESSION_AUDIENCE_ENV = "DAYU_HUMAN_SESSION_AUDIENCE"
+DAYU_HUMAN_SESSION_JWKS_URL_ENV = "DAYU_HUMAN_SESSION_JWKS_URL"
+DAYU_HUMAN_SESSION_ASSERTION_STATUS_URL_ENV = "DAYU_HUMAN_SESSION_ASSERTION_STATUS_URL"
+DAYU_HUMAN_SESSION_CLIENT_ID_ENV = "DAYU_HUMAN_SESSION_CLIENT_ID"
+DAYU_HUMAN_SESSION_CLIENT_SECRET_ENV = "DAYU_HUMAN_SESSION_CLIENT_SECRET"
+DAYU_O20_PROFILE_SCHEMA_ENV = "DAYU_O20_PROFILE_SCHEMA"
+DAYU_O20_HOST_RELAY_DSN_ENV = "DAYU_O20_HOST_RELAY_DSN"
+DAYU_O20_PREAL_IDENTITY_FILE_ENV = "DAYU_O20_PREAL_IDENTITY_FILE"
+_HUMAN_SESSION_REQUIRED_ENV_NAMES = (
+    DAYU_HUMAN_SESSION_VERIFIER_DSN_ENV, DAYU_HUMAN_SESSION_AUTHORITY_ID_ENV,
+    DAYU_HUMAN_SESSION_ISSUER_ENV, DAYU_HUMAN_SESSION_AUDIENCE_ENV, DAYU_HUMAN_SESSION_JWKS_URL_ENV,
+    DAYU_HUMAN_SESSION_ASSERTION_STATUS_URL_ENV, DAYU_HUMAN_SESSION_CLIENT_ID_ENV, DAYU_HUMAN_SESSION_CLIENT_SECRET_ENV,
+)
 
 DAYU_PLATFORM_QUEUE_POLL_INTERVAL_SECONDS = "DAYU_PLATFORM_QUEUE_POLL_INTERVAL_SECONDS"
 DAYU_PLATFORM_QUEUE_REDIS_HEALTH_INTERVAL_SECONDS = "DAYU_PLATFORM_QUEUE_REDIS_HEALTH_INTERVAL_SECONDS"
@@ -95,6 +111,14 @@ class PlatformQueueAdmissionKind(Enum):
 
 class PlatformSettingsError(ValueError):
     """平台设置非法时抛出的错误。"""
+
+
+class O20ProfileSchema(str, Enum):
+    """显式安装 profile；缺省禁用，不代表已装配 O20 消费服务。"""
+
+    DISABLED = "DISABLED"
+    B1 = "B1"
+    PREAL = "PREAL"
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,6 +487,8 @@ class PlatformSettings:
     object_storage_env: str | None = None
     redis_env: str | None = None
     auth_key_env: str | None = None
+    human_session_enabled: bool = False
+    o20_profile_schema: O20ProfileSchema = O20ProfileSchema.DISABLED
 
     def __post_init__(self) -> None:
         """构造后立即执行严格校验。
@@ -508,6 +534,12 @@ class PlatformSettings:
         """
 
         self._validate_field_types()
+        if (self.human_session_enabled or self.o20_profile_schema is not O20ProfileSchema.DISABLED) and (
+            not self.enabled or self.profile is PlatformDeploymentProfile.DEVELOPMENT
+        ):
+            raise PlatformSettingsError("HUMAN_O20_DURABLE_PLATFORM_REQUIRED")
+        if self.o20_profile_schema is O20ProfileSchema.B1 and self.profile is not PlatformDeploymentProfile.INTEGRATION:
+            raise PlatformSettingsError("O20_B1_ISOLATED_FIXTURE_ONLY")
         for field_name, env_name in self._infra_env_entries():
             if env_name is None:
                 continue
@@ -542,6 +574,8 @@ class PlatformSettings:
             raise PlatformSettingsError("enabled 必须是布尔值")
         if not isinstance(self.use_in_memory_adapters, bool):
             raise PlatformSettingsError("use_in_memory_adapters 必须是布尔值")
+        if type(self.human_session_enabled) is not bool or type(self.o20_profile_schema) is not O20ProfileSchema:
+            raise PlatformSettingsError("HUMAN_O20_SETTINGS_INVALID")
         if not isinstance(self.profile, PlatformDeploymentProfile):
             raise PlatformSettingsError("profile 必须是 PlatformDeploymentProfile 枚举值")
         for field_name, env_name in self._infra_env_entries():
@@ -689,6 +723,28 @@ def _read_optional_env_name(env: Mapping[str, str], env_var: str) -> str | None:
     return None
 
 
+def _load_human_session_enabled(env: Mapping[str, str]) -> bool:
+    """参数为部署环境；返回完整真人配置是否启用；部分配置、空值或空白值抛脱敏设置错误。"""
+    if not any(name in env for name in _HUMAN_SESSION_REQUIRED_ENV_NAMES):
+        return False
+    if any(type(env.get(name)) is not str or not env[name].strip() for name in _HUMAN_SESSION_REQUIRED_ENV_NAMES):
+        raise PlatformSettingsError("HUMAN_SESSION_CONFIGURATION_REQUIRED")
+    return True
+
+
+def _load_o20_profile_schema(env: Mapping[str, str]) -> O20ProfileSchema:
+    """参数为部署环境；返回显式 profile，默认 DISABLED；未知值或缺必需配置名抛设置错误。"""
+    try:
+        profile = O20ProfileSchema(env.get(DAYU_O20_PROFILE_SCHEMA_ENV, O20ProfileSchema.DISABLED.value))
+    except ValueError:
+        raise PlatformSettingsError("O20_PROFILE_INVALID") from None
+    if profile is not O20ProfileSchema.DISABLED and not env.get(DAYU_O20_HOST_RELAY_DSN_ENV, "").strip():
+        raise PlatformSettingsError("O20_INDEPENDENT_RELAY_CONFIGURATION_REQUIRED")
+    if profile is O20ProfileSchema.PREAL and not env.get(DAYU_O20_PREAL_IDENTITY_FILE_ENV, "").strip():
+        raise PlatformSettingsError("O20_PREAL_IDENTITY_CONFIGURATION_REQUIRED")
+    return profile
+
+
 def load_platform_settings(env: Mapping[str, str]) -> PlatformSettings:
     """从环境变量映射加载并校验平台设置。
 
@@ -722,11 +778,24 @@ def load_platform_settings(env: Mapping[str, str]) -> PlatformSettings:
         object_storage_env=_read_optional_env_name(env, DAYU_PLATFORM_OBJECT_STORAGE_ENV),
         redis_env=_read_optional_env_name(env, DAYU_PLATFORM_REDIS_ENV),
         auth_key_env=_read_optional_env_name(env, DAYU_PLATFORM_AUTH_KEY_ENV),
+        human_session_enabled=_load_human_session_enabled(env),
+        o20_profile_schema=_load_o20_profile_schema(env),
     )
     return settings
 
 
 __all__ = [
+    "DAYU_HUMAN_SESSION_VERIFIER_DSN_ENV",
+    "DAYU_HUMAN_SESSION_AUTHORITY_ID_ENV",
+    "DAYU_HUMAN_SESSION_ISSUER_ENV",
+    "DAYU_HUMAN_SESSION_AUDIENCE_ENV",
+    "DAYU_HUMAN_SESSION_JWKS_URL_ENV",
+    "DAYU_HUMAN_SESSION_ASSERTION_STATUS_URL_ENV",
+    "DAYU_HUMAN_SESSION_CLIENT_ID_ENV",
+    "DAYU_HUMAN_SESSION_CLIENT_SECRET_ENV",
+    "DAYU_O20_PROFILE_SCHEMA_ENV",
+    "DAYU_O20_HOST_RELAY_DSN_ENV",
+    "DAYU_O20_PREAL_IDENTITY_FILE_ENV",
     "DAYU_PLATFORM_AUTH_KEY_ENV",
     "DAYU_PLATFORM_ENABLED_ENV",
     "DAYU_PLATFORM_OBJECT_STORAGE_ENV",
@@ -745,6 +814,7 @@ __all__ = [
     "DAYU_PLATFORM_SCHEDULE_TICK_BATCH_SIZE",
     "DAYU_PLATFORM_USE_IN_MEMORY_ENV",
     "PlatformDeploymentProfile",
+    "O20ProfileSchema",
     "PlatformQueueAdmissionKind",
     "PlatformQueueMode",
     "PlatformQueueSettings",

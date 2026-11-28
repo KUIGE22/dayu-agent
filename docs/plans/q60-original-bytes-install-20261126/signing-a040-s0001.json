@@ -1,0 +1,167 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/6/PLpgSQL_stmt_execsql/sqlstmt/PLpgSQL_expr.fromClause[0].RangeFunction.functions[0].List.items[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a040:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._plan_locked_buy_owner_admission_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 6487,
+          "asset_sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            6134
+          ],
+          "sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql"
+        },
+        "statement_sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/6/PLpgSQL_stmt_execsql/sqlstmt/PLpgSQL_expr.SelectStmt.fromClause[0].RangeFunction.functions[0].List.items[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a040:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._plan_locked_buy_owner_admission_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 6487,
+          "asset_sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            6134
+          ],
+          "sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql"
+        },
+        "statement_sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a040:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          1787,
+          1844
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._plan_locked_buy_owner_admission_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 6487,
+          "asset_sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            6134
+          ],
+          "sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql"
+        },
+        "statement_sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a040:s0001",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0004",
+    "a015:p0016",
+    "a015:p0017",
+    "a015:p0018",
+    "a015:p0019",
+    "a015:p0020",
+    "a015:p0050",
+    "a015:p0076",
+    "a000:s1671",
+    "a017:s0001",
+    "a032:s0001",
+    "a065:s0005",
+    "a121:s0002",
+    "a127:s0014"
+  ],
+  "source": {
+    "asset_bytes": 6487,
+    "asset_sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260",
+    "kind": "original_byte_selector",
+    "selector": [
+      0,
+      6134
+    ],
+    "sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab",
+    "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql"
+  },
+  "source_sha256": "7c530ee3a76dde6b7a71f296ee4879bab570358376749dceb0462938c70f21ab",
+  "status": "待交付",
+  "target": "function:dayu_shadow_execution._capture_locked_buy_admission_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8)"
+}

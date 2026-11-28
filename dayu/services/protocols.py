@@ -24,6 +24,7 @@ from dayu.host.protocols import ConversationSessionTurnExcerpt
 from dayu.investment.composition import (
     PlatformCompositionProviderProtocol,
     PlatformIdentityServiceProtocol,
+    PlatformHumanDecisionServiceProtocol,
     PlatformOwnedLifecycleProtocol,
     PlatformServiceProtocol,
     PlatformSourceSyncServiceProtocol,
@@ -414,6 +415,7 @@ __all__ = [
     "HostAdminServiceProtocol",
     "PlatformCompositionProviderProtocol",
     "PlatformIdentityServiceProtocol",
+    "PlatformHumanDecisionServiceProtocol",
     "PlatformOwnedLifecycleProtocol",
     "PlatformServiceProtocol",
     "PlatformSourceSyncServiceProtocol",

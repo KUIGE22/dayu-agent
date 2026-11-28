@@ -1,0 +1,84 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [
+      {
+        "blocked_by_providers": [
+          "a112:s0001"
+        ],
+        "consumer": "a112:s0012",
+        "reason": "runtime_lookup_target_in_order_but_unavailable_in_executable_closure"
+      }
+    ],
+    "deferred_presence_requirements": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.BoolExpr.args[3].BoolExpr.args[0].SubLink.subselect.SelectStmt.whereClause.BoolExpr.args[4].A_Expr.rexpr",
+        "baseline_present": false,
+        "column_path": [],
+        "confidence": "native_registry_literal_syntax_not_oid_binding",
+        "consumer": "a112:s0012",
+        "creator_candidates": [
+          "a112:s0001"
+        ],
+        "decoded_character_range": null,
+        "hard_creation_reference": false,
+        "kind": "role",
+        "name": "dayu_p09_capacity_reviewer",
+        "phase": "runtime_body_lookup",
+        "presence_implies_creation_predecessor": false,
+        "presence_requirement": true,
+        "reason": "registry_literal:regrole",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "statement_sha256": "454257a79fe768bdc39cfe89639c335f74ef37627c02bcf31137f983191a349d"
+      }
+    ],
+    "external_preconditions": [],
+    "reference_scope_unresolved": []
+  },
+  "id": "a112:s0012",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "图内延期候选待证；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0011",
+    "a015:p0012",
+    "a015:p0070",
+    "a112:s0011"
+  ],
+  "source": {
+    "asset_bytes": 20064,
+    "asset_sha256": "f2a796a0c9a3b695d2f1df8c89bc3e3f3bd9314f34b665a11a48f02ccd9a5a65",
+    "kind": "original_byte_selector",
+    "selector": [
+      3868,
+      6867
+    ],
+    "sha256": "454257a79fe768bdc39cfe89639c335f74ef37627c02bcf31137f983191a349d",
+    "source": "docs/plans/shadow-execution-owner-20261114/p09-history-capacity.sql"
+  },
+  "source_sha256": "454257a79fe768bdc39cfe89639c335f74ef37627c02bcf31137f983191a349d",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform._approve_brief_p09_history_capacity_v1()"
+}

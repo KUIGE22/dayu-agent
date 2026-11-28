@@ -1,0 +1,43 @@
+{
+  "category": "冲突选版",
+  "id": "a119:s0006",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_closure",
+    "guard_chain",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "version_selection",
+    "writer_unchanged"
+  ],
+  "reason": "后继须单组说明必要性并独立签发；retained 两版均不得擅选，原件目录规格等价不证明真实目录。 运行证据未核实。缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001",
+    "a017:s0005",
+    "a017:s0009",
+    "a021:s0001",
+    "a021:s0002",
+    "a049:s0008",
+    "a119:s0001"
+  ],
+  "source": {
+    "asset_bytes": 7696,
+    "asset_sha256": "4c15d313c535a823e1d6b2ed6bbebf9c37ccc194b2788d46f2de65acd048245d",
+    "kind": "original_byte_selector",
+    "selector": [
+      5762,
+      7695
+    ],
+    "sha256": "8c23437e64d243b3a3dccc847981eed05b4f5dae09f9610eada3c5283c411ba7",
+    "source": "docs/plans/shadow-execution-owner-20261114/post-lock-buy-preflight.sql"
+  },
+  "source_sha256": "8c23437e64d243b3a3dccc847981eed05b4f5dae09f9610eada3c5283c411ba7",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution.execute_request_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.text)"
+}

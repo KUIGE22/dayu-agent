@@ -1,6 +1,6 @@
 """从原生 O08 策略的首笔 BUY 继续验证同一物理义务的 O15 结算。"""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from json import loads
 from pathlib import Path
 from time import monotonic, sleep
@@ -26,11 +26,14 @@ from tests.integration.investment import test_b0_o44_planner_bytes as codec
 from tests.integration.investment import test_b0_o44_replay as archive
 from tests.integration.investment import test_b0_shadow_execution_v6_boundary as v6
 from tests.integration.investment import test_b0_staged_o15_t1_confirmation as confirmation
+from tests.integration.investment.db_clock_fixture import wait_clock_after
 from tests.integration.investment.o08_native_buy_execution_fixture import _read_economic_rows
 from tests.integration.investment.o15_worker_cli_fixture import assert_worker_settlement_receipt, run_settlement_cli_for_obligations
 from tests.integration.investment.o28_research_parent import Row
 from tests.integration.investment.test_b0_settlement_job_claim_admission import install_staged_o15_claim_fixture
 from tests.integration.investment.test_b0_staged_o15_t1_dispatch import install_staged_o15_dispatch_fixture
+
+_CLOCK_SKEW_MARGIN_SECONDS = 2
 
 SETTLEMENT_PLANNER = (
     "dayu_platform._normal_settlement_effect_plan_v2_internal("
@@ -230,6 +233,8 @@ def _settle_with_ack_loss(
     while (remaining := (due - chain._clock(admin)).total_seconds()) > 0:
         assert monotonic() < stop
         sleep(min(remaining, 1))
+    with admin.connect() as waiter:
+        wait_clock_after(waiter, due + timedelta(seconds=_CLOCK_SKEW_MARGIN_SECONDS))
     assert chain._clock(admin) < deadline
     assert generic.claim(scope, _WORKER) is None
 

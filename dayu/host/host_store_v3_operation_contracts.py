@@ -3376,7 +3376,7 @@ def decode_host_store_runtime_slot_reserve_request_v1(raw: bytes) -> HostStoreRu
         raise ValueError("HOST_STORE_RUNTIME_SLOT_REQUEST_INVALID") from None
 
 
-def _runtime_slot_request_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1) -> tuple[bytes, bytes, bytes]:
+def runtime_slot_request_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1) -> tuple[bytes, bytes, bytes]:
     """取得原请求与两个独立域隔离摘要。
 
     Args:
@@ -3394,7 +3394,7 @@ def _runtime_slot_request_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1)
     return raw, digest, semantic
 
 
-def _runtime_slot_result_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1, created_utc_us: int) -> tuple[bytes, bytes]:
+def runtime_slot_result_wire_v1(request: HostStoreRuntimeSlotReserveRequestV1, created_utc_us: int) -> tuple[bytes, bytes]:
     """编码固定的 NO_IO 成功结果和原 canonical result 域。
 
     Args:
@@ -3423,7 +3423,7 @@ _FIRST_SEND_KEY_DOMAIN = b"DAYU_HOST_SEND_INTENT_KEY_V1\0"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
-class _HostStoreFirstSendIntentRequestV1:
+class HostStoreFirstSendIntentRequestV1:
     """首条 SEND_INTENT 的逻辑请求与已提交 NO_IO 定位。"""
 
     authority: ProviderObservationAuthorityV1
@@ -3455,7 +3455,7 @@ class _HostStoreFirstSendIntentRequestV1:
             raise ValueError(_FIRST_SEND_INVALID)
 
 
-def _encode_host_store_first_send_intent_request_v1(request: _HostStoreFirstSendIntentRequestV1) -> bytes:
+def encode_host_store_first_send_intent_request_v1(request: HostStoreFirstSendIntentRequestV1) -> bytes:
     """编码首叶 phase0 闭合逻辑请求。
 
     Args:
@@ -3465,7 +3465,7 @@ def _encode_host_store_first_send_intent_request_v1(request: _HostStoreFirstSend
     Raises:
         ValueError: 请求形状、摘要或中立作用域失配。
     """
-    if type(request) is not _HostStoreFirstSendIntentRequestV1:
+    if type(request) is not HostStoreFirstSendIntentRequestV1:
         raise ValueError(_FIRST_SEND_INVALID)
     request.__post_init__()
     return (
@@ -3499,7 +3499,7 @@ def _read_first_send_nullable_hash_v1(reader: _F0CborReader, key: int) -> bytes 
     return reader.take(32)
 
 
-def _decode_host_store_first_send_intent_request_v1(raw: bytes) -> _HostStoreFirstSendIntentRequestV1:
+def decode_host_store_first_send_intent_request_v1(raw: bytes) -> HostStoreFirstSendIntentRequestV1:
     """按两个固定 map 的键序读取并校对规范首叶请求。
 
     Args:
@@ -3522,7 +3522,7 @@ def _decode_host_store_first_send_intent_request_v1(raw: bytes) -> _HostStoreFir
         authority = _read_authority_cbor_v1(reader)
         if reader.unsigned(2) != 0:
             raise ValueError()
-        request = _HostStoreFirstSendIntentRequestV1(
+        request = HostStoreFirstSendIntentRequestV1(
             authority=authority,
             provider_request_fingerprint=reader.binary(3, maximum=32, exact=32),
             route_sha256=_read_first_send_nullable_hash_v1(reader, 4),
@@ -3532,14 +3532,14 @@ def _decode_host_store_first_send_intent_request_v1(raw: bytes) -> _HostStoreFir
             no_io_receipt_sha256=reader.binary(8, maximum=32, exact=32),
         )
         reader.finish()
-        if _encode_host_store_first_send_intent_request_v1(request) != raw:
+        if encode_host_store_first_send_intent_request_v1(request) != raw:
             raise ValueError()
         return request
     except ValueError:
         raise ValueError(_FIRST_SEND_INVALID) from None
 
 
-def _first_send_request_wire_v1(request: _HostStoreFirstSendIntentRequestV1) -> tuple[bytes, bytes, bytes]:
+def first_send_request_wire_v1(request: HostStoreFirstSendIntentRequestV1) -> tuple[bytes, bytes, bytes]:
     """派生首叶逻辑请求原字节、请求域摘要和固定 0/0 语义键。
 
     Args:
@@ -3549,7 +3549,7 @@ def _first_send_request_wire_v1(request: _HostStoreFirstSendIntentRequestV1) -> 
     Raises:
         ValueError: 请求不符合闭合合同。
     """
-    raw = _encode_host_store_first_send_intent_request_v1(request)
+    raw = encode_host_store_first_send_intent_request_v1(request)
     run = request.authority[3].encode("utf-8")
     digest = sha256(_FIRST_SEND_REQUEST_DOMAIN + len(raw).to_bytes(8, "big") + raw).digest()
     semantic = sha256(_FIRST_SEND_KEY_DOMAIN + len(run).to_bytes(4, "big") + run + bytes(16)).digest()
@@ -3572,7 +3572,7 @@ _AdminTransformPurpose = Literal["HOST_STORE_REWRITE_CONCURRENCY", "HOST_STORE_S
 _AdminTransformCode = Literal["TRANSFORM_APPLIED", "TRANSFORM_NOOP"]
 
 
-def _admin_transform_spec_v1(ordinal: int) -> tuple[_AdminTransformOperation, _AdminTransformPurpose, int, int]:
+def admin_transform_spec_v1(ordinal: int) -> tuple[_AdminTransformOperation, _AdminTransformPurpose, int, int]:
     """读取唯一段号对应的操作、用途与位图转换。
 
     Args:
@@ -3694,7 +3694,7 @@ def _encode_host_store_admin_transform_request_v1(request: _HostStoreAdminTransf
         ValueError: 序位、位图、摘要或 prior 原字节不成立。
     """
     _admin_transform_wire_require(type(request) is _HostStoreAdminTransformRequestV1)
-    _, _, bitmap_before, bitmap_after = _admin_transform_spec_v1(request.ordinal)
+    _, _, bitmap_before, bitmap_after = admin_transform_spec_v1(request.ordinal)
     _admin_transform_wire_require(
         _in_range(request.action, 1, 2)
         and _is_bytes(request.execution_id, 16) and request.execution_id != bytes(16)
@@ -3759,7 +3759,7 @@ def _encode_host_store_admin_transform_result_v1(result: _HostStoreAdminTransfor
         ValueError: 字段、位图、根或候选数不符。
     """
     _admin_transform_wire_require(type(result) is _HostStoreAdminTransformResultV1)
-    operation, _, before, after = _admin_transform_spec_v1(result.ordinal)
+    operation, _, before, after = admin_transform_spec_v1(result.ordinal)
     _admin_transform_wire_require(
         _is_bytes(result.execution_id, 16) and result.execution_id != bytes(16)
         and result.transform_id == operation and type(result.transform_id) is str
@@ -3827,7 +3827,7 @@ def _encode_host_store_admin_transform_readback_v1(report: _HostStoreAdminTransf
         ValueError: 连接关联、历史位置或 bitmap 格式失配。
     """
     _admin_transform_wire_require(type(report) is _HostStoreAdminTransformReadbackV1)
-    _, _, _, after = _admin_transform_spec_v1(report.ordinal)
+    _, _, _, after = admin_transform_spec_v1(report.ordinal)
     _admin_transform_wire_require(
         _is_bytes(report.execution_id, 16) and report.execution_id != bytes(16)
         and _in_range(report.original_segment, 1, _I64_MAX) and _in_range(report.original_ordinal, 1, _I64_MAX)

@@ -1,0 +1,258 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/4/PLpgSQL_stmt_if/then_body/0/PLpgSQL_stmt_perform/expr/PLpgSQL_expr.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._assert_staged_o26_prefix_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/4/PLpgSQL_stmt_if/then_body/0/PLpgSQL_stmt_perform/expr/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._assert_staged_o26_prefix_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/4/PLpgSQL_stmt_if/then_body/1/PLpgSQL_stmt_if/cond/PLpgSQL_expr.targetList[0].ResTarget.val.BoolExpr.args[1].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._staged_o26_finalize_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/4/PLpgSQL_stmt_if/then_body/1/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.BoolExpr.args[1].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._staged_o26_finalize_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          1205,
+          1247
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._assert_staged_o26_prefix_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a101:s0009",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          1355,
+          1401
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._staged_o26_finalize_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 42081,
+          "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+          "kind": "original_byte_selector",
+          "selector": [
+            26507,
+            28812
+          ],
+          "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+          "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+        },
+        "statement_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a101:s0009",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0015",
+    "a015:p0042",
+    "a101:s0007"
+  ],
+  "source": {
+    "asset_bytes": 42081,
+    "asset_sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3",
+    "kind": "original_byte_selector",
+    "selector": [
+      26507,
+      28812
+    ],
+    "sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+    "source": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql"
+  },
+  "source_sha256": "47931c7a1da98bed5bfd141394b313d23b95060361ff80b0aba2615b6a6243a5",
+  "status": "待交付",
+  "target": "function:dayu_platform._check_ineligible_proposal_manifest_v1()"
+}

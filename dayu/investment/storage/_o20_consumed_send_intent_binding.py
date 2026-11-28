@@ -11,7 +11,10 @@ from hashlib import sha256
 from re import compile as compile_pattern
 from uuid import UUID
 
-from dayu.investment.domain.agent_jobs import verify_committed_c1_send_intent_v1
+from dayu.investment.domain.agent_jobs import (
+    verify_committed_c1_send_intent_v1,
+    verify_send_intent_leaf_v1,
+)
 from dayu.investment.domain.invocation_authority_slot import (
     InvocationAuthoritySlotV1,
     invocation_authority_slot_fingerprint_v1,
@@ -175,16 +178,33 @@ def _verify_original_issuer(
         raise ConsumedSendIntentBindingError("Q30 与独立 Q29 发行前像失配")
 
 
-def _verify_c1_scope(q30: Q30DispatchProjection, original: AgentRunOutcomeCommitRecordV1) -> None:
-    """用已验证的原 C1 身份核对 Q30 和完整捕获中的共有键，失配时抛 ValueError。"""
-    tenant = str(UUID(original.tenant_id.value))
-    job = str(original.job_run_id)
-    correlation = str(original.correlation_id)
-    attempt = str(original.original_invocation_attempt_id)
-    run = original.reserved_host_run_id
-    fence = original.original_invocation_attempt_fence
-    token = original.original_invocation_attempt_token_sha256
-    sink = original.sink_key_sha256
+def _verify_capture_scope(
+    q30: Q30DispatchProjection,
+    slot: InvocationAuthoritySlotV1,
+    sink: str,
+    *,
+    mismatch: str,
+) -> None:
+    """核对独立父链与 Q30 内各项捕获。
+
+    Args:
+        q30: 已解码的消费事件及其任务、原尝试、历史租约和关联捕获。
+        slot: 独立读回的原调用授权槽。
+        sink: 独立父链给出的结果接收端摘要。
+        mismatch: 捕获与独立身份失配时使用的固定诊断。
+    Returns:
+        无。
+    Raises:
+        ConsumedSendIntentBindingError: 捕获身份、授权组或原 B1 槽不一致。
+        KeyError: 捕获缺少必需字段。
+    """
+    tenant = str(slot.tenant_id)
+    job = str(slot.job_run_id)
+    correlation = str(slot.correlation_id)
+    attempt = str(slot.original_invocation_attempt_id)
+    run = slot.reserved_host_run_id
+    fence = slot.original_invocation_attempt_fence
+    token = slot.original_invocation_attempt_token_sha256
     comparisons: tuple[tuple[Mapping[str, JsonScalar], dict[str, JsonScalar]], ...] = (
         (q30.event, {
             "tenant_id": tenant, "job_run_id": job, "correlation_id": correlation, "reserved_host_run_id": run,
@@ -207,28 +227,118 @@ def _verify_c1_scope(q30: Q30DispatchProjection, original: AgentRunOutcomeCommit
         }),
     )
     if any(row[key] != expected for row, fields in comparisons for key, expected in fields.items()):
-        raise ConsumedSendIntentBindingError("Q30 捕获与原 C1 身份失配")
+        raise ConsumedSendIntentBindingError(mismatch)
     if any(q30.event[key] != q30.correlation[key] for key in _AUTHORITY_KEYS):
         raise ConsumedSendIntentBindingError("Q30 授权组与消费捕获失配")
+    if (
+        run != f"run_{slot.original_invocation_attempt_id.hex}"
+        or q30.correlation["invocation_authority_slot_active"] is not True
+        or q30.correlation["invocation_authority_slot_fingerprint"] != invocation_authority_slot_fingerprint_v1(slot)
+    ):
+        raise ConsumedSendIntentBindingError("Q30 原 B1 槽失配")
 
 
-    # B1 在同一捕获中使用原 attempt 保留的 run 和已激活 slot，不用 Q29 binding 代替 slot。
+def _verify_c1_scope(q30: Q30DispatchProjection, original: AgentRunOutcomeCommitRecordV1) -> None:
+    """以原 C1 身份核对 Q30 共有键和原 B1 槽。
+
+    Args:
+        q30: 已解码的消费事件及其父链捕获。
+        original: 独立读回的原 C1 提交记录。
+    Returns:
+        无。
+    Raises:
+        ConsumedSendIntentBindingError: 原槽格式不合法或捕获与 C1 身份失配。
+        KeyError: Q30 捕获缺少必需字段。
+    """
     try:
         slot = InvocationAuthoritySlotV1(
             schema_version=_SLOT_SCHEMA_VERSION, tenant_id=UUID(original.tenant_id.value),
             job_run_id=original.job_run_id, correlation_id=original.correlation_id,
-            reserved_host_run_id=run, original_invocation_attempt_id=original.original_invocation_attempt_id,
-            original_invocation_attempt_fence=fence, original_invocation_attempt_token_sha256=token,
+            reserved_host_run_id=original.reserved_host_run_id,
+            original_invocation_attempt_id=original.original_invocation_attempt_id,
+            original_invocation_attempt_fence=original.original_invocation_attempt_fence,
+            original_invocation_attempt_token_sha256=original.original_invocation_attempt_token_sha256,
         )
-        slot_sha256 = invocation_authority_slot_fingerprint_v1(slot)
     except ValueError:
         raise ConsumedSendIntentBindingError("Q30 原 B1 槽格式不符") from None
+    _verify_capture_scope(q30, slot, original.sink_key_sha256, mismatch="Q30 捕获与原 C1 身份失配")
+
+
+def verify_consumed_send_intent_recovery_v1(
+    q30: ConsumedSendIntentQ30LocatorV1,
+    q30_event_bytes: bytes,
+    retained: ConsumedSendIntentBindingV1,
+    expected_host: ConsumedSendIntentHostCaptureV1,
+    *,
+    issued_event_bytes: bytes,
+    expected_slot: InvocationAuthoritySlotV1,
+    dispatch_occurred_at_utc_us: int,
+    expected_issuer: ProviderSendAuthorityStoreResultV1,
+    issuer_request_fingerprint: str,
+    max_q30_bytes: int,
+) -> None:
+    """比较独立读回的消费、发行和 Host 原件，不要求消费后的 C1。
+
+    输入必须由调用方从各自读取边界取得。
+
+    Args:
+        q30: 独立读回的消费事件精确定位。
+        q30_event_bytes: 对应的原消费事件字节。
+        retained: 持久化的消费绑定记录。
+        expected_host: 独立取得的 Host 首发提交投影。
+        issued_event_bytes: 独立读回的原发行事件字节。
+        expected_slot: 原父链的调用授权槽。
+        dispatch_occurred_at_utc_us: 持久消费事件行的 UTC 微秒。
+        expected_issuer: 独立读回的原 Q29 发行投影。
+        issuer_request_fingerprint: 原发行请求指纹。
+        max_q30_bytes: 原消费事件允许的最大字节数。
+    Returns:
+        无。
+    Raises:
+        ConsumedSendIntentBindingError: 类型、绑定、事件、发行、父链、时序或首叶失配。
+        ValueError: 捕获的时间文本或内嵌发行字节编码无法解析。
+        KeyError: Q30 捕获缺少必需字段。
+    """
     if (
-        run != f"run_{original.original_invocation_attempt_id.hex}"
-        or q30.correlation["invocation_authority_slot_active"] is not True
-        or q30.correlation["invocation_authority_slot_fingerprint"] != slot_sha256
+        type(q30) is not ConsumedSendIntentQ30LocatorV1
+        or type(retained) is not ConsumedSendIntentBindingV1
+        or type(retained.q30) is not ConsumedSendIntentQ30LocatorV1
+        or type(retained.host) is not ConsumedSendIntentHostCaptureV1
+        or type(expected_host) is not ConsumedSendIntentHostCaptureV1
+        or type(issued_event_bytes) is not bytes
+        or type(expected_slot) is not InvocationAuthoritySlotV1
     ):
-        raise ConsumedSendIntentBindingError("Q30 原 B1 槽失配")
+        raise ConsumedSendIntentBindingError("恢复缺少精确读回类型")
+    if retained.q30 != q30 or retained.host != expected_host:
+        raise ConsumedSendIntentBindingError("恢复绑定或独立 Host 投影失配")
+    if expected_host.operation_receipt_ordinal != expected_host.writer_epoch:
+        raise ConsumedSendIntentBindingError("恢复 Host 回执序号与 epoch 失配")
+    try:
+        projection = decode_q30_dispatch_v1(q30_event_bytes, q30.event_sha256, max_bytes=max_q30_bytes)
+        leaf_run_id = verify_send_intent_leaf_v1(
+            expected_host.send_intent_receipt_bytes, expected_host.send_intent_receipt_sha256,
+            request_ordinal=expected_host.request_ordinal,
+        )
+    except ValueError as error:
+        raise ConsumedSendIntentBindingError("恢复原事件或首叶格式失配") from error
+    _verify_issued_scope(projection, q30)
+    _verify_original_issuer(projection, expected_issuer, issuer_request_fingerprint)
+    _verify_capture_scope(
+        projection, expected_slot, expected_issuer.sink_key_sha256, mismatch="恢复 Q30 与原父链失配",
+    )
+    occurred = projection.event["occurred_at"]
+    if type(occurred) is not str or occurred in ("infinity", "-infinity"):
+        raise ConsumedSendIntentBindingError("恢复 Q30 消费时刻无效")
+    occurred_utc_us = int(occurred) + _PG_EPOCH_FROM_UNIX_US
+    if type(dispatch_occurred_at_utc_us) is not int or occurred_utc_us != dispatch_occurred_at_utc_us:
+        raise ConsumedSendIntentBindingError("恢复 Q30 发生时间与持久行失配")
+    if not expected_issuer.transaction_now_utc_us <= occurred_utc_us < expected_issuer.send_authority_expires_at_utc_us:
+        raise ConsumedSendIntentBindingError("恢复 Q30 消费时刻超出原发行范围")
+    embedded = projection.issued_event["event_bytes"]
+    if type(embedded) is not str or b64decode(embedded, validate=True) != issued_event_bytes:
+        raise ConsumedSendIntentBindingError("恢复原发行字节与 Q30 捕获失配")
+    if leaf_run_id is None or leaf_run_id != projection.event["reserved_host_run_id"]:
+        raise ConsumedSendIntentBindingError("恢复 Host 首叶与原消费失配")
 
 
 def verify_consumed_send_intent_binding_v1(

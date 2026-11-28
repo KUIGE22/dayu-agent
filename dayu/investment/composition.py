@@ -38,6 +38,10 @@ from dayu.investment.domain.identifiers import (
     SecurityId,
     TenantScope,
 )
+from dayu.investment.domain.human_decision import HumanDecisionReceiptV1
+from dayu.investment.domain.human_session import (
+    HumanDecisionAction, HumanDecisionChallengeV1, HumanDecisionTargetV1, VerifiedHumanSessionV1,
+)
 from dayu.investment.domain.jobs import JobEnqueueReceipt
 from dayu.investment.domain.schedules import ScheduleDefinition
 from dayu.investment.domain.source import (
@@ -420,6 +424,27 @@ class PlatformWorkspaceImportServiceProtocol(PlatformServiceProtocol, Protocol):
         ...
 
 
+@runtime_checkable
+class PlatformHumanDecisionServiceProtocol(PlatformServiceProtocol, Protocol):
+    """真人 shadow 动作的纯公开契约，不暴露仓储、engine、session 或 owner provisioning。"""
+
+    def challenge(self, target: HumanDecisionTargetV1, action: HumanDecisionAction) -> HumanDecisionChallengeV1:
+        """参数为精确目标和动作；返回新短期挑战；未启用或输入非法抛稳定决策异常。"""
+        ...
+
+    def verify(self, assertion: bytes, challenge: HumanDecisionChallengeV1) -> VerifiedHumanSessionV1:
+        """参数为原断言及挑战；验证并登记后返回原验证事实；来源/登记失败抛稳定异常。"""
+        ...
+
+    def record(self, verified: VerifiedHumanSessionV1, bearer: bytes) -> HumanDecisionReceiptV1:
+        """参数为原验证事实与原应用凭据；返回原子动作回执；权限/时效/错绑失败抛稳定异常。"""
+        ...
+
+    def read(self, challenge: HumanDecisionChallengeV1, bearer: bytes) -> HumanDecisionReceiptV1:
+        """参数为原挑战和原应用凭据；只读返回原回执及撤销历史；无原动作或错绑抛稳定异常。"""
+        ...
+
+
 class PlatformCompositionContractError(ValueError):
     """平台组合根构造违反严格契约时抛出的错误。"""
 
@@ -556,6 +581,7 @@ __all__ = [
     "PlatformCompositionContractError",
     "PlatformCompositionProviderProtocol",
     "PlatformIdentityServiceProtocol",
+    "PlatformHumanDecisionServiceProtocol",
     "PlatformOwnedLifecycleProtocol",
     "PlatformServiceProtocol",
     "PlatformSourceSyncServiceProtocol",

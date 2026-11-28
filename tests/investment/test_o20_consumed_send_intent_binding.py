@@ -31,6 +31,7 @@ from dayu.investment.storage._o20_consumed_send_intent_binding import (
     ConsumedSendIntentHostCaptureV1,
     ConsumedSendIntentQ30LocatorV1,
     verify_consumed_send_intent_binding_v1,
+    verify_consumed_send_intent_recovery_v1,
 )
 from dayu.investment.storage._q30_dispatch_codec import Q30DispatchProjection, encode_q30_dispatch_v1
 from dayu.investment.storage.protocols import ProviderSendAuthorityStoreResultV1
@@ -490,3 +491,50 @@ def test_domain_verifier_rejects_exact_valid_uncommitted_c1_request(example: _Ex
     )
     with pytest.raises(ValueError, match="C1 首 SEND_INTENT 需要精确持久记录"):
         verify_committed_c1_send_intent_v1(*bound.args, **bound.kwargs)
+
+
+@pytest.mark.parametrize("fault", ("none", "issued_bytes", "host_copy", "leaf_hash", "job", "attempt", "lease", "correlation", "expiry", "persisted_time"))
+def test_verify_recovery_without_c1(example: _Example, fault: str) -> None:
+    """恢复读取核独立原发行和 Host，且不依赖后继 C1。"""
+    original = example.original
+    slot = InvocationAuthoritySlotV1(
+        schema_version=1, tenant_id=UUID(original.tenant_id.value), job_run_id=original.job_run_id,
+        correlation_id=original.correlation_id, reserved_host_run_id=original.reserved_host_run_id,
+        original_invocation_attempt_id=original.original_invocation_attempt_id,
+        original_invocation_attempt_fence=original.original_invocation_attempt_fence,
+        original_invocation_attempt_token_sha256=original.original_invocation_attempt_token_sha256,
+    )
+    capture = example.capture
+    if fault == "job":
+        capture = replace(capture, job={**capture.job, "id": str(UUID(int=99))})
+    elif fault == "attempt":
+        capture = replace(capture, original_attempt={**capture.original_attempt, "fence": 99})
+    elif fault == "lease":
+        capture = replace(capture, historical_lease={**capture.historical_lease, "token_sha256": "0" * 64})
+    elif fault == "correlation":
+        capture = replace(capture, correlation={**capture.correlation, "invocation_authority_slot_active": False})
+    elif fault == "expiry":
+        capture = replace(capture, event={**capture.event, "occurred_at": capture.event["send_authority_expires_at"]})
+    raw = encode_q30_dispatch_v1(capture, max_bytes=_Q30_BUDGET)
+    q30 = _q30_inputs(original, raw)
+    issued = _authority_frame(example.issuer, _REQUEST_SHA)
+    host = replace(example.host, send_intent_receipt_sha256="0" * 64) if fault == "leaf_hash" else example.host
+    kept = replace(host, post_root_sha256="0" * 64) if fault == "host_copy" else replace(host)
+    binding = ConsumedSendIntentBindingV1(q30, kept)
+
+    occurred = capture.event["occurred_at"]
+    assert type(occurred) is str
+
+    def verify() -> None:
+        verify_consumed_send_intent_recovery_v1(
+            q30, raw, binding, host, issued_event_bytes=issued + b"x" if fault == "issued_bytes" else issued,
+            expected_slot=slot, expected_issuer=example.issuer,
+            dispatch_occurred_at_utc_us=int(occurred) + _PG_EPOCH_US + (1 if fault == "persisted_time" else 0),
+            issuer_request_fingerprint=_REQUEST_SHA, max_q30_bytes=_Q30_BUDGET,
+        )
+
+    if fault == "none":
+        verify()
+    else:
+        with pytest.raises(ConsumedSendIntentBindingError):
+            verify()

@@ -1,6 +1,6 @@
 """在原生 O08 首笔 BUY 的同一批次建立评估、A1/A2 VETO 与原 O28 终态。"""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -267,6 +267,7 @@ def prepare_native_buy_assessed_peers(
     admin: Engine, app: Engine, claim: Row, obligation: Row, monkeypatch: pytest.MonkeyPatch, *,
     slot_sha256: Mapping[str, str], use_m1_evidence: bool = False,
     research_worker_workspace: Path | None = None,
+    prepare_assessment: Callable[[Engine, Engine, Row, Row], veto.RetainedPeerAssessment] | None = None,
 ) -> NativeBuyAssessedPeers:
     """从刚提交的原生 Q0 FILL 建立同单元评估和两臂零增量。
 
@@ -279,13 +280,14 @@ def prepare_native_buy_assessed_peers(
         slot_sha256: Q13 首次写入时承诺的三个槽摘要。
         use_m1_evidence: 从首次 Q12 直接读取已核验的 M1 证据。
         research_worker_workspace: 合成 M1 证据的实际续接进程工作目录。
+        prepare_assessment: 同一 Q12 的可选受控研究写入流程。
     Returns:
         原 Q21、现有 Q13 的 INPUT_COMPLETE 后像、原生评估及已完成 O28 的两个提案。
     Raises:
         AssertionError: 持久义务、相位、槽、评估费用或同行终态失配。
         SQLAlchemyError: PostgreSQL 拒绝实际研究、C13 推进或原生 O28。
     """
-    assert research_worker_workspace is None or use_m1_evidence
+    assert research_worker_workspace is None or (use_m1_evidence and prepare_assessment is None)
     assert set(slot_sha256) == {"Q0", *_PEERS}
     assert (obligation["arm_code"], obligation["economic_state"], obligation["enqueue_state"]) == (
         "Q0", "PENDING_T1", "PENDING",
@@ -319,7 +321,9 @@ def prepare_native_buy_assessed_peers(
         scoped_patch.setattr(same_cut, "_install_lanes", installed)
         scoped_patch.setattr(same_cut, "_fill_buy", read_committed_buy)
         scoped_patch.setattr(phase, "_insert", insert_declared_peer_slot)
-        if research_worker_workspace is not None:
+        if prepare_assessment is not None:
+            pass
+        elif research_worker_workspace is not None:
             prepare_assessment = partial(_prepare_worker_assessment, workspace=research_worker_workspace)
         elif use_m1_evidence:
             prepare_assessment = partial(prepare_o10_buy_veto_assessed_source, prepare_source_item=None,

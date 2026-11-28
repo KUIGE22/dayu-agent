@@ -894,4 +894,11 @@ Service 单测写"如何调 Host"时：
 9. `dayu/host/startup_preparation.py` — 配置规范化与默认值；
 10. `dayu/host/host_cleanup.py` — Host 包对装配期一次性会话残留清理的稳定 API（`purge_sessions_from_host_db`），由 UI 装配点在构造新 Host 之前 / 拆 service 时按 `host_db_path + session_ids` 直接调用。
 
+### 首 SEND 提交后冷读
+
+`host_send_projection` 定义公共提交范围、提交事实与冷读协议，不导入 Service 或投资存储。
+原 runtime owner 在 SQLite 外层 COMMIT 完成后（或提交结果未知但冷读确认后），通过同一物理历史根核对
+原 SEND A0、实际首叶、W19 和写前范围。只有历史 owner 完成健康退出重核，公共 reader 才返回 DTO；
+保存点释放、F 解码成功或调用方自报都不能替代这一步。该事实不包含 PostgreSQL 授权或数据库连接。
+
 最后，任何与本文叙述冲突之处以代码为准；发现不一致请修正 README，而不是反过来。

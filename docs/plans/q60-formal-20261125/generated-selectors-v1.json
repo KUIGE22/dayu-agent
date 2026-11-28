@@ -1,0 +1,891 @@
+{
+  "action_count": 39,
+  "base": {
+    "bytes": 7135814,
+    "path": "docs/plans/q60-formal-20261125/install-order-v1.json",
+    "sha256": "3b8c3406871ad53cb3bae4b9ef1648e82fd3cb73273839edcf65417e0d1ebc3c"
+  },
+  "binding_status": "runtime_binding_not_verified",
+  "database_access": false,
+  "format": "DAYU_Q60_GENERATED_SELECTORS_V1",
+  "generator": {
+    "bytes": 34264,
+    "path": "utils/build_q60_formal_inputs.py",
+    "sha256": "436d8179746001f43621128a4bc88b31cd5239aee0b5d787d8da66fbe2558560"
+  },
+  "installable": false,
+  "sources": [
+    {
+      "bytes": 72825,
+      "path": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "sha256": "6bb84faef47a4eb1be0d30af0fea4e3821e507a1042cd6882ff0918f257587ce"
+    },
+    {
+      "bytes": 66526,
+      "path": "../full88-O15-O28-first-BUY-owner-SCC-source-contract-v3-fallback-20261028/F2-operation-receipt-schema-WORKING.json",
+      "sha256": "f07e92a7798f137e953ec340f89b4f69d23703f2e8b6654a742f352c7362a5cb"
+    }
+  ],
+  "sql_executed": false,
+  "unit_count": 13,
+  "units": [
+    {
+      "actions": [
+        {
+          "bytes": 6255,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "834f40719bdd426dc554ab4a9c37adcbb86a2e471b99f6d4dd38995f4a6445e3",
+          "sql_selector": [
+            0,
+            6255
+          ]
+        },
+        {
+          "bytes": 144,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "cb4078d47255774252514e0f6e9b9bab763f7a827509550a7ffcda8996ff5885",
+          "sql_selector": [
+            6255,
+            6399
+          ]
+        },
+        {
+          "bytes": 127,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "83d07b29069c078c5f5cf6ebef2ebf1c7420ba7c9adfddd2bb9bfd3539b9e5fb",
+          "sql_selector": [
+            6399,
+            6526
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 6526,
+          "sha256": "2c6c1231359cc6d31c9dab5e66e3087a2edbe1c08854f0cb20df8cfe347ed9c2"
+        },
+        "fixed_step_sha256": "2c6c1231359cc6d31c9dab5e66e3087a2edbe1c08854f0cb20df8cfe347ed9c2",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "baseline_allocation_lines",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:00",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.baseline_allocation_lines)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 4450,
+        "entry_sha256": "9406f26e31c42b463d3e1cab259c2d173f2a96c19cdad58150eb9f5ff855d53b",
+        "field_count": 40,
+        "json_pointer": "/ordered_full_native_rows/baseline_allocation_lines",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          6247,
+          10697
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 3756,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "59f5e058a56b985849e553e7a1a951cbfb14db945d334cb936b3ce76794e8ca9",
+          "sql_selector": [
+            0,
+            3756
+          ]
+        },
+        {
+          "bytes": 141,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "85a2a70c8a5b21452798178360ac11afe76fa09470aaaab500717ab8c5d25be4",
+          "sql_selector": [
+            3756,
+            3897
+          ]
+        },
+        {
+          "bytes": 124,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "ac7af464d3f0e37be3553bd0479da29c3749f8538979be970c72fa7b44b24dbf",
+          "sql_selector": [
+            3897,
+            4021
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 4021,
+          "sha256": "5c2b2a97870f775cb39e83780fe79d9125aed02376988849bef87b04c8553520"
+        },
+        "fixed_step_sha256": "5c2b2a97870f775cb39e83780fe79d9125aed02376988849bef87b04c8553520",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "quant_policy_snapshots",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:01",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.quant_policy_snapshots)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 2576,
+        "entry_sha256": "0af7bad4721f3a9292d74aef7a3647ec6c9130d95fbe10a5d0a82cffb2598232",
+        "field_count": 23,
+        "json_pointer": "/ordered_full_native_rows/quant_policy_snapshots",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          321,
+          2897
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 6450,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "741b80503ab0fb1a81247c213bb37e4c25602e06049e1aa7b0de9991d1134c10",
+          "sql_selector": [
+            0,
+            6450
+          ]
+        },
+        {
+          "bytes": 132,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "ebc20c1380b7f65ad44d3ee1260b9e591a0f6367afc8106799d1b9997994b431",
+          "sql_selector": [
+            6450,
+            6582
+          ]
+        },
+        {
+          "bytes": 115,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "a436f52b0065bcafca72fc11bfc333cdb9765314c44dc5908749fabb69af6ccf",
+          "sql_selector": [
+            6582,
+            6697
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 6697,
+          "sha256": "72ba1cf75cd92b9a3d5771e92d7e44c9adddb9c4a24be1092dd346474e9cef6e"
+        },
+        "fixed_step_sha256": "72ba1cf75cd92b9a3d5771e92d7e44c9adddb9c4a24be1092dd346474e9cef6e",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "risk_verdicts",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:02",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.risk_verdicts)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 4634,
+        "entry_sha256": "6813cddb394ee620073a08eb5a48e8401591033114c1e9468f30afaca77656cd",
+        "field_count": 42,
+        "json_pointer": "/ordered_full_native_rows/risk_verdicts",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          18721,
+          23355
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 7292,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "0bfd784c7184831df42da27ab8883e57990bd334411f6712be47269ad0ac74f3",
+          "sql_selector": [
+            0,
+            7292
+          ]
+        },
+        {
+          "bytes": 139,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "01bf9186561043a17955b6790c983f0bc28adc6289ae669ee392b85764e2b10f",
+          "sql_selector": [
+            7292,
+            7431
+          ]
+        },
+        {
+          "bytes": 122,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "40aa4d947614f97ec0a3d76a87a826681cd6fc04e4f48619f787849c0e55bfbd",
+          "sql_selector": [
+            7431,
+            7553
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 7553,
+          "sha256": "03cfad8f84459fb761a9fb074e5b87d1419b1cbbac1b9ffe8695e009410a7e19"
+        },
+        "fixed_step_sha256": "03cfad8f84459fb761a9fb074e5b87d1419b1cbbac1b9ffe8695e009410a7e19",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "shadow_cash_accounts",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:03",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.shadow_cash_accounts)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 5130,
+        "entry_sha256": "1fefe118f1d55ddcca5bbe7bd7ffc2b0c83837e4b064d4462a1e5de17eaff062",
+        "field_count": 46,
+        "json_pointer": "/ordered_full_native_rows/shadow_cash_accounts",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          29570,
+          34700
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 4768,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "f6c3d4aee968b040f0e37d247ecfd40ea10b364285f04b57be87ae8060f61ac7",
+          "sql_selector": [
+            0,
+            4768
+          ]
+        },
+        {
+          "bytes": 136,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e77cf0e36ae3c03e06a20691e6f1a5b1ad55f60a2b6fbac93f41fd3425dcd02e",
+          "sql_selector": [
+            4768,
+            4904
+          ]
+        },
+        {
+          "bytes": 119,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "de7f17af7c8771cd1229fa46df3b0ab5e400d6946e9f1d0275cfbd18f0e36ac2",
+          "sql_selector": [
+            4904,
+            5023
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 5023,
+          "sha256": "c1d0affe3101332b1aa6532ff941f2e2758551ad05cd1e1cd12d5d2ef08d311e"
+        },
+        "fixed_step_sha256": "c1d0affe3101332b1aa6532ff941f2e2758551ad05cd1e1cd12d5d2ef08d311e",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "shadow_portfolios",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:04",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.shadow_portfolios)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 3288,
+        "entry_sha256": "6254235494406300c408b048f784359f96a72afee60876a292566043ec65c24a",
+        "field_count": 29,
+        "json_pointer": "/ordered_full_native_rows/shadow_portfolios",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          2924,
+          6212
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 8756,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e6b15af705a507194f31dc5b9308235556a17c60b065c0e7c0debfdca0aef094",
+          "sql_selector": [
+            0,
+            8756
+          ]
+        },
+        {
+          "bytes": 139,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "27ea5bf3c4c9f5693e80cdcb4da9440661f9c535d59c981f238d98465c4196e6",
+          "sql_selector": [
+            8756,
+            8895
+          ]
+        },
+        {
+          "bytes": 122,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "c97b845e5ba7b8a6481ebaef0975f92838572132f798e5fa2184942cb04f62f6",
+          "sql_selector": [
+            8895,
+            9017
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 9017,
+          "sha256": "a0f1806d9e811806f306525a5adffc47fa7a555982ee0076afc1cb447a79f3fb"
+        },
+        "fixed_step_sha256": "a0f1806d9e811806f306525a5adffc47fa7a555982ee0076afc1cb447a79f3fb",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "shadow_position_lots",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:05",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.shadow_position_lots)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 6241,
+        "entry_sha256": "3653bc2f59831e083de01374dafdbb9c2eed063486d530e3f9dd0ee315383b5e",
+        "field_count": 56,
+        "json_pointer": "/ordered_full_native_rows/shadow_position_lots",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          34730,
+          40971
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 8570,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "2f901aac869cdd598a667799f48642d470f891086f19d46c50aa80fa6425cf1c",
+          "sql_selector": [
+            0,
+            8570
+          ]
+        },
+        {
+          "bytes": 145,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "8c2a00e1efd5d32703121f96d90f4bf7f19b56ef8278c55ec76d527e9b12d0bc",
+          "sql_selector": [
+            8570,
+            8715
+          ]
+        },
+        {
+          "bytes": 128,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "96561a54561075bedbb8b208e1c3cb4c41b087a6dc7a2de3a958d90ffd4698ad",
+          "sql_selector": [
+            8715,
+            8843
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 8843,
+          "sha256": "071515402d60ce6fef099cd63d4b8e318b329f60c65a8a7df2283a8831526c29"
+        },
+        "fixed_step_sha256": "071515402d60ce6fef099cd63d4b8e318b329f60c65a8a7df2283a8831526c29",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "shadow_projection_receipts",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:06",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.shadow_projection_receipts)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 6007,
+        "entry_sha256": "5023e3981e7a8a3de6defb35a88b8c42928bbd56a80bdf9b4cc2cd2b37d98302",
+        "field_count": 52,
+        "json_pointer": "/ordered_full_native_rows/shadow_projection_receipts",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          48403,
+          54410
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 10250,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "b5cdccf68c8f905cccb5d8b2bb6c957cea0e9608b47d82bfb1953426e61c6c2e",
+          "sql_selector": [
+            0,
+            10250
+          ]
+        },
+        {
+          "bytes": 138,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "68203a89a8951a514890ecf85be58a4882ffdc7426ea0363b83f9412a33da135",
+          "sql_selector": [
+            10250,
+            10388
+          ]
+        },
+        {
+          "bytes": 121,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "89bbdba11ade1205eba184389f92dad7b0a99dd498ece14697537599f849b8bd",
+          "sql_selector": [
+            10388,
+            10509
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 10509,
+          "sha256": "a90f6f84c7c24395a06a5074b982820e607f54fd410b493f3dea3ce84fc06314"
+        },
+        "fixed_step_sha256": "a90f6f84c7c24395a06a5074b982820e607f54fd410b493f3dea3ce84fc06314",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "shadow_reservations",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:07",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.shadow_reservations)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 7367,
+        "entry_sha256": "06a757a45b0a79f7c1f79e67c28d20612948f6853dc2c9262e218e2f4968126c",
+        "field_count": 66,
+        "json_pointer": "/ordered_full_native_rows/shadow_reservations",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          41000,
+          48367
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 5891,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e56b84d12a0fd3288606a1705ece09bc0734af9e7876426c40c7c5b48ea97de3",
+          "sql_selector": [
+            0,
+            5891
+          ]
+        },
+        {
+          "bytes": 139,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "3c33a3f8daa048fa872013e0352c1d5c2224a716727a4b9021dfcabafe55e63f",
+          "sql_selector": [
+            5891,
+            6030
+          ]
+        },
+        {
+          "bytes": 122,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "4833f5411baa12e0a0983529f5746c41a6a0429692a1865984e03ddd0bccfdd5",
+          "sql_selector": [
+            6030,
+            6152
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 6152,
+          "sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67"
+        },
+        "fixed_step_sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "trade_proposal_lines",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:08",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 4181,
+        "entry_sha256": "29566ace3eff4e7d6ae890c23285ac55dd42149faf60f76d122f3bd59a6c3b21",
+        "field_count": 38,
+        "json_pointer": "/ordered_full_native_rows/trade_proposal_lines",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          14517,
+          18698
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 5276,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "85999eeb50b5f01872eae0e5ffa2e80aa0d28bb8d9252215c6d58a82491f191b",
+          "sql_selector": [
+            0,
+            5276
+          ]
+        },
+        {
+          "bytes": 134,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "90a8de76d32332db2e3d3f0ebf90d78ecec7a061813ebacd161d182a29ac00cc",
+          "sql_selector": [
+            5276,
+            5410
+          ]
+        },
+        {
+          "bytes": 117,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "f6b933e0e04c5ee17ec41dea08e210c4c8a0a91d7b284d3ae09d8c1c6fae20b5",
+          "sql_selector": [
+            5410,
+            5527
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 5527,
+          "sha256": "615841dafa6fc127be4ba3d03933f604d3780899e13e24759115e6009560f3f8"
+        },
+        "fixed_step_sha256": "615841dafa6fc127be4ba3d03933f604d3780899e13e24759115e6009560f3f8",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "trade_proposals",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:09",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposals)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 3765,
+        "entry_sha256": "b956787f3dcd140c2ce4aa1014a8240cfb5c80fdd898f8bcd342aabf2146a819",
+        "field_count": 34,
+        "json_pointer": "/ordered_full_native_rows/trade_proposals",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          10722,
+          14487
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 8623,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "a7dbfd961a3772b202ffbb5ba26cc5422bff17b673af23ecefc39a81e0934084",
+          "sql_selector": [
+            0,
+            8623
+          ]
+        },
+        {
+          "bytes": 134,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e7c286aad71ce7c8cf75c565cc0dc4b378684e49b8e9e42e33c06c183305873a",
+          "sql_selector": [
+            8623,
+            8757
+          ]
+        },
+        {
+          "bytes": 117,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "84ced5055dfc28912f1622c467dd9cf0adc59c8bfab326e574f14b4786a7942a",
+          "sql_selector": [
+            8757,
+            8874
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 8874,
+          "sha256": "b10875e3d62a16ab4890a898eb1ca0710eba378a3f5c704cf84c2224e5c34b6e"
+        },
+        "fixed_step_sha256": "b10875e3d62a16ab4890a898eb1ca0710eba378a3f5c704cf84c2224e5c34b6e",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "treatment_lines",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:10",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.treatment_lines)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 6160,
+        "entry_sha256": "94ad90cff50c407e78c9a4fd3a2c57fbd11f193ea42bea913d923d65e02a1aa6",
+        "field_count": 55,
+        "json_pointer": "/ordered_full_native_rows/treatment_lines",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          23380,
+          29540
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 3698,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "6186fb3f495710e4002b06b3e47db7f9653fd7f83e54e0aa6da401068618239d",
+          "sql_selector": [
+            0,
+            3698
+          ]
+        },
+        {
+          "bytes": 149,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "be9ce3bdda102e26907e3c07bdc930b7bd126f5f859630db8baeb497857d39a2",
+          "sql_selector": [
+            3698,
+            3847
+          ]
+        },
+        {
+          "bytes": 132,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "c31a9697d37c898ad1789c3dca98e9273763e7e717ead74254e0300d7b6fa36b",
+          "sql_selector": [
+            3847,
+            3979
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 3979,
+          "sha256": "11456647754acefdb95a14db30f588b45db288cfcd1bafdeba730954071cfb08"
+        },
+        "fixed_step_sha256": "11456647754acefdb95a14db30f588b45db288cfcd1bafdeba730954071cfb08",
+        "function": "_buy_fill_key_native_v1",
+        "missing_nullable_allowed": true,
+        "missing_nullable_value": false,
+        "relation": "shadow_execution_requests",
+        "schema": "dayu_shadow_execution"
+      },
+      "id": "generated:11",
+      "object": "function:dayu_shadow_execution._buy_fill_key_native_v1(dayu_shadow_execution.shadow_execution_requests)",
+      "source": "../full88-O15-O28-first-BUY-owner-SCC-source-contract-v3-fallback-20261028/F2-operation-receipt-schema-WORKING.json",
+      "specification": {
+        "entry_bytes": 1867,
+        "entry_sha256": "d0309855043f9dc7648e94619f70ebe77c1df241e123c10d29b601c76914ea4c",
+        "field_count": 23,
+        "json_pointer": "/source_rows/request_native_fields",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          19392,
+          21259
+        ]
+      }
+    },
+    {
+      "actions": [
+        {
+          "bytes": 9908,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "5527babba06784d109fbfa7fd6027eff52bdd48636057f56e856e144bde1b1e9",
+          "sql_selector": [
+            0,
+            9908
+          ]
+        },
+        {
+          "bytes": 129,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e530087e3632156666523da8dbf74487cc0007a0cd1224ac168fb92aefb30350",
+          "sql_selector": [
+            9908,
+            10037
+          ]
+        },
+        {
+          "bytes": 112,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "3fed8c1be1633a1d21755e3d85f73874e19c6a45f944079c2cffbafd04d60c75",
+          "sql_selector": [
+            10037,
+            10149
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 10149,
+          "sha256": "950f22116084159415050ed1d8f3d349c9b61f1d4947264907fb1191793f38b7"
+        },
+        "fixed_step_sha256": "950f22116084159415050ed1d8f3d349c9b61f1d4947264907fb1191793f38b7",
+        "function": "_buy_fill_key_native_v1",
+        "missing_nullable_allowed": true,
+        "missing_nullable_value": false,
+        "relation": "shadow_orders",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:12",
+      "object": "function:dayu_shadow_execution._buy_fill_key_native_v1(dayu_platform.shadow_orders)",
+      "source": "../full88-O15-O28-first-BUY-owner-SCC-source-contract-v3-fallback-20261028/F2-operation-receipt-schema-WORKING.json",
+      "specification": {
+        "entry_bytes": 11544,
+        "entry_sha256": "7256e66ef34bad0a2e2d8a99dc167162227b4d2384aad82fb4a01279fd14a3e5",
+        "field_count": 64,
+        "json_pointer": "/source_rows/order_before_native_fields",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          28844,
+          40388
+        ]
+      }
+    }
+  ]
+}

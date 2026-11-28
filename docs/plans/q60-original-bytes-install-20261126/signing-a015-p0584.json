@@ -1,0 +1,38 @@
+{
+  "category": "扩展",
+  "id": "a015:p0584",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "deployment_receipt",
+    "extension_binding",
+    "owner_acl",
+    "p1_closure",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "reason": "缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0002",
+    "a015:p0028"
+  ],
+  "source": {
+    "asset_bytes": 1412633,
+    "asset_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+    "kind": "original_byte_selector",
+    "selector": [
+      281385,
+      281903
+    ],
+    "sha256": "5968ee5a2bb4b862466a5591efd8d45fc65de779790adb2c1eeb94b558c5df41",
+    "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql"
+  },
+  "source_sha256": "5968ee5a2bb4b862466a5591efd8d45fc65de779790adb2c1eeb94b558c5df41",
+  "status": "仍拒绝",
+  "target": "constraint:dayu_platform.model_budget_accounts.ex_model_budget_accounts_period"
+}

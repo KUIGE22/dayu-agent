@@ -17,7 +17,6 @@ from . import o20_f_ipc_codec as c
 _FILE_MODE = 0o400
 _DIRECTORY_MODE = 0o700
 _CHUNK = 65536
-_F_MAX = 271796
 _ORIGIN_MAX = 65536
 _ITEM_MAX = 16777216
 _TEMP = re.compile(r'\.(.+)\.tmp-([0-9a-f]{32})')
@@ -287,7 +286,10 @@ def _presence(fd: int, name: str) -> bool:
     return True
 
 
-def _observe(operation: _Operation, leaf: int, parent: c.BusinessParentV1) -> c.OpaqueObservedCandidateV1:
+def _observe(
+    operation: _Operation, leaf: int, parent: c.BusinessParentV1,
+    definition_wrappers: list[bytes] | None = None,
+) -> c.OpaqueObservedCandidateV1:
     """参数为held K目录/父键；完整只读包与双open事实相干才返回UNKNOWN；缺/不稳抛错。"""
     has_f = _presence(leaf, 'proof.f'); has_origin = _presence(leaf, 'origin.json')
     operation.named = c.NamedFinalObservation.PRESENT if has_f else c.NamedFinalObservation.ABSENT
@@ -300,14 +302,29 @@ def _observe(operation: _Operation, leaf: int, parent: c.BusinessParentV1) -> c.
     if manifest.parent != parent: raise _Violation(c.ErrorReason.SOURCE_INTEGRITY)
     items, _ = _child(operation, leaf, 'items', False)
     _namespace(items, 5, {_item_name(item.ref) for item in manifest.items})
-    facts: list[c.CandidateFileReadFactsV1] = [origin_fact]
+    files = [(leaf, 'origin.json', origin_fact)]
     for item in manifest.items:
-        _, item_fact = _twice(operation, items, _item_name(item.ref), _ITEM_MAX, 'ITEM', item.ref)
-        facts.append(item_fact)
-    f, f_fact = _twice(operation, leaf, 'proof.f', _F_MAX, 'PROOF'); facts.append(f_fact)
+        retain = definition_wrappers is not None and item.ref.role is c.OriginRole.DEFINER_WRAPPER
+        name = _item_name(item.ref)
+        item_raw, item_fact = _twice(
+            operation, items, name, c.WRAPPER_MAX_BYTES if retain else _ITEM_MAX, 'ITEM', item.ref,
+        )
+        if retain and definition_wrappers is not None:
+            definition_wrappers.append(item_raw)
+        files.append((items, name, item_fact))
+    f, f_fact = _twice(operation, leaf, 'proof.f', c.F_MAX_BYTES, 'PROOF')
+    files.append((leaf, 'proof.f', f_fact))
     _namespace(leaf, 4, {'origin.json', 'proof.f'})
     _namespace(items, 5, {_item_name(item.ref) for item in manifest.items})
-    return c.OpaqueObservedCandidateV1(parent, f, sha256(f).digest(), sha256(origin_raw).digest(), origin_raw, tuple(facts))
+    for parent_fd, name, fact in files:
+        operation.name = name
+        current = _stat9(os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
+        if current != fact.open2.named_after:
+            raise _Violation(c.ErrorReason.SOURCE_INTEGRITY)
+    return c.OpaqueObservedCandidateV1(
+        parent, f, sha256(f).digest(), sha256(origin_raw).digest(), origin_raw,
+        tuple(fact for _, _, fact in files),
+    )
 
 
 def _bundle(parent: c.BusinessParentV1, raw_f: bytes, origin: OriginBundleCandidateV1) -> c.OriginManifestCandidateV1:
@@ -315,7 +332,7 @@ def _bundle(parent: c.BusinessParentV1, raw_f: bytes, origin: OriginBundleCandid
     if type(origin) is not OriginBundleCandidateV1: raise c.CandidateCodecError('exact bundle required')
     _components(parent)
     manifest = c.decode_origin_manifest_v1(origin.manifest_bytes)
-    if (manifest.parent != parent or type(raw_f) is not bytes or not 1 <= len(raw_f) <= _F_MAX
+    if (manifest.parent != parent or type(raw_f) is not bytes or not 1 <= len(raw_f) <= c.F_MAX_BYTES
             or manifest.f_byte_count != len(raw_f) or manifest.f_transport_sha256 != sha256(raw_f).digest()
             or type(origin.items) is not tuple or len(origin.items) != len(manifest.items)):
         raise c.CandidateCodecError('candidate package mismatch')
@@ -369,16 +386,28 @@ def _close_directories(operation: _Operation) -> None:
     operation.finish()
 
 
-def read_candidate_v1(root_fd: int, parent: c.BusinessParentV1) -> c.OpaqueObservedCandidateV1:
-    """参数为可信owner-rootFD/受权父键；完整只读观察恒UNKNOWN；任何失败抛有界原主次错误。
+def _read_candidate(
+    root_fd: int, parent: c.BusinessParentV1, definition_wrappers: list[bytes] | None,
+) -> c.OpaqueObservedCandidateV1:
+    """在调用方持有的可信根下完整冷读候选包。
 
     不执行mkdir/fsync/unlink/repair/put，不认证ACL、来源或部署。
+
+    Args:
+        root_fd: 调用方持有且不由本操作关闭的可信 owner 根目录 FD。
+        parent: 用于固定命名空间定位与读回核对的原业务父键。
+        definition_wrappers: 可选的原定义 wrapper 收集列表，按声明顺序追加原字节。
+    Returns:
+        包含原文与文件观察的候选，历史持久性始终为 UNKNOWN。
+    Raises:
+        CandidateReadErrorV1: 路径、文件、原文、关闭或一致性检查失败，保留原主次错误。
     """
     operation = _Operation(); operation.reason = c.ErrorReason.SOURCE_INTEGRITY
     result: c.OpaqueObservedCandidateV1 | None = None
     try:
         leaf, _ = _walk(operation, root_fd, parent, False)
-        result = _observe(operation, leaf, parent); _bindings(operation, True)
+        result = _observe(operation, leaf, parent, definition_wrappers)
+        _bindings(operation, True)
     except FileNotFoundError as error:
         operation.reason = c.ErrorReason.MISSING if not operation.directories or len(operation.directories) < 5 else c.ErrorReason.INCOMPLETE
         operation.add(error)
@@ -386,6 +415,41 @@ def read_candidate_v1(root_fd: int, parent: c.BusinessParentV1) -> c.OpaqueObser
     _close_directories(operation)
     assert result is not None
     return result
+
+
+def read_candidate_v1(root_fd: int, parent: c.BusinessParentV1) -> c.OpaqueObservedCandidateV1:
+    """按原业务父键冷读候选及文件观察。
+
+    Args:
+        root_fd: 调用方持有的可信 owner 根目录 FD，本函数不接管其所有权。
+        parent: 用于精确定位与读回核对的原业务父键。
+    Returns:
+        完整候选包的原文与双次打开观察，历史持久性为 UNKNOWN。
+    Raises:
+        CandidateReadErrorV1: 文件缺失、不稳定、内容不符或操作关闭失败。
+    """
+    return _read_candidate(root_fd, parent, None)
+
+
+def read_candidate_with_definition_v1(
+    root_fd: int, parent: c.BusinessParentV1,
+) -> tuple[c.OpaqueObservedCandidateV1, tuple[bytes, bytes, bytes]]:
+    """按同一持有期冷读候选及三条原定义 wrapper。
+
+    Args:
+        root_fd: 调用方持有的可信 owner 根目录 FD，本函数不接管其所有权。
+        parent: 用于精确定位与读回核对的原业务父键。
+    Returns:
+        历史持久性为 UNKNOWN 的完整观察，以及每条不超过 WRAPPER_MAX_BYTES 的三条原 wrapper。
+    Raises:
+        CandidateReadErrorV1: 文件、原文、一致性或关闭检查失败。
+        CandidateCodecError: 读回的定义 wrapper 数量不是三条。
+    """
+    wrappers: list[bytes] = []
+    observation = _read_candidate(root_fd, parent, wrappers)
+    if len(wrappers) != 3:
+        raise c.CandidateCodecError('canonical F definition wrapper count mismatch')
+    return observation, (wrappers[0], wrappers[1], wrappers[2])
 
 
 def store_candidate_once_v1(root_fd: int, parent: c.BusinessParentV1, f_bytes: bytes,

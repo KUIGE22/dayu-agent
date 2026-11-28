@@ -15,13 +15,20 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from dayu.contracts.agent_execution import (
     NativeDocumentV1,
     OutcomeIdentityV1,
+    ProviderLifecycleStateV1,
+    ProviderOperationIdentityStateV1,
+    RunProviderReceiptV1,
     ResultEvidenceV1,
     RunOutcomeEnvelopeV1,
+    UsageObservationV1,
     build_result_envelope_v1,
+    encode_usage_observation_v1,
+    hash_usage_observation_v1,
     hash_run_provider_receipt_v1,
     parse_outcome_document_body_v1,
     parse_receipt_set_v1,
     parse_run_outcome_envelope_v1,
+    provider_operation_identity_sha256_v1,
 )
 from dayu.investment.domain.agent_assessment import (
     AssessmentDecisionV1,
@@ -33,6 +40,7 @@ from dayu.investment.domain.agent_assessment import (
     parse_agent_assessment_v1,
 )
 from dayu.investment.domain.evidence import JsonValue
+from tests.integration.investment.db_clock_fixture import wait_clock_after
 from tests.integration.investment import test_b0_experiment_phase_guards as phase
 from tests.integration.investment import test_b0_o44_replay_runtime as runtime
 from tests.integration.investment import test_b0_o44_reservation_runtime as physical
@@ -198,7 +206,11 @@ def _fixture_raw(context: AssessmentExpectedContext, decision: AssessmentDecisio
     return _canonical(payload)
 
 
-def _typed_outcome(arc: Row, invocation: Row, raw: bytes) -> tuple[RunOutcomeEnvelopeV1, str]:
+def _typed_outcome(
+    arc: Row, invocation: Row, raw: bytes, *,
+    first_send: tuple[RunProviderReceiptV1, str] | None = None,
+    terminal_usage: UsageObservationV1 | None = None, observed_operation: str | None = None,
+) -> tuple[RunOutcomeEnvelopeV1, str]:
     """参数为 ARC、Q29 和载荷。使用冻结的合成 C1 历史生成原信封及用量摘要，失配时拒绝。"""
     tenant, job, correlation, attempt = (
         arc["tenant_id"], arc["job_run_id"], arc["id"], arc["original_invocation_attempt_id"],
@@ -213,10 +225,44 @@ def _typed_outcome(arc: Row, invocation: Row, raw: bytes) -> tuple[RunOutcomeEnv
     identity = OutcomeIdentityV1(tenant, job, correlation, host, sink, attempt, fence, token, attempt, fence, token)
     original = parse_run_outcome_envelope_v1(_C1_GOLDENS["G24_NORMAL_ENVELOPE"][0])
     fixture = parse_receipt_set_v1(original.lifecycle_receipt_set_canonical_bytes)
+    usage_bytes = encode_usage_observation_v1(terminal_usage) if terminal_usage is not None else None
+    usage_sha = hash_usage_observation_v1(terminal_usage) if terminal_usage is not None else None
     entries = []
     for entry in fixture.entries:
         receipt = replace(entry.receipt, run_id=host)
+        if usage_bytes is not None and usage_sha is not None and receipt.lifecycle_state in (
+            ProviderLifecycleStateV1.RESPONSE, ProviderLifecycleStateV1.DONE,
+        ):
+            receipt = replace(receipt, usage_observation_bytes=usage_bytes, usage_observation_sha256=usage_sha)
+        if (
+            observed_operation is not None
+            and entry.provider_operation_identity_state is not ProviderOperationIdentityStateV1.NOT_OBSERVED
+        ):
+            state = ProviderOperationIdentityStateV1.OBSERVED
+            receipt = replace(receipt, provider_request_id=observed_operation)
+            entry = replace(
+                entry, receipt=receipt, receipt_sha256=hash_run_provider_receipt_v1(receipt),
+                provider_operation_identity_state=state,
+                provider_operation_identity_sha256=provider_operation_identity_sha256_v1(state, observed_operation),
+            )
         entries.append(replace(entry, receipt=receipt, receipt_sha256=hash_run_provider_receipt_v1(receipt)))
+    if first_send is not None:
+        leaf, fingerprint = first_send
+        elapsed = leaf.occurred_at_utc_us - entries[0].receipt.occurred_at_utc_us
+        for index, entry in enumerate(entries[1:], 1):
+            receipt = replace(
+                entry.receipt, occurred_at_utc_us=entry.receipt.occurred_at_utc_us + elapsed,
+                route_sha256=leaf.route_sha256 or entry.receipt.route_sha256,
+                model_sha256=leaf.model_sha256 or entry.receipt.model_sha256,
+                account_sha256=leaf.account_sha256 or entry.receipt.account_sha256,
+            )
+            entries[index] = replace(
+                entry, receipt=receipt, receipt_sha256=hash_run_provider_receipt_v1(receipt),
+                request_fingerprint=fingerprint,
+            )
+        entries[0] = replace(
+            entries[0], receipt=leaf, receipt_sha256=hash_run_provider_receipt_v1(leaf), request_fingerprint=fingerprint,
+        )
     history = replace(fixture, tenant_id=tenant, job_run_id=job, correlation_id=correlation, reserved_host_run_id=host,
                       original_attempt_id=attempt, sink_key_sha256=sink, entries=tuple(entries))
     payload = NativeDocumentV1("AgentAssessmentV1", 1, raw, sha256(raw).hexdigest())
@@ -359,12 +405,23 @@ def _seed_assessment_parents(
     return _seed_installed_assessment_parents(engine, open_portfolio=open_portfolio)
 
 
+def _seed_assessment_arms(conn: Connection, portfolio: Row) -> Row:
+    """为合成评估保留原 A1 和 A2 实验臂。"""
+    arms: Row = {}
+    experiment = {key: portfolio[key] for key in phase._EXPERIMENT_KEY}
+    for arm in ("A1", "A2"):
+        row = {**phase._arm(experiment), "arm_code": arm, "cost_allocation_weight_ppm": 0,
+               "cost_recipient_sha256": _digest(arm)}
+        phase._insert(conn, phase._ARMS, row)
+        arms.update({f"{arm.lower()}_arm_id": row["arm_id"], f"{arm.lower()}_arm_code": arm})
+    return arms
+
+
 def _seed_installed_assessment_parents(
     engine: Engine, *, open_portfolio: Callable[[Connection, Row], tuple[Row, Row]] | None,
 ) -> tuple[Row, Row, Row, Row, Row]:
     """在已安装研究例程的隔离引擎写入合成父键。安装形状或数据失配时传播数据库异常。"""
     portfolio, opening = genesis._parents_and_genesis(engine)
-    arms: Row = {}
     with engine.begin() as conn:
         phase.snapshots._set_tenant(conn, portfolio["tenant_id"])
         genesis._insert(conn, genesis._PORTFOLIO, portfolio)
@@ -372,12 +429,7 @@ def _seed_installed_assessment_parents(
             genesis._insert(conn, genesis._RECEIPT, opening)
         else:
             portfolio, opening = open_portfolio(conn, portfolio)
-        experiment = {key: portfolio[key] for key in phase._EXPERIMENT_KEY}
-        for arm in ("A1", "A2"):
-            row = {**phase._arm(experiment), "arm_code": arm, "cost_allocation_weight_ppm": 0,
-                   "cost_recipient_sha256": _digest(arm)}
-            phase._insert(conn, phase._ARMS, row)
-            arms.update({f"{arm.lower()}_arm_id": row["arm_id"], f"{arm.lower()}_arm_code": arm})
+        arms = _seed_assessment_arms(conn, portfolio)
         scope, policy = physical._unit_scope(conn, portfolio, runtime._lot(conn, portfolio))
         _seed_source_item(conn, portfolio, scope)
     return portfolio, opening, scope, policy, arms
@@ -404,6 +456,10 @@ def commit_fixture_assessment(
     with engine.begin() as conn:
         context, _ = _read_assessment_context(conn, scope, expected_market)
         invocation = seed_bound_research_invocation(conn, scope, arc, guarded_hold=guarded_hold)
+        # Q01 提交必须晚于本 Q29 的 created_at；虚拟机时钟会小幅回跳，提交前先等库钟追平。
+        created_at = invocation["created_at"]
+        assert isinstance(created_at, datetime)
+        wait_clock_after(conn, created_at)
     raw = _fixture_raw(context, decision)
     envelope, usage_hash = build_outcome(arc, invocation, raw)
     generic = commit_generic_fixture(app, arc, envelope=envelope)

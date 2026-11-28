@@ -154,17 +154,20 @@ def _typed_artifact(connection: Connection, tenant: UUID, label: str) -> dict[st
     }
 
 
-def _parents_and_genesis(engine: Engine) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar]]:
-    """提交合成组织、原 P1 父行与两个 typed 工件；返回未写入的创世行。"""
-    tenant = uuid4()
+def _parents_and_genesis(
+    engine: Engine, *, existing_tenant: UUID | None = None,
+) -> tuple[dict[str, SqlScalar], dict[str, SqlScalar]]:
+    """提交合成原 P1 父行与 typed 工件，返回未写入的创世行。"""
+    tenant = existing_tenant if existing_tenant is not None else uuid4()
     with engine.begin() as connection:
-        connection.execute(
-            text("""
-                INSERT INTO dayu_platform.organizations (id, slug, display_name, status)
-                VALUES (:id, :slug, 'Portfolio genesis fixture', 'active')
-            """),
-            {"id": tenant, "slug": f"portfolio-genesis-{tenant.hex}"},
-        )
+        if existing_tenant is None:
+            connection.execute(
+                text("""
+                    INSERT INTO dayu_platform.organizations (id, slug, display_name, status)
+                    VALUES (:id, :slug, 'Portfolio genesis fixture', 'active')
+                """),
+                {"id": tenant, "slug": f"portfolio-genesis-{tenant.hex}"},
+            )
         phase.snapshots._set_tenant(connection, tenant)
         policy = phase._insert_policy(connection, tenant)
         experiment = phase._insert_experiment(connection, tenant, policy)

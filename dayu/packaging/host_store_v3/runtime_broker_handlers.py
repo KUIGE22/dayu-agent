@@ -84,6 +84,7 @@ from dayu.host.host_store_schema import (
     _V3_CATALOG_SHA256,
     verify_host_store_v3_catalog,
 )
+from dayu.host.host_send_projection import HostSendCommitCaptureV1, HostSendCommitScopeV1
 from dayu.host.host_store_schema_fence import (
     HostStoreSchemaFenceError,
     HostStoreSchemaFenceMode,
@@ -150,16 +151,16 @@ from dayu.host.host_store_v3_operation_contracts import (
     _HostStoreAdminTransformReadbackV1,
     _HostStoreAdminTransformRequestV1,
     _HostStoreAdminTransformResultV1,
-    _admin_transform_spec_v1,
+    admin_transform_spec_v1,
     _decode_host_store_admin_transform_readback_v1,
     _decode_host_store_admin_transform_request_v1,
     _decode_host_store_admin_transform_result_v1,
-    _decode_host_store_first_send_intent_request_v1,
+    decode_host_store_first_send_intent_request_v1,
     _encode_host_store_admin_transform_readback_v1,
     _encode_host_store_admin_transform_request_v1,
     _encode_host_store_admin_transform_result_v1,
     _FIRST_SEND_OPERATION,
-    _HostStoreFirstSendIntentRequestV1,
+    HostStoreFirstSendIntentRequestV1,
     _I64_MAX,
     _MAX_UTC_US,
     _OBSERVATION_ID_CAP,
@@ -186,13 +187,13 @@ from dayu.host.host_store_v3_operation_contracts import (
     _RunReader,
     _bounded_text,
     _encode_scalar,
-    _first_send_request_wire_v1,
+    first_send_request_wire_v1,
     _header,
     _host_store_admin_initialize_semantic_key_v1,
     _is_bytes,
     _obs_scalar,
-    _runtime_slot_request_wire_v1,
-    _runtime_slot_result_wire_v1,
+    runtime_slot_request_wire_v1,
+    runtime_slot_result_wire_v1,
     _RUNTIME_SLOT_RESULT_DOMAIN,
     _run_map,
     _in_range,
@@ -1597,7 +1598,7 @@ def _admin_record_values(record: HostStoreAdminOneShotCapabilityV2) -> tuple[_Ad
         and record.expires_monotonic_us - record.issued_monotonic_us <= _ADMIN_WINDOW_CAP_US
     )
     if record.admin_sequence_ordinal != _ADMIN_ORDINAL:
-        operation, purpose, before, after = _admin_transform_spec_v1(record.admin_sequence_ordinal)
+        operation, purpose, before, after = admin_transform_spec_v1(record.admin_sequence_ordinal)
         _admin_require(
             all(type(value) is str for value in (record.operation_id, record.purpose_code, record.capability_code))
             and (record.operation_id, record.purpose_code, record.capability_code) == (operation, purpose, _ADMIN_TRANSFORM_CAPABILITY)
@@ -3820,8 +3821,8 @@ def _runtime_slot_payload_v1(
         ValueError: 请求或结果失配。
         _HostStoreOpenAppendError: 业务物理前像失配。
     """
-    raw, request_sha, semantic = _runtime_slot_request_wire_v1(request)
-    result, result_sha = _runtime_slot_result_wire_v1(request, now)
+    raw, request_sha, semantic = runtime_slot_request_wire_v1(request)
+    result, result_sha = runtime_slot_result_wire_v1(request, now)
     return (
         (request_sha, raw, semantic),
         (_runtime_slot_business_root_v1(None), _runtime_slot_business_root_v1(rows), "APPLIED", result_sha, result),
@@ -4199,7 +4200,7 @@ def _runtime_slot_replay_v1(
         sqlite3.Error: 实际读取失败。
     """
     archive = _open_append_live_archive_v1(cursor, writer, prior)
-    wire, _, semantic = _runtime_slot_request_wire_v1(request)
+    wire, _, semantic = runtime_slot_request_wire_v1(request)
     if ("identity", _RUNTIME_SLOT_OPERATION, 1, semantic) in archive.keys:
         raise _HostStoreOpenAppendError()
     matches = cursor.execute(_NO_IO_RECEIPT_MATCH, (_RUNTIME_SLOT_OPERATION, 1, semantic.hex())).fetchall()
@@ -4333,7 +4334,7 @@ class _FirstSendIntentSourceV1:
     receipt: HostStoreOperationReceiptV1
 
 
-def _first_send_provider_entry_v1(request: _HostStoreFirstSendIntentRequestV1, now: int) -> ReceiptEntryV1:
+def _first_send_provider_entry_v1(request: HostStoreFirstSendIntentRequestV1, now: int) -> ReceiptEntryV1:
     """使用原 provider 编解码构造首条未观察叶和完整 Entry。
 
     Args:
@@ -4434,7 +4435,7 @@ def _first_send_business_root_v1(rows: _NoIoRows, leaf: _NoIoRow | None) -> byte
 
 
 def _first_send_payload_v1(
-    request: _HostStoreFirstSendIntentRequestV1, before: _NoIoRows, after: _NoIoRows, leaf: _NoIoRow, entry: ReceiptEntryV1,
+    request: HostStoreFirstSendIntentRequestV1, before: _NoIoRows, after: _NoIoRows, leaf: _NoIoRow, entry: ReceiptEntryV1,
 ) -> tuple[tuple[bytes, bytes, bytes], tuple[bytes, bytes, str, bytes, bytes]]:
     """生成首叶 A0 其业务请求和结果共同字段。
 
@@ -4450,7 +4451,7 @@ def _first_send_payload_v1(
         ValueError: 原编码类型或长度失配。
         _HostStoreOpenAppendError: 业务物理行形状失配。
     """
-    raw, digest, semantic = _first_send_request_wire_v1(request)
+    raw, digest, semantic = first_send_request_wire_v1(request)
     result = encode_receipt_entry_v1(entry)
     operation = _FIRST_SEND_OPERATION.encode("ascii")
     result_hash = sha256(
@@ -4509,7 +4510,7 @@ def _first_send_build_append_v1(
 
 
 def _first_send_source_v1(
-    cursor: sqlite3.Cursor, request: _HostStoreFirstSendIntentRequestV1, archive: _SegmentScan,
+    cursor: sqlite3.Cursor, request: HostStoreFirstSendIntentRequestV1, archive: _SegmentScan,
 ) -> _FirstSendIntentSourceV1:
     """读回实际前驱 A0、原服务和首批业务全列。
 
@@ -4528,7 +4529,7 @@ def _first_send_source_v1(
     no_io = HostStoreRuntimeSlotReserveRequestV1(
         authority=request.authority, service_type=cast(str, run[2]), scene_name=cast(str | None, run[3]),
     )
-    _, _, semantic = _runtime_slot_request_wire_v1(no_io)
+    _, _, semantic = runtime_slot_request_wire_v1(no_io)
     if ("identity", _RUNTIME_SLOT_OPERATION, 1, semantic) in archive.keys:
         raise _HostStoreOpenAppendError()
     matches = cursor.execute(_NO_IO_RECEIPT_MATCH, (_RUNTIME_SLOT_OPERATION, 1, semantic.hex())).fetchall()
@@ -4586,7 +4587,7 @@ def _first_send_read_leaf_v1(cursor: sqlite3.Cursor, run_id: str) -> _NoIoRow | 
 
 
 def _first_send_verify_applied_v1(
-    request: _HostStoreFirstSendIntentRequestV1, original: _FirstSendIntentSourceV1,
+    request: HostStoreFirstSendIntentRequestV1, original: _FirstSendIntentSourceV1,
     leaf: _NoIoRow | None, receipt: HostStoreOperationReceiptV1,
 ) -> _HostStoreRuntimeSlotAppliedV1:
     """逐字节验证实际首叶、A0、业务根和两个有序操作。
@@ -4629,7 +4630,7 @@ def _first_send_verify_applied_v1(
 
 
 def _first_send_lookup_v1(
-    connection: sqlite3.Connection, cursor: sqlite3.Cursor, request: _HostStoreFirstSendIntentRequestV1,
+    connection: sqlite3.Connection, cursor: sqlite3.Cursor, request: HostStoreFirstSendIntentRequestV1,
     writer: WriterRecordV1, prior: tuple[HostStoreReceiptArchiveSegmentV1, ...],
 ) -> tuple[_FirstSendIntentSourceV1, _HostStoreRuntimeSlotAppliedV1 | None]:
     """从同一快照判定完整已提交重放或无首叶的精确 NO_IO 前像。
@@ -4647,7 +4648,7 @@ def _first_send_lookup_v1(
         ValueError: 原请求或原 provider 字节失配。
     """
     archive = _open_append_live_archive_v1(cursor, writer, prior)
-    _, _, semantic = _first_send_request_wire_v1(request)
+    _, _, semantic = first_send_request_wire_v1(request)
     if ("identity", _FIRST_SEND_OPERATION, 1, semantic) in archive.keys:
         raise _HostStoreOpenAppendError()
     matches = cursor.execute(_NO_IO_RECEIPT_MATCH, (_FIRST_SEND_OPERATION, 1, semantic.hex())).fetchall()
@@ -4827,7 +4828,7 @@ def _open_host_store_first_send_intent_database_v1(
 
 
 def _persist_host_store_first_send_intent_v1(
-    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1,
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: HostStoreFirstSendIntentRequestV1,
     writer: WriterRecordV1, original: _FirstSendIntentSourceV1, sample: HostStoreClockSampleV1,
 ) -> _HostStoreRuntimeSlotAppliedV1:
     """在一原保存点原子写首叶、escrow、A0 与 W19 并完整读回。
@@ -4891,7 +4892,7 @@ def _persist_host_store_first_send_intent_v1(
 
 
 def _read_host_store_first_send_intent_v1(
-    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1, *,
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: HostStoreFirstSendIntentRequestV1, *,
     prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
 ) -> _HostStoreRuntimeSlotAppliedV1 | None:
     """在独立实际冷快照中读取稳定首叶结果，时钟过期仍可重放历史。
@@ -4918,7 +4919,7 @@ def _read_host_store_first_send_intent_v1(
 
 
 def _execute_host_store_first_send_intent_v1(
-    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: _HostStoreFirstSendIntentRequestV1,
+    held: _FirstSendIntentFilesV1, connection: sqlite3.Connection, request: HostStoreFirstSendIntentRequestV1,
     sample: HostStoreClockSampleV1, *, chain_boot_ids: frozenset[bytes],
     prior: tuple[HostStoreReceiptArchiveSegmentV1, ...] = (),
 ) -> _HostStoreRuntimeSlotAppliedV1:
@@ -5762,7 +5763,7 @@ def _admin_pending_transform_json_v1(raw: str, ordinal: _AdminTransformOrdinal) 
         _CutoverAdminGuardError: 输入或输出不能无损完成。
     """
     try:
-        _admin_transform_spec_v1(ordinal)
+        admin_transform_spec_v1(ordinal)
         if raw == "" and type(raw) is str:
             return raw
         candidate = _admin_pending_json_v1(raw)
@@ -5978,7 +5979,7 @@ def _admin_pending_request_v1(
     Raises:
         ValueError: 作用域、阶段或位图不合。
     """
-    post_bitmap = _admin_transform_spec_v1(ordinal)[3] if action == _ADMIN_FIRST else pre_bitmap
+    post_bitmap = admin_transform_spec_v1(ordinal)[3] if action == _ADMIN_FIRST else pre_bitmap
     fields = defining.body.fields
     return _HostStoreAdminTransformRequestV1(
         held.inputs.ready.request.outer_attempt_id, ordinal, action, bytes.fromhex(held.db.scope.scope_sha256),
@@ -6066,7 +6067,7 @@ def _admin_pending_result_v1(
     changed = sum(left != right for left, right in zip(before, after, strict=True))
     return _HostStoreAdminTransformResultV1(
         _ADMIN_TRANSFORM_APPLIED if changed else _ADMIN_TRANSFORM_NOOP, request.execution_id, request.ordinal,
-        _admin_transform_spec_v1(request.ordinal)[0], request.prior_stage_result_sha256, request.prior_defining_segment,
+        admin_transform_spec_v1(request.ordinal)[0], request.prior_stage_result_sha256, request.prior_defining_segment,
         request.prior_defining_ordinal, request.prior_defining_sha256, request.pre_bitmap, request.post_bitmap,
         request.pre_manifest_sha256, request.post_manifest_sha256, _admin_pending_rows_root_v1(before),
         _admin_pending_rows_root_v1(after), changed, capability_record_sha, nonce_sha,
@@ -6167,7 +6168,7 @@ def _admin_pending_verify_transform_v1(
     request = _decode_host_store_admin_transform_request_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]))
     _admin_pending_historical_prior_v1(held, ordinal, request.prior_stage_bytes, previous)
     expected = _admin_pending_request_v1(
-        held, ordinal, _ADMIN_FIRST, previous[-1], _admin_transform_spec_v1(ordinal)[2], request.prior_stage_bytes,
+        held, ordinal, _ADMIN_FIRST, previous[-1], admin_transform_spec_v1(ordinal)[2], request.prior_stage_bytes,
     )
     _admin_require(request == expected, _ADMIN_SEQUENCE)
     current = _decode_host_store_admin_transform_result_v1(_admin_pending_receipt_result_v1(receipt))
@@ -6490,7 +6491,7 @@ class _CutoverAdminPendingExecutionV2:
         if ordinal == 1:
             operation, purpose, capability = _ADMIN_OPERATION, _ADMIN_PURPOSE, _ADMIN_CAPABILITY
         else:
-            operation, purpose, _, _ = _admin_transform_spec_v1(ordinal)
+            operation, purpose, _, _ = admin_transform_spec_v1(ordinal)
             capability = _ADMIN_TRANSFORM_CAPABILITY
         record = HostStoreAdminOneShotCapabilityV2(
             schema=_ADMIN_SCHEMA, cutover_execution_id=self._inputs.ready.request.outer_attempt_id,
@@ -7571,7 +7572,7 @@ _HISTORY_P15_SQL = (
 _HISTORY_ORDINAL_SQL = _NO_IO_RECEIPT_SELECT + " WHERE receipt_ordinal=? LIMIT 2"
 # CBOR 字节之外仅有 SQLite record headers 和 BLOB 摘要的物理 hex 文本扩展。
 _HISTORY_SQLITE_ROW_LIMIT = _MAX_CANCEL_APPLIED_RECEIPT_BYTES + len(_RECEIPT_COLUMNS) * (64 + 9)
-_HISTORY_ADMIN_OPERATIONS = (_ADMIN_OPERATION, _admin_transform_spec_v1(2)[0], _admin_transform_spec_v1(3)[0])
+_HISTORY_ADMIN_OPERATIONS = (_ADMIN_OPERATION, admin_transform_spec_v1(2)[0], admin_transform_spec_v1(3)[0])
 _HistoryReceiptSource = Literal["LIVE", "SEALED"]
 _HistoryIntentKey = tuple[str, int, int]
 
@@ -8139,7 +8140,7 @@ def _history_admin_transform(
     prior = previous.body.fields
     request = _decode_host_store_admin_transform_request_v1(cast(bytes, fields[_ReceiptKey.CANONICAL_REQUEST_BYTES]))
     result = _decode_host_store_admin_transform_result_v1(_admin_pending_receipt_result_v1(original))
-    operation, _, before, after = _admin_transform_spec_v1(ordinal)
+    operation, _, before, after = admin_transform_spec_v1(ordinal)
     prior_raw = _admin_pending_receipt_result_v1(previous)
     prior_manifest = cast(bytes, prior[_ReceiptKey.POST_ACTIVATION_MANIFEST_SHA256])
     previous_sha = bytes.fromhex(previous.receipt_sha256)
@@ -8276,24 +8277,6 @@ def _hold_host_store_receipt_history_v1(
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class _FirstSendCommitScopeObservationV1:
-    """同一实际数据库和定义链的本地观测，不承载提交或授权。"""
-
-    scope_sha256: bytes
-    slot_sha256: bytes
-    database_observation_sha256: bytes
-    fence_device: int
-    fence_inode: int
-    schema_user_version: int
-    catalog_sha256: bytes
-    activation_manifest_sha256: bytes
-    transform_bitmap: int
-    defining_segment_id: int
-    defining_ordinal: int
-    defining_sha256: bytes
-
-
-@dataclass(frozen=True, slots=True, repr=False)
 class _FirstSendCaptureDefinerV1:
     """原已核定义 A0 的短定位及当时的 M。"""
 
@@ -8329,7 +8312,7 @@ class _FirstSendCaptureA0V1:
 class _FirstSendCommitCaptureV1:
     """从已健康退出的物理只读根提取的本地原提交事实。"""
 
-    scope_observation: _FirstSendCommitScopeObservationV1
+    scope_observation: HostSendCommitScopeV1
     definition: tuple[_FirstSendCaptureDefinerV1, ...]
     no_io: _FirstSendCaptureA0V1
     send: _FirstSendCaptureA0V1
@@ -8344,7 +8327,7 @@ class _FirstSendCommitCaptureV1:
 
 def _first_send_commit_scope_v1(
     scope: _HeldMaintenanceScope, fence: HostStoreSchemaGenerationFence, writer: WriterRecordV1,
-) -> _FirstSendCommitScopeObservationV1:
+) -> HostSendCommitScopeV1:
     """读取实际 scope、锁 inode 和已查证 W19 的定义。无定义抛原业务错误，物理异常向上传递。"""
     defining_segment, ordinal, digest = (
         writer.defining_receipt_segment_id, writer.defining_receipt_ordinal, writer.defining_receipt_sha256,
@@ -8359,7 +8342,7 @@ def _first_send_commit_scope_v1(
     fence.recheck()
     scope.revalidate()
     physical = scope.scope
-    return _FirstSendCommitScopeObservationV1(
+    return HostSendCommitScopeV1(
         bytes.fromhex(physical.scope_sha256), bytes.fromhex(physical.database_slot_identity_sha256),
         bytes.fromhex(physical.database_observation_identity_sha256), identity.st_dev, identity.st_ino,
         HOST_STORE_USER_VERSION, bytes.fromhex(_V3_CATALOG_SHA256), writer.activation_manifest_sha256,
@@ -8369,7 +8352,7 @@ def _first_send_commit_scope_v1(
 
 def _observe_host_store_first_send_origin_v1(
     held: _FirstSendIntentFilesV1, connection: sqlite3.Connection,
-) -> _FirstSendCommitScopeObservationV1:
+) -> HostSendCommitScopeV1:
     """从已注册的实际首叶写根取得本地期待，未持原事务或目录漂移抛 _HostStoreOpenAppendError。"""
     try:
         held.verify_connection(connection, "rw")
@@ -8521,7 +8504,7 @@ def _first_send_capture_row_v1(
 
 
 def _first_send_capture_source_v1(
-    held: _HeldHostStoreReceiptHistorySnapshotV1, request: _HostStoreFirstSendIntentRequestV1,
+    held: _HeldHostStoreReceiptHistorySnapshotV1, request: HostStoreFirstSendIntentRequestV1,
     no_io: HostStoreRuntimeSlotReserveRequestV1, original: HostStoreOperationReceiptV1,
     send: HostStoreOperationReceiptV1,
 ) -> tuple[_FirstSendIntentSourceV1, _NoIoRow]:
@@ -8591,8 +8574,8 @@ def _first_send_capture_receipt_v1(scoped: _ScopedHistoryReceiptV1, operation: s
 
 
 def _first_send_capture_body_v1(
-    owner: _OwnedHostStoreReceiptHistoryV1, scope: _FirstSendCommitScopeObservationV1,
-    request: _HostStoreFirstSendIntentRequestV1, wire: tuple[bytes, bytes, bytes],
+    owner: _OwnedHostStoreReceiptHistoryV1, scope: HostSendCommitScopeV1,
+    request: HostStoreFirstSendIntentRequestV1, wire: tuple[bytes, bytes, bytes],
 ) -> _FirstSendCommitCaptureV1:
     """从一个全历史 owner 定位两条原 A0 和真实首叶，校验后复制本地事实；失配抛原业务错误。"""
     # 在已核短索引上区分业务 locator 失配和后续实际 recheck 故障。
@@ -8608,9 +8591,9 @@ def _first_send_capture_body_v1(
     if (send_a0.request_bytes, send_a0.request_sha256) != wire[:2] or no_io_a0.ordinal >= send_a0.ordinal:
         raise _HostStoreOpenAppendError()
     try:
-        decoded_send = _decode_host_store_first_send_intent_request_v1(send_a0.request_bytes)
+        decoded_send = decode_host_store_first_send_intent_request_v1(send_a0.request_bytes)
         decoded_no_io = decode_host_store_runtime_slot_reserve_request_v1(no_io_a0.request_bytes)
-        _, _, no_io_semantic = _runtime_slot_request_wire_v1(decoded_no_io)
+        _, _, no_io_semantic = runtime_slot_request_wire_v1(decoded_no_io)
     except ValueError:
         raise _HostStoreOpenAppendError() from None
     indexed_no_io = owner.find_operation(_RUNTIME_SLOT_OPERATION, 1, no_io_semantic)
@@ -8650,7 +8633,7 @@ def _first_send_capture_body_v1(
 
 
 def _capture_host_store_first_send_commit_v1(
-    workspace_root: str, origin: _FirstSendCommitScopeObservationV1, request: _HostStoreFirstSendIntentRequestV1,
+    workspace_root: str, origin: HostSendCommitScopeV1, request: HostStoreFirstSendIntentRequestV1,
     *, deadline_monotonic_ns: int,
 ) -> _FirstSendCommitCaptureV1:
     """以原写根观察与精确请求冷读同源提交，只在真实退出重核后返回。
@@ -8666,10 +8649,10 @@ def _capture_host_store_first_send_commit_v1(
         _HostStoreOpenAppendError: 原请求、观察或业务证据失配。
         ValueError: 读根、时限、归档或物理清理失效，保留原分类。
     """
-    if type(origin) is not _FirstSendCommitScopeObservationV1 or type(request) is not _HostStoreFirstSendIntentRequestV1:
+    if type(origin) is not HostSendCommitScopeV1 or type(request) is not HostStoreFirstSendIntentRequestV1:
         raise _HostStoreOpenAppendError()
     try:
-        wire = _first_send_request_wire_v1(request)
+        wire = first_send_request_wire_v1(request)
     except ValueError:
         raise _HostStoreOpenAppendError() from None
     captured = None
@@ -8686,6 +8669,41 @@ def _capture_host_store_first_send_commit_v1(
     if captured is None:
         raise _HostStoreOpenAppendError()
     return captured
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class HostStoreFirstSendCommitCaptureReaderV1:
+    """Host 持有原 workspace 和写前范围，冷读后只公开稳定提交字段。"""
+
+    workspace_root: str
+    origin: HostSendCommitScopeV1
+
+    def capture(
+        self, request: HostStoreFirstSendIntentRequestV1, *, deadline_monotonic_ns: int,
+    ) -> HostSendCommitCaptureV1:
+        """通过原物理历史 owner 健康退出，再投影为公共 DTO。
+
+        Args:
+            request: 同一 Host 原首 SEND 请求。
+            deadline_monotonic_ns: 覆盖冷读和物理退出重核的绝对截止。
+        Returns:
+            与已提交 A0、首叶和写前范围一致的公共事实。
+        Raises:
+            ValueError: 未提交、原请求失配或历史/物理退出不健康。
+            OSError: 原根文件读取失败。
+        """
+        captured = _capture_host_store_first_send_commit_v1(
+            self.workspace_root, self.origin, request, deadline_monotonic_ns=deadline_monotonic_ns,
+        )
+        leaf = parse_run_provider_receipt_v1(captured.first_leaf_bytes)
+        entry = parse_receipt_entry_v1(captured.send.result_bytes)
+        return HostSendCommitCaptureV1(
+            captured.scope_observation, captured.authority, captured.send.ordinal,
+            captured.send.receipt_sha256.hex(), captured.send.request_sha256.hex(),
+            captured.send.result_sha256.hex(), captured.send.post_writer_epoch,
+            captured.send.post_business_root_sha256.hex(), leaf.request_ordinal, entry.lifecycle_ordinal,
+            captured.provider_request_fingerprint.hex(), captured.first_leaf_bytes, captured.first_leaf_sha256,
+        )
 
 
 _REPLY_OUTBOX_FROM = " FROM main.reply_outbox"

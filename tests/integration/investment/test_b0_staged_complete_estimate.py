@@ -102,16 +102,29 @@ def _install_estimate_lane(conn: Connection) -> None:
     late._install_candidate(conn, _WRITER_FILE, _WRITER_PIN)
 
 
+def _complete_usage(counts: tuple[int, ...]) -> contracts.UsageObservationV1:
+    """按原累计口径构造 COMPLETE 用量观测。
+
+    Args:
+        counts: 未缓存、缓存读、缓存写、普通输出、推理输出五项计数。
+    Returns:
+        与原始写入器一致的用量观测。
+    Raises:
+        ValueError: 计数个数不是五项。
+    """
+    uncached, cached_read, cache_create, ordinary, reasoning = counts
+    input_tokens, output_tokens = uncached + cached_read + cache_create, ordinary + reasoning
+    return contracts.UsageObservationV1(
+        1, contracts.UsageKindV1.COMPLETE, uncached, cached_read, cache_create, ordinary, reasoning,
+        input_tokens, output_tokens, input_tokens + output_tokens,
+    )
+
+
 def _complete_outcome(
     keys: Row, arc: Row, counts: tuple[int, ...], *, raw: bytes | None = None,
 ) -> tuple[contracts.RunOutcomeEnvelopeV1, str]:
     """生成携带同一 COMPLETE 累计用量的原 C1 RESPONSE 与 DONE。"""
-    uncached, cached_read, cache_create, ordinary, reasoning = counts
-    input_tokens, output_tokens = uncached + cached_read + cache_create, ordinary + reasoning
-    use = contracts.UsageObservationV1(
-        1, contracts.UsageKindV1.COMPLETE, uncached, cached_read, cache_create, ordinary, reasoning,
-        input_tokens, output_tokens, input_tokens + output_tokens,
-    )
+    use = _complete_usage(counts)
     usage_hash = contracts.hash_usage_observation_v1(use)
     usage_bytes = contracts.encode_usage_observation_v1(use)
     if raw is None:

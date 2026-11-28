@@ -206,6 +206,23 @@ dayu-cli init --reset                  # 清理普通状态并重建 config/asse
 dayu-cli init --overwrite              # 覆盖已有配置
 ```
 
+#### 可选 PostgreSQL 身份与 O20 schema
+
+未设置 `DAYU_HUMAN_SESSION_VERIFIER_DSN` 时，init 保留原平台迁移路径。显式配置后，
+init 通过同一 Alembic 版本表升级到 `0009_human_sessions`；原八个 revision 和 F0 校验不变。
+`DAYU_PLATFORM_POSTGRES_DSN` 此时必须是同库 bootstrap 管理登录；verifier 必须使用独立的
+`dayu_human_session_verifier` 登录，不得复用 app、bootstrap、recovery 或 relay 身份。
+原 Q60、发布确认与应用授权前驱必须已安装，缺失时整体回滚；新建 verifier 不带密码，
+凭据签发、轮换和吊销由 deployment owner 负责。安装 schema 不会启用真人会话 UI。
+
+`DAYU_O20_PROFILE_SCHEMA` 接受 `DISABLED|B1|PREAL`，默认 `DISABLED`，禁用时不读取身份文件。
+`B1` 只供隔离测试安装，普通 init 拒绝。`PREAL` 要求 PostgreSQL 16.14 及既有前驱，且
+`DAYU_O20_PREAL_IDENTITY_FILE` 指向 owner 已签发、当前用户所有的私有普通 JSON 文件，
+仅含 `database_name`（字符串）、`system_identifier` 和 `database_oid`（正整数）。
+缺失、权限开放、链接、重复字段或实际身份失配均拒绝，不以运行时发现值代替预期身份。
+P-REAL 资源按固定字节安装，重复 init 核验实际函数源体、ACL/RLS 和触发器，不自动修复漂移。
+Host relay 独立使用 `DAYU_O20_HOST_RELAY_DSN`；代码不签发、不持久化其凭据。
+
 #### 旧 workspace 显式导入（`--import-existing-workspace`）
 
 把旧 filesystem workspace 中可证明的 company/security/source identity 与

@@ -154,11 +154,17 @@ _PRE_LOCK_ONLY_ALEMBIC_SOURCES = F0MigrationAttemptSources(
     "d68b4f3fc03d24457e9aeadf35e1e804486b0234c2da33567123178ecd2064af",
     "e91be7135a611d1b7b2e9d8ea3baeb155cab2c34f8880c742d4958dbc89ebb44",
 )
+_PRE_EXTENSION_ALEMBIC_SOURCES = F0MigrationAttemptSources(
+    "1b35ea24388902ecf100cc3542a44d131fa80269ff635154731990c544f13e77",
+    "7164e06de8ac02aa828dcee5691fcd2b5c26c914b09972d648069d6df1dfbef5",
+    "6e94b88df5979249e902e5819b69df8e343c2b7ce56bde03b03b1e5424998910",
+    "c8b408ff95ca0b631cf90ae63c0eac083b9ca1800378b3c953f5d01011406933",
+)
 
 
 def known_f0_alembic_sources(value: JsonValue, current: F0MigrationAttemptSources) -> F0MigrationAttemptSources:
     """只承认当前核验源包及固定的前代源包。"""
-    for candidate in (current, _PRE_LOCK_ONLY_ALEMBIC_SOURCES, *_PRE_REUP_0006_ALEMBIC_SOURCES):
+    for candidate in (current, _PRE_EXTENSION_ALEMBIC_SOURCES, _PRE_LOCK_ONLY_ALEMBIC_SOURCES, *_PRE_REUP_0006_ALEMBIC_SOURCES):
         if value == candidate.receipt_fields():
             return candidate
     raise PlatformMigrationAdmissionError(_CONFLICT)

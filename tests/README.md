@@ -250,7 +250,7 @@
   - `test_b0_o15_deadline_commit.py` 经独立发布审核提交初代 Q0 到期失败，核对 Q02 FAILURE/TRACE、Q75/Q78、Q21/Q79 CAS 和 Q48 原生状态。验证提交 ACK 丢失后的同键读回、队列后续到期及孤立见证回滚。
   - `test_b0_f0_parent_lock_coinstalled_research_deadline_and_b5.py` 从真实研究安装 CLI 启动独占 PG16.14，核对四项 F0 策略和原 O44/O15 正文。同库组合用例走原研究、模拟执行和结算 worker 的混排路径，使用原 SELL 留存字节从后继头重放经济、LOT、CASH 和 QUANTITY 四类回执，并装配截止入口、核对混排守卫继续生效。另一起库的短用例以两个合成租户验证旧目录签发拒绝和新签发首次提交。用新的物理连接恢复到期写入 ACK，复算 Q02 见证及 Q75/Q78 前后像，并核对原 Job 行原样。
   - 同文件的有费混排用例在真实研究 CLI 创建的独占库走原模拟执行和结算 worker，对同批六个槽使用共同账本截面核对收益、风险和成本。账单缺失时保留原成本口径并发布暂停决策，应用人工确认丢失后通过独立连接读回。原 SELL 留存字节需能从后继头重放四类 O44 回执。
-  - `test_b0_staged_billing_cost_writers.py` 从合成 C1 的已提交用量调用 O31/O32，覆盖四次提交 ACK 丢失后的同键读回、单次 MAX 预算扣费、账单冲突零调整，以及 `COMPLETE` 用量进入 MAX 路径时的拒绝和状态不变。
+  - `test_b0_staged_billing_cost_writers.py` 从合成 C1 的已提交用量调用 O31/O32，覆盖四次提交 ACK 丢失后的同键读回、单次 MAX 预算扣费、账单冲突零调整、早于 I/O 或上一代账单及晚于数据库写入时的拒绝，以及 `COMPLETE` 用量进入 MAX 路径时的拒绝和状态不变。
   - `test_b0_staged_o18_configured_pricing.py` 在隔离 PG16.14 共装原 Q24/Q25 护栏，以真实受限租户 LOGIN 封存合成 DRAFT。核对 C2 与 PostgreSQL 的规范价格字节、提交确认丢失后换连同键恢复、原 O32 查询的同价回读、过期且父已冻结的历史回读、跨租户和价格拼接拒绝及原 ACL。独立后端覆盖 Q24 状态冻结、Q25 同键与交叠行的实际锁等待，并验证原目录漂移时安装整体回滚。
   - `test_b0_staged_complete_estimate.py` 从已提交的合成 C1 和封存 Q25 核验五类费率，用独立 Decimal 计算检验 HALF_EVEN 的两个半值及超 HOLD 回退。覆盖 Q33 与 O32 预算、费用知识链同事务提交和回滚、ACK 丢失恢复、先到的 Q51 冲突按代补齐，以及 `UNAVAILABLE` 沿原 MAX 路径重放。
   - `test_b0_staged_billing_actual.py` 使用独立审核的合成账单和原生账本守卫，覆盖 O30 导入、O31 精确匹配 OBSERVED 操作、O32 有符号差额及三步 ACK 丢失恢复。核对原估算和预约终态、零差额、超预算冻结、并发导入的歧义拒绝及晚到更正账单留存。遇到首代 UNAVAILABLE 或后继 CONFLICT 时，O31 返回 BILLING_STATUS_TERMINAL_REOPEN。独立导入的迟到发票可重放读回，原账单匹配、成本知识和预算历史不新增。 两条独立 O32 登录争用同一笔实付调整时，观察真实数据库锁等待，并分别验证首个事务提交与回滚。最终只保留一笔有符号差额，五类写入共享同一行级事务身份，随后同键重放不改行。 跨账期用例按 PostgreSQL 时钟在原期确认估算，在新期导入晚到发票，核对实付差额只记入调用绑定的原期，原预约、新期预算和估算历史保持原值。 原期关账后的减额保持 CLOSED，零差额不新增预算流水，超限实付使原期转 FROZEN。三种情况均覆盖 ACK 丢失恢复。
@@ -339,7 +339,9 @@
   - `test_b0_settlement_job_terminal_readback.py` 以应用身份读回原完成或取消回执，覆盖未提交不可见、真实提交后丢失 ACK、错 fence、错结果和跨租户。
   - `test_b0_settlement_job_recovery.py` 在实际 O15 提交后终止原 lease，验证过期、取消和成功三种原 Job 回执均可与同一经济身份一并读回。覆盖无经济提交、错误请求或 attempt、跨租户、Q48 指向错误 Q66 及重复读回不写行。
   - `test_b0_provider_operation_c1_compat.py` 在 Q32/Q51 空库验证 C1 摘要兼容候选，保留旧编解码器和 Q51 守卫身份，核对同一已发送回执与 UNAVAILABLE 分支。
-  - `test_b0_provider_lifecycle_receipt_import.py` 以私有 owner 事务从原 O01 成功结果导入完整 C1 生命周期，要求同一 Q29/Q31 和已消费 ARC 发送授权。隔离授权由夹具建立，覆盖真实提交后的 ACK 丢失、独立重放和历史漂移。
+  - `test_b0_provider_lifecycle_receipt_import.py` 在夹具临时 PostgreSQL 中以 app 事务解码原 O01 成功结果，经 `import_provider_lifecycle_receipts_v1` 取锁、验证 Q29/Q31 与已消费 ARC，逐字段比对 O01 已提交的完整 C1 生命周期后导入。测试覆盖缺回执、投影字段漂移和摘要漂移的拒绝。P1–P19 覆盖列级读写 ACL、RLS、非 USABLE/非成功/未消费源拒绝、四条或五条回执、O20 绑定受限函数入口、函数唯一冲突与回读漂移的子事务回滚。O20→Q32 与 Q32→O20 两种安装顺序都断言 app 对绑定表没有表级或列级 SELECT，且已有绑定使候选导入整笔回滚。P9 真实提交并丢弃 ACK 后跨连接精确重放，其余合成写入在外层事务回滚；这些测试不向已登记 shadow 应用迁移。
+  - `test_b0_staged_o20_b1_recovery_registration.py` 在真实恢复登录下验证，已消费却缺少消费事件与绑定的调用被拒绝，尚未消费的已发行调用返回空结果。消费成功路径先通过独立 relay LOGIN 提交合成 Host 投影；逐一参数化篡改 12 个 Host 字段，使用第一条 ARC UPDATE 哨兵与 core 非法输入的错误优先级，证明守卫先拒绝且 ARC、invocation、event、binding 的完整逻辑和物理前后像不变，已提交投影仍保留。另覆盖缺投影、定位/GUC 错误、relay 提交丢 ACK 后换连重放及漂移冲突、登录/租户/profile 拒绝、精确 ACL、FORCE RLS、replica 下 ALWAYS 不可变触发器、后段 O30 安装失败的全对象回滚与连接可用性。Q32/O20 两种安装顺序均验证 binding/projection 零 app 直接读取及私有 core 无非 owner EXECUTE；含 a-f 的大写租户 GUC 可读原消费字节，不同租户仍拒绝。
+  - `test_b0_preal_install_draft.py` 在隔离 PostgreSQL 中按 manifest 固定的九资产顺序安装，并从已提交的 O20 回执与原 C1 导入 Q32。执行与 B1 同等的 12 字段写前拒绝、relay/定位/ACL/RLS/ALWAYS、大写租户 GUC、安装顺序与失败回滚矩阵。恢复用例还拒绝与同一数据库快照中的准入标识或发行时间失配的合成候选。覆盖恢复证据的原尝试 fence 失配、跨租户拒绝、应用角色只经受限函数首次提交、绑定表零 app SELECT，以及提交确认丢失后通过新连接逐字节重放。这两个 profile 的 SQL 测试投影均为合成材料，不代表 F4-b 的生产 Host 提交后接线已完成。单独运行 `python -m pytest --no-cov tests/integration/investment/test_b0_staged_o20_b1_recovery_registration.py tests/integration/investment/test_b0_preal_install_draft.py`。
   - `test_b0_retained_a2_review_same_cut.py` 以真实 A2 结算和同一持久 O01 的 C1 回执固定三臂共同截面。私有 Q76 候选从锁定的同截面 Q48 和 Q66/Q74 写入可重放观察。合成 MAX 费用只分给正权重 Q0，Q72 留存该费用的确切计费来源。应用角色实际确认后丢失 ACK，独立连接读回同一动作、指标、观察和费用。共同封存、预算和单位缺失由夹具提供。
   - `test_b0_f0_retained_0007.py` 通过原 Alembic 验证 0008→0007→0008→0007 的目录和保留物理 OID，拒绝错版本及目录漂移。
   - `test_b0_f0_alembic_retire_0007.py` 运行候选 0010→0007 的实际 Alembic 回退，在同一根事务核对 0008 边界和最终 0007 目录。覆盖进入历史逆迁移前失败后的整笔回滚、提交确认丢失和目标身份拒绝。
@@ -386,6 +388,7 @@
   - extended CI 的 final ledger 精确为九个独立 pytest 进程，顺序为 0005 migration、0006 migration、identity、jobs、schedules、sources、source-sync job、MinIO、Redis；两份 workflow 显式 pull 同源 pinned PostgreSQL 16、Redis 与 MinIO digest，remaining `integration and not e2e` aggregate 以同序九个 `--ignore` 防止重复 collect。fixture 不自动设置 tenant，每个 application transaction 必须显式 `SET LOCAL app.tenant_id`
   - 局部就绪的真实 PG 回归覆盖 Claim head 前进后左右两侧历史版本端点、同公司无关与 nonmaterial 冲突不阻断、resolved 后恢复状态筛选，以及资格读取不改写历史快照；expiry 保持优先于冲突的原有边界。
   - Docker fixture（`tests/integration/investment/conftest.py`）启动随机 container/network/database/users 并绑定 `127.0.0.1` 随机端口；cleanup **只能按 owner label**（`dayu-slice11.owner`）删除本 slice 创建的容器及其匿名数据卷和网络，绝不连接/停止/修改既有 PostgreSQL/pgvector 容器，也不用 broad glob / prune / compose down；测试结束后必须零残留
+  - `tests/integration/investment/db_clock_fixture.py` 提供 `wait_clock_after`：容器宿主机（Colima `default`，Lima + Apple Virtualization.framework，`vmType: vz`）的 `CLOCK_REALTIME` 非单调，`systemd-timesyncd` 开着时约每 9 秒向后步进 123–192 毫秒，关掉后约每 110 秒步进一次，使同一用例内先后两次 `clock_timestamp()` 读数倒退。凡原生守卫要求"后写行 `recorded_at` 不早于已封存父行 `sealed_at`"的夹具，都必须先经该助手有界等待时钟追平下限，再执行写入；等待上限 2 秒内仍未追平时抛断言并带出两个时点
 
 另外：
 - `tests/fixtures/` 放测试数据
@@ -574,8 +577,11 @@ python -m utils.investment_agent_acceptance verify \
 - `tests/cli/test_init_command.py` 还要守住 `dayu-cli init` 的交互输入边界：测试不得隐式依赖开发机已有的 `SEC_USER_AGENT` 等环境变量短路交互流程，凡是验证完整 `run_init_command()` 路径的用例，都应显式 `delenv/setenv` 相关变量并提供完整输入序列；`--reset` 这类破坏性开关还必须验证二次确认语义，且直接回车默认按 `N` 取消。
 - `tests/cli/test_init_command.py` 还要守住已有 workspace 的增量补齐语义：未传 `--overwrite` 时，`init` 只能补齐缺失的 `config/prompts/**` 资产，不能覆盖用户本地已经改过的 manifest、scene 或其他配置文件。
 - `tests/cli/workspace_migrations/` 负责守住 `dayu-cli init` 启动期的一次性 schema 迁移：`run.json` lane 新 key 只能补缺省值，必须保留用户已有取值；Host SQLite 与 transcript 类迁移必须幂等、fail-fast，不能在请求期补救。
+- `tests/cli/workspace_migrations/test_q60_bundle.py` 是无需数据库的原文包覆盖测试：逐 ID 对账 6,898 个单元、6,900 个来源成员及 39 个生成动作，逐字节核对全部活动来源区间、F0 排除、保守选版、外部扩展和 DO 候选差集，并验证独立双核、商图无环及漂移拒绝。运行 `source .venv/bin/activate` 后执行 `pytest -q tests/cli/workspace_migrations/test_q60_bundle.py`；`python -m utils.q60_bundle_build --summary` 输出两次独立构建的计数及摘要，不带 `--summary` 时向 stdout 输出完整候选清单。清单逐项保留未决阻断，不代表安装许可或实库验收。
 - `tests/services/test_fins_download_lane_gate.py` 负责守住 Service 装配出的 CN/HK PDF 下载段 gate：必须使用可轮询取消的 `try_acquire`，等待 permit 时要响应取消并按节流周期回收 dead-PID stale permit，不能把 Docling 转换包进下载 lane。
 - `tests/services/test_o20_f_ipc_codec.py` 只验证 O20 F 内部候选分帧、origin 单/多件引用全覆盖、封闭错误码和只读 `UNKNOWN` 语义；材料形状与摘要不认证 Host 来源，也不执行存储、socket 或数据库。为避免 Service 包的启动装配，使用 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=dayu/services/internal python -B -m pytest --noconftest -o addopts= -o pythonpath= tests/services/test_o20_f_ipc_codec.py` 直接加载该纯模块。
+- `tests/services/test_o20_canonical_f_decoder.py` 用合成 F 整包和原归档 codec 核对恢复投影。校验最后定义与 NO_IO 的分段方向及相邻前驱摘要、同段 NO_IO/SEND 的局部和全局序号间距，以及中间存在其他回执时的正常读入。测试保持候选语义，历史完整性由独立来源证据验收。
+- `tests/services/test_o20_f_candidate_loader.py` 重封合成定义回执并独立冷读 F 包。覆盖定义阶段的段内序号、变换 ID 及前后位图失配。
 - `tests/services/test_o20_f_record_store.py` 验证 O20 F 内部候选文件算法：origin-first/F-last、no-overwrite、当前 put 屏障与只读完整包 `UNKNOWN`；真实FS只用 `/Users/wsk/workspace` 下 `dayu-o20-f-s0b-lbdz1f9t-` 新0700夹具，先记录实际身份和无扩展ACL再使用，保留全部夹具。专属证据工具通过下列 PYTHONPATH 普通导入新实体 `s0b_validation_controller.py`，其正文与已审 e9 helper 逐字相同，避免 Service 启动装配。以下是未来获准手工复现时从此工作树根目录执行的隔离命令，本轮接线验证不执行它：
 
   ```sh
@@ -1263,3 +1269,590 @@ python -B -m pytest -q --no-cov -p no:cacheprovider tests/test_process_liveness.
 ```
 
 测试由有界事件驱动重入和显式关闭竞争。合成缓冲交接与上节原生任务及 FD 采样分别验收。
+
+## O20 提交后跨存储编排
+
+`tests/investment/test_host_send_projection.py` 和 `tests/services/test_o20_host_projection.py` 使用合成原件与
+无网络引擎替身验证独立 relay 配置、投影执行失败、提交 ACK 未知换连接精确重放、投影成功但消费失败、
+消费 ACK 未知只读恢复，以及身份/原件摘要失配拒绝。它们不授予原消费写员权限，也不证明生产部署。
+运行 `python -m pytest tests/investment/test_host_send_projection.py tests/services/test_o20_host_projection.py -q`。
+
+真实 SQLite 的公共 capture 与私有原件逐字段相等、未提交拒绝和健康退出行为，由
+`python -m pytest tests/application/test_host_store_v3_send_intent_commit_capture.py -q` 单独验证。
+该原生文件必须独立进程运行，不能在其它仓储模块已触发文件创建后才建立私有创建 umask authority。
+
+## M3 真人会话与 init 迁移
+
+Q60 正式顺序的无数据库验证使用
+`python -m pytest tests/cli/workspace_migrations/test_q60_install_order.py tests/cli/workspace_migrations/test_q60_formal_inputs.py -q`。
+只读校验命令为 `python -m utils.check_q60_install_order`；它重核252份冻结来源、对象/操作全集、拓扑及每项前驱。
+测试覆盖源文件单字节漂移、逐边篡改、环、重复/缺项和真实0010/I前提删除；不运行 SQL 或导入集成夹具。
+`docs/plans/q60-formal-20261125/install-order-README.md` 解释 unresolved 与 F0 声明映射；
+顺序验证通过不代表已安装，任何 unresolved 仍禁止执行。
+
+ACL 的纯静态复核运行 `python -m utils.check_q60_acl_resolution` 与
+`python -m pytest tests/cli/workspace_migrations/test_q60_acl_resolution.py -q`。
+它不改固定 v1：独立解析2062条原 DCL，逐项核角色/对象创建前驱、权限/列/grant option及原字节顺序，
+将有证据的状态写在独立分析产物；反例必须保留 unresolved，不能用“能解析”代替“顺序成立”。
+详见 `docs/plans/q60-formal-20261125/acl-resolution-README.md`；本组不启动数据库或执行 SQL。
+
+`tests/investment/test_human_session*.py` 验证纯值和完整挑战摘要；
+`tests/investment/test_postgres_human_sessions.py` 以无数据库替身验证提交未知仅精确重试/读回及脱敏。
+`tests/cli/workspace_migrations/test_human_session_schema.py` 验证默认禁用、独立 verifier 配置、
+P-REAL 已签发身份文件、M3 独立版本图及离线迁移拒绝，不读取开发机部署凭据。 身份文件用例允许访问时间更新，同时拒绝 inode、纳秒修改时间和变更时间漂移。独占 PostgreSQL 安装回归将租户读取与插入策略分别改成恒真、恒假，再经原重复初始化入口确认漂移被拒绝。
+
+`tests/integration/investment/test_b0_m3_decoupled_install.py` 从真实八份 Alembic revision 起库，
+无 stamp、无诊断 bootstrap，验证 M3 新装、重复安装、中段 DDL 失败全根事务回滚，以及真实 CLI init 两插件调度。
+前后比较完整 F0 基线规范目录字节（包含原 lease/ARC 守卫与 ACL），原平台 head 保持0008，M3 私有 head 为0009。
+无 Q60 时独立 verifier/原 app 都拒绝且业务表零写入；这不是 Q60 正式部署或正式端到端通过的证明。
+
+`tests/integration/investment/test_b0_q60_formal_boundary.py` 在同一真实0008＋独立0009基线上，
+逐个执行冻结 P1 的 Q60/Q68/Q69 建表原字节，再调用未修改的 F0 目录校验，证明旧闭集拒绝新增根表。
+断言根回滚后原 F0 完整回执、M3 原始目录行和两个版本头逐字节不变，并能精确重放 M3 安装。
+独立阻断清单位于 `docs/plans/q60-formal-20261125/manifest.json`；这不是 Q60 正式安装/重放/中段失败验收，
+不得以其替换下述业务夹具或把诊断端到端声明为正式端到端。
+
+`tests/investment/test_f0_extension_manifest.py` 验证显式扩展清单的独立摘要、规范编码、完整身份签名、
+属主/ACL/DDL/正文摘要以及精确全集比较；这是纯值测试，尚不代表实库采集、B/I 接入或 owner 生产签发已完成。
+`tests/integration/investment/test_b0_q60_formal_predecessor_contract.py` 从真实0008＋独立0009出发，
+经原 provision/anchor/attempt/Alembic 协议生成真正的 P/B/F/E/I 与0010，验证 M3 严格接纳与精确重放、
+缺 anchor 或同头目录漂移仍拒绝、旧 Job 权限补丁仍拒绝；回滚后原 I 准入及完整 history 不变。
+它不改旧 F0 测试断言、不使用诊断父链，也不证明 Q60 安装完成。M3 读回传递原根锁 witness，不重复 acquire。
+
+`tests/integration/investment/test_b0_q60_real_i_frontier.py` 独立验证真实0010的 PBFEI、原操作键精确重放、
+M3 对缺失/错库 authority 与同头目录漂移的严格拒绝，以及 Q01 建表后注入 `P0001` 的全根事务回滚。
+运行 `python -m pytest tests/integration/investment/test_b0_q60_real_i_frontier.py -q -s --timeout=90`；
+目录快照的无绑定原始 SQL 使用 `exec_driver_sql(..., execution_options={"no_parameters": True})`，
+避免 psycopg 将 `LIKE 'dayu_%'` 的百分号解析为占位符。测试不执行旧 Job 权限补丁；
+Q60 只续验第1步真实 I 准入，下一 unresolved 步骤不执行，不等于 Q60 已安装。
+
+`tests/cli/workspace_migrations/test_q60_creation_policy.py` 复算独立固定的创建阶段策略，
+只把 catalog/body_dependencies 转为强制运行期义务，不改原 ACL、asset_order 或安装许可。
+`tests/integration/investment/test_b0_q60_post_create_policy.py` 在原协议真实 0010/I 与 M3 上，
+完整文件验证函数 CREATE 后的真实 OID/owner/目录差集及源属性，并证明缺依赖、额外/缺少对象、
+属性漂移与不支持的正文语义均全根回滚，原头/目录/I 字节不变。
+它保留 v1 历史策略入口拒绝 step2 的 asset_order，以及独立验后 handler 对原 step2 缺依赖的拒绝；
+不把隔离正控制当作跳过顺序安装，不把函数有界 handler 当作全种类 CREATE 已支持。
+
+`test_q60_creation_policy_v2.py` 验证新裁定只移除静态 asset_order，不清除其它问题，也不改变原固定 v1。
+`test_q60_creation_policy_v3.py` 验证原文增量层只接入 7 条原字节步骤（2 个守卫函数独立资产 + `knowledge-functions.sql`
+5 条语句切片）、新增 5 条 requires 边与 2 个 `source_pins`，同时核对切片摘要、selector 边界、插入位置、
+字节序重算与规范编码，并断言两张被阻断的表未进入步序、冻结的 v2 与两个许可字段未被改写。
+`test_q60_creation_policy_v4.py` 离线复算四份裁定派生层：固定 v3 原件，新增 O08 schema/表保护链十八步及两条 quant 授权，
+同一来源路径归并 pin，并验证 selector、切片摘要、字节序、重复键及完整派生漂移拒绝。
+B 单独以 v3 原列表为稳定优先级，为 65 条保守候选补 PUBLIC REVOKE 完成依赖，核对 2,949 条位置变化；
+合并 A+C 后为 6,916 步、256 个 pin、140 个字节序键。D 保留不同表上的全部触发器，不去重。
+运行 `source .venv/bin/activate && python -m pytest tests/cli/workspace_migrations/test_q60_creation_policy_v4.py -q`；
+类型检查运行 `pyright utils/check_q60_creation_policy_v4.py tests/cli/workspace_migrations/test_q60_creation_policy_v4.py`。
+`test_q60_creation_policy_v5.py` 离线复算 R3 O15 表块十条原文步骤，验证固定 v4、18 条新边、稳定拓扑、pin/字节序增量及完整漂移拒绝；运行 pytest 和 pyright 时使用上述 v4 命令对应的 v5 路径。
+测试禁止网络，不连接数据库；静态顺序证明不构成完整业务依赖、运行期 ACL 或安装验收。
+`test_b0_q60_order_runtime.py` 验证同根 completed 前驱断言、真实缺表缺函数的缺边诊断，
+并在内存删除核心断言后重跑原负例，要求变异子进程失败，禁止磁盘替换或弱化原断言。
+`test_b0_q60_ordered_prefix.py` 在真实 I 上从头连续执行；首个缺边即全根回滚，不能跳过前步转跑后续独立创建子图。
+原生 `42704/42P01/42883` 保留原码和消息，同时登记 `Q60_ORDER_EDGE_MISSING:<identity>`。
+
+`test_q60_schema_source.py` 对照固定 selector 复核五份原始 CREATE SCHEMA，覆盖普通语句及 AUTHORIZATION 的语法拒绝。
+`test_b0_q60_schema_post_create.py` 在独占真实 I 上核对单一 namespace、有效属主、ACL 和精确依赖差量，
+并对错语义负例核对 SQLSTATE 和整根回滚。
+分别运行 `python -m pytest --no-cov tests/cli/workspace_migrations/test_q60_schema_source.py -q`
+和 `python -m pytest --no-cov tests/integration/investment/test_b0_q60_schema_post_create.py -q`。
+
+实现冲突的只读契约复核使用 `python -m utils.audit_q60_implementation_conflicts`，
+对应 `tests/cli/workspace_migrations/test_q60_implementation_conflicts.py`。
+独立 v2 保留历史 v1 字节，只条件授权 bounded guard 的四版哈希前驱升级链；
+三份原 verify DO 与四份原 CREATE 必须按契约顺序执行，threshold 原 DO 的宽前驱集合不代替严格邻接要求。
+其余四组仍未选择后继实现；源 catalog 规格相等不等于实库目录已经验证，
+契约重放通过也不代表连续前缀、整链运行或正式安装通过。
+`tests/integration/investment/test_b0_q60_guard_upgrade.py` 在独占真实 I 库上检查输入源单字节漂移、
+实际前驱正文/ABI/owner/ACL/config 漂移及跳链的 `55000 / Q60_FUNCTION_IMPLEMENTATION_CONFLICT` 拒绝，
+并逐例比对全根回滚后的原目录与 authority anchor。
+缺 profile 时必须拒绝且不发送升级 CREATE；原 verify DO 自身拒绝也不得被吞掉。
+测试中为负控制直接布置原中间版本不算成功升级链，不能据这些反例宣布整链或正式安装通过。
+`python -m utils.audit_q60_pending_obligations` 与 `test_q60_pending_obligations.py` 默认验证独立 v4：
+当前所有输入逐项固定并重算来源 selector、handler AST 和报告字节；单字节漂移必须拒绝。
+v1/v2/v3 JSON/README 按独立摘要验证历史快照，v3 完整性声明保留，历史 pin 不要求匹配当前源码。
+v4 将 SQL 正文 AST、schema handler、两个执行分派和生成器作为显式后继来源，
+`q60_obligations_v4_pins.py` 提供独立版本信任根，避免生成器自含自身摘要的循环。
+767/100 是原创建策略的基础快照，不是当前正文图计数，所有运行期义务仍未据此视作通过。
+
+`test_b0_q60_sql_body_ast.py` 在独占 PG16.14 验证 WHERE/RowExpr/CTE/EXTRACT/JOIN/USING
+不会被误作类型名，原 a068:s0031 CREATE 成功后仍以明确 0A000 拒绝未支持的绑定，
+并覆盖真实缺函数/缺类型和闭合 SQL 标量的目录差量；动态 SQL/过程体负例由
+`test_b0_q60_post_create_policy.py` 保留。运行：
+`python -m pytest --no-cov tests/integration/investment/test_b0_q60_sql_body_ast.py -q`。
+仅无外部绑定的闭合 SQL 标量与既有单参数转 text 的有界 PL/pgSQL 语法可通过；
+复杂查询的调用点重载、隐式类型转换、关系列及 CTE 作用域尚不构成完整绑定证明，必须拒绝。
+每份真实 PG 测试通过自己的 module fixture 启动并清理独占容器；不能把静态接受数当作实库通过数。
+
+依赖封闭子图使用 `test_q60_dependency_closed.py`、`test_q60_dependency_closed_runtime.py`
+与 `tests/integration/investment/test_b0_q60_dependency_closed.py`；它与连续前缀入口分开，
+不得把结果标成 contiguous prefix。固定图的 6887 单元分为 6304 可运行、99 直接阻断、484 受牵连，
+583 包含后两类，不得重复加计。报告为每个未运行单元保存阻断根，首错之后未尝试的可运行单元另行列账。
+真实 PG 探针预算为 3600 秒，必须走原类型执行/验后器和全根回滚；pytest 探针通过不等于安装通过。
+运行示例为 `PGCONNECT_TIMEOUT=5 python -m pytest tests/integration/investment/test_b0_q60_dependency_closed.py -q -s --timeout=3700`。
+历史 v1 观察见 `docs/plans/q60-formal-20261125/dependency-closed-README.md`；
+原 SQLSTATE/缺边诊断、I/目录/anchor 恢复及实际到达的词法兜底数量必须分开断言。
+
+原字节 provider 补集与全量引用图使用 `test_q60_provider_inputs_v2.py`、`test_q60_reference_inventory.py`、
+`test_q60_provider_order_v2.py`，真实 I 目录捕获另见 `test_b0_q60_reference_baseline.py`。
+新探针运行 `PGCONNECT_TIMEOUT=5 python -m pytest tests/integration/investment/test_b0_q60_provider_input_v2.py -q -s --timeout=3700`，
+显式传入 `prepare_f0_provided_inputs`，在原强准入根内构建 provider 图、全量盘点与逐对象验真后投影，
+返回值的 `.graph/.policy/.report` 分别保存实际输入与观察。
+该探针现同时断言原 `a015:p1363` 与 `a015:p1607` 通过及实际列 `numeric(38,0)` 类型证据；图/顺序使用独立
+`body-order-f0-provided-v1.json`、`install-order-f0-provided-v1.json` 观察路径，追加实际 verifier 源码摘要，
+不覆盖历史 provider v2 或 identity-cast 封存文件。CHECK 改用独立原表达式 PG 解析见证，不以实际 conbin 自身自证：
+仅对原 I 保护面之外的新普通永久表，先核核心目录摘要、解析环境、类型及函数闭包，再以 `ALTER TABLE ONLY`
+增加唯一 `NOT VALID` CHECK，核中间目录唯一对象、完整依赖、relchecks 精确 +1，严格 DROP RESTRICT 后比对全像恢复。
+比较两个独立 conbin 的封闭原生树，只去 location；CONST 完整 Datum、转换、绑定 OID 与列表顺序均保留。
+未知节点/字段、不安全路径、event trigger、非核心或 domain 类型等均 fail closed；NOT VALID 不被当成无副作用保证。
+`test_b0_q60_native_check.py` 验证原 p1607、38 位错常量、未知 ROWCOMPAREEXPR、同 OID 核心目录漂移、
+路径/domain/event canary、额外见证对象及 DROP 原 SQLSTATE，全部比对整根恢复。
+`test_b0_q60_identity_cast.py` 保留原 p0061/p1363、错 typmod 两方向、有 typmod 非列拒绝；
+无 typmod 非列转换若被 PG 完全消去，则以原生树相同作为等价正例，不用手写折叠推断。
+内存 AST 删除原生比较核心后，原错误实际 typmod 与 38 位错常量负例必须失败，且生产文件字节不变。
+纯测试 `test_q60_pg_node_tree.py`、`test_q60_check_binding_catalog.py` 验证封闭语法与独立目录绑定，不能代替实库验证。
+矩阵原件见 `check-normalization-matrix-v1.json`；历史 identity 观察与旧策略测试残留见 `identity-cast-README.md`。
+键表达式与 policy 仍使用 `ExpressionColumn` 和共享 canonical，不因 CHECK 原生后继而视为整体风险已关闭。
+F0 已提供对象使用 `test_q60_f0_provided_objects.py`、`test_q60_f0_provided_catalog.py`、
+`test_q60_f0_provided_order.py` 与真实 PG 的 `test_b0_q60_f0_provided.py`。
+全部结构 CREATE/ADD CONSTRAINT 与同根真实 I 基线逐项匹配；存在性不免除 P1/F0 来源、原生语义与实际目录定义核验。
+仅 `f0_provided_verified` 且无旧问题的单元移出活动图，完整原件仍保留；所有下游 requires 显式改指 F0 frontier。
+不等价/未知类别保持 `f0_definition_conflict`，不使用 IF NOT EXISTS 或吞重复错误；原重复 CREATE 的 42P07 负例仍须通过。
+探针单列 `source_steps_before_f0_projection` 和 `f0_provided_verified_excluded`，不得将原件数、活动步数和实际 SQL 通过数混记。
+同名索引额外键变异必须冲突而非 verified，并比对原根目录/authority 恢复；完整范围见 `f0-provided-README.md`。
+普通 btree 的部分索引谓词由 `test_b0_q60_index_trigger_policy.py` 核源表达式、实际
+`pg_get_expr(indpred,indrelid,false)`、父表列类型和完整目录差集；错谓词、缺失/额外谓词必须拒绝。
+PG16 将 `WHERE TRUE` 规约为空 `indpred` 的形状有单独正例，`INCLUDE` 仍是 fail-closed 负例；
+当前真实 PG 文件为 `59 passed in 89.31s`。
+旧输入需显式传入 `prepare_frozen_v1_inputs`，不提供隐式兼容入口。两者都在同一真实 I 准入根准备输入，
+核准备前后目录一致，再在执行根逐步验后、首错停止及完整回滚；预算均为 3600 秒。
+引用盘点区分立即执行的 DO 与存储函数正文：DO 的目录探针是硬前驱，存储正文的延后探针仍受可用性门禁约束；
+INSERT 目标列括号不得伪装成函数调用，FROM/JOIN 真函数不得被抹除。
+缺 selected creator 且缺真实 I 对象的 dayu 引用登记外部前置，动态不可绑定范围单独阻断并传播牵连；
+名字/目录存在不等于版本、overload、权限或正式提供方证明。当前新图与实测边界见
+`docs/plans/q60-formal-20261125/provider-order-v2-README.md`。
+
+I0 SQL 函数体证据桥使用 `test_q60_body_contract.py` 与 `test_b0_q60_body_pg_analysis.py`。
+前者纯单元核验原文字节/span、ABI、前驱与诊断信封；后者自行创建独占 `postgres:16.14-bookworm`
+容器，仅向宿主 loopback 发布随机端口，关闭驱动自动 PREPARE，结束后删除容器及匿名数据卷。
+真实矩阵覆盖同步 NoticeResponse 原/重写树、R1 影子树、R4 有类型 PREPARE 赋值、原生错误传播、
+GUC 恢复、辅助对象/准备语句清理及主要目录精确回滚。域、数组、复合、SETOF/TABLE、typmod、unknown
+与多态分别保留已观察行为和未证边界；目前仅 int4 常量到 int8 返回转换有窄域对拍证明。
+桥的 `accepted` 仍为 false，未接入现有验后分派，测试通过不能解释为 49 项 SQL 安装通过。
+
+```bash
+source .venv/bin/activate
+python -m pytest tests/cli/workspace_migrations/test_q60_body_contract.py tests/integration/investment/test_b0_q60_body_pg_analysis.py -q
+pyright utils/q60_body_contract.py utils/q60_body_pg_analysis.py tests/cli/workspace_migrations/test_q60_body_contract.py tests/integration/investment/test_b0_q60_body_pg_analysis.py
+```
+
+I0-2 的闭域语义复核使用 `test_q60_body_pg_analysis_2.py` 与
+`test_b0_q60_body_pg_analysis_2.py`，仅针对 `utils/q60_body_pg_analysis_2.py`。
+实库夹具创建 `--network none` 的 PG16.14 容器，不发布数据库端口，经独占 `docker exec`
+字节中继取证；结束清理容器及匿名卷。覆盖完整 Query/utility 字段、位置参数与多维数组、
+显式 JSONB 字面量、bootstrap 输入/validator/转换身份、普通 owner 权限、原生错误、GUC
+恢复、十六目录差量及 PREPARE 清理。五个固定 JSONB 原文逐个取证，49 项原文分区仅只读重放，
+不执行其余44项和前驱安装。域、一般复合/集合/多态/typmod/unknown/重写与用户依赖继续拒绝。
+该模块的 `accepted=True` 仅表示闭域正文证据通过，尚未接入现有安装分派。
+
+```bash
+source .venv/bin/activate
+COVERAGE_FILE=workspace/tmp/q60-task22/coverage python -m pytest tests/cli/workspace_migrations/test_q60_body_pg_analysis_2.py tests/integration/investment/test_b0_q60_body_pg_analysis_2.py -q --override-ini addopts='' --cov=utils.q60_body_pg_analysis_2 --cov-report=term-missing
+pyright utils/q60_body_pg_analysis_2.py tests/cli/workspace_migrations/test_q60_body_pg_analysis_2.py tests/integration/investment/test_b0_q60_body_pg_analysis_2.py
+```
+
+Q60 关系正文闭域使用 `test_q60_body_relational.py` 与
+`test_b0_q60_body_relational.py`，只验证独立的 `utils/q60_body_relational.py`。
+矩阵包含 CTE 同名遮蔽、VALUES 多列、子查询、内连接/CROSS JOIN、LATERAL、相关查询、
+EXISTS/标量 SubLink，以及缺列、别名冲突、图外关系、伪前驱、schema/owner/ACL、RLS 和 view 重写反例。
+物理关系因冻结契约缺少来源认证接口而在 CREATE 前拒绝；正例限无物理关系的同型标量返回，
+多列只在内部查询支持，TABLE/复合返回、调用、一般转换、外连接/NATURAL/USING 继续拒绝。
+真实 RLS 使用非 superuser 角色取证；辅助 PREPARE 不执行，属于 shadow，不能冒称赋值转换树。
+测试独占创建 `postgres:16.14-bookworm --network none`，用后删除容器及匿名卷，不运行完整安装集。
+
+```bash
+source .venv/bin/activate
+mkdir -p workspace/tmp/q60-task24
+COVERAGE_FILE=workspace/tmp/q60-task24/coverage python -m pytest tests/cli/workspace_migrations/test_q60_body_relational.py tests/integration/investment/test_b0_q60_body_relational.py -q --override-ini addopts='' --cov=utils.q60_body_relational --cov-report=term-missing
+pyright utils/q60_body_relational.py tests/cli/workspace_migrations/test_q60_body_relational.py tests/integration/investment/test_b0_q60_body_relational.py
+```
+
+Q60 语法/验后工具使用测试依赖 `pglast==6.17`，启动时核对其原生 parser 为 PG16；不用于业务运行依赖。
+`tests/cli/workspace_migrations/test_q60_cross_migration.py` 校验独立前置清单，保留全部 25 项 ACL 缺口，
+区分真正缺少正式提供方的对象与清单中已有、但晚于 GRANT 的创建步；存在性不等于来源或权限证明。
+`test_b0_q60_cross_migration.py` 从原协议真实 I 出发，直接经过 ACL 执行入口，验证缺失前置时
+以 `55000 / Q60_CROSS_MIGRATION_PRECONDITION_MISSING:<step>:<identity>` 拒绝，原 DCL 零执行且整根回滚。
+上述跨迁移测试重放历史缺口：`sealed_*` 六视图在旧顺序中晚于 ACL，新正文图另以创建前置修正，不放宽判据。
+provider 输入 v2 另从同份固定完整成本来源补入原先遗漏的六个 CREATE 与六个 OWNER；O31 只作为原 prosrc 哈希对照，
+不是创建提供方。新图仍有其它外部前置与实现冲突，`installable=false`、`live_acl_verified=false`；
+不得把静态创建链解除或探测成功登记成真实 ACL/正式安装通过。
+
+`tests/cli/workspace_migrations/test_q60_generated_selectors.py` 只读核对 13 个生成单元的原规格选择器，
+其中 11 个来自 matrix、2 个来自 F2，JSON 规格区间与派生 SQL 区间分别固定。
+`generated-selectors-v1.json` 记录生成器整文件摘要、13 个原 bundle 摘要及 39 个子动作选择器；
+重放一致与 PG16 语法扫描不代表真实对象绑定已通过，运行期状态保持未核验。
+函数正文盘点可显式传入固定生成清单：
+`python -m utils.audit_q60_function_bodies --summary --generated-manifest docs/plans/q60-formal-20261125/generated-selectors-v1.json`。
+不指定参数时保留只盘点原 selector 的边界；指定后逐个重放 13 个 CREATE 正文并扫描 SQL，
+不再把这些正文挂在缺少 selector 的名下，原 82 项离线 PL 绑定缺口仍保留，不宣称函数只读。
+
+`test_b0_q60_unparsed_control.py` 验证固定原文角色与断言控制块：角色七项危险属性全假、无成员关系，
+原有角色不收养；断言必须有真实不变量与前驱正文证明，未知闭包、扩展和目录手术不泛化为任意 DO 执行。
+`test_q60_unparsed_surgery.py` 仅验证 25 个 DO 的静态原生模型和期望配方，
+不是目录手术运行期处理器或正式安装通过；不能把标签、语法分类或模型数量当作实际验后数量。
+
+`utils.audit_q60_expression_inventory` 只读遍历固定清单的 constraint/index/trigger/policy，
+逐表达式保留原 selector、源/语句/表达式摘要、原生 AST 形态、次数与例子。
+源码 ARRAY/SubLink 与 IN 反解产生的 ARRAY 分开计数；语法通过不代表目录绑定或运行期验收。
+`test_b0_q60_native_expression.py` 对固定 CASE、双 BETWEEN、EXTRACT、numeric typmod 与 DISTINCT 原件分别实建，
+再用确实不同的错源验证稳定 55000 拒绝；正确源正控制不能省略。
+`test_b0_q60_key_constraint.py` 实建普通/NULLS NOT DISTINCT/外键及排他约束，核对隐式索引、触发器和源表达式。
+`test_b0_q60_resolved_creation_run.py` 在同一强准入根先验真 F0 已提供索引，再消费投影后的活动图，
+按原 ordinal 执行前驱实际满足的已解析创建子图并记录真实 OID/owner/目录行；定义不同的同名索引保持
+`f0_definition_conflict`，未经投影的原重复 CREATE 仍保留真实 42P07。不等同全部步骤的连续安装，既有 ACL 不扩张。
+这些跨时段的全字段目录快照先在各自独占、最终销毁的测试集群暂停 autovacuum 并等待零 worker，
+仍比较系统 TOAST 的统计/冻结字段，不删除目录字段来消除后台维护差异。
+`test_b0_q60_parent_read_rollback.py` 将双集群失败回滚用例与模块级 parent-read 集群分离，避免 authority anchor
+和容器生命周期重叠。待办：生产冲突诊断应分别报告五元迁移身份漂移与 DDL SHA 漂移；在生产边界获准修改前，
+测试继续只要求现有 fail-closed 身份校验，不以放宽验证或改写诊断实现消除冲突。
+
+Q60 创建验后还覆盖函数 `RETURNS TABLE` 与返回 `char` typmod 的原生 `pg_proc` ABI、
+复合 `CREATE TABLE` 的列/default/generated/约束/隐式索引/依赖闭包、constraint/WHEN/UPDATE OF trigger，
+以及 security-barrier 多表 JOIN view 和 `ALTER VIEW OWNER`。这些测试均使用真实 PostgreSQL 16.14，
+错语义负例在内存中变更实际 DDL，并要求整根回滚后完整目录等于基线。固定 view 组另逐份重验
+asset/selector/SHA，执行 7 份真实前驱、6 份 `CREATE VIEW` 和 6 份 `ALTER VIEW OWNER`；
+`CREATE SCHEMA` 因涉及 ACL/permission 裁定仍保持 fail-closed。
+
+```bash
+python -m utils.audit_q60_expression_inventory
+python -m pytest tests/integration/investment/test_b0_q60_native_expression.py tests/integration/investment/test_b0_q60_key_constraint.py -q
+python -m pytest tests/integration/investment/test_b0_q60_resolved_creation_run.py -q -s
+```
+
+```bash
+python -m utils.check_q60_creation_policy
+PGCONNECT_TIMEOUT=5 python -m pytest tests/integration/investment/test_b0_q60_post_create_policy.py -q -s --timeout=90
+python -m pytest tests/cli/workspace_migrations/test_q60_creation_policy.py tests/investment/test_architecture_boundaries.py -q
+```
+
+`tests/integration/investment/test_b0_m3_trusted_human_session.py` 创建独占 PostgreSQL 16，
+走原生 Q60 发布、owner provisioning、独立 verifier 登录及原 app 授权，不直插 M3 映射。
+测试实际新迁移失败全回滚、重复准入与目录漂移、闭集三动作、错绑零业务写、撤销先行竞态、
+原确认真实提交丢 ACK 后换连接只读恢复，以及 replica 下 ALWAYS 不可变触发器。
+它不使用真实 IdP、真实用户断言或非测试数据库。schema 安装不等同 production composition 验收。
+该业务夹具现在先真实运行八份迁移、安装 M3 并断言 Q60 不可用，再装隔离原生诊断父链/原 Q60 发布代码。
+已移除 stamp；晚装前后核对 M3 函数 OID/xmin 不变，不能靠重装 M3 获得成功。
+但诊断父链仍不是正式 Q60 提供方，业务行为验证不得代替独立文件中的正式 M3 迁移验收。
+
+```bash
+python -m pytest tests/integration/investment/test_b0_m3_trusted_human_session.py -q
+python -m pytest tests/integration/investment/test_b0_m3_decoupled_install.py -q -s
+python -m pytest tests/integration/investment/test_b0_q60_formal_boundary.py -q -s
+python -m pytest tests/investment/test_architecture_boundaries.py -q
+```
+
+`tests/services/test_oidc_human_session_authority.py` 使用真实合成 RSA 签名和 `httpx.MockTransport`，
+验证固定 RS256、issuer/audience/时间/完整 challenge、唯一公开 JWK、轮换、撤销/未知状态、端点失败、
+超限及 malformed 拒绝和脱敏。每次调用重新请求当前 JWKS/状态，没有缓存兜底，不访问网络或存储。
+断言状态端点必须由部署方确认支持该断言类型；普通 OAuth introspection 不自动等于 ID token 撤销查询。
+adapter 没有通用 provider 注册、发现或 UI 配置入口；同断言会话键稳定，持久化精确重试返回原验证事实。
+真实 claim 形状包含一小时 `exp-iat` 与数小时前 `auth_time`；新鲜度仅检查 `iat`，未来/过旧签发拒绝，截止取 token/challenge 较早值。
+
+```bash
+python -m pytest tests/services/test_oidc_human_session_authority.py tests/services/test_human_session_authority.py -q
+```
+
+## M3 Service 装配与整体不变量验收
+
+`tests/services/test_human_decision_service.py` 验证纯协议的 `challenge/verify/record/read`、持久事实边界、
+逐字段漂移失败传播、原事实精确重试、重建实例和关闭后不可用；不再把内存缓存当作授权真源。
+`tests/application/test_human_decision_startup.py` 验证完整配置先行准入、默认 unavailable、独立 verifier、
+唯一资源 owner、失败逆序关闭及第五项有条件注册；已有 `test_service_startup_preparation.py` 仍验证默认四项及 Host/Fins 生命周期。
+`tests/investment/test_human_session_runtime.py` 验证当前角色、物理数据库、原函数体、RLS/ACL 与 owner 漂移拒绝。
+
+`tests/integration/investment/test_b0_m3_human_decision_end_to_end.py` 创建隔离 PG16 和 loopback HTTPS 测试 IdP，
+经真实 TLS、RSA/JWKS、当前撤销查询、owner provisioning、独立 verifier 与原 app 执行，不构造 synthetic Verified DTO。
+它显式串接同一已封存 Q53/Q68、Q69 匹配 trace 和不可执行 Q60，并由另一 Python 进程在数据库强制只读连接上比对全部原回执字段。
+矩阵包含三动作、同键重放、逐字段/跨租户漂移、真实 commit 后丢 ACK、撤销前后、旧普通确认冲突和独立 Agent/app、SYSTEM LOGIN 直写拒绝。
+新增登记/提交两入口各六种完整输入/简报 ID、version、sha256 错绑：稳定错误且五张 M3 业务表、两张原动作表逐行字节不变。
+Q60 晚装后的成功决策也以真实 HTTPS/RSA 与独立进程核验；该端到端仍依赖上述原生诊断父链，不宣称正式端到端已关闭。
+还覆盖同断言二次 verify、新 challenge 不可变替代及旧会话拒绝、未决会话过期后重验；
+同断言按核验完成时间逆序登记仍返回 canonical 事实，较旧接受挑战迟到不能替代较新拒绝挑战；时间字段漂移同样写前拒绝。
+`m3_restart_process.py` 通过正式装配在新 Python 进程持原事实提交，不重验或重签，再由另一个强制只读进程核验原回执。
+
+整体不变量不以“无相关代码”或行数代替：
+
+- 每个用例前后，对全部原用户 schema 的表逐行读取 `record_send` 原 wire 字节并完整比较；仅排除本次合法动作写入的
+  原确认/人工动作两表及独立 M3 新表。Q53/Q60/Q68/Q69 原表必须存在且有原数据。
+- 同时覆盖实际 broker/资金/订单表目录；为每个禁止写的原表安装测试专用 ALWAYS statement 触发器。
+  违规尝试先增加不随事务回滚的独立 sequence 再拒绝，整个验收必须保持零；每次快照都核对守卫完整覆盖和实际启用状态。
+- 比对全部原 writers 的完整定义/owner/ACL 字节、全部原 sequence 状态，并按实际列依赖对收益/风险/成本证据逐表计算前后 SHA-256。
+  三类证据都必须有实际数据，不允许空集合验收。
+- 只有整套用例无失败且整体不变量通过才输出 `M3-S5 INVARIANTS PASS`，生成唯一的
+  `workspace/tmp/m3-s5-invariants-<id>.json`（逐表/逐 writer/证据分组前后摘要，无凭据）。测试 IdP 不是生产真人在场证明。
+
+```bash
+python -m pytest tests/services/test_human_decision_service.py tests/application/test_human_decision_startup.py -q
+python -m pytest tests/integration/investment/test_b0_m3_human_decision_end_to_end.py -q -s
+python -m pytest tests/investment/test_architecture_boundaries.py -q
+```
+
+Q60 P0 基础模块使用 `test_q60_pl_ast.py`、`test_q60_pl_scope.py`、`test_q60_pl_tupledesc.py`
+做纯单元验证；任务19的外部样本存在时，额外逐字节复跑 `/tmp/q60_task19/functions.json`
+中的561份原文与46项原错误。缺样本时显式 skip 这两项外部回归，不能报告561项已复跑。
+语法可解析不代表调用/字段/返回语义通过；行号锚不代表完整源节点覆盖。
+作用域测试使用显式原文块/声明身份，SQL 值映射仅支持已声明的标量名/标签限定小域；
+字段、星号、位置参数和未支持查询节点必须拒绝，不以 token 全局替换冒充 PL 绑定。
+`test_b0_q60_pl_tupledesc.py` 自行创建并清理无网络、无宿主挂载/端口的
+`postgres:16.14-bookworm` 容器，验证真实列物理槽、删除列、类型修饰、排序规则、域数组 OID
+及 receipt/前沿漂移；合成表 receipt 不代表原561函数前驱已安装或验后通过。
+
+```bash
+source .venv/bin/activate
+python -m pytest --no-cov tests/cli/workspace_migrations/test_q60_pl_ast.py tests/cli/workspace_migrations/test_q60_pl_scope.py tests/cli/workspace_migrations/test_q60_pl_tupledesc.py tests/integration/investment/test_b0_q60_pl_tupledesc.py -q
+pyright utils/q60_pl_ast.py utils/q60_pl_scope.py utils/q60_pl_tupledesc.py tests/cli/workspace_migrations/test_q60_pl_ast.py tests/cli/workspace_migrations/test_q60_pl_scope.py tests/cli/workspace_migrations/test_q60_pl_tupledesc.py tests/integration/investment/test_b0_q60_pl_tupledesc.py
+```
+
+
+Q60 S1 使用 `test_q60_pl_expression.py`、`test_q60_pl_cfg.py`、`test_q60_pl_routine.py`
+验证逐状态请求、三种冲突策略及源码指令身份、SQL辅助回执漂移、IF/ELSIF/过程CASE全部控制边、
+合成RETURN落空路径、RAISE格式参数数量与延迟RETURN转换的默认拒绝。
+表达式消费者只接收 `q60_body_contract.BodyAnalysisResult`；测试替身声称SQL成功仍不能证明PL转换链。
+当前没有生产PL等价证据桥，缺完整源区间和局部作用域归属时明确返回0A000，不获得安装许可。
+存在 `/tmp/q60_task19/revised-batches.json` 时逐id核验精确S1的57份原文摘要及静态拒绝；
+缺失时该外部样本回归显式skip，不能报告57份已核验。这些测试不启动数据库，也不执行业务函数。
+
+```bash
+source .venv/bin/activate
+python -m pytest tests/cli/workspace_migrations/test_q60_pl_expression.py tests/cli/workspace_migrations/test_q60_pl_cfg.py tests/cli/workspace_migrations/test_q60_pl_routine.py --cov=utils.q60_pl_expression --cov=utils.q60_pl_cfg --cov=utils.q60_pl_routine --cov-branch --cov-report=term-missing
+pyright utils/q60_pl_expression.py utils/q60_pl_cfg.py utils/q60_pl_routine.py tests/cli/workspace_migrations/test_q60_pl_expression.py tests/cli/workspace_migrations/test_q60_pl_cfg.py tests/cli/workspace_migrations/test_q60_pl_routine.py
+```
+
+### Q60 SQL 调用绑定的独立闭域测试
+
+`test_q60_body_calls.py` 与 `test_b0_q60_body_calls.py` 验证
+`utils/q60_body_calls.py` 的限定/非限定重载、隐式/显式整数转换、原生歧义42725、
+默认/VARIADIC/多态/unknown拒绝、真实目标及转换图前驱、owner/ACL/path与诊断完整性。
+系统前驱必须由调用方显式纳入冻结图，并通过固定PG16.14基线和当前目录双重认证；
+用户receipt不成为可信来源。普通角色的INVOKER/DEFINER与temp函数可见性也在真实矩阵内。
+23份冻结FuncCall原文只静态核对摘要与拒绝，不运行其CREATE。
+
+集成测试默认只创建自己的 `postgres:16.14-bookworm --network none` 容器，
+不发布数据库端口、不挂宿主目录，并在finally清理容器及匿名卷。
+`Q60_TASK23_CONTAINER` 仅用于复用本次开发者自建、带 `q60.task=23` 标签的隔离容器，
+使用此参数时清理由该开发者承担。测试不连接项目数据库，不运行完整安装集。
+
+```sh
+source .venv/bin/activate
+COVERAGE_FILE=workspace/tmp/q60-task23/coverage python -m pytest tests/cli/workspace_migrations/test_q60_body_calls.py tests/integration/investment/test_b0_q60_body_calls.py -q --override-ini addopts='' --cov=utils.q60_body_calls --cov-branch --cov-report=term-missing
+pyright utils/q60_body_calls.py tests/cli/workspace_migrations/test_q60_body_calls.py tests/integration/investment/test_b0_q60_body_calls.py
+```
+
+该模块只证明固定系统调用、非collatable整数/布尔输入及同型返回；其它类型、一般函数、
+关系/复合/集合/用户前驱或返回赋值转换继续拒绝。未接分派或更改pin，测试通过不构成正式安装验收。
+
+### Q60 I1 运行内来源与 v5 来源门禁
+
+`test_q60_provenance_registry.py`、`test_b0_q60_provenance_registry.py` 验证真实
+runtime/prefix 类型验后产出来源登记、对象引用图边、已完成创建步骤、当前对象和同根消费。
+登记污染、伪地址、失效、缺边、未来步骤及 owner/ACL 漂移逐类拒绝。
+任何子事务回滚保守撤销全部登记，包含曾替换后恢复原 OID 的对象；根回滚、提交及原驱动根结束均不可复用。
+正文只读协议不接受外部 JSON/字典，自有正文探针回滚也显式撤销来源。
+
+调用新增闭域是限定普通 SQL 整数/布尔单标量用户函数；关系新增闭域是 ONLY 单普通表列投影。
+calls/relational 入口可显式消费真实来源协议；未提供能力时沿用原拒绝，原类型验后守卫不变。
+复杂类型、集合、返回转换、RLS/一般重写仍拒绝。
+`test_q60_pending_obligations.py` 当前重放 v5 并独立保留 v1–v4 历史字节门禁，
+新增来源逐份验证单字节漂移拒绝；静态义务与局部正文证明不构成正式安装验收。
+
+集成测试只使用自行建立的 `postgres:16.14-bookworm --network none` 容器及本机独占中继，
+无数据库端口发布或宿主挂载，finally 删除自有容器与匿名卷；不连接项目库或运行完整安装集。
+
+```sh
+source .venv/bin/activate
+COVERAGE_FILE=workspace/tmp/q60-task27/coverage python -m pytest tests/cli/workspace_migrations/test_q60_provenance_registry.py tests/cli/workspace_migrations/test_q60_pending_obligations.py tests/integration/investment/test_b0_q60_provenance_registry.py -q --override-ini addopts='' --cov=utils.q60_provenance_registry --cov=utils.q60_body_trusted --cov-report=term-missing
+pyright utils/q60_provenance_registry.py utils/q60_body_trusted.py utils/q60_body_contract.py utils/q60_obligations_v5_pins.py utils/q60_order_runtime.py utils/run_q60_ordered_prefix.py utils/run_q60_dependency_closed.py utils/audit_q60_pending_obligations.py tests/cli/workspace_migrations/test_q60_provenance_registry.py tests/cli/workspace_migrations/test_q60_pending_obligations.py tests/integration/investment/test_b0_q60_provenance_registry.py
+```
+
+
+### Q60 I2 正文入口与 v6 静态结算
+
+`test_q60_body_provenance_i2.py`、`test_b0_q60_body_provenance_i2.py` 覆盖正文公共入口的来源消费：
+用户函数与 ONLY 单普通表都必须有同物理连接/根、图内边、已完成创建步骤和有效登记。
+正例核完整证据及回滚撤销；负例逐类覆盖登记失效、子事务回滚、无图边、未来步骤、
+OID/地址/owner/ACL 漂移、字典、自签协议、直接构造前驱和不提供登记表。
+ONLY 的 utility 模型精确保留 `inh=false`；普通继承读取保持拒绝。
+
+v6 使用独立命令 `python -m utils.q60_runtime_obligations_v6` 重算；原 v5 命令和历史字节继续可验证。
+该版本空间与 `dependency-closed-run-v6.json` 分离。49份原文按 SHA 逐项核对，静态支持域与运行验收分别记录；
+运行已验步骤仍为0，正式分派未新增放行。实库测试复跑原五份 JSONB 正文，不执行其余44份或其前驱。
+
+```sh
+source .venv/bin/activate
+python -m utils.q60_runtime_obligations_v6
+COVERAGE_FILE=workspace/tmp/q60-task28/coverage python -m pytest tests/cli/workspace_migrations/test_q60_body_calls.py tests/cli/workspace_migrations/test_q60_body_relational.py tests/cli/workspace_migrations/test_q60_body_pg_analysis_2.py tests/cli/workspace_migrations/test_q60_body_contract.py tests/cli/workspace_migrations/test_q60_body_provenance_i2.py tests/integration/investment/test_b0_q60_body_provenance_i2.py -q --override-ini addopts='' --cov=utils.q60_body_calls --cov=utils.q60_body_relational --cov=utils.q60_body_pg_analysis_2 --cov=utils.q60_runtime_obligations_v6 --cov-report=term-missing
+python -m pyright
+```
+
+PG 测试只自建无网络、无端口发布、无宿主挂载的 PG16.14 容器，结束删除容器及匿名卷；不使用项目数据库。
+
+### Q60 S3 静态 SQL 与独立过程状态
+
+`test_q60_pl_sql_statement.py` 检查标量 INTO 目标映射、STRICT 行数、DML RETURNING 与可信前驱消费的拒绝边界；`test_q60_pl_status.py` 单独检查 FOUND、ROW_COUNT、普通 GET DIAGNOSTICS 和 NEXT/QUERY 的状态差异；`test_q60_pl_routine_sql.py` 复用 S1 门禁，核验原过程节点以及 250 项 S3 原文字节。原文样本依赖 `/tmp/q60_task19/revised-batches.json`，缺失时该样本回归明确 skip。
+
+```bash
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_pl_sql_statement.py tests/cli/workspace_migrations/test_q60_pl_status.py tests/cli/workspace_migrations/test_q60_pl_routine_sql.py
+pytest -q tests/integration/investment/test_b0_q60_pl_sql.py
+```
+
+集成测试仅启动自身 `q60-task30-*` 的 `postgres:16.14-bookworm` 一次性容器，使用 `--network none`，无端口发布或宿主挂载，结束删除容器及匿名卷。合成函数证明运行期语义差异，不运行原业务 writer，不替代生产 PL 参数映射、权限/重写证据桥或完整安装验收。STRICT 不等于 `plpgsql.extra_errors='strict_multi_assignment'`，两项分别对拍；RETURN NEXT 和 RETURN QUERY 分别验证。
+
+### Q60 S2 异常标量
+
+`test_q60_pl_exception.py` 验证 SQLSTATE/类别码、有序 handler、OTHERS 排除项、
+未匹配传播、异常栈、USING 与 STACKED 诊断边界，并逐项核对任务19的30份 S2 原文摘要。
+两项 existing 使用相同拒绝强度，不计新增解锁。外部 `/tmp/q60_task19/revised-batches.json`
+缺失时仅原文样本测试显式 skip。状态测试保留出错点类型环境；具体变量值由真实PG测试核对。
+
+`test_b0_q60_pl_exception.py` 只运行自建 schema 中的合成函数，核对变量变为2后保留、
+数据库行回滚为1、SQLSTATE/类别匹配、诊断与重抛，以及handler不匹配/拼错/非法上下文等反例。
+夹具独占 `postgres:16.14-bookworm --network none`，无端口发布或宿主挂载，finally删除容器和匿名卷。
+合成运行见证不是原函数逐节点绑定证据；S2 当前完整语义仍默认拒绝。
+
+```sh
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_pl_exception.py tests/integration/investment/test_b0_q60_pl_exception.py --cov=utils.q60_pl_exception --cov=utils.q60_pl_routine_exception --cov-report=term-missing
+pyright utils/q60_pl_exception.py utils/q60_pl_routine_exception.py tests/cli/workspace_migrations/test_q60_pl_exception.py tests/integration/investment/test_b0_q60_pl_exception.py
+```
+
+### Q60 S4 固定行描述与有限数据流
+
+`test_q60_pl_dataflow.py` 检查完整环境集合合流、零轮路径、回边不动点和有限域外拒绝；
+`test_q60_pl_row.py` 检查整行/逐列赋值及返回形状、typed-null、删除列和可信影像边界；
+`test_q60_pl_routine_row.py` 检查 S1/S3/S4 默认拒绝，并把40项原文字节与当前图选择器逐项核对。
+工作量样本依赖 `/tmp/q60_task19/revised-batches.json`，缺失时只对相应外部样本测试显式 skip。
+
+`test_b0_q60_pl_row.py` 对16项原离线失败安装原始前驱 DDL，经现有类型验后与运行内登记认证后，
+验证真实字段、%TYPE、%ROWTYPE、显式复合类型、整行与返回形状，以及独立合成 PG 赋值/返回探针。
+样本还依赖 `/tmp/q60_task16/failures.json` 和冻结 formal 图/原DDL；外部调查样本缺失时显式 skip。
+测试图来源能力只证明接口，不冒充原生产图完整前驱闭包；原函数目录感知 AST、源到数据流映射及 PL 转换证明仍未闭合。
+不执行原业务函数，不以描述或语法成功宣称40项完整语义通过。
+
+```sh
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_pl_dataflow.py tests/cli/workspace_migrations/test_q60_pl_row.py tests/cli/workspace_migrations/test_q60_pl_routine_row.py tests/integration/investment/test_b0_q60_pl_row.py --cov=utils.q60_pl_dataflow --cov=utils.q60_pl_row --cov=utils.q60_pl_routine_row --cov-report=term-missing
+pyright utils/q60_pl_dataflow.py utils/q60_pl_row.py utils/q60_pl_routine_row.py tests/cli/workspace_migrations/test_q60_pl_dataflow.py tests/cli/workspace_migrations/test_q60_pl_row.py tests/cli/workspace_migrations/test_q60_pl_routine_row.py tests/integration/investment/test_b0_q60_pl_row.py
+```
+
+PG 夹具仅自建 `q60-task31-*` 的 `postgres:16.14-bookworm --network none` 容器，无端口发布或宿主挂载，
+结束删除容器和匿名卷；每例回滚并检查原样本 schema 无残留。分派、pin 和默认拒绝保持。
+
+### Q60 SQL 返回 ABI 的独立证据复核
+
+`test_q60_body_returns.py` 检查未实现返回类别拒绝、三阶段关联和缺失返回转换；
+`test_b0_q60_body_returns.py` 检查 PG16.14 目录中全部内置具体类型与伪类型的返回规则，
+以及 unknown 时机、长度/精度、collation、域约束、数组元素、复合删除列、OUT 列序、
+SETOF 基数和 PL `RETURN NEXT` 的正反例。
+`q60_body_returns.verify_return_abi` 消费同次活跃分析器的完整结果，返回公共契约
+`ReturnConversionEvidence`；纯结果对象不构成来源能力，不能从报告恢复安装权威。
+未实现类别保持拒绝，目录穷举和合成运行不代表原正文或正式安装通过。
+
+```sh
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_body_returns.py tests/integration/investment/test_b0_q60_body_returns.py --override-ini addopts='' --cov=utils.q60_body_returns --cov-report=term-missing
+pyright utils/q60_body_returns.py tests/cli/workspace_migrations/test_q60_body_returns.py tests/integration/investment/test_b0_q60_body_returns.py
+```
+
+实库夹具只自建 `q60-task32-*` 的 `postgres:16.14-bookworm --network none` 容器，
+无端口发布或宿主挂载，仅经 `docker exec` 转发独占连接；finally 删除容器和匿名卷。
+每例整根回滚并核 schema、准备语句无残留；合成函数的少量执行只验证返回协议与错误时机。
+测试原始诊断、目录枚举、覆盖率和清理回执位于 `workspace/tmp/q60-task32/`。
+
+### Q60 原文安装的目录双视图与精确差量
+
+`tests/cli/workspace_migrations/test_q60_catalog.py` 验证目录身份、N/U/删除与 D 边增删、E 前置、
+独立候选摘要、排他封存及错误来源拒绝。`tests/integration/investment/test_b0_q60_catalog.py`
+顺序启动两个独占参考 PG16.14，再用第三个独占目标验证原行回滚、隐式对象、重载、视图、策略、
+角色成员及默认 ACL、owner/ACL、扩展成员和纯依赖变异。实例经既有夹具按 owner 清理。
+
+采集器覆盖全库十六组声明目录，Craw 保留原 OID 和字段，Clogical 仅按声明引用投影；
+TOAST、数组、行类型和内部约束触发器按实际父链接标识，重复依赖按多重集保留。
+旧对象原行及核心绑定仍需精确不变，U 仅接受逐对象、逐字段的固定转移。
+未知表达式节点/字段、未解析地址、未支持的 Datum 和非空敏感对象类别均拒绝。
+独占检查会刷新 PG 统计快照；部署方仍须排除不合作 DDL/DML，进程检查不替代部署窗口治理。
+
+```sh
+source .venv/bin/activate
+COVERAGE_FILE=/tmp/q60-catalog-coverage coverage run --branch --source=dayu/investment/storage/q60_formal -m pytest tests/cli/workspace_migrations/test_q60_catalog.py tests/integration/investment/test_b0_q60_catalog.py -p no:cov -q
+COVERAGE_FILE=/tmp/q60-catalog-coverage coverage report --include='*/q60_formal/catalog.py,*/q60_formal/identity.py'
+pyright dayu/investment/storage/q60_formal/catalog.py dayu/investment/storage/q60_formal/identity.py utils/q60_catalog_diff.py tests/cli/workspace_migrations/test_q60_catalog.py tests/integration/investment/test_b0_q60_catalog.py
+python -m utils.q60_catalog_diff before.json after.json --view logical
+```
+
+测试临时目录 `q60-catalog-seal0/` 保存固定摘要的 `candidate.json` 及四份参考完整双视图/OID 表。
+候选带有完整期望投影、N/U/删除/D/E、环境、原来源摘要和两个独立集群身份；装载须传入带外固定摘要，
+目标实例不能用自身目录生成其验收期望。离线诊断同像退出 0，有差量退出 1，不签发安装许可。
+这里封存的是合成原安装样本，正式全量 Q60 候选仍须结合 S1 固定包及发布复核生成；
+样本通过不代表完整 Q60 安装、动态 SQL 语义或正式发布验收通过。
+
+### Q60 原文单根执行器（S3）
+
+`tests/cli/workspace_migrations/test_q60_executor.py` 验证原文字节/SHA、UTF-8 长度、未决包拒绝、
+事务控制与非事务 DDL 拒绝，以及取消和预算。
+`tests/integration/investment/test_b0_q60_executor.py` 为每例创建独占 pinned PG16.14 并清理，
+顺序创建两个独立参考实例生成小型期望，验证提交回执、同包零块重放、目录/回执漂移拒绝、
+无回执已有对象拒绝、原生 SQLSTATE、Python/取消/最终验收失败整根恢复，以及 COMMIT 结果未知。
+回执基础设施的 DDL 也纳入参考 N/D，不从目录比较中隐藏。
+
+机制测试只替换前沿准入夹具，保留真实原迁移锁、同根身份与完整 S2 目录采集；
+另用未替换准入的空库验证真实 M3/F0 前沿拒绝。它们不证明真实0010/I+M3组合安装成功，
+不替代 S4 边界/保护数据/零写尝试证据或 S5 全量安装验收。执行器必须显式接收边界及保护检查器，
+没有宽松默认值；辅助 CLI 只开放离线预检，不接入 init 分派。
+
+```bash
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_executor.py tests/integration/investment/test_b0_q60_executor.py
+COVERAGE_FILE=workspace/tmp/q60-executor-coverage coverage run --branch --source=dayu/investment/storage/q60_formal -m pytest tests/cli/workspace_migrations/test_q60_executor.py tests/integration/investment/test_b0_q60_executor.py -p no:cov -q
+COVERAGE_FILE=workspace/tmp/q60-executor-coverage coverage report --include='*/q60_formal/executor.py,*/q60_formal/receipt.py'
+pyright dayu/investment/storage/q60_formal/executor.py dayu/investment/storage/q60_formal/receipt.py utils/q60_formal_cli.py tests/cli/workspace_migrations/test_q60_executor.py tests/integration/investment/test_b0_q60_executor.py
+python -m utils.q60_formal_cli --help
+```
+
+### Q60 裁定边界证据（S4）
+
+`tests/cli/workspace_migrations/test_q60_boundary.py` 离线复算六类118项固定来源、
+缺证与错包/环境拒绝、扩展交付字段、guard DO紧邻及前像链、DCL全集覆盖。
+`tests/integration/investment/test_b0_q60_boundary.py` 使用自有独占PG16.14并按所有权清理，
+在合成目录执行两条原通配DCL，覆盖函数重载与聚合函数、后建函数漏revoke、
+owner/ACL漂移、Python后验失败及整根恢复、过期迁移锁拒绝。
+
+这些测试验证边界检查器，不证明六类条目在真实F0/0010/I/M3前沿已验收。
+`Evidence` 只核对签发索引的完整性与包/环境绑定，原始取证内容仍须独立保存、核实。
+离线审计不执行生成器或SQL；默认输出清单，`--write` 仅更新指定的S4证据表。
+39依赖的25外部/11动态/3延期按原始逐ID保留，任务所写30外部的口径差异继续显式阻断。
+两个安装许可字段保持false。
+
+```bash
+source .venv/bin/activate
+pytest -q tests/cli/workspace_migrations/test_q60_boundary.py tests/integration/investment/test_b0_q60_boundary.py
+COVERAGE_FILE=/tmp/q60-boundary-coverage coverage run --branch --source=dayu/investment/storage/q60_formal -m pytest tests/cli/workspace_migrations/test_q60_boundary.py tests/integration/investment/test_b0_q60_boundary.py -p no:cov -q
+COVERAGE_FILE=/tmp/q60-boundary-coverage coverage report --include='*/q60_formal/boundary.py'
+pyright dayu/investment/storage/q60_formal/boundary.py utils/q60_boundary_audit.py tests/cli/workspace_migrations/test_q60_boundary.py tests/integration/investment/test_b0_q60_boundary.py
+python -m utils.q60_boundary_audit --write
+```
+
+### Q60 三项正式验收阻断取证（S5）
+
+`tests/integration/investment/test_b0_q60_formal_acceptance.py` 消费未改写的 S1 包和 S4 审计，
+每项使用自有 PG16.14 容器、随机 loopback 端口和无宿主挂载，完成后删除并记录回执。
+发布级未决项存在时可执行子集为零，测试验证正式来源预检拒绝、目录零差量，
+不能据此宣称安装、已提交实例精确重放或实质 DDL 后中段失败通过。
+证据写入 `docs/plans/q60-original-bytes-install-20261126/s5-acceptance.md`，含完整快照的 gzip/base64。
+
+```bash
+source .venv/bin/activate
+python -m utils.q60_formal_acceptance
+python -m pytest -q -s tests/integration/investment/test_b0_q60_formal_acceptance.py
+pyright utils/q60_formal_acceptance.py tests/integration/investment/test_b0_q60_formal_acceptance.py
+```

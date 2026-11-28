@@ -1,0 +1,46 @@
+{
+  "category": "冲突选版",
+  "id": "a021:s0001",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_closure",
+    "guard_chain",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "version_selection",
+    "writer_unchanged"
+  ],
+  "reason": "原基线候选，先证明调用者闭包与原权限；不等于已选有效实现。 运行证据未核实。缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001",
+    "a017:s0005",
+    "a017:s0009",
+    "a018:s0001",
+    "a018:s0004",
+    "a019:s0001",
+    "a019:s0003",
+    "a020:s0002",
+    "a021:s0002",
+    "a049:s0008"
+  ],
+  "source": {
+    "asset_bytes": 12052,
+    "asset_sha256": "bc22246284a63cbd9a8503780e2cb5dbbdc6dd801466e8fa72dfe643bc1f581b",
+    "kind": "original_byte_selector",
+    "selector": [
+      0,
+      5583
+    ],
+    "sha256": "ff4803422bef3e170377293cc04c744a58d88e8193346f5e07e683aec8f6033f",
+    "source": "../full88-next-business-owner-existing22-corrective-runtime-v6-20261026/dayu/investment/storage/sql/shadow_execution/005_execution.sql"
+  },
+  "source_sha256": "ff4803422bef3e170377293cc04c744a58d88e8193346f5e07e683aec8f6033f",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution.execute_request_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.text)"
+}

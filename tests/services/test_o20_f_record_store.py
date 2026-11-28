@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Iterator
+from typing import Iterator, Literal
 from uuid import UUID
 
 import pytest
@@ -366,3 +366,36 @@ def test_real_F_payload_exact_cap(owned_root: tuple[Path,int],size: int) -> None
         assert list(root.iterdir())==[]
     else:
         s.store_candidate_once_v1(fd,PARENT,f,candidate);assert s.read_candidate_v1(fd,PARENT).f_bytes==f
+
+
+def test_readonly_late_file_identity_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """已读材料在返回前发生身份漂移时拒绝。"""
+    root = tmp_path / "o20-root"
+    root.mkdir(mode=0o700)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        s.store_candidate_once_v1(fd, PARENT, F_BYTES, bundle())
+        observed = s.read_candidate_v1(fd, PARENT)
+        origin = slot(root) / "origin.json"
+        before = origin.stat()
+        parent_before = origin.parent.stat()
+        read = s._twice
+
+        def read_and_change_origin(
+            operation: s._Operation, directory: int, name: str, maximum: int,
+            kind: Literal["ORIGIN", "ITEM", "PROOF"], ref: c.ItemRefV1 | None = None,
+        ) -> tuple[bytes, c.CandidateFileReadFactsV1]:
+            result = read(operation, directory, name, maximum, kind, ref)
+            if kind == "PROOF":
+                os.utime(origin, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+            return result
+
+        monkeypatch.setattr(s, "_twice", read_and_change_origin)
+        with pytest.raises(s.CandidateReadErrorV1) as caught:
+            s.read_candidate_v1(fd, PARENT)
+        assert caught.value.reason is c.ErrorReason.SOURCE_INTEGRITY
+        assert caught.value.primary.relative_name == "origin.json"
+        assert origin.parent.stat().st_mtime_ns == parent_before.st_mtime_ns
+        assert origin.read_bytes() == observed.origin_manifest_bytes
+    finally:
+        os.close(fd)

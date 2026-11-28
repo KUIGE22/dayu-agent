@@ -486,6 +486,21 @@ def _seal_assessed_common_cut(
         assert cas._read(conn, cas._EXPERIMENT, keys) == frozen
         snapshot = conn.execute(_Q53, keys).mappings().one()
         assert (snapshot["snapshot_state"], snapshot["row_version"], snapshot["sealed_at"]) == ("CUT_SEALED", 1, None)
+        gate_approval = conn.execute(text("""
+            SELECT policy_snapshot_id, policy_snapshot_version, policy_snapshot_sha256,
+                   policy_bytes_sha256, approved_at
+            FROM dayu_platform.staged_brief_external_gate_approvals_v1
+            WHERE review_id = :review_id AND tenant_id = :tenant_id
+        """), gate_review).one()
+        assert tuple(gate_approval[:4]) == (
+            snapshot["policy_snapshot_id"], snapshot["policy_snapshot_version"],
+            snapshot["policy_snapshot_sha256"], gate_review["policy_bytes_sha256"],
+        ), "Ledger gate approval policy differs from the common outcome policy"
+        assert gate_approval.approved_at < min(snapshot["created_at"], snapshot["return_observation_end_at"]), (
+            f"Ledger gate approved_at={gate_approval.approved_at!s}, "
+            f"common created_at={snapshot['created_at']!s}, "
+            f"return observation end={snapshot['return_observation_end_at']!s}"
+        )
         assert all(snapshot[key] == value for key, value in population_key.items())
         assert all(snapshot[key] == cost[key] for key in (*metrics._COST_KEY, "cost_set_sha256"))
         assert snapshot["cost_cutoff_at"] <= snapshot["as_of_at"] == market.as_of_at <= snapshot["cut_sealed_at"]

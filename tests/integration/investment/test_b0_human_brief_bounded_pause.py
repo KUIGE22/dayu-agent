@@ -39,7 +39,7 @@ pytestmark = pytest.mark.integration
 _PIN = "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31"
 _SOURCE = Path(__file__).resolve().parents[3] / "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql"
 _ACK_SOURCE = _SOURCE.with_name("bounded-brief-human-ack.sql")
-_ACK_PIN = "c03928e952c74c1613454c9cd18f8472e6a128bd361ffac72c4b0ea97d456255"
+_ACK_PIN = "c7b510e5a48e8efb9ad4b727ba78de7df68d621f2e8508f9f21c255b47d300fe"
 _REVIEWER = "dayu_bounded_brief_registry_reviewer"
 _REVIEW = text("""
     INSERT INTO dayu_platform.staged_bounded_brief_registry_reviews_v1 (

@@ -38,6 +38,7 @@ from dayu.investment.storage.migrations._f0_baseline_routines import (
     read_f0_baseline_triggers,
 )
 from dayu.investment.storage.migrations._migration_lock import MigrationLockWitness, assert_migration_lock
+from dayu.investment.storage.migrations._f0_extension_scope import original_f0_platform_rows
 
 _DRIFT = "MIGRATION_DAG_ORACLE_MISMATCH"
 _PREDECESSOR = "0008_candidate_intake"
@@ -274,7 +275,7 @@ def read_f0_baseline_relations(
     # 固定默认表达式的反解析路径，保留其他 schema 的函数限定名。
     search_path = connection.exec_driver_sql(_SEARCH_PATH).scalar_one()
     connection.execute(_SET_SEARCH_PATH, {"path": "pg_catalog, pg_temp"})
-    rows = connection.execute(_RELATIONS, {"retired_arc": retired_arc}).all()
+    rows = original_f0_platform_rows(connection, connection.execute(_RELATIONS, {"retired_arc": retired_arc}).all())
     connection.execute(_SET_SEARCH_PATH, {"path": search_path})
     tables: list[F0BaselineRelation] = []
     routines: tuple[F0BaselineRoutine, ...] | None = None
@@ -298,7 +299,8 @@ def read_f0_baseline_relations(
             continue
         if (
             type(name) is not str or kind != "r" or type(enabled) is not bool or type(forced) is not bool
-            or not all(type(oid) is int and 0 < oid <= _UINT32_MAX for oid in (relation_oid, rowtype_oid, owner_oid))
+            or type(relation_oid) is not int or type(rowtype_oid) is not int or type(owner_oid) is not int
+            or not all(0 < oid <= _UINT32_MAX for oid in (relation_oid, rowtype_oid, owner_oid))
         ):
             raise PlatformMigrationAdmissionError(_DRIFT)
         columns = _read_columns(name, raw)

@@ -1,0 +1,2247 @@
+{
+  "active_comparator": {
+    "path": "utils/q60_pg_expression.py",
+    "sha256": "168dbf0872baf95f5d5929da5aa32694f30820ba0c4ce78d65043494b76745aa"
+  },
+  "base": {
+    "path": "docs/plans/q60-formal-20261125/install-order-v1.json",
+    "sha256": "3b8c3406871ad53cb3bae4b9ef1648e82fd3cb73273839edcf65417e0d1ebc3c"
+  },
+  "bindings_verified": false,
+  "counts": {
+    "by_object_type": {
+      "constraint": 2336,
+      "index": 126,
+      "policy": 146,
+      "trigger": 114
+    },
+    "expressions": 1922,
+    "operations": {
+      "create": 2722
+    },
+    "statements": 2722,
+    "unparsed": 0
+  },
+  "database_access": false,
+  "format": "DAYU_Q60_EXPRESSION_INVENTORY_SUMMARY_V1",
+  "forms": [
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1908,
+      "form": "node:String",
+      "node_occurrences": 9585
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1908,
+      "form": "node:ColumnRef",
+      "node_occurrences": 5795
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1890,
+      "form": "node:A_Const",
+      "node_occurrences": 3491
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1880,
+      "form": "node:A_Expr",
+      "node_occurrences": 2530
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1603,
+      "form": "A_Expr:AEXPR_OP",
+      "node_occurrences": 1995
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        }
+      ],
+      "expression_count": 1603,
+      "form": "COMPARISON",
+      "node_occurrences": 1974
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0103#expression:1",
+          "id": "a015:p0103",
+          "ordinal": 203,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 103,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e460bb2632f79fffc2cc4318164a8d70714cb56b045de0ca5e2069ecc1b706a9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0104#expression:1",
+          "id": "a015:p0104",
+          "ordinal": 204,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 104,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "864d1933c70201f6ae7572a674b53f0bc2225fc524ff4f6d426887c249e48aa2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0118#expression:1",
+          "id": "a015:p0118",
+          "ordinal": 218,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 118,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "404c7c5621ca9f7e61ccbe44d0d7893acba7268fb8668cafc32296f63cd0be4c"
+        }
+      ],
+      "expression_count": 852,
+      "form": "operator:~",
+      "node_occurrences": 852
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0109#expression:1",
+          "id": "a015:p0109",
+          "ordinal": 209,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 109,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "674c1cac2aceb3601796d619bce42b3d6df49cde2d24c2d428fedcfb7cb4d204"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0113#expression:1",
+          "id": "a015:p0113",
+          "ordinal": 213,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 113,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "27dc5e9b895c29d3d9fab9c8e0bd2255dcc42754ba33abe8d7ed6fe6b4184490"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0116#expression:1",
+          "id": "a015:p0116",
+          "ordinal": 216,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 116,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4cc5086bd15216b6cfb9683a3dcedda3c3900535e4f25e323ecf1accd9b41754"
+        }
+      ],
+      "expression_count": 575,
+      "form": "operator:=",
+      "node_occurrences": 1113
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0295#expression:1",
+          "id": "a015:p0295",
+          "ordinal": 395,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 295,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "63491a15dc0075dd97b0dda6ca50d306a925f4d5f6dc7a6340aca3319f397b67"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0334#expression:1",
+          "id": "a015:p0334",
+          "ordinal": 434,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 334,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "07ae3f42b92c4eb4030836fd49dad4a75f2d7e0b64fe858cc6ca93cc1b4b0318"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0335#expression:1",
+          "id": "a015:p0335",
+          "ordinal": 435,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 335,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "552bce1ae86d5eba2d8f9628558284a91d3f284e8cf1aa17aace228c0a6709d1"
+        }
+      ],
+      "expression_count": 340,
+      "form": "TypeCast",
+      "node_occurrences": 573
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0295#expression:1",
+          "id": "a015:p0295",
+          "ordinal": 395,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 295,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "63491a15dc0075dd97b0dda6ca50d306a925f4d5f6dc7a6340aca3319f397b67"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0334#expression:1",
+          "id": "a015:p0334",
+          "ordinal": 434,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 334,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "07ae3f42b92c4eb4030836fd49dad4a75f2d7e0b64fe858cc6ca93cc1b4b0318"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0335#expression:1",
+          "id": "a015:p0335",
+          "ordinal": 435,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 335,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "552bce1ae86d5eba2d8f9628558284a91d3f284e8cf1aa17aace228c0a6709d1"
+        }
+      ],
+      "expression_count": 340,
+      "form": "node:TypeCast",
+      "node_occurrences": 573
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0263#expression:1",
+          "id": "a015:p0263",
+          "ordinal": 363,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 263,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eaea47e68922ce87024833916ef66069092740076debc4e17c61f58a5e43bedc"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0264#expression:1",
+          "id": "a015:p0264",
+          "ordinal": 364,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 264,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "46f70f622b7aab46bfe358e0861df4d7d090a5b323deb24379e018d43d505bc2"
+        }
+      ],
+      "expression_count": 322,
+      "form": "BOOLEAN",
+      "node_occurrences": 584
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0263#expression:1",
+          "id": "a015:p0263",
+          "ordinal": 363,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 263,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eaea47e68922ce87024833916ef66069092740076debc4e17c61f58a5e43bedc"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0264#expression:1",
+          "id": "a015:p0264",
+          "ordinal": 364,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 264,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "46f70f622b7aab46bfe358e0861df4d7d090a5b323deb24379e018d43d505bc2"
+        }
+      ],
+      "expression_count": 322,
+      "form": "node:BoolExpr",
+      "node_occurrences": 584
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0115#expression:1",
+          "id": "a015:p0115",
+          "ordinal": 215,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 115,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6bd03d5944413da29d0f0f7eea861ffac065ab6792e8b229bdc8fbe08aa4577b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0116#expression:1",
+          "id": "a015:p0116",
+          "ordinal": 216,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 116,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4cc5086bd15216b6cfb9683a3dcedda3c3900535e4f25e323ecf1accd9b41754"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0126#expression:1",
+          "id": "a015:p0126",
+          "ordinal": 226,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 126,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "0940948acc1c2ae958c63c821b642261390a3b661f166412e3daa8763650e37e"
+        }
+      ],
+      "expression_count": 302,
+      "form": "NULL_TEST",
+      "node_occurrences": 3344
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0115#expression:1",
+          "id": "a015:p0115",
+          "ordinal": 215,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 115,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6bd03d5944413da29d0f0f7eea861ffac065ab6792e8b229bdc8fbe08aa4577b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0116#expression:1",
+          "id": "a015:p0116",
+          "ordinal": 216,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 116,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4cc5086bd15216b6cfb9683a3dcedda3c3900535e4f25e323ecf1accd9b41754"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0126#expression:1",
+          "id": "a015:p0126",
+          "ordinal": 226,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 126,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "0940948acc1c2ae958c63c821b642261390a3b661f166412e3daa8763650e37e"
+        }
+      ],
+      "expression_count": 302,
+      "form": "node:NullTest",
+      "node_occurrences": 3344
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0109#expression:1",
+          "id": "a015:p0109",
+          "ordinal": 209,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 109,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "674c1cac2aceb3601796d619bce42b3d6df49cde2d24c2d428fedcfb7cb4d204"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0113#expression:1",
+          "id": "a015:p0113",
+          "ordinal": 213,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 113,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "27dc5e9b895c29d3d9fab9c8e0bd2255dcc42754ba33abe8d7ed6fe6b4184490"
+        }
+      ],
+      "expression_count": 302,
+      "form": "node:List",
+      "node_occurrences": 329
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0263#expression:1",
+          "id": "a015:p0263",
+          "ordinal": 363,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 263,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eaea47e68922ce87024833916ef66069092740076debc4e17c61f58a5e43bedc"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0264#expression:1",
+          "id": "a015:p0264",
+          "ordinal": 364,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 264,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "46f70f622b7aab46bfe358e0861df4d7d090a5b323deb24379e018d43d505bc2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0265#expression:1",
+          "id": "a015:p0265",
+          "ordinal": 365,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 265,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "edfc13253427102cfdaa4a85c57cd3294cc7711b75719b9eee8b360cbc98a56d"
+        }
+      ],
+      "expression_count": 284,
+      "form": "BOOLEAN:OR_EXPR",
+      "node_occurrences": 305
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0115#expression:1",
+          "id": "a015:p0115",
+          "ordinal": 215,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 115,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6bd03d5944413da29d0f0f7eea861ffac065ab6792e8b229bdc8fbe08aa4577b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0263#expression:1",
+          "id": "a015:p0263",
+          "ordinal": 363,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 263,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eaea47e68922ce87024833916ef66069092740076debc4e17c61f58a5e43bedc"
+        }
+      ],
+      "expression_count": 282,
+      "form": "IS_NULL",
+      "node_occurrences": 2566
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0109#expression:1",
+          "id": "a015:p0109",
+          "ordinal": 209,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 109,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "674c1cac2aceb3601796d619bce42b3d6df49cde2d24c2d428fedcfb7cb4d204"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0113#expression:1",
+          "id": "a015:p0113",
+          "ordinal": 213,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 113,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "27dc5e9b895c29d3d9fab9c8e0bd2255dcc42754ba33abe8d7ed6fe6b4184490"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0125#expression:1",
+          "id": "a015:p0125",
+          "ordinal": 225,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 125,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "53ff3d6d298f866b8d5c528e7c5ae76bf97f859cd074ff155003b47b42187557"
+        }
+      ],
+      "expression_count": 264,
+      "form": "A_Expr:AEXPR_IN",
+      "node_occurrences": 282
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0112#expression:1",
+          "id": "a015:p0112",
+          "ordinal": 212,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 112,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "a733ef78f256aec2e2184b75ba02988c4583b01b7fb5173dd4359c3aeed44e02"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0178#expression:1",
+          "id": "a015:p0178",
+          "ordinal": 278,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 178,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d64454989ee390df50cd8ded19ed4c946c53b76be949c3922963185aa053562f"
+        }
+      ],
+      "expression_count": 263,
+      "form": "FuncCall",
+      "node_occurrences": 287
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0112#expression:1",
+          "id": "a015:p0112",
+          "ordinal": 212,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 112,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "a733ef78f256aec2e2184b75ba02988c4583b01b7fb5173dd4359c3aeed44e02"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0178#expression:1",
+          "id": "a015:p0178",
+          "ordinal": 278,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 178,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d64454989ee390df50cd8ded19ed4c946c53b76be949c3922963185aa053562f"
+        }
+      ],
+      "expression_count": 263,
+      "form": "node:FuncCall",
+      "node_occurrences": 287
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a015:p2456#expression:1",
+          "id": "a015:p2456",
+          "ordinal": 2543,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2456,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4af31d8c14db4ee86168f8aa48e6146aedd642e379c96c88881c634ae4237635"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/with_check",
+          "expression_id": "a015:p2456#expression:2",
+          "id": "a015:p2456",
+          "ordinal": 2543,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2456,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4af31d8c14db4ee86168f8aa48e6146aedd642e379c96c88881c634ae4237635"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a015:p2466#expression:1",
+          "id": "a015:p2466",
+          "ordinal": 2553,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2466,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "f37aec90c6c4af25eafa6eeeca60d2759f73b4a90bf348796f0d31ff25810f5d"
+        }
+      ],
+      "expression_count": 215,
+      "form": "function:current_setting/2",
+      "node_occurrences": 215
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a015:p2456#expression:1",
+          "id": "a015:p2456",
+          "ordinal": 2543,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2456,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4af31d8c14db4ee86168f8aa48e6146aedd642e379c96c88881c634ae4237635"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/with_check",
+          "expression_id": "a015:p2456#expression:2",
+          "id": "a015:p2456",
+          "ordinal": 2543,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2456,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4af31d8c14db4ee86168f8aa48e6146aedd642e379c96c88881c634ae4237635"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a015:p2466#expression:1",
+          "id": "a015:p2466",
+          "ordinal": 2553,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 2466,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "f37aec90c6c4af25eafa6eeeca60d2759f73b4a90bf348796f0d31ff25810f5d"
+        }
+      ],
+      "expression_count": 203,
+      "form": "A_Expr:AEXPR_NULLIF",
+      "node_occurrences": 203
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0114#expression:1",
+          "id": "a015:p0114",
+          "ordinal": 214,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 114,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "2d82999d07f9bfe3b54731b112492a94a140607fb27b50d9aec7763bf79cadcb"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0165#expression:1",
+          "id": "a015:p0165",
+          "ordinal": 265,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 165,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "28e383c6d4471f4f55b49ad32b411ef7fae788c63518314ab860a15653aba529"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0176#expression:1",
+          "id": "a015:p0176",
+          "ordinal": 276,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 176,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eafa4a8436019d45b01e41d3af9cd56808473d20b03b64af8da4c29b44c86664"
+        }
+      ],
+      "expression_count": 189,
+      "form": "operator:>=",
+      "node_occurrences": 198
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0107#expression:1",
+          "id": "a015:p0107",
+          "ordinal": 207,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 107,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "198c9cedf8ccb8bae0bb3e2fbaadcf6716aec8d0e4d059e42dfe288bcb36b60f"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0108#expression:1",
+          "id": "a015:p0108",
+          "ordinal": 208,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 108,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "0a0e3aa3d5c241df83c2376df8357a75dfadcedf981a332f232bbe58fb95c3c8"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0111#expression:1",
+          "id": "a015:p0111",
+          "ordinal": 211,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 111,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "958837e53dd19bfc310a668d7937a340889e0528d85f2041400a735e24714657"
+        }
+      ],
+      "expression_count": 154,
+      "form": "operator:>",
+      "node_occurrences": 155
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0115#expression:1",
+          "id": "a015:p0115",
+          "ordinal": 215,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 115,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6bd03d5944413da29d0f0f7eea861ffac065ab6792e8b229bdc8fbe08aa4577b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0264#expression:1",
+          "id": "a015:p0264",
+          "ordinal": 364,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 264,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "46f70f622b7aab46bfe358e0861df4d7d090a5b323deb24379e018d43d505bc2"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0265#expression:1",
+          "id": "a015:p0265",
+          "ordinal": 365,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 265,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "edfc13253427102cfdaa4a85c57cd3294cc7711b75719b9eee8b360cbc98a56d"
+        }
+      ],
+      "expression_count": 115,
+      "form": "operator:<>",
+      "node_occurrences": 124
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0263#expression:1",
+          "id": "a015:p0263",
+          "ordinal": 363,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 263,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "eaea47e68922ce87024833916ef66069092740076debc4e17c61f58a5e43bedc"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0264#expression:1",
+          "id": "a015:p0264",
+          "ordinal": 364,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 264,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "46f70f622b7aab46bfe358e0861df4d7d090a5b323deb24379e018d43d505bc2"
+        }
+      ],
+      "expression_count": 107,
+      "form": "BOOLEAN:AND_EXPR",
+      "node_occurrences": 278
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0116#expression:1",
+          "id": "a015:p0116",
+          "ordinal": 216,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 116,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "4cc5086bd15216b6cfb9683a3dcedda3c3900535e4f25e323ecf1accd9b41754"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0126#expression:1",
+          "id": "a015:p0126",
+          "ordinal": 226,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 126,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "0940948acc1c2ae958c63c821b642261390a3b661f166412e3daa8763650e37e"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0137#expression:1",
+          "id": "a015:p0137",
+          "ordinal": 237,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 137,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "0eba5f0e4432f9d7a2435673837d4e469161cc79797a286cb36ecdfc7e032b9a"
+        }
+      ],
+      "expression_count": 81,
+      "form": "IS_NOT_NULL",
+      "node_occurrences": 778
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0178#expression:1",
+          "id": "a015:p0178",
+          "ordinal": 278,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 178,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d64454989ee390df50cd8ded19ed4c946c53b76be949c3922963185aa053562f"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0190#expression:1",
+          "id": "a015:p0190",
+          "ordinal": 290,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 190,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "2d64ced62895653fa02ca477ba9f823e23b7ebc8a1c2fbd2291c13c9ed034708"
+        }
+      ],
+      "expression_count": 40,
+      "form": "A_Expr:AEXPR_BETWEEN",
+      "node_occurrences": 47
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0178#expression:1",
+          "id": "a015:p0178",
+          "ordinal": 278,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 178,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d64454989ee390df50cd8ded19ed4c946c53b76be949c3922963185aa053562f"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0190#expression:1",
+          "id": "a015:p0190",
+          "ordinal": 290,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 190,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "2d64ced62895653fa02ca477ba9f823e23b7ebc8a1c2fbd2291c13c9ed034708"
+        }
+      ],
+      "expression_count": 40,
+      "form": "operator:BETWEEN",
+      "node_occurrences": 47
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a123:s0004#expression:1",
+          "id": "a123:s0004",
+          "ordinal": 4356,
+          "source": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-publisher.sql",
+          "source_ordinal": 4,
+          "source_sha256": "e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c",
+          "statement_sha256": "06b5b47071076185ca231073f024d5adc9ef47177e650007195b1ea2ab365e3f"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/with_check",
+          "expression_id": "a123:s0005#expression:1",
+          "id": "a123:s0005",
+          "ordinal": 4357,
+          "source": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-publisher.sql",
+          "source_ordinal": 5,
+          "source_sha256": "e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c",
+          "statement_sha256": "61fb96fdff49c6139ffd6ca0e8d1fa6ec74ccf872c30ade35928763f5f469742"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a123:s0006#expression:1",
+          "id": "a123:s0006",
+          "ordinal": 4358,
+          "source": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-publisher.sql",
+          "source_ordinal": 6,
+          "source_sha256": "e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c",
+          "statement_sha256": "805cd546405761f5409d29804b00a90f9eaa2cd2bc2f39bb9b38bdb0a4dbc48e"
+        }
+      ],
+      "expression_count": 24,
+      "form": "function:pg_catalog.current_setting/2",
+      "node_occurrences": 24
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0543#expression:1",
+          "id": "a015:p0543",
+          "ordinal": 643,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 543,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "31c05cead2de51430a89a6a5912539bd70073a8fe0b8dee10eac618809392c4a"
+        }
+      ],
+      "expression_count": 18,
+      "form": "BOOLEAN_TEST",
+      "node_occurrences": 22
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0543#expression:1",
+          "id": "a015:p0543",
+          "ordinal": 643,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 543,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "31c05cead2de51430a89a6a5912539bd70073a8fe0b8dee10eac618809392c4a"
+        }
+      ],
+      "expression_count": 18,
+      "form": "node:BooleanTest",
+      "node_occurrences": 22
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        }
+      ],
+      "expression_count": 13,
+      "form": "CASE_WHEN",
+      "node_occurrences": 36
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        }
+      ],
+      "expression_count": 13,
+      "form": "node:CaseWhen",
+      "node_occurrences": 36
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        }
+      ],
+      "expression_count": 13,
+      "form": "CASE",
+      "node_occurrences": 15
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0223#expression:1",
+          "id": "a015:p0223",
+          "ordinal": 323,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 223,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "69b8d2db012ba9bb5567bc5bc52c2a7b8a72fd900acc8be3a89432395d953e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        }
+      ],
+      "expression_count": 13,
+      "form": "node:CaseExpr",
+      "node_occurrences": 15
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0649#expression:1",
+          "id": "a015:p0649",
+          "ordinal": 749,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 649,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "862b8d9662655e6b500f22074500ddcf1220d89cb616dd73dc8aaa4245b3c60c"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0688#expression:1",
+          "id": "a015:p0688",
+          "ordinal": 788,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 688,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e658a5fab5d7e1fb3437c4fba9bc07d43c80e5a8e39bb3879cf872d54b91329c"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1094#expression:1",
+          "id": "a015:p1094",
+          "ordinal": 1194,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1094,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d832b36333050df65f4bd4150f181e9907ddcf8307dad65f8236d39e4d5786cb"
+        }
+      ],
+      "expression_count": 11,
+      "form": "function:pg_catalog.octet_length/1",
+      "node_occurrences": 11
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0295#expression:1",
+          "id": "a015:p0295",
+          "ordinal": 395,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 295,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "63491a15dc0075dd97b0dda6ca50d306a925f4d5f6dc7a6340aca3319f397b67"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0849#expression:1",
+          "id": "a015:p0849",
+          "ordinal": 949,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 849,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "dbdf518a70eead78e2868d7c9a568e0636efe30e0349b97fe66c40878e2f06ec"
+        }
+      ],
+      "expression_count": 10,
+      "form": "ARITHMETIC",
+      "node_occurrences": 21
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0127#expression:1",
+          "id": "a015:p0127",
+          "ordinal": 227,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 127,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "47cb6f567a9d44ed10ddd1bcadd679ed55eb0e96174499766450443a02c458bb"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0138#expression:1",
+          "id": "a015:p0138",
+          "ordinal": 238,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 138,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "8d3f3113dda78cde57500dc03ad0d0d4398bb29565625453fdba71f7e311b9c9"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0849#expression:1",
+          "id": "a015:p0849",
+          "ordinal": 949,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 849,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "dbdf518a70eead78e2868d7c9a568e0636efe30e0349b97fe66c40878e2f06ec"
+        }
+      ],
+      "expression_count": 9,
+      "form": "operator:<=",
+      "node_occurrences": 16
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0649#expression:1",
+          "id": "a015:p0649",
+          "ordinal": 749,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 649,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "862b8d9662655e6b500f22074500ddcf1220d89cb616dd73dc8aaa4245b3c60c"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0688#expression:1",
+          "id": "a015:p0688",
+          "ordinal": 788,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 688,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e658a5fab5d7e1fb3437c4fba9bc07d43c80e5a8e39bb3879cf872d54b91329c"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1094#expression:1",
+          "id": "a015:p1094",
+          "ordinal": 1194,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1094,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d832b36333050df65f4bd4150f181e9907ddcf8307dad65f8236d39e4d5786cb"
+        }
+      ],
+      "expression_count": 7,
+      "form": "function:pg_catalog.convert_to/2",
+      "node_occurrences": 24
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0295#expression:1",
+          "id": "a015:p0295",
+          "ordinal": 395,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 295,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "63491a15dc0075dd97b0dda6ca50d306a925f4d5f6dc7a6340aca3319f397b67"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0849#expression:1",
+          "id": "a015:p0849",
+          "ordinal": 949,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 849,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "dbdf518a70eead78e2868d7c9a568e0636efe30e0349b97fe66c40878e2f06ec"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1095#expression:1",
+          "id": "a015:p1095",
+          "ordinal": 1195,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1095,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "c09e5aea83fe01026e87350673070350195b47806464e9a276b714870cc9b3d2"
+        }
+      ],
+      "expression_count": 4,
+      "form": "operator:+",
+      "node_occurrences": 6
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0901#expression:1",
+          "id": "a015:p0901",
+          "ordinal": 1001,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 901,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "bb54c30e8a75243779674840e2fa62bccd92a85bc5eab10ade4ac5b97c252fae"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1095#expression:1",
+          "id": "a015:p1095",
+          "ordinal": 1195,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1095,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "c09e5aea83fe01026e87350673070350195b47806464e9a276b714870cc9b3d2"
+        }
+      ],
+      "expression_count": 4,
+      "form": "operator:-",
+      "node_occurrences": 5
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0112#expression:1",
+          "id": "a015:p0112",
+          "ordinal": 212,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 112,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "a733ef78f256aec2e2184b75ba02988c4583b01b7fb5173dd4359c3aeed44e02"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0178#expression:1",
+          "id": "a015:p0178",
+          "ordinal": 278,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 178,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "d64454989ee390df50cd8ded19ed4c946c53b76be949c3922963185aa053562f"
+        }
+      ],
+      "expression_count": 4,
+      "form": "function:octet_length/1",
+      "node_occurrences": 4
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0544#expression:1",
+          "id": "a015:p0544",
+          "ordinal": 644,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 544,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "e6a5d272a03747938c1714912dcbeb0b9a99b8f2de0eaa309abb5f691dae1d47"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1200#expression:1",
+          "id": "a015:p1200",
+          "ordinal": 1300,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1200,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "8d0d35819c5ade11d5687b71ccb7a8247ee9a4a5828bb0b166b943f3133b419b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1362#expression:1",
+          "id": "a015:p1362",
+          "ordinal": 1462,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1362,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "8ba84290a914baa5207044359e9df32c1a2bc51c4439bb1e85a7625bf010485a"
+        }
+      ],
+      "expression_count": 4,
+      "form": "operator:<",
+      "node_occurrences": 4
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1200#expression:1",
+          "id": "a015:p1200",
+          "ordinal": 1300,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1200,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "8d0d35819c5ade11d5687b71ccb7a8247ee9a4a5828bb0b166b943f3133b419b"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1201#expression:1",
+          "id": "a015:p1201",
+          "ordinal": 1301,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1201,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "c1310341f4f7778b9656bec6040f5109ac08c617ad263a5b71a89bd3ec199415"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1363#expression:1",
+          "id": "a015:p1363",
+          "ordinal": 1463,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1363,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6478ee89febe5758e182cec074cb578820fbee49c229c3e44cd9eb538a214e26"
+        }
+      ],
+      "expression_count": 3,
+      "form": "TYPEMOD",
+      "node_occurrences": 22
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0295#expression:1",
+          "id": "a015:p0295",
+          "ordinal": 395,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 295,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "63491a15dc0075dd97b0dda6ca50d306a925f4d5f6dc7a6340aca3319f397b67"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1201#expression:1",
+          "id": "a015:p1201",
+          "ordinal": 1301,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1201,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "c1310341f4f7778b9656bec6040f5109ac08c617ad263a5b71a89bd3ec199415"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1363#expression:1",
+          "id": "a015:p1363",
+          "ordinal": 1463,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1363,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6478ee89febe5758e182cec074cb578820fbee49c229c3e44cd9eb538a214e26"
+        }
+      ],
+      "expression_count": 3,
+      "form": "operator:*",
+      "node_occurrences": 9
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0542#expression:1",
+          "id": "a015:p0542",
+          "ordinal": 642,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 542,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "60e18a72b6fe1ae1de67a36545f8240da4cf10905b3b9aef9425fb3e48312799"
+        },
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1487#expression:1",
+          "id": "a015:p1487",
+          "ordinal": 1587,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1487,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "cd59630cee60ce15f15ee71d94d7f928162a40268baf4ca83cde10ff743d7e79"
+        }
+      ],
+      "expression_count": 2,
+      "form": "A_Expr:AEXPR_DISTINCT",
+      "node_occurrences": 2
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a027:s0010#expression:1",
+          "id": "a027:s0010",
+          "ordinal": 3501,
+          "source": "docs/plans/shadow-execution-owner-20261114/assessment-correctness-label.sql",
+          "source_ordinal": 10,
+          "source_sha256": "aa96fd9a5b5d5bd05005b329a311e1f83b7a3ae1f1cd67f10a5270e5079d0cea",
+          "statement_sha256": "fb2585aea922936245d5cf90c105fd06078722bc1748df25cbbdf592bec4aaf2"
+        },
+        {
+          "ast_path": "/CreatePolicyStmt/qual",
+          "expression_id": "a068:s0035#expression:1",
+          "id": "a068:s0035",
+          "ordinal": 3629,
+          "source": "docs/plans/shadow-execution-owner-20261114/common-forward-return-missing.sql",
+          "source_ordinal": 35,
+          "source_sha256": "7100bd993bebd8ccce762215ccd04071d1169de3afed2981a51517ed18460ec3",
+          "statement_sha256": "32de01e0ee44eeb047d6ef737cd53b763bfc4f7d473cb22f305567f864d42809"
+        }
+      ],
+      "expression_count": 2,
+      "form": "function:dayu_platform._common_forward_parent_is_sealed_v1/7",
+      "node_occurrences": 2
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1363#expression:1",
+          "id": "a015:p1363",
+          "ordinal": 1463,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1363,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6478ee89febe5758e182cec074cb578820fbee49c229c3e44cd9eb538a214e26"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:pg_catalog.div/2",
+      "node_occurrences": 2
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1487#expression:1",
+          "id": "a015:p1487",
+          "ordinal": 1587,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1487,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "cd59630cee60ce15f15ee71d94d7f928162a40268baf4ca83cde10ff743d7e79"
+        }
+      ],
+      "expression_count": 1,
+      "form": "A_Expr:AEXPR_NOT_DISTINCT",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1404#expression:1",
+          "id": "a015:p1404",
+          "ordinal": 1504,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1404,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "9e50f4d5c73994cd4d3969fc847c3a4e0c5342dad903b3f6e28a910d83006879"
+        }
+      ],
+      "expression_count": 1,
+      "form": "BOOLEAN:NOT_EXPR",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0160#expression:1",
+          "id": "a015:p0160",
+          "ordinal": 260,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 160,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "ab83e0a7e4d42ced9c2cfb7fecddf535a301cabd3d3e607cbf9c3150f56068ee"
+        }
+      ],
+      "expression_count": 1,
+      "form": "COLLATE",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0110#expression:1",
+          "id": "a015:p0110",
+          "ordinal": 210,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 110,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "6e05d4bdaa4b90d8f4e8e6b58c3177d121e44f41f485a2cbea7660c20b8d8e4a"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:convert_to/2",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0649#expression:1",
+          "id": "a015:p0649",
+          "ordinal": 749,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 649,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "862b8d9662655e6b500f22074500ddcf1220d89cb616dd73dc8aaa4245b3c60c"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:pg_catalog.char_length/1",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p1200#expression:1",
+          "id": "a015:p1200",
+          "ordinal": 1300,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 1200,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "8d0d35819c5ade11d5687b71ccb7a8247ee9a4a5828bb0b166b943f3133b419b"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:pg_catalog.extract/2",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/exclusions/7/List/items/0/IndexElem/expr",
+          "expression_id": "a015:p0564#expression:4",
+          "id": "a015:p0564",
+          "ordinal": 664,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 564,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "520edaf0775661cb38d0693422109b9ad5b0179bee7b026bd3d3f35cc85c8adb"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:pg_catalog.tstzrange/3",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/exclusions/2/List/items/0/IndexElem/expr",
+          "expression_id": "a015:p0584#expression:2",
+          "id": "a015:p0584",
+          "ordinal": 684,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 584,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "5968ee5a2bb4b862466a5591efd8d45fc65de779790adb2c1eeb94b558c5df41"
+        }
+      ],
+      "expression_count": 1,
+      "form": "function:tstzrange/3",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0160#expression:1",
+          "id": "a015:p0160",
+          "ordinal": 260,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 160,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "ab83e0a7e4d42ced9c2cfb7fecddf535a301cabd3d3e607cbf9c3150f56068ee"
+        }
+      ],
+      "expression_count": 1,
+      "form": "node:CollateClause",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [
+        {
+          "ast_path": "/AlterTableStmt/cmds/0/AlterTableCmd/def/Constraint/raw_expr",
+          "expression_id": "a015:p0902#expression:1",
+          "id": "a015:p0902",
+          "ordinal": 1002,
+          "source": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+          "source_ordinal": 902,
+          "source_sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac",
+          "statement_sha256": "cbd98f7012cab4bc433ceb82c1badac75fbf3e2a69ef2651d7aa1b7f71ea59fb"
+        }
+      ],
+      "expression_count": 1,
+      "form": "operator:%",
+      "node_occurrences": 1
+    },
+    {
+      "examples": [],
+      "expression_count": 0,
+      "form": "ARRAY",
+      "node_occurrences": 0
+    },
+    {
+      "examples": [],
+      "expression_count": 0,
+      "form": "MULTIDIMENSIONAL_ARRAY",
+      "node_occurrences": 0
+    },
+    {
+      "examples": [],
+      "expression_count": 0,
+      "form": "SUBSCRIPT",
+      "node_occurrences": 0
+    },
+    {
+      "examples": [],
+      "expression_count": 0,
+      "form": "SubLink",
+      "node_occurrences": 0
+    }
+  ],
+  "inventory_tool_sha256": "9f71b42c08fe059c5767361e442be451cc1febba6378ed5bf3ca6d1d6eab0f3b",
+  "legacy_bounded_probe": {
+    "counts": {
+      "first_failure": 20,
+      "syntax_parsed_unbound": 1902
+    },
+    "path": "utils/q60_sql_expression.py",
+    "scope": "current checker on original byte-selected expressions; syntax only, not binding/execution",
+    "sha256": "2badbeee86e2250ccebb5ebc678ad84e57c2710cb08ca7391847d745621a585d"
+  },
+  "parser_package": "pglast==6.17",
+  "parser_version": [
+    16,
+    1
+  ],
+  "runtime_validation_status": "not_run",
+  "scope": "source syntax inventory only; original IN and deparsed ARRAY are not conflated; no runtime admission or unresolved clearing",
+  "source_pins": [
+    {
+      "bytes": 896,
+      "path": "../full88-cost-provider-two-family-literal-completion-20261024/cost-provider-triggers.sql",
+      "sha256": "697d73e69deea2b58233f94d95b17eaa0ccc9dec5a78af340ddac949ab44f1a5"
+    },
+    {
+      "bytes": 1728,
+      "path": "../full88-knowledge-SQL-performance-and-install-fix-20261024/knowledge-triggers.sql",
+      "sha256": "ecc74874428b0a49ebcc84532579d6ef6f210157175be08ae17396735a622f10"
+    },
+    {
+      "bytes": 1412633,
+      "path": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+      "sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac"
+    },
+    {
+      "bytes": 5813,
+      "path": "../full88-next-business-owner-existing22-corrective-runtime-v6-20261026/dayu/investment/storage/sql/shadow_execution/001_schema.sql",
+      "sha256": "fc2b000267493b1314249c75207f717e7b345030efa93567723667ed0aed9cf8"
+    },
+    {
+      "bytes": 16164,
+      "path": "docs/plans/shadow-execution-owner-20261114/assessment-correctness-label.sql",
+      "sha256": "aa96fd9a5b5d5bd05005b329a311e1f83b7a3ae1f1cd67f10a5270e5079d0cea"
+    },
+    {
+      "bytes": 11569,
+      "path": "docs/plans/shadow-execution-owner-20261114/bounded-brief-human-ack.sql",
+      "sha256": "c7b510e5a48e8efb9ad4b727ba78de7df68d621f2e8508f9f21c255b47d300fe"
+    },
+    {
+      "bytes": 18354,
+      "path": "docs/plans/shadow-execution-owner-20261114/brief-pending-checkpoint-observation.sql",
+      "sha256": "85752ca8fd198008311f0f42661f28ddbb05b0a4468de3109ad8f0eab5d6a485"
+    },
+    {
+      "bytes": 16154,
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-replay.sql",
+      "sha256": "9b37e14dd0c70d9edc4952dafe9290b241b58ef8342b670aba69e1f45040c889"
+    },
+    {
+      "bytes": 27735,
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-write.sql",
+      "sha256": "d055665c37cfbfdf7c2cb1ec1befd0b79a076d512050d2e57d4479b8601771ab"
+    },
+    {
+      "bytes": 15331,
+      "path": "docs/plans/shadow-execution-owner-20261114/calibration-confidence-policy.sql",
+      "sha256": "1ff7526033df5808d22b966f26144b7cefb2033730bcb31944cded98ba09e52f"
+    },
+    {
+      "bytes": 15266,
+      "path": "docs/plans/shadow-execution-owner-20261114/calibration-interval-policy.sql",
+      "sha256": "165967585761d22f6a5df495855288e7e58a604db519950e12acbf10f511f21e"
+    },
+    {
+      "bytes": 27143,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-forward-return-missing.sql",
+      "sha256": "7100bd993bebd8ccce762215ccd04071d1169de3afed2981a51517ed18460ec3"
+    },
+    {
+      "bytes": 22030,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-calendar-grid.sql",
+      "sha256": "1c471a23740be8fa273fa62899e31bffddf5a7cccba82c01b18e0398e444394e"
+    },
+    {
+      "bytes": 13720,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-cash-valuation.sql",
+      "sha256": "e9855837bcf0f1dd60c3c480366a13721da4dcdd5ffd7d63aa0667523638dec9"
+    },
+    {
+      "bytes": 31303,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-cut.sql",
+      "sha256": "f36e0c5c5a61e1cb461064cc7435cc8ba03c0a1748f50fbca3780defb63b6cb0"
+    },
+    {
+      "bytes": 49482,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql",
+      "sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef"
+    },
+    {
+      "bytes": 35624,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-held-valuation.sql",
+      "sha256": "4c6d39a084b21729e9a0e71f05bc2d80ae08392addfdcd61e18d062fb88c1f99"
+    },
+    {
+      "bytes": 27454,
+      "path": "docs/plans/shadow-execution-owner-20261114/common-outcome-mark-grid.sql",
+      "sha256": "52144ac17db289a81e36aba36165076ceeaa5343ee7e31880c087197d2e375c8"
+    },
+    {
+      "bytes": 22117,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql",
+      "sha256": "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31"
+    },
+    {
+      "bytes": 34583,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-brief-eligible-pause.sql",
+      "sha256": "eba4e251f39f620c05e55c0232fa94b5eb8a439631d97e7d59eb515a97b843dd"
+    },
+    {
+      "bytes": 14446,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-brief-external-gate.sql",
+      "sha256": "70238832260554c74042bfa93181ced7b46f7e1c8987d6db3a4b71b927580d31"
+    },
+    {
+      "bytes": 30647,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-brief-input-seal.sql",
+      "sha256": "2b1898ef0a69dfbe5b9c90f7d798c30b00b88e0c4a8244ea45684c2f98d5606d"
+    },
+    {
+      "bytes": 31193,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-brief-threshold-pause.sql",
+      "sha256": "4b77dc8dd7ce22667f55d58b6f94d5c2079283cae1c63246897e0b9f7e167889"
+    },
+    {
+      "bytes": 10624,
+      "path": "docs/plans/shadow-execution-owner-20261114/human-review-action.sql",
+      "sha256": "dc00df06182efdb767cd6b145a29d055a8f0ae7b1381a26a8b0819ff52d860e7"
+    },
+    {
+      "bytes": 12840,
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-checkpoints.sql",
+      "sha256": "4f9c8d8d31d677cae08e5e275c7710c7841469f9194a9e5f057ceab7ac7c4c70"
+    },
+    {
+      "bytes": 42081,
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql",
+      "sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3"
+    },
+    {
+      "bytes": 14892,
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-treatment-lines.sql",
+      "sha256": "84d607500a08e04becfb27debcd3b7c0c56dad9853518279b8cbc2e86830d45f"
+    },
+    {
+      "bytes": 16056,
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-unit-transitions.sql",
+      "sha256": "3b538a60d22842def8387930651a44ec93834bf7f7f89769c45fe5d1912bafab"
+    },
+    {
+      "bytes": 14706,
+      "path": "docs/plans/shadow-execution-owner-20261114/ledger-integrity-t1-publication.sql",
+      "sha256": "2946b84aea9a5f7fdb2e77062ba71f63b84805992f9cf218f2671f92354153f7"
+    },
+    {
+      "bytes": 14198,
+      "path": "docs/plans/shadow-execution-owner-20261114/ledger-integrity-t1-source.sql",
+      "sha256": "28d5bb8f69464f030ff75dee4c5522764e995b33d1b9dced2f911bf6449b3238"
+    },
+    {
+      "bytes": 41331,
+      "path": "docs/plans/shadow-execution-owner-20261114/p09-brief-precedence-publication.sql",
+      "sha256": "018001d3bff1ed323be23f9258ee5db9276b9304361b499fdaedddf0728e3ea3"
+    },
+    {
+      "bytes": 20064,
+      "path": "docs/plans/shadow-execution-owner-20261114/p09-history-capacity.sql",
+      "sha256": "f2a796a0c9a3b695d2f1df8c89bc3e3f3bd9314f34b665a11a48f02ccd9a5a65"
+    },
+    {
+      "bytes": 50178,
+      "path": "docs/plans/shadow-execution-owner-20261114/p09-human-brief-incident-pause.sql",
+      "sha256": "505f93b0abda992501fdfbe2282fdc57939e5c4e8d9402fe34013357c5a3577b"
+    },
+    {
+      "bytes": 23121,
+      "path": "docs/plans/shadow-execution-owner-20261114/p09-o42-brief-input-seal.sql",
+      "sha256": "956cd2378a1b921d3ebc6ad532c23fa19ecfe10426a75bd0a5e448b6e7f614b2"
+    },
+    {
+      "bytes": 4682,
+      "path": "docs/plans/shadow-execution-owner-20261114/published-brief-read.sql",
+      "sha256": "ee04388aba05ff1cb1f544fd2a6dc3921cfc02b2d786a722f27bd6a751815c9f"
+    },
+    {
+      "bytes": 23237,
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-binding.sql",
+      "sha256": "0914c3989e5c302e94b6c3e28f965092f4733d6f117a324b2227925bd41363f1"
+    },
+    {
+      "bytes": 19196,
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-publisher.sql",
+      "sha256": "e813419d4c14de975cbb927aca8abc9afd74e9246365090897f10cf2f3174d6c"
+    },
+    {
+      "bytes": 4732,
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-release.sql",
+      "sha256": "b2a25ac6a2dd772bc9c887ca304ba9713d8b467f0d5cc52563536239f71fdfb3"
+    },
+    {
+      "bytes": 20591,
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-intent.sql",
+      "sha256": "aeb66654bad25e6c8e2f49b4e4e4be7a287fb20337c4fd7b713af7d5d3a09424"
+    },
+    {
+      "bytes": 5578,
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-source-approvals.sql",
+      "sha256": "969f43d312cecdb2c18e2989f6024bab273b8788a25c0424e267292b118267dd"
+    },
+    {
+      "bytes": 22622,
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-ledger-safety-incident.sql",
+      "sha256": "32c9f55c046a665954894a02d3c80ea8133534e8ae6eaefad54f02665500aea5"
+    },
+    {
+      "bytes": 16953,
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-o14-buy-t1-parent.sql",
+      "sha256": "b6ebc6097e17586dcc0d8644077f1f6de2979531d790a1fbd574400d3b98350b"
+    },
+    {
+      "bytes": 4191,
+      "path": "tests/integration/investment/fixtures/q10_q12_storage/q010_storage.sql",
+      "sha256": "aa50acb9d1c36fa78dc4b6e355fe2f64c639ab8e0704abf54fba9e6e6e1a0c21"
+    },
+    {
+      "bytes": 6222,
+      "path": "tests/integration/investment/fixtures/q10_q12_storage/q012_storage.sql",
+      "sha256": "48a4add0ad87b9f12f11360818db804ff13493cc674a187d08f1cedf8a78d8e7"
+    },
+    {
+      "bytes": 7722,
+      "path": "tests/integration/investment/fixtures/q13_storage/q013_storage.sql",
+      "sha256": "5288537748d51fb3d0994897f9ac42106b400dbd2cec300f53fa0a58db224d4b"
+    },
+    {
+      "bytes": 5202,
+      "path": "tests/integration/investment/fixtures/qpop/install.sql",
+      "sha256": "bff7c9af16d79739b70906c1f8587e23a08a3ac16664b3ff30cd590ab9b42108"
+    }
+  ],
+  "sql_executed": false,
+  "unparsed": []
+}

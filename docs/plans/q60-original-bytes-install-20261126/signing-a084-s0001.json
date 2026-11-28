@@ -1,0 +1,267 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/1/PLpgSQL_stmt_if/cond/PLpgSQL_expr.targetList[0].ResTarget.val.BoolExpr.args[3].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._settled_observation_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/1/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.BoolExpr.args[3].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._settled_observation_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/9/PLpgSQL_stmt_if/cond/PLpgSQL_expr.targetList[0].ResTarget.val.BooleanTest.arg.BoolExpr.args[13].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._peer_no_effect_child_manifest_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name_not_overload_resolution",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      },
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/9/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.BooleanTest.arg.BoolExpr.args[13].A_Expr.rexpr",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_overload_binding",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._peer_no_effect_child_manifest_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "native_call_name",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          1480,
+          1530
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._settled_observation_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a084:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          9188,
+          9243
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._peer_no_effect_child_manifest_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 30656,
+          "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            10110
+          ],
+          "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+        },
+        "statement_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a084:s0001",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0045",
+    "a015:p0050",
+    "a015:p0068",
+    "a015:p0076",
+    "a015:p0078",
+    "a015:p0087",
+    "a073:s0002",
+    "a000:s1481",
+    "a000:s1791",
+    "a000:s1794",
+    "a000:s1833",
+    "a047:s0002"
+  ],
+  "source": {
+    "asset_bytes": 30656,
+    "asset_sha256": "c02095b084eb321891b5f5db6fa29ad5efa88c386043f43b09d22706edd468d0",
+    "kind": "original_byte_selector",
+    "selector": [
+      0,
+      10110
+    ],
+    "sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+    "source": "docs/plans/shadow-execution-owner-20261114/human-brief-continuation-items.sql"
+  },
+  "source_sha256": "9973a881dd8ad2434a010308a3f02f20467d8a2e8678d065cf9cc82fa7d109c1",
+  "status": "待交付",
+  "target": "function:dayu_platform._verify_brief_terminal_observation_v1(dayu_platform.common_outcome_ledger_cuts,dayu_platform.unit_arm_checkpoint_observation_receipts)"
+}

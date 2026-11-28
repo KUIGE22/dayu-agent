@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from dayu.investment.storage.db import PlatformMigrationAdmissionError
+from dayu.investment.storage.migrations._f0_extension_scope import is_declared_f0_role_dependency
 
 _CONFLICT = "MIGRATION_AUTHORITY_IDENTITY_CONFLICT"
 _MARKER = "dayu.schema-authority/0010-created/v1"
@@ -299,7 +300,10 @@ def read_migration_authority_roles(connection: Connection) -> tuple[RoleCatalog,
             if catalog["role_oid"] != role_oid:
                 raise PlatformMigrationAdmissionError(_CONFLICT)
         dependency = _shared_dependency(values[15:], role_oid)
-        if dependency is not None:
+        if dependency is not None and not is_declared_f0_role_dependency(
+            connection, dependency["database_oid"], dependency["class_oid"],
+            dependency["object_oid"], dependency["object_subid"],
+        ):
             catalog["shared_dependencies"].append(dependency)
     function_owner, executor = (roles.get(name) for name in _ROLE_NAMES)
     if function_owner is None or executor is None or function_owner["role_oid"] == executor["role_oid"]:

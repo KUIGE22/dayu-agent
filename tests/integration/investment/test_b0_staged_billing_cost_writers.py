@@ -495,7 +495,31 @@ def test_staged_billing_and_cost_writers_replay_after_each_native_commit(
         v6._assert_rejected(
             bill_writer, _O31, {**pending_request, "receipt": b"{}"}, "23514", _O31_INVALID,
         )
-        assert _snapshot(admin, keys) == initial
+        io_at = receipt["occurred_at"]
+        assert isinstance(io_at, datetime)
+        one_tick = timedelta(microseconds=1)
+        before_io = io_at - one_tick
+        future = io_at + timedelta(days=1)
+        pending_valid_until = pending_request["valid_until"]
+        assert isinstance(pending_valid_until, datetime)
+        # 前四例各自只破坏 io<=observed<=created<=valid_until、next_check<=valid_until 中的一项；
+        # 最后一例同时违反多项，只作整体拒绝的补充。每例之后立即比较账本快照，避免残留被后一例掩盖。
+        for temporal_drift in (
+            # observed 早于原 I/O。
+            {"observed_at": before_io, "next_check_at": before_io},
+            # observed 晚于数据库写入时间（created 取数据库 clock_timestamp）。
+            {"observed_at": future, "next_check_at": future, "valid_until": future + one_tick},
+            # 观测时账单已过期：observed 不晚于 created，但 valid_until 早于 created。
+            {"observed_at": io_at, "next_check_at": io_at, "valid_until": io_at + one_tick},
+            # 下次检查晚于账单有效期。
+            {"next_check_at": pending_valid_until + one_tick},
+            # valid_until 等于 observed：由 observed<=created<=valid_until 蕴含，仅作边界补充。
+            {"valid_until": pending_request["observed_at"]},
+        ):
+            v6._assert_rejected(
+                bill_writer, _O31, {**pending_request, **temporal_drift}, "23514", _O31_INVALID,
+            )
+            assert _snapshot(admin, keys) == initial
         pending = _commit_and_replay(bill_writer, _O31, pending_request, monkeypatch)
         assert (pending["bill_match_generation"], pending["match_version"], pending["source_kind"], pending["billing_status"]) == (
             1, 1, "PENDING_RECEIPT", "PENDING",
@@ -568,6 +592,11 @@ def test_staged_billing_and_cost_writers_replay_after_each_native_commit(
         conflict_request = _bill_request(bill_writer, keys, receipt, pending=pending)
         v6._assert_rejected(
             bill_writer, _O31, {**conflict_request, "prior_sha": "f" * 64}, "23514", _O31_INVALID,
+        )
+        prior_created = pending["created_at"]
+        assert isinstance(prior_created, datetime) and io_at < prior_created
+        v6._assert_rejected(
+            bill_writer, _O31, {**conflict_request, "observed_at": prior_created - one_tick}, "23514", _O31_INVALID,
         )
         assert _snapshot(admin, keys) == charged
         conflict = _commit_and_replay(bill_writer, _O31, conflict_request, monkeypatch)

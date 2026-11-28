@@ -1,0 +1,33 @@
+"""I2 v6 独立固定信任根；显式授权来源，禁止运行时采样改签。"""
+
+SOURCE_PINS: dict[str, tuple[int, str]] = {'docs/plans/q60-body-verifier-20261126/i0-2-report.md': (22404,
+                                                          '334fda32ed190cab6e8ff2cd419aa44c00390a069fb115cb2794fae23d02cb7b'),
+ 'docs/plans/q60-formal-20261125/body-order-f0-provided-v1.json': (65724138,
+                                                                   'c0a52a055903988b4011626b1a0f734f605f47bdf6a983916e282a80f6104680'),
+ 'docs/plans/q60-formal-20261125/dependency-closed-run-v6.json': (96907251,
+                                                                  'ecceed31ebbac60547a525162006757117ae2006ebbeacef1f4b70e8110c4c16'),
+ 'docs/plans/q60-formal-20261125/install-order-f0-provided-v1.json': (33696952,
+                                                                      '21a2166bcc9c3b5166137431469ffdeb60553d9bb2c39055be31e0aaa9573bd8'),
+ 'docs/plans/q60-formal-20261125/runtime-obligations-v5-README.md': (5923,
+                                                                     'bfd4957864e270099f583793118d7b6d17bd9774b675e05dd3d76803265f7688'),
+ 'docs/plans/q60-formal-20261125/runtime-obligations-v5.json': (4202177,
+                                                                'c2ac68683a8f492cd77d278e924ca91fff2ee3275927ba5aee8100255ee0feb4'),
+ 'tests/cli/workspace_migrations/test_q60_body_provenance_i2.py': (5715,
+                                                                   '30a40fd5d2d1557506ac8b08785c8b23201bcdb3edd2c0f0a98a0ad0a21b0b39'),
+ 'tests/integration/investment/test_b0_q60_body_provenance_i2.py': (12379,
+                                                                    'cc468f47dbe2c5b704260bc53294e0205e900bc8c839198138688e5de9c43a8f'),
+ 'utils/q60_body_calls.py': (27465,
+                             'bb9e999c225c635475ee8d631e3982f19b593d00dc76e482e9d5585622c9e5d2'),
+ 'utils/q60_body_pg_analysis_2.py': (66044,
+                                     '33cc1540f83a5de32df5e4c79dfd5ad53d53bd47bf5f1752cbcba69c09fc69a0'),
+ 'utils/q60_body_relational.py': (44541,
+                                  'cf1cd6a2a3799622ebf52d363a037ae647234570eb5792469cf89c2f745cc1b0'),
+ 'utils/q60_runtime_obligations_v6.py': (8084,
+                                         'b5d8801b6b73d97355d907e24c88913d6ca3dcdb6f583fed0a4f53ab8f222d24')}
+PREDECESSOR_PINS: dict[str, tuple[int, str]] = {'utils/q60_body_calls.py': (22436,
+                             '274dee677d53d9abde499f7e8f393608758b80bc308e6168acf7ac5573480ad9'),
+ 'utils/q60_body_pg_analysis_2.py': (64506,
+                                     '3c5a94005c7f012bf052b59f5a810c504b11b92f08f846267c6e0c995c47e707'),
+ 'utils/q60_body_relational.py': (38494,
+                                  '9266c3781ec9d9921c7c5f544fb37624a096981aff71b94b3adb5e0c40873d43')}
+REPORT_SHA256 = "f26da6a90f4ee13da08d00d015afcc3542fc50c3fdd2a7672c6d9a4178988bc6"
