@@ -1,0 +1,40 @@
+{
+  "allowed_catalog_delta": null,
+  "allowed_catalog_delta_status": "尚未独立签发；观察差集不自动成为允许差集",
+  "category": "控制",
+  "guard_adjacency_verified": false,
+  "guard_chain": [],
+  "id": "a100:s0003",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "callee_closure",
+    "exact_catalog_delta",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "probe": null,
+  "reason": "目录修改/动态派生或尚未建模控制流；必须逐项固定展开动作与允许差集。扩展 a100:s0003 仅验部署前置，不能运行 CREATE EXTENSION。 运行证据未核实。缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009"
+  ],
+  "source": {
+    "asset_bytes": 12840,
+    "asset_sha256": "4f9c8d8d31d677cae08e5e275c7710c7841469f9194a9e5f057ceab7ac7c4c70",
+    "kind": "original_byte_selector",
+    "selector": [
+      359,
+      426
+    ],
+    "sha256": "aeeb9c574430075156224e25a5b2d1c531e943999e42cba047dd05db4f5ef1fe",
+    "source": "docs/plans/shadow-execution-owner-20261114/ineligible-checkpoints.sql"
+  },
+  "source_sha256": "aeeb9c574430075156224e25a5b2d1c531e943999e42cba047dd05db4f5ef1fe",
+  "status": "待交付",
+  "target": "unresolved:a100:s0003"
+}

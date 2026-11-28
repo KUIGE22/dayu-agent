@@ -1,0 +1,149 @@
+{
+  "M1_M2_M3": "closed in independent final82f504...",
+  "actual_validation": {
+    "codec": "r2actual444pass/strict3/551of551lines40of40branches,unchanged",
+    "current_harness": "r4actual23pass/strict4/355of371lines64of78branches",
+    "no_codec444_rerun_for_tool_only_changes": true
+  },
+  "baseline": "3456a5b55134a95eb8169c41787e6009d8c574be",
+  "created_utc": "2026-11-22T12:48:49.256286+00:00",
+  "creation": {
+    "before_body_flags": 64,
+    "initial_flags": 0,
+    "pid": 48338
+  },
+  "full_goal_complete": false,
+  "gate": "accepted-slice-pending-aggregate",
+  "historical_harnesses": "Original r2/r3 executed sources and failed reviews preserved as history, not currentqualifiedtool.",
+  "kind": "controller-accepted-O20-F-S0a-whole-source-slice",
+  "open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "remaining": [
+    "postcommit aggregate review",
+    "S0b filesystem component",
+    "G1 trusted source delivery",
+    "G2 actual origin closure/export ABI",
+    "G3 formal deployment profile",
+    "O20 fourwrites/Q32/full samecohort acceptance"
+  ],
+  "runtime_or_S0b_or_source_qualification_go": false,
+  "scope": "Private candidate pure codec and evidence harness only; not independent F filesystem store or authenticated history loader.",
+  "source_and_artifact_current_guard": [
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/dayu/services/internal/o20_f_ipc_codec.py",
+      "sha256": "b0182aea3c20e6e72496fc76b987be013cb615d9335c6521d72559b996efa892",
+      "stat9": {
+        "st_ctime_ns": 1795347922897671784,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106162529,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795347922897658200,
+        "st_nlink": 1,
+        "st_size": 37046,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/tests/services/test_o20_f_ipc_codec.py",
+      "sha256": "ed42155a914c5ec9c966b87826d55ab75260ea816a7973a42bc46a9a428231c0",
+      "stat9": {
+        "st_ctime_ns": 1795347922897994743,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106162530,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795347922897983035,
+        "st_nlink": 1,
+        "st_size": 29894,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/workspace/tmp/o20-f-s0a-harness-context-fix-r4-20261122/validation_harness_r4.py",
+      "sha256": "dc0ed09721ad5dc53e2564df401e74985d9657278f02480741f17b1c676b7947",
+      "stat9": {
+        "st_ctime_ns": 1795350914625329838,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106204560,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795350914625321047,
+        "st_nlink": 1,
+        "st_size": 20802,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/workspace/tmp/o20-f-s0a-harness-context-fix-r4-20261122/test_validation_harness_r4.py",
+      "sha256": "c8c67df3c2a7f0d4745c2851404ef4377a35c1550b202f4af7fa28f2cb13d1fa",
+      "stat9": {
+        "st_ctime_ns": 1795350914625640755,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106204561,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795350914625632921,
+        "st_nlink": 1,
+        "st_size": 18284,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/docs/reviews/o20-independent-f-20261122/r2-s0a-final-inputs.json",
+      "sha256": "701fe23ddf8fbcf1789dd63dd7be4cd163e3114e78325764d95c784f07c063d9",
+      "stat9": {
+        "st_ctime_ns": 1795347960927973542,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106162626,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795347960927965876,
+        "st_nlink": 1,
+        "st_size": 7263,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/docs/reviews/o20-independent-f-20261122/r4-harness-final-inputs.json",
+      "sha256": "8fccfad9628e301aa1b4961e75eedf70d6511e6abccff8ff42456270ffb20af2",
+      "stat9": {
+        "st_ctime_ns": 1795350993167116207,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106204756,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795350993167109165,
+        "st_nlink": 1,
+        "st_size": 10995,
+        "st_uid": 501
+      }
+    },
+    {
+      "flags": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/docs/reviews/o20-independent-f-20261122/r4-harness-code-rereview-r4.md",
+      "sha256": "82f504755eda0bfebff06f515a6d447589a7f2804430a5f01e5461e466abf21e",
+      "stat9": {
+        "st_ctime_ns": 1795351656131518298,
+        "st_dev": 16777232,
+        "st_gid": 20,
+        "st_ino": 106205726,
+        "st_mode": 33060,
+        "st_mtime_ns": 1795351656131503172,
+        "st_nlink": 1,
+        "st_size": 11137,
+        "st_uid": 501
+      }
+    }
+  ],
+  "worktree": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122"
+}

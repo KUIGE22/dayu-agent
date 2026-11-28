@@ -1,0 +1,67 @@
+{
+  "schema": "dayu.slice-implementation-artifact",
+  "version": 1,
+  "at": "2026-10-20T21:50:47.924977+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "gate": "code review",
+  "status": "candidate frozen; Root validation and independent A/B pending",
+  "approved_plan": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-plan-v3.md",
+    "sha256": "6d97bb821798f9c66c189dce68993d083d517b849c0b3bebbdcaf0c001f347ff"
+  },
+  "HEAD": "18108a2ab9e09769f27c033fb99004b2bfc5d788",
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "bytes": 47625,
+      "sha256": "ccc59d745d398fa3ac7b78614fa577be58f46bc895cdd97d8a0bf25581cf87e9"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "bytes": 23487,
+      "sha256": "cc0d0b9f1cdd75d0576b935cfd4ae6cc4ed2b9e114ac2fb4b05cd1b801aa1464"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "bytes": 59168,
+      "sha256": "87e1bac1c8b758ed4f35834de13163546e53ad360d55b64cd199143579da9511"
+    }
+  },
+  "old_working_baselines": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk",
+  "Root_tmp": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7",
+  "author": "/root/resource_adapter_current_fast",
+  "author_report": {
+    "tests": 94,
+    "pyright": [
+      0,
+      0,
+      0
+    ],
+    "Ruff": "pass",
+    "combined_coverage": {
+      "s3_file_store": 84.0678,
+      "s3_native_versions": 82.36776
+    },
+    "coverage_source": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-resource/coverage.json",
+    "test_s3_file_store_unchanged": true
+  },
+  "implemented_plan_items": [
+    "Explicit native client configuration with same-caller credentials and own lifecycle.",
+    "Native PUT/COPY immutable versions and retention.",
+    "Bounded exact-version reader consuming one preissued reservation.",
+    "Actual SDK loopback single-request faults and legacy S3 regression."
+  ],
+  "docs_decision": "Root updates Fins/tests README only after independent tests; not yet done.",
+  "plan_gaps": "none reported by author; pending independent review",
+  "residual_risk_classification": {
+    "native_MinIO": "S5 real isolated provider lane not executed",
+    "actual_Fins_repository_wiring": "S4b/S4c pending",
+    "metadata_and_migration_fence": "S3a/S3b pending",
+    "full_quant_authority_and_business_loop": "later original-goal work units remain open",
+    "preexisting_dirty_files": "S2 increment must be staged separately from original working baseline; no unrelated baseline staged."
+  },
+  "no_real_provider_DB_Docker_or_Git_mutations_by_worker": true,
+  "completion": "Author stopped; no advance to S3a"
+}

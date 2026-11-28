@@ -100,6 +100,9 @@ direct operation 的公共命令/事件/结果契约定义在 [../contracts/fins
 - `execute(command)`
 - `get_processor_registry()`
 - `get_tool_service()`
+- `resolve_evidence_locator(request)`
+- `validate_evidence_locator(locator)`
+- `read_citation_projection(locator)`
 - `build_ingestion_service_factory()`
 - `get_ingestion_manager_key()`
 - `list_source_filings(ticker)`
@@ -109,6 +112,8 @@ direct operation 的公共命令/事件/结果契约定义在 [../contracts/fins
 其中：
 - `execute(command)` 用于 direct operation
 - `get_tool_service()` 用于 Agent augmentation 的读工具注入
+- `resolve_evidence_locator` / `validate_evidence_locator` / `read_citation_projection`
+  用于 evidence locator 的解析、验证与 citation 读取，语义详见 §3.3
 - `build_ingestion_service_factory()` / `get_ingestion_manager_key()` 用于长事务工具注入
 - `list_source_filings(ticker)` 返回 `list[FilingSummary]`，用于上层读取 source 财报摘要（不承载 UI 渲染副作用）
 - 公司信息接口用于 Service 辅助查询
@@ -138,6 +143,40 @@ direct operation 的公共命令/事件/结果契约定义在 [../contracts/fins
 当前 direct operation 还要守住一条请求期边界：
 - `FinsService.submit()` 必须先调用 `FinsRuntime` 的同步 preflight，再创建 Host session 和 run 规格；像空 `ticker`、payload 类型不匹配、CLI 规范化失败、不支持流式执行的命令被设置 `stream=True` 这类请求级错误，必须在返回 `FinsSubmission` 之前抛出，不能先返回可执行句柄、再让后台流式消费阶段失败。
 - 对同步 `process_filing` / `process_material`，以及已支持取消协作的流式 `download` / `process` 这类 direct operation，`FinsService` 只能把 `Host` 提供的取消状态收敛成窄 `cancel_checker` 继续下传；取消真源仍归 `Host`，但 runtime / pipeline 必须在长事务阶段边界协作停止，不能等整个 direct operation 完成后才被动收口。
+
+### 3.3 Evidence Locator 与 citation projection
+
+Fins 持有唯一无路径的 evidence locator 与 canonical citation bytes。DTO、strict parser
+与 canonical JSON helper 的唯一 owner 是 `dayu/fins/domain/evidence_locator.py`：
+- `EvidenceLocatorRequest` / `EvidenceLocatorProjection` / `CitationProjection` 与
+  document / page / section / table_cell / xbrl_fact 五类 strict payload 全部为
+  `frozen=True, slots=True` dataclass；
+- `repository_id` 固定为逻辑公共仓储 namespace `dayu.fins.public.v1`，与 backend /
+  workspace path / tenant 无关，未知 repository id 一律 fail closed；
+- `parse_evidence_locator_request()` / `parse_evidence_locator_projection()` 双向拒绝
+  missing/unknown 字段、bool-as-int、空字符串、非 canonical ticker/document id、
+  非小写 64-hex SHA、NaN/Infinity 与未知 schema version；
+- `canonical_json_bytes()` 产出 UTF-8、sorted keys、compact separators 且
+  `allow_nan=False` 的 canonical JSON，`sha256_hex()` 计算小写 64-hex SHA；
+  任何 DTO / citation / 错误输出都不得包含 workspace path、URI、bucket/key 或
+  storage handle。
+
+对外接口固定为三个同名方法，`FinsService` 只委托已注入的 runtime：
+
+- `FinsRuntimeProtocol.resolve_evidence_locator(request) -> EvidenceLocatorProjection`
+- `FinsRuntimeProtocol.validate_evidence_locator(locator) -> None`
+- `FinsRuntimeProtocol.read_citation_projection(locator) -> CitationProjection`
+
+evidence 读取的调用路径固定为：exact/counterpart source identity preflight ->
+fresh request-scoped `FinsToolService` 读取（绝不复用共享 tool cache）-> canonical
+fragment bytes -> postflight double-read。source bytes 唯一来源是
+`get_primary_source(...).open()`，可选 `get_primary_file(...).sha256` 只做相等校验；
+`source_fingerprint` 只读当前 ingestion 写入 source meta 的 lower-64-hex 字段；
+processed 片段额外闭合 `source_document_version` / `source_fingerprint` /
+`reprocess_required` / `source_kind`。同一 ticker/document_id 同时存在 filing 与
+material 时一律以 `ambiguous_source_identity` fail closed；读取期间 owner 状态或
+primary bytes 漂移也一律拒绝。processed citation bytes 只编码计划规定的 evidence
+fragment 字段，剥离一切 tool wrapper / citation / 路径信息。
 
 ## 4. Agent 路径中的 Fins
 
@@ -548,7 +587,7 @@ python utils/retriage_active_6k_filings.py --base workspace --tickers ALC,ASM,NV
 - `_classify_6k_text()` 的年报排除信号必须继续保持“上下文优先”而不是词面一票否决：像 `annual report`、`annual financial statements`、`annual general meeting` 这类字样若只是中报附注或治理章节里的引用，不能压过同源可见的 `interim report`、`unaudited condensed consolidated statements`、`June quarter financial results` 等强季度财报信号。
 - SEC 规则诊断与 reject 样本读取也必须继续走仓储协议：active source doc 通过 source 仓储读取，`.rejections/` 样本通过 filing maintenance 仓储读取；上层禁止自行拼接 `portfolio/{ticker}/filings` 路径。
 - 源文档读取必须继续经过 `company/source/processed/blob` 窄仓储协作完成；上层只能通过源文档仓储拿 `handle/meta/source`，不能绕过仓储自己拼文件路径。
-- `ground_truth_baseline.py`、`score_sec_ci.py`、`score_docling_ci.py` 这类离线基线/评分工具同样属于这条边界：processed 文档发现必须通过 `ProcessedDocumentRepositoryProtocol`，snapshot 文件枚举与字节读取必须通过 `DocumentBlobRepositoryProtocol`；不能再直接扫描 `workspace/portfolio/{ticker}/processed/*` 或按路径打开 `tool_snapshot_*.json`。
+- `ground_truth_baseline.py`、`score_sec_ci.py`、`score_docling_ci.py` 这类离线基线/评分工具同样属于这条边界：processed 文档发现和 `tool_snapshot_meta.json` 控制 metadata 必须通过 `ProcessedDocumentRepositoryProtocol`，snapshot body 枚举与字节读取必须通过 `DocumentBlobRepositoryProtocol`；不能再直接扫描 `workspace/portfolio/{ticker}/processed/*` 或按路径打开 `tool_snapshot_*.json`。
 - `score_sec_ci.py` 还要继续守住两层评分语义：active source filing 缺少 processed，或 processed 文档缺少/破坏 `tool_snapshot_meta.json` 时，必须记为 completeness hard gate 失败；其它 `tool_snapshot_*.json` 缺失则只能把对应评分维度记 0 分，不能直接把整批评分流程抛异常中断。
 - `score_docling_ci.py` 是 CN/HK Docling 可喂性评分入口，只读取 `process --ci` 产出的现有 `tool_snapshot_*`，支持 active `filing` 与 `material`，按 `annual/semiannual/quarterly/material` profile 评分；profile 可维护中文与繁中文财报标题同义词（如财务报表注释/說明、業務回顧、財務狀況報表、損益及其他全面收入），但 financial profile 只放明确章节或表名，不能仅凭 `淨利息收入`、`手续费及佣金收入`、`营业收入` 这类行项目判定三大表存在；不能通过放松阈值、权重或 hard gate 规则刷分；坏 `tool_snapshot_meta.json` 进入 completeness hard gate，其它工具快照缺失只影响对应维度，不得把 CN/HK 规则塞回 SEC scorer。
 - `financial_enhancer.py` 是 fins 层表格金融语义增强真源；`FinsDoclingProcessor` 可在不修改 engine `DoclingProcessor` 的前提下，从 Docling 表体同源证据推断三大报表语义 caption，例如港股表体里的 `經營活動現金流量 / 投資活動現金流量 / 融資活動現金流量`、`本公司權益持有人應佔權益 / 權益總額 / 負債總額`，让 `list_tables/get_table` 快照暴露可 grounding 的财报表语义。
@@ -557,7 +596,178 @@ python utils/retriage_active_6k_filings.py --base workspace --tickers ALC,ASM,NV
 - `blob` 仓储只负责文件枚举、字节读写与文件对象落盘；凡是需要返回 `Source` 或物化本地路径的流程，必须走 `SourceDocumentRepositoryProtocol`，不能在 blob 仓储协议上临时补 source 能力。
 - Docling 上传链路若需要访问第三方 stub 未声明但运行时存在的字段，必须把适配逻辑收口在 pipeline 单点 helper，不要把第三方具体字段要求向 Tool Service、Processor 或上层调用方扩散。
 
-## 8. 代码阅读顺序
+## 8. S3-compatible blob 仓储（S14-CTRL）
+
+生产模式（`PlatformDeploymentProfile.PRODUCTION` 且配置 `object_storage_env`）下，Fins
+仓储把 **bytes 与 metadata 分离**：
+
+- **S3 是 authoritative blob bytes 真源**（source / rejected / tool_snapshot body /
+  processed body JSON 等字节）。`tool_snapshot_meta.json` 由 processed repository 本地持有，
+  不属于 body inventory 或普通 blob PUT/GET/DELETE。FS 承载 metadata / manifest / journal 目录结构，
+  workspace 内不得出现 blob bytes 副本；禁止本地 bytes fallback 与双写。
+- **字节路径矩阵**：`store_file`/`store_rejected_filing_file` 走 FileStore staging；
+  `get_source`/`read_file_bytes`/`list_entries`/`read_rejected_filing_file_bytes` 经
+  FileStore；`has_filing_xbrl_instance` 经 `list_objects`；processor 与 evidence 读取经
+  FileStore-backed `Source`（`store_source.py`，SHA 校验在 `open()`/`get_object` 内）。
+- **final key 唯一复用 `_build_store_key`**：`{TICKER}/filings/{document_id}/{filename}`、
+  `{TICKER}/materials/{document_id}/{filename}`、`{TICKER}/processed/{document_id}/{filename}`、
+  rejected 为 `{TICKER}/filings/.rejections/{document_id}/{filename}`；`FileObjectMeta.uri`
+  为 `s3://{bucket}/{key}`，仅留在 Fins owner metadata（S14-CTRL-03）。
+
+### 8.1 对象存储 settings 与 secret boundary（S14-CTRL-02）
+
+- `PlatformSettings.object_storage_env` 只保存环境变量名称；仅 production + enabled 时
+  startup 才解析该名称指向的 UTF-8 strict JSON（精确键：`backend="s3"`、
+  `endpoint_url`、`region`、`bucket`、`access_key_env`、`secret_key_env`），
+  development/in-memory 与 platform-disabled 路径完全忽略并继续使用 FS。
+- `endpoint_url` 只允许 `https://`；`http://` 只允许 loopback（真实 MinIO integration）。
+  client 固定 path-style addressing，不读取 ambient credential chain / EC2 metadata。
+- 错误消息只输出固定字段名与规则，绝不回显 secret 值。
+
+### 8.2 startup 顺序与资源生命周期（S14-CTRL-05）
+
+固定顺序：load settings → resolve paths（只读）→ S3 admission（parse + 读 credentials +
+唯一 `S3FileStore` + `head_bucket` fail-fast）→ 单 writer lease（非阻塞 flock，
+`writer_lease.py`，第二持有者 fail-fast）→ `build_fs_repository_set(file_store=store)`
+（触发唯一一次 `ensure_batch_recovery`）→ provider → composition → HostStore →
+`DefaultFinsRuntime.create(workspace_root, repository_set=repository_set, ...)`
+（只收 `repository_set`，不接受 `file_store`）→ `build_fins_toolset_registrars(fins_runtime)`
+→ `Host(..., toolset_registrar_overrides=...)`。任一 S3 失败时 provider / workspace /
+HostStore / runtime / Host 均未被调用，已建资源确定性释放，错误消息不含 endpoint /
+bucket / credential。shutdown 由 `PreparedHostRuntimeDependencies` 独占关闭 writer lease
+与 `S3FileStore`（exact-once atexit）。
+
+### 8.3 remote-op journal、commit ordering 与幂等恢复（S14-CTRL-04）
+
+- 每个 S3 写操作 = 一个 FS batch token；remote journal 位于
+  `.dayu/remote_ops/{operation_id}.json`（独立 atomic JSON helper），顶层 `phase` 只表达
+  batch/meta 阶段（`staged -> metadata_committed -> cleanup_done`，旁路 `rolled_back` 与
+  `cleanup_pending`），字节进度由 per-target `publish_state`（`staged|final_verified`）与
+  `delete_state`（`pending|remote_deleted`）独立表达。
+- `begin_batch` 的 copytree 在 S3 模式只复制 FS metadata/manifest/journal tree（blob
+  bytes 不在本地、不参与 copytree）；FS staging 缺损/损坏 => fail closed，保留 journal
+  与远端 objects 供人工恢复。
+- `store_file`/`store_rejected_filing_file` 必须已有该 ticker 的 active explicit
+  BatchToken，否则稳定抛 `s3_write_requires_batch`；有 token 时只做远端 staging
+  （`.dayu-staging/{operation_id}/{sha256}`）+ journal `action=publish`，final 发布只发生在
+  `commit_batch`。
+- `commit_batch` 顺序：逐 publish target CopyObject 发布（copy 后立即原子持久
+  `final_verified`；模糊时以 head final digest/size 幂等判定）→ 逐 delete target head 验证
+  （drift/缺失在 FS swap 前 abort fail closed）→ FS metadata swap → 顶层
+  `metadata_committed` → bounded 清理（删 staging keys + 幂等远端 delete）；
+  post-commit delete 失败 => 操作成功 + `cleanup_pending`，startup recovery 重试。
+- recovery 只在 startup `ensure_batch_recovery` 重放：逐 target / 逐 action 独立判定，
+  publish 以期望 digest/size 为真值（相等置 verified、staging 存在则补发布、缺失 fail
+  closed），delete 在 `metadata_committed` 后收敛远端删除（缺失=幂等 cleaned）、仍
+  `staged` 时 head 验证后 roll-forward；任何路径禁止先删 remote、禁止 prefix sweep。
+- journal 文件名身份与 payload 身份绑定（S14-RR-01）：`read_journal` 把文件名
+  operation id 作为期望身份传入严格 parser，payload `operation_id` 必须精确相等，且
+  每个 publish target 的 `staging_key` 必须属于 `.dayu-staging/{operation_id}/`
+  命名空间；任一不一致都视为存在但损坏的 journal，startup 在**任何远端 publish/delete
+  与 FS swap 之前**稳定 fail closed，保留原 journal、FS batch staging 与远端
+  staging/final bytes 供人工恢复。
+
+### 8.4 BatchAdmission 分类与 mutation 表（S14-CTRL-12）
+
+`_execute_with_auto_batch` 每个调用点必须显式传 `BatchAdmission` 分类：
+
+- `EXPLICIT_REQUIRED`（`store_file`/`store_rejected_filing_file`/`delete_entry`）：S3 模式
+  无 active same-core token 即稳定抛 `s3_write_requires_batch`，零 auto-begin；
+- `AUTO_ATOMIC_ALLOWED`（company upsert、clear/reset/stale cleanup、registry save、
+  processed CRUD、`replace_source_meta` 等完整单-repository 原子语义单元）：S3 模式无
+  token 时至多自建一个短内部 batch；有同-core active token 一律复用；
+- FS/local 模式保留 auto-begin；模式判定用 `isinstance(file_store, _StagedFileStore)`，
+  不靠类型猜测或动态属性。completeness gate（`test_batch_admission_classification.py`）
+  用 AST 枚举 storage core 全部 `_execute_with_auto_batch` 调用点与全部公开写入口，
+  与分类表一一对应，抓直接 put/delete/write-json+manifest 绕过。
+
+### 8.5 同-core batch 传播与七条 producer 边界（S14-CTRL-12）
+
+`DefaultFinsRuntime` 从同一 `_FsRepositorySet` 构造唯一 `FsBatchingRepository` 与共享
+`CnPreparationGate`，沿真实 callgraph 显式传递：`_build_pipeline_for_ticker` /
+`build_ingestion_service_factory` → `_build_pipeline` / `ingestion.factory` →
+`get_pipeline_from_normalized_ticker` → `SecPipeline`/`CnPipeline`（构造器 keyword-only
+`batching_repository`/`preparation_gate`），再经 host protocols 进入七条 producer 的
+per-filing / per-document / per-ticker 显式 begin/commit/rollback：SEC active filing 与
+rejected artifact（共享 per-filing batch）、CN filing（三段边界）、Docling upload、
+tool snapshot、rejected rescue、rejected retriage。禁止第二 `FsBatchingRepository`、
+global cache、wrapper；Host/Agent/tool contract 不见 repository/core/gate。
+
+### 8.6 网络边界契约与 per-filing terminal 状态机（S14-CTRL-12）
+
+- **阶段 A**（provider download/request）唯一 hard bounded：`provider_download_timeout_seconds`
+  （keyword-only，模块级有限正数默认）只约束阶段 A；超时 => 零 begin（无 token、零 publish）。
+- **阶段 B**（CN preparation：`pdf_path.read_bytes` 与默认/注入 Docling converter）明确不
+  纳入 hard timeout、不承诺可中断/最终有限结束；worker 只接收 immutable/path input、零
+  repo/batch/token 句柄，late result 零写入，外层取消仅观测。
+- **阶段 C**（repository transaction）：阶段 A/B 成功 + cancellation fence（仅
+  cancel_checker）后才 begin 同-core explicit batch，blob/meta 写都在短事务窗口内；
+  阶段 C 无独立 hard duration timeout；commit 前再查 cancel_checker；commit-start 前失败/
+  取消 rollback、commit-start 后只按 journal/recovery 收敛。
+- **per-filing terminal 状态机**：SEC `run_download_stream_impl` / CN 单 filing 流消费
+  single-filing events——只有恰好一个 `FILING_COMPLETED`（含 skip）且 pre-commit fence
+  通过才 commit；`FILING_FAILED` 正常 return、缺/重复/矛盾 terminal、`CancelledError`、
+  `TimeoutError`、其它 exception 均 rollback 同一 token；外部 event 与既有 continue/stop
+  语义不变。
+- **CN to_thread 三段边界**：`asyncio.timeout` 只取消 outer task；阶段 B 后台 work 仅观测
+  （warning/metrics），不声称终止、不宣称回收 worker；后续 filing 只在容量可用时可启动。
+- **临时 PDF owner**：`_read_and_unlink_temp_pdf(path, module)` 的 worker `finally` 幂等
+  unlink（`{tempdir}/dayu_cn_downloads/cninfo_*.pdf` 与
+  `dayu_hk_downloads/hkexnews_*.pdf`，`delete=False`）+ outer cancel best-effort unlink，
+  Docling 只接收已读 bytes；inner task / temp asset owner 与可选的容量 slot owner 分离
+  （S14-RR-02）：无论是否注入 `preparation_gate`（standalone/FS `CnPipeline` 允许
+  `None`），每个阶段 A/B 实际 inner future 都注册 late completion cleanup，outer
+  timeout/cancel 后由最后一个真实 inner 完成时回收 exact 临时 PDF；共享
+  `CnPreparationGate`（容量有限正数默认 1）slot 先于阶段 A provider 获取、跨阶段 A/B
+  实际 inner futures、最后 inner 真正完成才 release，每唯一 production runtime
+  文件/worker 上限 `<=` 容量；startup stale-temp sweep 只在 gate 未 admit 任何 work 时
+  持 exclusive cleanup lock 运行，只删 owned 且 mtime 早于有限 stale 阈值的 regular
+  非 symlink 文件，禁止广泛 temp sweep。
+
+### 8.7 destructive 状态机与 inventory contraction（S14-CTRL-13）
+
+- S3 模式 `delete_entry` 绝不直接 `file_store.delete_object(key)`：私有同-core
+  stage-delete helper 对每个要删 key 记录 final key + expected sha/size 为 journal
+  `action=delete`/`delete_state=pending`、只改 staging local；remote delete 只在 commit
+  的 post-swap cleanup 或 recovery 收敛；FS/local 保留本地删除。
+- destructive AUTO 方法（`reset_source_document`/`delete_processed`/
+  `clear_processed_documents`/`clear_filing_documents`/`cleanup_stale_filing_documents`）
+  从 old authoritative inventory 逐 key 复用同一 stage-delete helper 后只
+  rmtree/unlink staging；processed meta 显式持久化 authoritative `files` inventory；
+  `financials` present→None 与 source files shrink 必须 diff old/new inventory 并在
+  local swap 前 journal delete intents；commit 先 head 验证 delete target（drift/缺失在
+  swap 前 abort fail closed）再 swap 后幂等 delete；无 prefix sweep。
+
+### 8.8 单 writer 拓扑与 residual
+
+- production 固定单 Fins writer + 同一共享 workspace：`.dayu/fins_writer.lock` 非阻塞
+  flock（`writer_lease.py`），已有人持有即 fail-fast，绝不 last-writer-wins；
+  `PreparedHostRuntimeDependencies` 私有持有并 `close()` 幂等释放；跨主机共享 FS 视为
+  unsupported 且 fail closed（后续 durable job owner 提供跨主机互斥）。
+- 已知 residual：CN 阶段 B（read_bytes + Docling）为无界 CPU/IO 工作，占用执行单元容量
+  但不持有 token/batch/repository，由外层 cancel_checker 边界与 warning/metrics 观测；
+  后续 filing 只在 `CnPreparationGate` slot 可用时可启动；阶段 C 无独立 timeout，失败按
+  commit-start 前后语义收敛。
+
+### 8.9 测试
+
+- unit（`tests/fins/test_s3_*`、`test_remote_op_journal.py`、`test_writer_lease.py`、
+  `test_store_source.py`、`test_batch_mode_admission.py`、
+  `test_batch_admission_classification.py`、`test_destructive_inventory_contraction.py`、
+  `test_rebuild_staged_store.py`、`test_per_filing_terminal_state.py`、
+  `test_delete_entry_staged_delete.py`、`test_upload_overwrite_batch.py`、
+  `test_cn_to_thread_boundary.py`、`test_cn_temp_pdf_ownership.py`、
+  `test_runtime_batch_injection.py`）：narrow typed fake client / staged fake store；
+- integration（`tests/integration/investment/test_fins_s3_blob_repository_minio.py`）：
+  固定 multi-arch MinIO digest，`docker image inspect` 缺失时 hard fail 并打印手动 pull
+  命令；随机 container/bucket/credential + owner label，cleanup 有界（60 秒）；覆盖真实
+  roundtrip、SHA drift fail-closed、pagination/排序/staging 排除、两个 crash/restart
+  recovery 窗口、两个 writer lease 拒绝、startup production S3 / development FS 选择、
+  FS/S3 evidence bytes 逐字相同；
+- 运行：`python -m pytest tests/fins -q`；integration lane
+  `python -m pytest tests/integration/investment/test_fins_s3_blob_repository_minio.py -q`。
+
+## 9. 代码阅读顺序
 
 推荐从这里进入：
 
@@ -568,3 +778,50 @@ python utils/retriage_active_6k_filings.py --base workspace --tickers ALC,ASM,NV
 5. [processors/registry.py](processors/registry.py)
 6. [storage/repository_protocols.py](storage/repository_protocols.py)
 7. [storage/fs_source_document_repository.py](storage/fs_source_document_repository.py)
+
+## 文件历史记录基础组件
+
+[domain/file_history.py](domain/file_history.py) 提供文件版本引用、部署策略、版本记录、发布意图和操作状态的严格值类型，以及 policy/record 的 canonical UTF-8 编解码与域分离 SHA-256。文件原始字节、记录和策略分别校验各自的哈希。
+
+`NativeReadBudget` 为一次物理读取预留 `L+1` 字节和一个 attempt，并发行归属于该 budget 的一次性 reservation；`start`、`observe` 校验实际所属对象与累计读取范围。
+
+[storage/native_history_settings.py](storage/native_history_settings.py) 从显式环境映射解析 `DAYU_FINS_NATIVE_HISTORY` 和已解析的 S3 settings，生成 `NativeHistoryPolicy`。策略与记录编码使用固定 schema/version、exact keys、有限嵌套和完整重编码比对。
+
+[storage/native_history_records.py](storage/native_history_records.py) 的 `NativeHistoryRecordStore` 管理 `.dayu/fins_history/v1/<repository_uuid>/` 下的 policy/record。策略持久化后，记录按完整 durable policy 绑定，以同目录临时文件、hard-link create-once、文件和父目录 fsync 发布；相同 canonical bytes 幂等，冲突抛 `NativeHistoryConflict`。`create_directories=False` 构造读取实例；固定 UUID 路径的读取核对 regular file、UID、权限、有界 EOF 及关闭结果。
+
+这些基础 API 由显式 policy 构造的本地 storage 实例使用。当前运行时的 S3 发布、批次恢复与 Source 读取仍按前文的实际流程执行。
+
+
+## S3 原生版本能力
+
+[storage/s3_file_store.py](storage/s3_file_store.py) 的 `NativeVersionedFileStoreProtocol` 提供独立的原生版本能力。`S3FileStore.configure_native_history(policy, *, access_key, secret_key)` 校验 endpoint/region/bucket 和单对象上限，以显式凭据创建独立 client，并只读确认 bucket 已启用 versioning 与 Object Lock。普通 client 的重试配置保持既有行为；native client 使用一次总尝试、显式连接/读取 timeout 与公开 SDK event hook，抑制区域重定向和隐式 HEAD。两个实际 client 由同一个 store 释放。
+
+[storage/s3_native_versions.py](storage/s3_native_versions.py) 验证 operation owner 提供的本地原始 body，关闭验证流后重开并比对实际文件身份；PUT 携带 SHA-256 checksum 与 COMPLIANCE 截止时刻。COPY 固定 staging VersionId，校验实际目标版本和 CopySourceVersionId；版本发行后按确切版本核对保留期限。
+
+`read_publication_candidate` 接收精确 `NativeVersionReadSpec`、调用方已发行的同一 budget/reservation，入口拒绝宽于配置的预算，按更紧 chunk 读取原始 L 字节及一次 EOF probe，核 SHA、版本和 retention。Body 与 spool 清理完成后返回 bytes；失败不退款、不重新 reserve，也不回退 current key。
+
+该能力当前供显式配置的 storage 实例使用。文件 metadata 已显式存储并严格校验历史引用；批次 journal 的原生版本发布、Source 历史读取与生产 startup 尚未接入此能力。SDK event hook 的语义由本机真实 SDK loopback lane 验证，依赖升级时须重跑该 lane。
+
+
+## 工作区 schema fence 与写批次生命周期
+
+[storage/workspace_migration_fence.py](storage/workspace_migration_fence.py) 按 canonical workspace 管理共享句柄，以工作区根目录的 `.dayu-fins-schema.lock` 建立跨进程锁。锁文件以 no-follow、非阻塞 opener 打开，校验 regular file、当前 UID 和 0600；文件位于 `.dayu` 外。进程内共享引用复用同一个实际锁 owner，排他获取非阻塞，拒绝共享升级及活动获取/释放；OS I/O 在 registry/Condition mutex 外执行。
+
+五个 storage mixin 的写入口、三类 manifest upsert 与 recovery 在首次业务读前取得 SH。写 batch 从 begin 持有 SH，直到 journal、local/staging、ticker 和 schema 依次结束；自动批次与 standalone 路径采用同一保护。`create_directories=False` 的 core 构造不创建目录或读取业务 metadata。未知解锁/关闭结果保留 poisoned owner，在本进程固定拒绝新获取及重复 OS 清理。可控的单次捕获、分类或交接中断保留最早控制流异常的原实例，包括 GeneratorExit。
+
+该实现面向 macOS/Linux 的 POSIX 本地文件系统，本次实际跨进程验证在 macOS 执行。Windows Fins 在 bootstrap/业务效果前拒绝。fork 子进程使用继承的 manager、handle 或 active core 时，在继承 mutex/FD/业务访问前固定拒绝；独立 spawn/exec 新导入进程正常参与锁竞争。
+
+此锁保护写者与格式迁移的互斥；普通读操作的整体隔离不由本节提供。文件历史 metadata schema 与 init 的 null-only 迁移已接入；原生版本的批次发布与生产 startup 接入仍待后续阶段。
+
+
+## 文件清单格式与 processed snapshot 所有权
+
+[domain/file_metadata.py](domain/file_metadata.py) 统一验证 source/rejected 的 `files[]` 与 processed 的 `files`/`file_history`。每个源文件条目必须显式含 `native_history`；processed map 的键必须与 body 名单完全相同。空值合法，缺字段要求迁移，非法引用或清单固定拒绝。持久文件名须保持原有规范形式，按 casefold 唯一；读取不会改名或补字段。原有业务 JSON 字段保持原值，重复键、非有限数字及非法 UTF-8 字符串拒绝。
+
+[domain/processed_snapshot.py](domain/processed_snapshot.py) 持有统一的 snapshot header、工具名单与类型化发布请求。`ProcessedDocumentRepositoryProtocol.publish_processed_snapshot` 根据实际写出的 body metadata 发布完整清单，并维护 manifest；`ensure_processed_snapshot_manifest` 只复用已验证 metadata，不改写 body、引用或生成时间。`has_financials` 与 `has_xbrl` 使用同一投影。普通 processed 更新会使 snapshot header 失效并要求重新处理。
+
+`tool_snapshot_meta.json` 是 processed repository 的本地控制文件。导出器、SEC/CN 复用、基线和评分入口均从该仓储获取控制 metadata；body 继续经过 blob 仓储。processed 的控制文件名及其 casefold 等价名保留，local body 的符号链接与硬链接别名在效果前拒绝；显式 batch 同时检查原始 committed 与 staging 视图。source 中的同名普通文件仍按 source 角色处理。
+
+[../cli/workspace_migrations/fins_native_file_history.py](../cli/workspace_migrations/fins_native_file_history.py) 由 `dayu-cli init` 调度，在工作区 EX fence 内扫描 filings、materials、rejected 和 processed 的精确 metadata 路径。恢复目录须为空或缺席；先完成路径类型与 inode 别名预检，再补齐缺失的空引用字段。逐文件原子替换并保留权限，格式 marker 最后发布；已有 marker 不跳过扫描。失败可能留下已完成的文件前缀，重试会继续扫描，既有合法字段与未修改文件字节保持不变。迁移不调用 blob、生成版本 ID 或回填历史记录。
+
+当前非空历史引用的 body 读取以 `NOT_PUBLISHED` 拒绝，先于 current-key GET/stat；完整的历史发布、processed 文件对象水合与生产 startup 仍由后续阶段完成。

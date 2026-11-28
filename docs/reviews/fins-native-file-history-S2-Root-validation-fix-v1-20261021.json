@@ -1,0 +1,104 @@
+{
+  "schema": "dayu.Root-independent-validation",
+  "version": 1,
+  "at": "2026-10-20T22:19:42.663969+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "candidate": "fix-v1",
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "bytes": 49392,
+      "sha256": "a256d717b3da575d684298e64e0f5097fbddfb8b4c7a8804f5726acde5c4bfb6"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "bytes": 25439,
+      "sha256": "f26942766566fd4d412616628fa2d7f23612f43a082afe5128eeab2a14b3726d"
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "bytes": 46104,
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227"
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "bytes": 77992,
+      "sha256": "0168aa441119dca08795fbbd1f6ba1a74d6b6a91beeff8430f3830ffca8b47bd"
+    }
+  },
+  "tests": {
+    "passed": 115,
+    "seconds": 14.1,
+    "exit_code": 0,
+    "same_argv_as_v1_except_unique_coverage_paths": true,
+    "coverage_env": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-fix-v1.data"
+  },
+  "pyright": {
+    "exit_code": 0,
+    "diagnostics": [
+      0,
+      0,
+      0
+    ],
+    "same_four_file_argv_as_v1": true
+  },
+  "coverage": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "covered_lines": 400,
+      "num_statements": 462,
+      "percent_covered": 83.76623376623377,
+      "percent_covered_display": "84",
+      "missing_lines": 62,
+      "excluded_lines": 33,
+      "percent_statements_covered": 86.58008658008659,
+      "percent_statements_covered_display": "87",
+      "num_branches": 154,
+      "num_partial_branches": 34,
+      "covered_branches": 116,
+      "missing_branches": 38,
+      "percent_branches_covered": 75.32467532467533,
+      "percent_branches_covered_display": "75"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "covered_lines": 289,
+      "num_statements": 330,
+      "percent_covered": 84.51327433628319,
+      "percent_covered_display": "85",
+      "missing_lines": 41,
+      "excluded_lines": 3,
+      "percent_statements_covered": 87.57575757575758,
+      "percent_statements_covered_display": "88",
+      "num_branches": 122,
+      "num_partial_branches": 27,
+      "covered_branches": 93,
+      "missing_branches": 29,
+      "percent_branches_covered": 76.22950819672131,
+      "percent_branches_covered_display": "76"
+    }
+  },
+  "coverage_json": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-fix-v1.json",
+    "sha256": "4e77b53020dfc63f7c32aa4c92c5a3d597fa25b86bd7c43044c16ff65aee47b6"
+  },
+  "Root_probes": [
+    {
+      "case": "GET process-to-cleanup boundary",
+      "target": "read_native_version line332, second sequential top-level try",
+      "same_CancelledError_identity": true,
+      "Body_closed": false,
+      "spool_closed": false
+    },
+    {
+      "case": "local second stream before actual return",
+      "target": "_open_and_verify_body line427 after guard before return",
+      "same_CancelledError_identity": true,
+      "first_closed": true,
+      "second_closed": false
+    }
+  ],
+  "probe_cleanup": "All observed streams explicitly closed and temporary body removed after measurements.",
+  "acceptance": false,
+  "review_open_HML": [
+    0,
+    4,
+    1
+  ],
+  "source_fix_vs_required_oracle": "SDK mechanism, FIFO, budget and client-owner source repairs acknowledged; local ownership and GET still actual failures; missing boundary/wire/doc oracles remain."
+}

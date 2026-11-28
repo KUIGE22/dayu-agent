@@ -1,0 +1,19 @@
+{
+  "include": [
+    "../../o20-f-s0b-canonical-validation-r5-20261122/s0b_validation_controller.py",
+    "../../o20-f-s0b-canonical-validation-r5-20261122/binding_probe_r5.py",
+    "../binding_driver_r6.py",
+    "../../../../tests/services/test_o20_f_record_store.py",
+    "../../../../dayu/services/internal/o20_f_record_store.py",
+    "../../../../dayu/services/internal/o20_f_ipc_codec.py"
+  ],
+  "extraPaths": [
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/tests/services",
+    "/Users/wsk/workspace/dayu-agent/.venv/lib/python3.11/site-packages"
+  ],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.11",
+  "pythonPlatform": "Darwin"
+}

@@ -10,11 +10,30 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 from typing import NoReturn
+from uuid import UUID
 
-from dayu.cli.arguments import DayuCliArguments
+from dayu.cli.arguments import DayuCliArguments, PlatformWorkerQueue
 from dayu.execution.cli_execution_options import add_execution_option_arguments
 from dayu.redaction import RedactingArgumentParser
+
+_SAFE_PLATFORM_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+"""platform 进程标签允许的安全字符。"""
+
+_SAFE_PLATFORM_LABEL_FORBIDDEN_SUBSTRINGS = (
+    "://",
+    "password",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "authorization",
+)
+"""platform 进程标签禁止携带的 URL 与敏感形态。"""
+
+_MAX_PLATFORM_LABEL_LENGTH = 64
+"""platform 进程标签最大长度。"""
 
 
 class DayuCliArgumentParser(RedactingArgumentParser):
@@ -62,6 +81,54 @@ def _add_global_args(parser: argparse.ArgumentParser) -> None:
 
     _add_workspace_args(parser)
     _add_logging_args(parser)
+
+
+def _parse_canonical_tenant_id(value: str) -> str:
+    """解析 canonical、非零 tenant UUID。
+
+    Args:
+        value: ``--tenant-id`` 原始参数。
+
+    Returns:
+        与输入逐字相同的 canonical UUID 字符串。
+
+    Raises:
+        argparse.ArgumentTypeError: 参数不是 lowercase canonical UUID，
+            或者 UUID 为全零值时抛出；错误消息不回显原始值。
+    """
+
+    try:
+        parsed = UUID(value)
+    except (AttributeError, ValueError):
+        raise argparse.ArgumentTypeError("tenant-id 必须是规范非零 UUID") from None
+    if parsed.int == 0 or str(parsed) != value:
+        raise argparse.ArgumentTypeError("tenant-id 必须是规范非零 UUID")
+    return value
+
+
+def _parse_safe_platform_label(value: str) -> str:
+    """解析不含路径、URL、空白或敏感形态的 platform 进程标签。
+
+    Args:
+        value: ``--worker-id`` 或 ``--scheduler-id`` 原始参数。
+
+    Returns:
+        校验通过且保持原样的进程标签。
+
+    Raises:
+        argparse.ArgumentTypeError: 标签为空、过长、含非法字符或敏感
+            形态时抛出；错误消息不回显原始值。
+    """
+
+    lowered = value.lower()
+    if (
+        not value
+        or len(value) > _MAX_PLATFORM_LABEL_LENGTH
+        or any(character not in _SAFE_PLATFORM_LABEL_CHARS for character in value)
+        or any(marker in lowered for marker in _SAFE_PLATFORM_LABEL_FORBIDDEN_SUBSTRINGS)
+    ):
+        raise argparse.ArgumentTypeError("进程标识必须是安全标签")
+    return value
 
 
 def _add_workspace_args(parser: argparse.ArgumentParser) -> None:
@@ -277,6 +344,115 @@ def _add_reset_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
     """
 
     parser.add_argument("--reset", action="store_true", help=help_text)
+
+
+def _record_import_semantic_occurrence(
+    namespace: argparse.Namespace,
+    dest: str,
+    value: bool | str,
+) -> None:
+    """记录 import 语义参数的出现：首次写值，重复置 repeated 并递增 seen。
+
+    argparse 的普通 ``store``/``store_true`` action 对重复参数静默取
+    最后一个值或折叠为 ``True``，会掩盖 operator 的重复语义输入；本
+    辅助函数在首次出现时把 ``value`` 写入 ``dest``，后续出现只把
+    ``<dest>_repeated`` 置为 ``True`` 并把 ``<dest>_seen`` 计数递增，
+    由 ``run_init_command`` 统一做 fail-closed 语义 gate。
+
+    Args:
+        namespace: 参数命名空间。
+        dest: 目标字段名。
+        value: 首次出现时写入 ``dest`` 的值（无值开关为 ``True``，
+            带值参数为字符串值）。
+
+    Returns:
+        无。
+
+    Raises:
+        无。
+    """
+
+    seen = int(getattr(namespace, f"{dest}_seen", 0))
+    if seen:
+        setattr(namespace, f"{dest}_repeated", True)
+    else:
+        setattr(namespace, dest, value)
+    setattr(namespace, f"{dest}_seen", seen + 1)
+
+
+class _ImportSemanticFlag(argparse.Action):
+    """import mode 无值开关 action：首次出现写 ``True`` 并记录重复。
+
+    用于 ``--import-existing-workspace``。argparse 的普通
+    ``store_true`` action 会把重复开关静默折叠为 ``True``，掩盖
+    operator 的重复语义输入；本 action 首次出现写入 ``True``，后续
+    出现只记录 ``<dest>_repeated`` 与 ``<dest>_seen``。
+    """
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Sequence[str] | None,
+        option_string: str | None = None,
+    ) -> None:
+        """记录无值开关出现并检测重复出现。
+
+        Args:
+            parser: 当前解析器。
+            namespace: 参数命名空间。
+            values: 无值开关的解析值；本 action 不使用，恒为 ``[]``
+                或 ``None``。
+            option_string: 命中的选项字符串。
+
+        Returns:
+            无。
+
+        Raises:
+            无。
+        """
+
+        del parser, values, option_string
+        _record_import_semantic_occurrence(namespace, self.dest, True)
+
+
+class _ImportSemanticValue(argparse.Action):
+    """import mode 单字符串值参数 action：首次出现写值并记录重复。
+
+    用于 ``--import-manifest`` 与 ``--target-tenant-id``。首次出现时
+    把字符串值写入 ``dest``；后续出现只记录 ``<dest>_repeated`` 与
+    ``<dest>_seen``。解析器传入非字符串值时 fail closed，本 action
+    只接受单字符串值。
+    """
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[str] | None,
+        option_string: str | None = None,
+    ) -> None:
+        """记录单字符串值出现并检测重复出现。
+
+        Args:
+            parser: 当前解析器。
+            namespace: 参数命名空间。
+            values: 本次出现的值；只接受单字符串。
+            option_string: 命中的选项字符串。
+
+        Returns:
+            无。
+
+        Raises:
+            argparse.ArgumentError: 解析器传入非字符串值时抛出。
+        """
+
+        if not isinstance(values, str):
+            raise argparse.ArgumentError(
+                self,
+                f"{option_string or self.option_strings[0]} must be a single string value",
+            )
+        _record_import_semantic_occurrence(namespace, self.dest, values)
 
 
 def _add_ci_arg(parser: argparse.ArgumentParser) -> None:
@@ -1452,13 +1628,109 @@ def _create_parser() -> argparse.ArgumentParser:
         help_text="删除工作区下的 .dayu、config、assets 后重新初始化",
     )
     _add_overwrite_arg(init_parser, help_text="覆盖已有配置文件")
+    init_parser.add_argument(
+        "--import-existing-workspace",
+        dest="import_existing_workspace",
+        nargs=0,
+        default=False,
+        action=_ImportSemanticFlag,
+        help="显式导入旧 workspace 的 identity/locator（需 --import-manifest 与 --target-tenant-id）",
+    )
+    init_parser.add_argument(
+        "--import-manifest",
+        dest="import_manifest",
+        default=None,
+        action=_ImportSemanticValue,
+        help="strict operator manifest JSON 路径（必须位于 --base 指向的 source root 内）",
+    )
+    init_parser.add_argument(
+        "--target-tenant-id",
+        dest="target_tenant_id",
+        default=None,
+        action=_ImportSemanticValue,
+        help="目标租户 UUID（当前只能为 default organization）",
+    )
 
     _register_research_template_subcommands(subparsers)
 
     # 宿主管理子命令
     _register_host_subcommands(subparsers)
+    _register_platform_subcommands(subparsers)
 
     return parser
+
+
+def _register_platform_subcommands(
+    subparsers: argparse._SubParsersAction[DayuCliArgumentParser],
+) -> None:
+    """注册单租户 durable platform Worker/Scheduler 命令。
+
+    本函数只定义 argparse 结构，不导入 Host、Service、Redis 或 startup
+    runtime，从而保持顶层帮助与非法参数路径的冷启动边界。
+
+    Args:
+        subparsers: 顶层子命令注册器。
+
+    Returns:
+        无。
+
+    Raises:
+        无。
+    """
+
+    platform_parser = subparsers.add_parser(
+        "platform",
+        help="运行 durable platform Worker 或 Scheduler",
+    )
+    platform_parser.set_defaults(worker_id=None, scheduler_id=None)
+    platform_subparsers = platform_parser.add_subparsers(
+        dest="platform_action",
+        required=True,
+    )
+
+    worker_parser = platform_subparsers.add_parser(
+        "worker",
+        help="运行单租户 durable job Worker",
+    )
+    _add_global_args(worker_parser)
+    worker_parser.add_argument(
+        "--tenant-id",
+        required=True,
+        type=_parse_canonical_tenant_id,
+        help="外部 operator 已授权的 canonical tenant UUID",
+    )
+    worker_parser.add_argument(
+        "--worker-id",
+        type=_parse_safe_platform_label,
+        default=None,
+        help="安全 Worker 标签；缺省时生成 worker_<12hex>",
+    )
+    worker_parser.add_argument(
+        "--queue",
+        dest="platform_worker_queue",
+        type=PlatformWorkerQueue,
+        choices=tuple(PlatformWorkerQueue),
+        default=PlatformWorkerQueue.ORDINARY,
+        help="选择普通作业、影子执行、隔离研究续接或隔离影子结算队列",
+    )
+
+    scheduler_parser = platform_subparsers.add_parser(
+        "scheduler",
+        help="运行单租户 durable schedule Scheduler",
+    )
+    _add_global_args(scheduler_parser)
+    scheduler_parser.add_argument(
+        "--tenant-id",
+        required=True,
+        type=_parse_canonical_tenant_id,
+        help="外部 operator 已授权的 canonical tenant UUID",
+    )
+    scheduler_parser.add_argument(
+        "--scheduler-id",
+        type=_parse_safe_platform_label,
+        default=None,
+        help="安全 Scheduler 标签；缺省时生成 scheduler_<12hex>",
+    )
 
 
 def _register_research_template_subcommands(subparsers: argparse._SubParsersAction[DayuCliArgumentParser]) -> None:

@@ -992,3 +992,38 @@ python -m dayu.cli prompt "总结苹果风险" --ticker AAPL --model-name mimo-v
 - 本文档只描述当前存在的配置文件与字段。
 - 新增、删除、重命名配置字段后，应同步更新本文件。
 - 若某项配置同时存在包内默认值与 workspace 覆盖值，应在代码和文档中保持优先级口径一致。
+## 真人 shadow 决策的可选启动配置
+
+未提供任何 `DAYU_HUMAN_SESSION_*` 配置时，真人能力禁用；独立 preparation 返回显式 unavailable，普通平台组合不新增入口。
+任意真人配置出现后必须完整提供下表；缺失、空白、错误 provider、路由覆盖、角色复用或不同数据库目标均 fail closed。
+`PlatformSettings` 只记录启用状态和环境变量名，不保存秘密值。
+
+| 环境变量 | 当前用途 |
+| --- | --- |
+| `DAYU_HUMAN_SESSION_VERIFIER_DSN` | 独立 `dayu_human_session_verifier` 登录，必须与原 app 同库；不复用 app/bootstrap/recovery/relay |
+| `DAYU_HUMAN_SESSION_AUTHORITY_ID` | owner 选定的非零 authority UUID，与 provisioning 一致 |
+| `DAYU_HUMAN_SESSION_ISSUER` | 精确 HTTPS issuer，不归一化尾斜线 |
+| `DAYU_HUMAN_SESSION_AUDIENCE` | 唯一预期 audience |
+| `DAYU_HUMAN_SESSION_JWKS_URL` | 固定同源 HTTPS JWKS 地址，不从 token 获取 |
+| `DAYU_HUMAN_SESSION_ASSERTION_STATUS_URL` | 固定同源当前断言状态地址，部署方须确认支持所用断言类型 |
+| `DAYU_HUMAN_SESSION_CLIENT_ID` | 访问状态端点的独立 client 身份 |
+| `DAYU_HUMAN_SESSION_CLIENT_SECRET` | 状态端点 client secret，只在装配 HTTP client 时读取，不进入设置快照/错误 |
+
+算法固定 RS256，JWT 最多 16KiB，当前 JWKS/状态 JSON 最多 64KiB；每次验证新取数据，无缓存兜底。
+断言新鲜度仅按 `iat`：不得晚于当前时刻，且至多五分钟前签发；`exp-iat` 可以是一小时，历史登录 `auth_time` 不作为签发年龄。
+挑战最多五分钟，会话截止取 `exp` 和挑战截止的较早值；DB 在动作提交时重新校验原会话时效与撤销。verifier 与数据库必须维护时钟同步，未来时刻不加宽限。
+登记前会只读确认后端时刻已到达原 `verified_at`；小于等于250ms的时差最多等待500ms，较大或无法确认即拒绝。
+这不修改任何验证字段、不增加断言有效期，也不取消 SQL 的未来时刻检查。
+init 在原0008或经原 F0 协议完整核验的真正0010/I上独立安装 M3，不要求 Q60/Q68/Q69 已存在；
+原平台版本头不变，M3 版本表留在自身 schema。0010需要既有 `DAYU_PLATFORM_SCHEMA_AUTHORITY_ANCHOR_PATH`、
+真实 authority history、持久 attempt 与实库目录核验；缺失或漂移拒绝，不靠 head 字符串或补造回执接纳。
+真正登记/决策仍要求原 Q60 提供方可用。数据库函数缺对象报 `M3_Q60_NOT_INSTALLED`、权威漂移报
+`M3_Q60_AUTHORITY_MISMATCH`、完整输入/简报版本摘要不匹配报 `M3_BRIEF_TARGET_MISMATCH`，任何业务写入前拒绝。
+Python 仓储保持既有脱敏拒绝分类；普通启动只读准入，不自动迁移、补权限或预置 subject 映射。
+完整 Q60 提供方的正式安装仍是独立前置工作，不由 M3 迁移或诊断测试夹具代替。
+唯一 owner 通过 provisioning 仓储管理 `(issuer,sub)` 摘要与原 actor 的绑定；Service 不持有该 owner 能力。
+状态端点认证与 DSN 的签发、轮换和吊销归 deployment owner。代码没有 synthetic/普通 bearer 写入回退，也不声称 MFA 或用户在场。
+
+O20 仍使用已裁定的 `DAYU_O20_PROFILE_SCHEMA=DISABLED|B1|PREAL`，默认 `DISABLED`；
+`DAYU_O20_HOST_RELAY_DSN` 为独立 relay 配置，P-REAL 的 `DAYU_O20_PREAL_IDENTITY_FILE` 内容由 init 插件严格核验。
+这些安装配置不激活尚未完成的生产 O20 消费装配；M3 的启用由完整真人配置决定，不把 O20 profile 当作认证证明。

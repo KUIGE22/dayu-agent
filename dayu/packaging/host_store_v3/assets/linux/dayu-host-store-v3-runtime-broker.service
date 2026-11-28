@@ -1,0 +1,9 @@
+# X-Dayu-HostStore-V3-Request-Id: @REQUEST_ID@
+# X-Dayu-HostStore-V3-Request-SHA256: @REQUEST_SHA256@
+# X-Dayu-HostStore-V3-Deployment-Authority-SHA256: @DEPLOYMENT_AUTHORITY_SHA256@
+[Unit]
+Description=Dayu HostStore V3 runtime broker
+[Service]
+Type=simple
+ExecStart=@PYTHON_EXECUTABLE@ -I -m dayu.packaging.host_store_v3.runtime_broker --cutover-bootstrap --workspace-root @WORKSPACE_ROOT@
+Restart=on-failure

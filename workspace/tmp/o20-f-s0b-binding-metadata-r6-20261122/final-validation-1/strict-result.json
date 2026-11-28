@@ -1,0 +1,57 @@
+{
+  "name": "strict",
+  "actual_argv": [
+    "/Users/wsk/.hermes/node/bin/node",
+    "/Users/wsk/workspace/dayu-agent/.venv/lib/python3.11/site-packages/pyright/dist/index.js",
+    "--project",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/final-validation-1/pyrightconfig.json",
+    "--pythonpath",
+    "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+    "--outputjson"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "actual_PID": 70726,
+  "wait_rc": 0,
+  "env_whitelist": {
+    "HOME": "/Users/wsk",
+    "PATH": "/bin:/usr/bin",
+    "LANG": "C",
+    "PYTHONPATH": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services:/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "stdout": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/final-validation-1/strict.stdout",
+    "byte_count": 251,
+    "sha256": "b217c790bc8652165ff1bc831f7941278e5b52211169cce50901a1b4e93c4bf9",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437938,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 251,
+      "mtime_ns": 1795364047593304695,
+      "ctime_ns": 1795364047604015468,
+      "flags": 64
+    }
+  },
+  "stderr": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/final-validation-1/strict.stderr",
+    "byte_count": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437939,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 0,
+      "mtime_ns": 1795364046867018309,
+      "ctime_ns": 1795364047604304513,
+      "flags": 64
+    }
+  },
+  "raw_fsync_closed_before_parse": true
+}

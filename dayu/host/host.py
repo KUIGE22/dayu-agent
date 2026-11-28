@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, TypeVar, cast
 
 from dayu.contracts.agent_execution import ExecutionContract, ReplayHandle
 from dayu.contracts.agent_execution_serialization import deserialize_execution_contract_snapshot
-from dayu.contracts.events import AppEvent, AppResult
-from dayu.contracts.events import PublishedRunEventProtocol
+from dayu.contracts.events import AppEvent, AppResult, PublishedRunEventProtocol
 from dayu.contracts.execution_metadata import ExecutionDeliveryContext
 from dayu.contracts.infrastructure import ModelCatalogProtocol, WorkspaceResourcesProtocol
 from dayu.contracts.reply_outbox import ReplyOutboxRecord, ReplyOutboxState, ReplyOutboxSubmitRequest
 from dayu.contracts.run import RunCancelReason, RunRecord, RunState
 from dayu.contracts.session import SessionRecord, SessionSource, SessionState
-from dayu.execution.options import ResolvedExecutionOptions
+from dayu.contracts.toolset_registrar import ToolsetRegistrarProtocol
 from dayu.engine.tool_registry import ToolRegistry
+from dayu.execution.options import ResolvedExecutionOptions
+from dayu.host._datetime_utils import now_utc as _now_utc
 from dayu.host.concurrency import SQLiteConcurrencyGovernor
 from dayu.host.conversation_session_archive import ConversationSessionArchive
 from dayu.host.conversation_store import (
@@ -25,8 +27,7 @@ from dayu.host.conversation_store import (
     FileConversationSessionArchiveStore,
 )
 from dayu.host.executor import DefaultHostExecutor, should_delete_pending_turn_after_terminal_run
-from dayu.host.host_execution import HostExecutorProtocol, HostedRunContext, HostedRunSpec
-from dayu.host._datetime_utils import now_utc as _now_utc
+from dayu.host.host_execution import HostedRunContext, HostedRunSpec, HostExecutorProtocol
 from dayu.host.host_store import HostStore
 from dayu.host.lease import LeaseExpiredError
 from dayu.host.pending_turn_store import (
@@ -36,22 +37,19 @@ from dayu.host.pending_turn_store import (
     PendingTurnResumeConflictError,
     SQLitePendingConversationTurnStore,
 )
-from dayu.host.startup_preparation import (
-    DEFAULT_CANCELLATION_BRIDGE_FAILURE_GRACE_PERIOD_SECONDS,
-    DEFAULT_CANCELLATION_BRIDGE_POLL_INTERVAL_SECONDS,
-    DEFAULT_PENDING_TURN_RESUME_MAX_ATTEMPTS,
-    DEFAULT_PENDING_TURN_RETENTION_HOURS,
-)
 from dayu.host.prepared_turn import (
     PreparedAgentTurnSnapshot,
     deserialize_prepared_agent_turn_snapshot,
 )
-from dayu.host.reply_outbox_store import InMemoryReplyOutboxStore, SQLiteReplyOutboxStore
 from dayu.host.protocols import (
     ConcurrencyGovernorProtocol,
-    EventSubscription,
+    ConversationArchiveRevisionConflictError,
+    ConversationClearPartiallyAppliedError,
+    ConversationClearRejectedError,
+    ConversationClearStaleError,
     ConversationSessionDigest,
     ConversationSessionTurnExcerpt,
+    EventSubscription,
     LaneStatus,
     PendingConversationTurnStoreProtocol,
     PendingTurnSummary,
@@ -59,20 +57,22 @@ from dayu.host.protocols import (
     RunEventBusProtocol,
     RunRegistryProtocol,
     SessionRegistryProtocol,
-    SessionWriteBlockedError,
-    ConversationArchiveRevisionConflictError,
-    ConversationClearRejectedError,
-    ConversationClearStaleError,
-    ConversationClearPartiallyAppliedError,
     SessionStateTransitionError,
+    SessionWriteBlockedError,
 )
-from dayu.log import Log
+from dayu.host.reply_outbox_store import InMemoryReplyOutboxStore, SQLiteReplyOutboxStore
 from dayu.host.run_registry import SQLiteRunRegistry
-from dayu.process_liveness import current_owner_identity
 from dayu.host.scene_preparer import DefaultScenePreparer
 from dayu.host.session_registry import SQLiteSessionRegistry
+from dayu.host.startup_preparation import (
+    DEFAULT_CANCELLATION_BRIDGE_FAILURE_GRACE_PERIOD_SECONDS,
+    DEFAULT_CANCELLATION_BRIDGE_POLL_INTERVAL_SECONDS,
+    DEFAULT_PENDING_TURN_RESUME_MAX_ATTEMPTS,
+    DEFAULT_PENDING_TURN_RETENTION_HOURS,
+)
+from dayu.log import Log
+from dayu.process_liveness import current_owner_identity
 from dayu.workspace_paths import build_conversation_store_dir
-
 
 MODULE = "HOST"
 
@@ -248,6 +248,7 @@ class Host:
         pending_turn_store: PendingConversationTurnStoreProtocol | None = None,
         reply_outbox_store: ReplyOutboxStoreProtocol | None = None,
         archive_store: ConversationSessionArchiveStore | None = None,
+        toolset_registrar_overrides: Mapping[str, ToolsetRegistrarProtocol] | None = None,
     ) -> None:
         """初始化 Host。"""
 
@@ -308,6 +309,7 @@ class Host:
             cancellation_bridge_failure_grace_period_seconds=(
                 cancellation_bridge_failure_grace_period_seconds
             ),
+            toolset_registrar_overrides=toolset_registrar_overrides or {},
         )
         self._executor = executor or default_components._executor
         self._session_registry = session_registry or default_components._session_registry
@@ -612,6 +614,7 @@ class Host:
         *,
         resumed_pending_turn_id: str | None = None,
         resumed_pending_turn_lease_id: str | None = None,
+        reserved_run_id: str | None = None,
     ) -> AsyncIterator[AppEvent]:
         """托管一次 Agent 子执行并返回应用层事件流。
 
@@ -623,6 +626,10 @@ class Host:
             resumed_pending_turn_lease_id: resume 路径下 Host 端持有的
                 ``resume_lease_id``；executor 在 rebind / release 时必须原样回传，
                 双条件 CAS 失配会被识别为"已被接管"。非 resume 路径保持 ``None``。
+            reserved_run_id: 非空时以调用方保留的确定性身份先执行
+                ``ensure_reserved_run``；仅 ``created=True`` 才构造 Agent
+                与调用模型。``created=False`` 时抛
+                ``ReservedAgentRunExistsError``。
 
         Yields:
             应用层事件。
@@ -635,10 +642,19 @@ class Host:
             f"Host 启动 agent stream: service_name={execution_contract.service_name}, session_id={execution_contract.host_policy.session_key or ''}, scene_name={execution_contract.scene_name}",
             module=MODULE,
         )
+        if reserved_run_id is None:
+            async for event in self._executor.run_agent_stream(
+                execution_contract,
+                resumed_pending_turn_id=resumed_pending_turn_id,
+                resumed_pending_turn_lease_id=resumed_pending_turn_lease_id,
+            ):
+                yield event
+            return
         async for event in self._executor.run_agent_stream(
             execution_contract,
             resumed_pending_turn_id=resumed_pending_turn_id,
             resumed_pending_turn_lease_id=resumed_pending_turn_lease_id,
+            reserved_run_id=reserved_run_id,
         ):
             yield event
 
@@ -648,6 +664,7 @@ class Host:
         *,
         resumed_pending_turn_id: str | None = None,
         resumed_pending_turn_lease_id: str | None = None,
+        reserved_run_id: str | None = None,
     ) -> AsyncIterator[AppEvent]:
         """托管一次已完成 scene preparation 的 Agent 子执行。
 
@@ -659,6 +676,9 @@ class Host:
             resumed_pending_turn_lease_id: resume 路径下 Host 端持有的
                 ``resume_lease_id``；executor 在 rebind / release 时必须原样回传。
                 非 resume 路径保持 ``None``。
+            reserved_run_id: 非空时以调用方保留的确定性身份先执行
+                ``ensure_reserved_run``；仅 ``created=True`` 才恢复执行。
+                ``created=False`` 时抛 ``ReservedAgentRunExistsError``。
 
         Yields:
             应用层事件。
@@ -671,21 +691,36 @@ class Host:
             f"Host 启动 prepared turn stream: service_name={prepared_turn.service_name}, scene_name={prepared_turn.scene_name}",
             module=MODULE,
         )
+        if reserved_run_id is None:
+            async for event in self._executor.run_prepared_turn_stream(
+                prepared_turn,
+                resumed_pending_turn_id=resumed_pending_turn_id,
+                resumed_pending_turn_lease_id=resumed_pending_turn_lease_id,
+            ):
+                yield event
+            return
         async for event in self._executor.run_prepared_turn_stream(
             prepared_turn,
             resumed_pending_turn_id=resumed_pending_turn_id,
             resumed_pending_turn_lease_id=resumed_pending_turn_lease_id,
+            reserved_run_id=reserved_run_id,
         ):
             yield event
 
     async def run_agent_and_wait(
         self,
         execution_contract: ExecutionContract,
+        *,
+        reserved_run_id: str | None = None,
     ) -> AppResult:
         """托管一次 Agent 子执行并等待完整结果。
 
         Args:
             execution_contract: 已准备好的执行契约。
+            reserved_run_id: 非空时以调用方保留的确定性身份先执行
+                ``ensure_reserved_run``；仅 ``created=True`` 才构造 Agent
+                与调用模型。``created=False`` 时抛
+                ``ReservedAgentRunExistsError``。
 
         Returns:
             Agent 最终结果。
@@ -698,16 +733,26 @@ class Host:
             f"Host 启动 agent sync wait: service_name={execution_contract.service_name}, session_id={execution_contract.host_policy.session_key or ''}, scene_name={execution_contract.scene_name}",
             module=MODULE,
         )
-        return await self._executor.run_agent_and_wait(execution_contract)
+        if reserved_run_id is None:
+            return await self._executor.run_agent_and_wait(execution_contract)
+        return await self._executor.run_agent_and_wait(
+            execution_contract, reserved_run_id=reserved_run_id,
+        )
 
     async def run_agent_and_wait_replayable(
         self,
         execution_contract: ExecutionContract,
+        *,
+        reserved_run_id: str | None = None,
     ) -> tuple[AppResult, ReplayHandle]:
         """托管一次 Agent 子执行，并颁发可用于带历史回放的不透明句柄。
 
         Args:
             execution_contract: 已准备好的执行契约。
+            reserved_run_id: 非空时以调用方保留的确定性身份先执行
+                ``ensure_reserved_run``；仅 ``created=True`` 才构造 Agent
+                与调用模型。``created=False`` 时抛
+                ``ReservedAgentRunExistsError``。
 
         Returns:
             ``(AppResult, ReplayHandle)`` 二元组；``ReplayHandle`` 仅在颁发
@@ -723,7 +768,11 @@ class Host:
             f"scene_name={execution_contract.scene_name}",
             module=MODULE,
         )
-        return await self._executor.run_agent_and_wait_replayable(execution_contract)
+        if reserved_run_id is None:
+            return await self._executor.run_agent_and_wait_replayable(execution_contract)
+        return await self._executor.run_agent_and_wait_replayable(
+            execution_contract, reserved_run_id=reserved_run_id,
+        )
 
     async def replay_agent_and_wait(
         self,
@@ -2003,6 +2052,7 @@ def _build_default_host_components(
     cancellation_bridge_failure_grace_period_seconds: float = (
         DEFAULT_CANCELLATION_BRIDGE_FAILURE_GRACE_PERIOD_SECONDS
     ),
+    toolset_registrar_overrides: Mapping[str, ToolsetRegistrarProtocol] | None = None,
 ) -> _DefaultHostComponents:
     """构造 Host 默认内部子组件。
 
@@ -2015,6 +2065,8 @@ def _build_default_host_components(
         event_bus: 事件总线。
         archive_store: Host 外层构造并共享的 conversation archive 存储；
             传入后将由内部 ScenePreparer 与 Host 公共字段复用同一实例。
+        toolset_registrar_overrides: 只读 toolset registrar override 映射
+            （S14-CTRL-11；Host 不改写）。
 
     Returns:
         默认子组件集合。
@@ -2041,6 +2093,7 @@ def _build_default_host_components(
         model_catalog=model_catalog,
         default_execution_options=default_execution_options,
         archive_store=archive_store,
+        toolset_registrar_overrides=toolset_registrar_overrides or {},
     )
     executor = DefaultHostExecutor(
         run_registry=run_registry,
@@ -2071,6 +2124,7 @@ def _build_default_scene_preparation(
     model_catalog: ModelCatalogProtocol | None,
     default_execution_options: ResolvedExecutionOptions | None,
     archive_store: ConversationSessionArchiveStore | None,
+    toolset_registrar_overrides: Mapping[str, ToolsetRegistrarProtocol] | None = None,
 ) -> DefaultScenePreparer | None:
     """构造 Host 默认 scene preparation。
 
@@ -2081,6 +2135,8 @@ def _build_default_scene_preparation(
         archive_store: 由 Host 构造并共享的 conversation archive 存储；
             传入 ``None`` 时 ScenePreparer 会回退为按 workspace 自建实例，
             正式默认装配路径不应使用该回退。
+        toolset_registrar_overrides: 只读 toolset registrar override 映射
+            （S14-CTRL-11；Host 不改写）。
     Returns:
         默认 scene preparation；若未提供执行路径所需稳定输入则返回 ``None``。
 
@@ -2108,6 +2164,7 @@ def _build_default_scene_preparation(
         default_execution_options=default_execution_options,
         tool_registry_factory=lambda: ToolRegistry(),
         archive_store=archive_store,
+        toolset_registrar_overrides=toolset_registrar_overrides or {},
     )
 
 

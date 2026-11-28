@@ -1,0 +1,85 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$.funcname",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a013:s0006",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function",
+        "name": "dayu_platform.guard_cost_resolution_knowledge_exact_one_v1()",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "trigger_function",
+        "reference_context": "ddl",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 1728,
+          "asset_sha256": "ecc74874428b0a49ebcc84532579d6ef6f210157175be08ae17396735a622f10",
+          "kind": "original_byte_selector",
+          "selector": [
+            1455,
+            1727
+          ],
+          "sha256": "cb8dfc854b92a0a94421e9865a87769a22b655850692fdb1488a719ec238a720",
+          "source": "../full88-knowledge-SQL-performance-and-install-fix-20261024/knowledge-triggers.sql"
+        },
+        "statement_sha256": "cb8dfc854b92a0a94421e9865a87769a22b655850692fdb1488a719ec238a720"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a013:s0006",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0088"
+  ],
+  "source": {
+    "asset_bytes": 1728,
+    "asset_sha256": "ecc74874428b0a49ebcc84532579d6ef6f210157175be08ae17396735a622f10",
+    "kind": "original_byte_selector",
+    "selector": [
+      1455,
+      1727
+    ],
+    "sha256": "cb8dfc854b92a0a94421e9865a87769a22b655850692fdb1488a719ec238a720",
+    "source": "../full88-knowledge-SQL-performance-and-install-fix-20261024/knowledge-triggers.sql"
+  },
+  "source_sha256": "cb8dfc854b92a0a94421e9865a87769a22b655850692fdb1488a719ec238a720",
+  "status": "待交付",
+  "target": "trigger:dayu_platform.cost_resolution_knowledge_commits.ct_cost_resolution_knowledge_exact_one"
+}

@@ -2,31 +2,39 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+
 import json
+from collections.abc import AsyncGenerator
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional, cast
 
 import pytest
 
+from dayu.engine.processors.processor_registry import ProcessorRegistry
 from dayu.fins.downloaders.sec_downloader import (
     BrowseEdgarFiling,
+    DownloaderEvent,
+    DownloaderEventType,
     RemoteFileDescriptor,
     Sc13PartyRoles,
     SecDownloader,
     build_source_fingerprint,
 )
-from dayu.fins.pipelines import sec_download_filing_workflow as _sec_download_filing_workflow
 from dayu.fins.pipelines import sec_6k_primary_document_repair as _sec_6k_primary_repair
+from dayu.fins.pipelines import sec_download_filing_workflow as _sec_download_filing_workflow
 from dayu.fins.pipelines import sec_pipeline
-from dayu.fins.processors.registry import build_fins_processor_registry
 from dayu.fins.pipelines.sec_form_utils import normalize_form as _normalize_form
 from dayu.fins.pipelines.sec_pipeline import (
     SEC_PIPELINE_DOWNLOAD_VERSION,
+)
+from dayu.fins.pipelines.sec_pipeline import (
     SecPipeline as _SecPipeline,
 )
-from dayu.fins.pipelines.sec_sc13_filtering import SC13_FORMS as _SC13_FORMS, SC13_RETRY_MAX as _SC13_RETRY_MAX
-from dayu.engine.processors.processor_registry import ProcessorRegistry
+from dayu.fins.pipelines.sec_sc13_filtering import SC13_FORMS as _SC13_FORMS
+from dayu.fins.pipelines.sec_sc13_filtering import SC13_RETRY_MAX as _SC13_RETRY_MAX
+from dayu.fins.processors.registry import build_fins_processor_registry
 
 
 class StubDownloader:
@@ -166,15 +174,15 @@ class StubDownloader:
         del cik, accession_no_dash, primary_document, form_type, include_xbrl, include_exhibits, include_http_metadata
         return self._remote_files
 
-    def download_files(
+    async def download_files_stream(
         self,
         remote_files: list[RemoteFileDescriptor],
         overwrite: bool,
         store_file: Any,
         existing_files: Optional[dict[str, dict[str, Any]]] = None,
         primary_document: Optional[str] = None,
-    ) -> list[dict[str, Any]]:
-        """模拟下载并返回文件元数据。
+    ) -> AsyncGenerator[DownloaderEvent, None]:
+        """模拟下载并产出typed文件事件。
 
         Args:
             remote_files: 远端文件列表。
@@ -183,7 +191,7 @@ class StubDownloader:
             existing_files: 既有文件映射。
 
         Returns:
-            下载结果列表。
+            下载结果事件。
 
         Raises:
             无。
@@ -191,18 +199,32 @@ class StubDownloader:
 
         self.download_files_called = True
         del remote_files, overwrite, existing_files, primary_document
-        results: list[dict[str, Any]] = []
+        event_types: dict[str, DownloaderEventType] = {
+            "downloaded": "file_downloaded",
+            "skipped": "file_skipped",
+            "failed": "file_failed",
+        }
         for item in self._download_results:
             name = str(item.get("name", ""))
             payload = self._content_by_name.get(name, f"dummy:{name}".encode("utf-8"))
+            source_url = str(item.get("source_url") or f"https://example.com/{name}")
+            status = str(item.get("status", "failed"))
             if item.get("status") == "downloaded":
                 file_meta = store_file(name, BytesIO(payload))
-                enriched = dict(item)
-                enriched["file_meta"] = file_meta
-                results.append(enriched)
             else:
-                results.append(item)
-        return results
+                file_meta = None
+            yield DownloaderEvent(
+                event_type=event_types[status],
+                name=name,
+                source_url=source_url,
+                http_etag=item.get("http_etag"),
+                http_last_modified=item.get("http_last_modified"),
+                http_status=item.get("http_status"),
+                file_meta=file_meta,
+                reason_code=item.get("reason_code"),
+                reason_message=item.get("reason_message"),
+                error=item.get("error"),
+            )
 
     def fetch_file_bytes(self, url: str) -> bytes:
         """模拟预下载文件内容。
@@ -408,6 +430,7 @@ def _build_submissions() -> dict[str, Any]:
     return {
         "tickers": ["AAPL", "APC"],
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["10-K"],
                 "filingDate": ["2025-02-01"],
@@ -416,7 +439,7 @@ def _build_submissions() -> dict[str, Any]:
                 "primaryDocument": ["sample-10k.htm"],
             },
             "files": [],
-        }
+        },
     }
 
 
@@ -435,6 +458,7 @@ def _build_foreign_submissions() -> dict[str, Any]:
 
     return {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["6-K"],
                 "filingDate": ["2025-08-01"],
@@ -605,6 +629,7 @@ def test_sec_pipeline_rebuild_local_meta_manifest_without_redownload(tmp_path: P
                 "updated_at": "2025-02-02T00:00:00+00:00",
                 "files": [
                     {
+                        "native_history": None,
                         "name": "sample-10k.htm",
                         "uri": f"local://{ticker}/filings/{document_id}/sample-10k.htm",
                         "etag": "etag-v1",
@@ -754,6 +779,7 @@ def test_sec_pipeline_skip_when_meta_matches(tmp_path: Path) -> None:
             {
                 "document_version": "v1",
                 "source_fingerprint": fingerprint,
+                "files": [],
                 "download_version": SEC_PIPELINE_DOWNLOAD_VERSION,
                 "ingest_complete": True,
             },
@@ -784,7 +810,17 @@ def test_sec_pipeline_skip_when_meta_matches(tmp_path: Path) -> None:
 
 
 def test_sec_pipeline_skip_with_etag_gzip_variant_without_re_download(tmp_path: Path) -> None:
-    """验证 ETag `-gzip` 变体不应触发重复下载。"""
+    """验证 ETag `-gzip` 变体不应触发重复下载。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     remote_files = [_make_descriptor("etag-same-gzip")]
     document_dir = tmp_path / "portfolio" / "AAPL" / "filings" / "fil_0000000000-25-000001"
@@ -799,12 +835,13 @@ def test_sec_pipeline_skip_with_etag_gzip_variant_without_re_download(tmp_path: 
                 "ingest_complete": True,
                 "files": [
                     {
+                        "native_history": None,
                         "name": "sample-10k.htm",
                         "uri": "local://AAPL/sample-10k.htm",
                         "etag": "object-etag",
                         "last_modified": "2026-03-03T00:00:00+00:00",
                         "size": 100,
-                        "http_etag": "\"etag-same\"",
+                        "http_etag": '"etag-same"',
                         "http_last_modified": "Mon, 01 Jan 2025 00:00:00 GMT",
                     }
                 ],
@@ -843,7 +880,17 @@ def test_sec_pipeline_skip_with_etag_gzip_variant_without_re_download(tmp_path: 
 
 
 def test_sec_pipeline_marks_filing_skipped_when_all_files_not_modified(tmp_path: Path) -> None:
-    """验证文件级全 skipped 时 filing 级状态为 skipped 且不改写 meta。"""
+    """验证文件级全 skipped 时 filing 级状态为 skipped 且不改写 meta。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     remote_files = [_make_descriptor("etag-same")]
     document_dir = tmp_path / "portfolio" / "AAPL" / "filings" / "fil_0000000000-25-000001"
@@ -857,6 +904,7 @@ def test_sec_pipeline_marks_filing_skipped_when_all_files_not_modified(tmp_path:
         "updated_at": "2026-03-03T00:00:00+00:00",
         "files": [
             {
+                "native_history": None,
                 "name": "sample-10k.htm",
                 "uri": "local://AAPL/sample-10k.htm",
                 "etag": "object-etag",
@@ -969,6 +1017,7 @@ def test_sec_pipeline_remote_change_marks_reprocess(tmp_path: Path) -> None:
             {
                 "document_version": "v1",
                 "source_fingerprint": fingerprint_v1,
+                "files": [],
                 "download_version": SEC_PIPELINE_DOWNLOAD_VERSION,
                 "ingest_complete": True,
             },
@@ -982,7 +1031,7 @@ def test_sec_pipeline_remote_change_marks_reprocess(tmp_path: Path) -> None:
     )
     processed_meta_path.parent.mkdir(parents=True, exist_ok=True)
     processed_meta_path.write_text(
-        json.dumps({"reprocess_required": False}, ensure_ascii=False, indent=2),
+        json.dumps({"files": [], "file_history": {}, "reprocess_required": False}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -1194,13 +1243,7 @@ def test_sec_pipeline_filters_6k_excluded(tmp_path: Path) -> None:
     meta_path = tmp_path / "portfolio" / "TCOM" / "filings" / "fil_0000000000-25-000101" / "meta.json"
     assert not meta_path.exists()
     rejected_meta_path = (
-        tmp_path
-        / "portfolio"
-        / "TCOM"
-        / "filings"
-        / ".rejections"
-        / "fil_0000000000-25-000101"
-        / "meta.json"
+        tmp_path / "portfolio" / "TCOM" / "filings" / ".rejections" / "fil_0000000000-25-000101" / "meta.json"
     )
     assert rejected_meta_path.exists()
     rejected_meta = json.loads(rejected_meta_path.read_text(encoding="utf-8"))
@@ -1332,7 +1375,7 @@ def test_sec_pipeline_keeps_primary_only_6k_results_release(tmp_path: Path) -> N
 
 
 def test_sec_pipeline_promotes_positive_6k_exhibit_when_cover_is_excluded(tmp_path: Path) -> None:
-    """验证 6-K 封面被排除时，会提升同 filing 的季度正文 exhibit。 
+    """验证 6-K 封面被排除时，会提升同 filing 的季度正文 exhibit。
 
     Args:
         tmp_path: 临时目录。
@@ -1383,13 +1426,9 @@ def test_sec_pipeline_promotes_positive_6k_exhibit_when_cover_is_excluded(tmp_pa
             },
         ],
         content_by_name={
-            "sample-6k.htm": (
-                b"FORM 6-K\nEXHIBIT INDEX\n"
-                b"Exhibit 99.1 - ANNUAL GENERAL MEETING Announcement\n"
-            ),
+            "sample-6k.htm": (b"FORM 6-K\nEXHIBIT INDEX\n" b"Exhibit 99.1 - ANNUAL GENERAL MEETING Announcement\n"),
             "d123dex991.htm": (
-                b"Press Release\n"
-                b"TCOM Announces Fourth Quarter and Full Year 2024 Unaudited Financial Results\n"
+                b"Press Release\n" b"TCOM Announces Fourth Quarter and Full Year 2024 Unaudited Financial Results\n"
             ),
         },
     )
@@ -1554,13 +1593,9 @@ def test_sec_pipeline_keeps_provisional_primary_when_reconcile_raises(
             },
         ],
         content_by_name={
-            "sample-6k.htm": (
-                b"FORM 6-K\nEXHIBIT INDEX\n"
-                b"Exhibit 99.1 - ANNUAL GENERAL MEETING Announcement\n"
-            ),
+            "sample-6k.htm": (b"FORM 6-K\nEXHIBIT INDEX\n" b"Exhibit 99.1 - ANNUAL GENERAL MEETING Announcement\n"),
             "d123dex991.htm": (
-                b"Press Release\n"
-                b"TCOM Announces Fourth Quarter and Full Year 2024 Unaudited Financial Results\n"
+                b"Press Release\n" b"TCOM Announces Fourth Quarter and Full Year 2024 Unaudited Financial Results\n"
             ),
         },
     )
@@ -1656,10 +1691,21 @@ def test_sec_pipeline_warns_missing_sc13(tmp_path: Path) -> None:
 
 
 def test_sec_pipeline_sc13_direction_filters_gs_like_records(tmp_path: Path) -> None:
-    """验证 GS-like 场景（ticker 持股别人）会被 SC13 方向过滤为 0 条。"""
+    """验证 GS-like 场景（ticker 持股别人）会被 SC13 方向过滤为 0 条。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["SC 13G", "SC 13D/A"],
                 "filingDate": ["2025-08-10", "2025-08-11"],
@@ -1701,30 +1747,29 @@ def test_sec_pipeline_sc13_direction_filters_gs_like_records(tmp_path: Path) -> 
     assert result["summary"]["downloaded"] == 0
     assert downloader.download_files_called is True
     assert (
-        tmp_path
-        / "portfolio"
-        / "GS"
-        / "filings"
-        / ".rejections"
-        / "fil_0000000000-25-000701"
-        / "meta.json"
+        tmp_path / "portfolio" / "GS" / "filings" / ".rejections" / "fil_0000000000-25-000701" / "meta.json"
     ).exists()
     assert (
-        tmp_path
-        / "portfolio"
-        / "GS"
-        / "filings"
-        / ".rejections"
-        / "fil_0000000000-25-000702"
-        / "meta.json"
+        tmp_path / "portfolio" / "GS" / "filings" / ".rejections" / "fil_0000000000-25-000702" / "meta.json"
     ).exists()
 
 
 def test_sec_pipeline_sc13_direction_keeps_aapl_like_records(tmp_path: Path) -> None:
-    """验证 AAPL-like 场景仅保留“别人持股 ticker”的 SC13。"""
+    """验证 AAPL-like 场景仅保留“别人持股 ticker”的 SC13。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["SC 13G", "SC 13D", "SC 13G/A"],
                 "filingDate": ["2025-08-10", "2025-08-11", "2025-08-12"],
@@ -1791,6 +1836,7 @@ def test_sec_pipeline_supplements_sc13_from_browse(tmp_path: Path) -> None:
 
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["8-K"],
                 "filingDate": ["2025-08-01"],
@@ -1852,10 +1898,21 @@ def test_sec_pipeline_supplements_sc13_from_browse(tmp_path: Path) -> None:
 
 
 def test_sec_pipeline_sc13_keeps_latest_per_filer(tmp_path: Path) -> None:
-    """验证同一申报主体（filenum）仅保留最新 SC 13。"""
+    """验证同一申报主体（filenum）仅保留最新 SC 13。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["8-K"],
                 "filingDate": ["2025-08-01"],
@@ -1964,6 +2021,7 @@ def test_sc13_no_retry_when_found_in_initial_window(tmp_path: Path) -> None:
     # SC 13G 在最近1年内
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["SC 13G"],
                 "filingDate": ["2025-08-01"],
@@ -2019,6 +2077,7 @@ def test_sc13_retry_expands_window_and_finds_filing(tmp_path: Path) -> None:
     # SC 13G 在2年前（超出初始1年窗口，但在第1次重试的2年窗口内）
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["8-K", "SC 13G"],
                 "filingDate": ["2025-08-01", "2024-01-15"],
@@ -2075,6 +2134,7 @@ def test_sc13_retry_warns_after_max_retries(tmp_path: Path) -> None:
     # 无任何 SC 13 filing
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["8-K"],
                 "filingDate": ["2025-08-01"],
@@ -2111,3 +2171,43 @@ def test_sc13_retry_warns_after_max_retries(tmp_path: Path) -> None:
     # 最大重试后仍无 SC 13 → 应有缺失警告
     warnings = result.get("warnings") or []
     assert any("SC 13D/G" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "raw, code",
+    [
+        (
+            '{"files":[{"name":"main.htm","uri":"local://AAPL/filings/doc/main.htm"}]}',
+            NativeHistoryErrorCode.MIGRATION_REQUIRED,
+        ),
+        ('{"files":[1]}', NativeHistoryErrorCode.INVALID_RECORD),
+    ],
+)
+def test_download_native_metadata_failure_precedes_document_downloader(
+    tmp_path: Path, raw: str, code: NativeHistoryErrorCode
+) -> None:
+    """真实下载入口在文档 downloader 调用前传播格式错误。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+        raw: 旧格式或损坏 metadata。
+        code: 预期固定错误码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 错误被吞或 downloader 被调用。
+    """
+    directory = tmp_path / "portfolio/AAPL/filings/fil_0000000000-25-000001"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(raw)
+    downloader = StubDownloader(
+        submissions=_build_submissions(), remote_files=[_make_descriptor("etag")], download_results=[]
+    )
+    pipeline = SecPipeline(
+        workspace_root=tmp_path, downloader=downloader, processor_registry=build_fins_processor_registry()
+    )
+    with pytest.raises(NativeHistoryError) as error:
+        pipeline.download(ticker="AAPL", overwrite=False)
+    assert error.value.code == code
+    assert downloader.download_files_called is False
+    assert downloader.list_filing_files_call_count == 0

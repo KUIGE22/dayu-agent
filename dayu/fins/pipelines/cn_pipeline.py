@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Optional
 
 from dayu.contracts.cancellation import CancelledError
-from dayu.log import Log
 from dayu.engine.processors.processor_registry import ProcessorRegistry
 from dayu.fins.docling_export import PdfToDoclingJsonBytes, convert_pdf_bytes_to_docling_json_bytes
-from dayu.fins.domain.document_models import ProcessedHandle
+from dayu.fins.domain.document_models import DocumentMeta, ProcessedHandle
 from dayu.fins.domain.enums import SourceKind
 from dayu.fins.downloaders.cninfo_downloader import CninfoDiscoveryClient
 from dayu.fins.downloaders.hkexnews_downloader import HkexnewsDiscoveryClient
@@ -25,23 +25,28 @@ from dayu.fins.pipelines.cn_download_pdf_gate import (
     CnDownloadPdfGateProtocol,
     NoopCnDownloadPdfGate,
 )
-from dayu.fins.pipelines.cn_download_protocols import CnReportDiscoveryClientProtocol
+from dayu.fins.pipelines.cn_download_protocols import (
+    CnPreparationGate,
+    CnReportDiscoveryClientProtocol,
+)
 from dayu.fins.pipelines.cn_download_workflow import run_cn_download_stream_impl
 from dayu.fins.storage import (
+    BatchingRepositoryProtocol,
     CompanyMetaRepositoryProtocol,
     DocumentBlobRepositoryProtocol,
+    FilingMaintenanceRepositoryProtocol,
     FsCompanyMetaRepository,
     FsDocumentBlobRepository,
     FsFilingMaintenanceRepository,
     FsProcessedDocumentRepository,
     FsSourceDocumentRepository,
-    FilingMaintenanceRepositoryProtocol,
     ProcessedDocumentRepositoryProtocol,
     SourceDocumentRepositoryProtocol,
 )
 from dayu.fins.storage._fs_repository_factory import build_fs_repository_set
 from dayu.fins.ticker_normalization import try_normalize_ticker
-from .download_events import DownloadEvent, DownloadEventType
+from dayu.log import Log
+
 from .base import PipelineProtocol
 from .docling_upload_service import (
     DoclingUploadService,
@@ -49,34 +54,45 @@ from .docling_upload_service import (
     build_material_ids,
     derive_report_kind,
     normalize_cn_fiscal_period,
-    reset_upload_target_for_overwrite,
     resolve_upload_action,
     validate_material_upload_ids,
 )
-from .processing_helpers import (
-    filter_requested_document_ids as _filter_requested_document_ids_common,
-    extract_process_identity_fields as _extract_process_identity_fields_common,
-    log_process_document_result as _log_process_document_result_common,
-    resolve_expected_parser_version as _resolve_expected_parser_version_common,
-)
+from .download_events import DownloadEvent
 from .processed_snapshot_helpers import (
     cleanup_processed_snapshot_dir as _cleanup_processed_snapshot_dir_common,
+)
+from .processed_snapshot_helpers import (
     clear_processed_documents as _clear_processed_documents_common,
+)
+from .processed_snapshot_helpers import (
     match_snapshot_files as _match_snapshot_files_common,
+)
+from .processed_snapshot_helpers import (
     safe_read_snapshot_meta as _safe_read_snapshot_meta_common,
 )
-from .tool_snapshot_export import (
-    TOOL_SNAPSHOT_SCHEMA_VERSION,
-    build_snapshot_file_names,
-    export_tool_snapshot,
+from .processing_helpers import (
+    extract_process_identity_fields as _extract_process_identity_fields_common,
 )
-from .upload_progress_helpers import (
-    map_upload_file_event_to_filing_event_type as _map_upload_file_event_to_filing_event_type,
-    map_upload_file_event_to_material_event_type as _map_upload_file_event_to_material_event_type,
+from .processing_helpers import (
+    filter_requested_document_ids as _filter_requested_document_ids_common,
 )
+from .processing_helpers import (
+    log_process_document_result as _log_process_document_result_common,
+)
+from .processing_helpers import (
+    resolve_expected_parser_version as _resolve_expected_parser_version_common,
+)
+from .tool_snapshot_export import export_tool_snapshot
+from dayu.fins.domain.processed_snapshot import TOOL_SNAPSHOT_SCHEMA_VERSION, build_snapshot_file_names
+from .upload_company_meta import build_upload_company_id, upsert_company_meta_for_upload
 from .upload_filing_events import UploadFilingEvent, UploadFilingEventType
 from .upload_material_events import UploadMaterialEvent, UploadMaterialEventType
-from .upload_company_meta import build_upload_company_id, upsert_company_meta_for_upload
+from .upload_progress_helpers import (
+    map_upload_file_event_to_filing_event_type as _map_upload_file_event_to_filing_event_type,
+)
+from .upload_progress_helpers import (
+    map_upload_file_event_to_material_event_type as _map_upload_file_event_to_material_event_type,
+)
 
 
 def _raise_if_cancelled(
@@ -91,8 +107,7 @@ def _raise_if_cancelled(
     if cancel_checker is None or not cancel_checker():
         return
     Log.info(
-        "单文档预处理收到取消请求，停止执行: "
-        f"ticker={ticker} document_id={document_id}",
+        "单文档预处理收到取消请求，停止执行: " f"ticker={ticker} document_id={document_id}",
         module=module,
     )
     raise CancelledError("操作已被取消")
@@ -118,6 +133,8 @@ class CnPipeline(PipelineProtocol):
         pdf_download_gate: CnDownloadPdfGateProtocol | None = None,
         convert_pdf_to_docling_json: PdfToDoclingJsonBytes | None = None,
         workspace_root: Optional[Path] = None,
+        batching_repository: BatchingRepositoryProtocol | None = None,
+        preparation_gate: CnPreparationGate | None = None,
     ) -> None:
         """初始化港A股管线。
 
@@ -133,6 +150,10 @@ class CnPipeline(PipelineProtocol):
             pdf_download_gate: 可选 PDF 下载段 gate。
             convert_pdf_to_docling_json: 可选 PDF 到 Docling JSON 转换函数。
             workspace_root: 工作区根目录。
+            batching_repository: 可选同-core 共享 batch 仓储（S14-CTRL-12；
+                与注入仓储同 core/token 空间）。
+            preparation_gate: 可选共享 CN/HK preparation gate（S14-CTRL-12；
+                同一 runtime 下所有 CnPipeline 共享同一实例）。
         Returns:
             无。
 
@@ -144,7 +165,20 @@ class CnPipeline(PipelineProtocol):
             raise ValueError("processor_registry 必须由调用方显式传入")
         self._workspace_root = (workspace_root or Path.cwd()).resolve()
         self._processor_registry = processor_registry
-        repository_set = build_fs_repository_set(workspace_root=self._workspace_root)
+        self._batching_repository = batching_repository
+        self._preparation_gate = preparation_gate
+        if (
+            company_repository is None
+            and source_repository is None
+            and processed_repository is None
+            and blob_repository is None
+            and filing_maintenance_repository is None
+            and batching_repository is None
+        ):
+            # standalone/FS 测试路径：按现状自建本地 repository_set。
+            repository_set = build_fs_repository_set(workspace_root=self._workspace_root)
+        else:
+            repository_set = None
         self._company_repository = company_repository or FsCompanyMetaRepository(
             self._workspace_root,
             repository_set=repository_set,
@@ -161,25 +195,21 @@ class CnPipeline(PipelineProtocol):
             self._workspace_root,
             repository_set=repository_set,
         )
-        self._filing_maintenance_repository = (
-            filing_maintenance_repository
-            or FsFilingMaintenanceRepository(
-                self._workspace_root,
-                repository_set=repository_set,
-            )
+        self._filing_maintenance_repository = filing_maintenance_repository or FsFilingMaintenanceRepository(
+            self._workspace_root,
+            repository_set=repository_set,
         )
         self._cn_discovery_client = cn_discovery_client or CninfoDiscoveryClient()
         self._hk_discovery_client = hk_discovery_client or HkexnewsDiscoveryClient()
         self._pdf_download_gate = pdf_download_gate or NoopCnDownloadPdfGate()
-        self._convert_pdf_to_docling_json = (
-            convert_pdf_to_docling_json or convert_pdf_bytes_to_docling_json_bytes
-        )
+        self._convert_pdf_to_docling_json = convert_pdf_to_docling_json or convert_pdf_bytes_to_docling_json_bytes
         self._user_agent: Optional[str] = None
         self._sleep_seconds = 0.0
         self._max_retries = 3
         self._upload_service = DoclingUploadService(
             source_repository=self._source_repository,
             blob_repository=self._blob_repository,
+            batching_repository=batching_repository,
         )
         self._ingestion_service = FinsIngestionService(
             backend=PipelineIngestionBackend(self),
@@ -236,6 +266,38 @@ class CnPipeline(PipelineProtocol):
         """返回 PDF 下载段 gate。"""
 
         return self._pdf_download_gate
+
+    @property
+    def batching_repository(self) -> BatchingRepositoryProtocol | None:
+        """返回同-core 共享 batch 仓储（可能为 None）。
+
+        Args:
+            无。
+
+        Returns:
+            runtime 注入的 batch 仓储实例；standalone/FS 路径下为 ``None``。
+
+        Raises:
+            无。
+        """
+
+        return self._batching_repository
+
+    @property
+    def preparation_gate(self) -> CnPreparationGate | None:
+        """返回共享 CN/HK preparation gate（可能为 None）。
+
+        Args:
+            无。
+
+        Returns:
+            runtime 注入的 preparation gate；standalone/FS 路径下为 ``None``。
+
+        Raises:
+            无。
+        """
+
+        return self._preparation_gate
 
     @property
     def convert_pdf_to_docling_json(self) -> PdfToDoclingJsonBytes:
@@ -331,7 +393,7 @@ class CnPipeline(PipelineProtocol):
         ticker_aliases: Optional[list[str]] = None,
         *,
         cancel_checker: Optional[Callable[[], bool]] = None,
-    ) -> AsyncIterator[DownloadEvent]:
+    ) -> AsyncGenerator[DownloadEvent, None]:
         """执行流式下载（共享服务包装器）。
 
         Args:
@@ -351,7 +413,7 @@ class CnPipeline(PipelineProtocol):
             无。
         """
 
-        async for event in self._ingestion_service.download_stream(
+        inner = self._ingestion_service.download_stream(
             ticker=ticker,
             form_type=form_type,
             start_date=start_date,
@@ -360,8 +422,12 @@ class CnPipeline(PipelineProtocol):
             rebuild=rebuild,
             ticker_aliases=ticker_aliases,
             cancel_checker=cancel_checker,
-        ):
-            yield event
+        )
+        try:
+            async for event in inner:
+                yield event
+        finally:
+            await inner.aclose()
 
     async def download_stream_impl(
         self,
@@ -374,7 +440,7 @@ class CnPipeline(PipelineProtocol):
         ticker_aliases: Optional[list[str]] = None,
         *,
         cancel_checker: Optional[Callable[[], bool]] = None,
-    ) -> AsyncIterator[DownloadEvent]:
+    ) -> AsyncGenerator[DownloadEvent, None]:
         """执行流式下载。
 
         Args:
@@ -394,7 +460,7 @@ class CnPipeline(PipelineProtocol):
             无。
         """
 
-        async for event in run_cn_download_stream_impl(
+        inner = run_cn_download_stream_impl(
             self,
             ticker=ticker,
             form_type=form_type,
@@ -406,8 +472,12 @@ class CnPipeline(PipelineProtocol):
             cancel_checker=cancel_checker,
             module=self.MODULE,
             pipeline_name=self.PIPELINE_NAME,
-        ):
-            yield event
+        )
+        try:
+            async for event in inner:
+                yield event
+        finally:
+            await inner.aclose()
 
     def upload_filing(
         self,
@@ -551,15 +621,6 @@ class CnPipeline(PipelineProtocol):
                 company_id=company_id,
                 company_name=company_name,
                 ticker_aliases=ticker_aliases,
-            )
-            reset_upload_target_for_overwrite(
-                source_repository=self._source_repository,
-                ticker=normalized_ticker,
-                document_id=document_id,
-                source_kind=SourceKind.FILING,
-                action=resolved_action,
-                overwrite=overwrite,
-                previous_meta=previous_meta,
             )
             upload_result = self._upload_service.execute_upload(
                 ticker=normalized_ticker,
@@ -806,15 +867,6 @@ class CnPipeline(PipelineProtocol):
                 company_name=company_name,
                 ticker_aliases=ticker_aliases,
             )
-            reset_upload_target_for_overwrite(
-                source_repository=self._source_repository,
-                ticker=normalized_ticker,
-                document_id=resolved_document_id,
-                source_kind=SourceKind.MATERIAL,
-                action=resolved_action,
-                overwrite=overwrite,
-                previous_meta=previous_meta,
-            )
             upload_result = self._upload_service.execute_upload(
                 ticker=normalized_ticker,
                 source_kind=SourceKind.MATERIAL,
@@ -1055,7 +1107,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.FILING.value, "reason": "ingest_incomplete", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.FILING.value,
+                        "reason": "ingest_incomplete",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if bool(source_meta.get("is_deleted", False)):
@@ -1165,7 +1221,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.MATERIAL.value, "reason": "missing_meta", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.MATERIAL.value,
+                        "reason": "missing_meta",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if not bool(source_meta.get("ingest_complete", False)):
@@ -1186,7 +1246,11 @@ class CnPipeline(PipelineProtocol):
                     event_type=ProcessEventType.DOCUMENT_SKIPPED,
                     ticker=normalized_ticker,
                     document_id=document_id,
-                    payload={"source_kind": SourceKind.MATERIAL.value, "reason": "ingest_incomplete", "result_summary": item},
+                    payload={
+                        "source_kind": SourceKind.MATERIAL.value,
+                        "reason": "ingest_incomplete",
+                        "result_summary": item,
+                    },
                 )
                 continue
             if bool(source_meta.get("is_deleted", False)):
@@ -1457,6 +1521,7 @@ class CnPipeline(PipelineProtocol):
             ticker=normalized_ticker,
             document_id=document_id,
         ):
+            self._processed_repository.ensure_processed_snapshot_manifest(normalized_ticker, document_id)
             return self._build_result(
                 action=action,
                 ticker=normalized_ticker,
@@ -1529,33 +1594,63 @@ class CnPipeline(PipelineProtocol):
             RuntimeError: 处理器调用失败时抛出。
         """
         allowed_files = set(build_snapshot_file_names(ci=ci))
-        self._cleanup_processed_snapshot_dir(
-            ticker=ticker,
-            document_id=document_id,
-            allowed_files=allowed_files,
-        )
         processed_handle = ProcessedHandle(ticker=ticker, document_id=document_id)
-        export_tool_snapshot(
-            company_repository=self._company_repository,
-            source_repository=self._source_repository,
-            processed_repository=self._processed_repository,
-            blob_repository=self._blob_repository,
-            processor_registry=self._processor_registry,
-            processed_handle=processed_handle,
-            ticker=ticker,
-            document_id=document_id,
-            source_kind=source_kind,
-            source_meta=source_meta,
-            ci=ci,
-            expected_parser_signature=expected_parser_signature,
-            cancel_checker=cancel_checker,
-        )
+        batching = self._batching_repository
+        if batching is None:
+            self._cleanup_processed_snapshot_dir(
+                ticker=ticker,
+                document_id=document_id,
+                allowed_files=allowed_files,
+            )
+            export_tool_snapshot(
+                company_repository=self._company_repository,
+                source_repository=self._source_repository,
+                processed_repository=self._processed_repository,
+                blob_repository=self._blob_repository,
+                processor_registry=self._processor_registry,
+                processed_handle=processed_handle,
+                ticker=ticker,
+                document_id=document_id,
+                source_kind=source_kind,
+                source_meta=source_meta,
+                ci=ci,
+                expected_parser_signature=expected_parser_signature,
+                cancel_checker=cancel_checker,
+            )
+            return
+        token = batching.begin_batch(ticker)
+        try:
+            self._cleanup_processed_snapshot_dir(
+                ticker=ticker,
+                document_id=document_id,
+                allowed_files=allowed_files,
+            )
+            export_tool_snapshot(
+                company_repository=self._company_repository,
+                source_repository=self._source_repository,
+                processed_repository=self._processed_repository,
+                blob_repository=self._blob_repository,
+                processor_registry=self._processor_registry,
+                processed_handle=processed_handle,
+                ticker=ticker,
+                document_id=document_id,
+                source_kind=source_kind,
+                source_meta=source_meta,
+                ci=ci,
+                expected_parser_signature=expected_parser_signature,
+                cancel_checker=cancel_checker,
+                batching_repository=batching,
+            )
+        except Exception:
+            batching.rollback_batch(token)
+            raise
+        batching.commit_batch(token)
 
     def _can_skip_snapshot_export(
         self,
         *,
-        source_meta: dict[str, Any],
-        snapshot_meta: Optional[dict[str, Any]],
+        source_meta: DocumentMeta,
+        snapshot_meta: Optional[DocumentMeta],
         overwrite: bool,
         expected_parser_signature: str,
         ci: bool,
@@ -1596,8 +1691,22 @@ class CnPipeline(PipelineProtocol):
         document_id: str,
         ci: bool,
     ) -> bool:
-        """校验快照目录文件集合是否与当前模式严格一致。"""
+        """校验快照目录文件集合是否与当前模式严格一致。
+
+        Args:
+            ticker: 规范股票代码。
+            document_id: 文档身份。
+            ci: 是否使用 CI 模式。
+
+        Returns:
+            当前操作的已验证结果。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
+        """
         return _match_snapshot_files_common(
+            processed_repository=self._processed_repository,
             repository=self._blob_repository,
             ticker=ticker,
             document_id=document_id,
@@ -1625,9 +1734,21 @@ class CnPipeline(PipelineProtocol):
         ticker: str,
         document_id: str,
     ) -> Optional[dict[str, Any]]:
-        """安全读取 `tool_snapshot_meta.json`。"""
+        """安全读取 `tool_snapshot_meta.json`。
+
+        Args:
+            ticker: 规范股票代码。
+            document_id: 文档身份。
+
+        Returns:
+            当前操作的已验证结果。
+
+        Raises:
+            OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+            ValueError: 输入或快照语义不合法时抛出。
+        """
         return _safe_read_snapshot_meta_common(
-            repository=self._blob_repository,
+            repository=self._processed_repository,
             ticker=ticker,
             document_id=document_id,
         )

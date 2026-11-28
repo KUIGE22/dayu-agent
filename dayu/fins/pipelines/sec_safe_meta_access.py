@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from dayu.fins.domain.document_models import CompanyMeta
 from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.file_history import NativeHistoryError
 from dayu.fins.storage import (
     CompanyMetaRepositoryProtocol,
     ProcessedDocumentRepositoryProtocol,
@@ -79,7 +80,7 @@ def safe_get_filing_source_meta(
     """安全读取 filing source meta。
 
     该函数固定读取 `SourceKind.FILING`，并把不存在或底层 staging 读取失败
-    统一收口为 `None`，避免下载流程因为缺失 meta 中断。
+    统一收口为 `None`；NativeHistoryError 保持原对象传播，关闭该文档下载。
 
     Args:
         repository: source 仓储。
@@ -90,7 +91,7 @@ def safe_get_filing_source_meta(
         filing meta；文件不存在或读取失败时返回 `None`。
 
     Raises:
-        无。
+        NativeHistoryError: 历史格式需要迁移或损坏时原样传播。
     """
 
     try:
@@ -99,6 +100,8 @@ def safe_get_filing_source_meta(
             document_id=document_id,
             source_kind=SourceKind.FILING,
         )
+    except NativeHistoryError:
+        raise
     except (FileNotFoundError, ValueError, OSError):
         return None
 

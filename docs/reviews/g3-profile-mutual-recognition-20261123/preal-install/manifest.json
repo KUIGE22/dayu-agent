@@ -1,0 +1,148 @@
+{
+  "status": "DRAFT_NOT_ISSUED",
+  "generator": "workspace/tmp/preal_transform.py",
+  "verifier": "preal-install/preal_lint.py",
+  "source_dir": "docs/plans/shadow-execution-owner-20261114",
+  "install_order": [
+    "preal-o20-recovery-registration.sql",
+    "preal-o20-recovery-event-evidence.sql",
+    "preal-o20-consumed-send-intent-binding.sql",
+    "preal-o20-q32-binding-reader.sql",
+    "preal-o20-consume-locks.sql",
+    "preal-o20-consume-dispatch-codec.sql",
+    "preal-o20-consume-send-authority.sql",
+    "preal-o20-host-projection-consume-guard.sql",
+    "preal-o30-consumed-research-result.sql"
+  ],
+  "files": [
+    {
+      "source": "staged-o20-b1-recovery-registration.sql",
+      "source_sha256": "1d6b8eb3929bd6813f338c8d7f5c373752b79c01796e35c28cd0df448298f3c8",
+      "output": "preal-o20-recovery-registration.sql",
+      "output_sha256": "d2b194983b0c804179278297715b88842ab57642c4c0d108b1d1f539ab523c65",
+      "source_lines": 469,
+      "output_body_lines": 467,
+      "substitutions": {
+        "<dropped>": 2,
+        "l.singleton AND  -> ": 2,
+        "PERFORM l.singleton FROM -> PERFORM l.tenant_id FROM": 1,
+        "GRANT UPDATE (singleton) ON -> GRANT UPDATE (tenant_id) ON": 1,
+        "CHECK (profile = 'ISOLATED_B1_FIXTURE_ONLY') -> CHECK (profile ~ '^DAYU_PRODUCTION_V[0-9]+$')": 1,
+        "staged_o20_b1 -> o20_f_runtime": 85,
+        "staged_o20_host_relay -> o20_host_relay": 10,
+        "staged_o20_job_recovery -> o20_job_recovery": 17,
+        "B1_INSTALL_PREDECESSOR_INVALID -> PREAL_INSTALL_PREDECESSOR_INVALID": 1,
+        "B1_INSTALL_ACL_INVALID -> PREAL_INSTALL_ACL_INVALID": 1,
+        "t.tgrelid='dayu_platform.agent_research_invocations'::regclass -> t.tgrelid=to_regclass('dayu_platform.agent_research_invocations')": 1,
+        "B1_SCOPE_DENIED -> PREAL_SCOPE_DENIED": 9,
+        "B1_TX_MODE -> PREAL_TX_MODE": 2,
+        "B1_SOURCE_INTEGRITY -> PREAL_SOURCE_INTEGRITY": 6,
+        "B1_INPUT_INVALID -> PREAL_INPUT_INVALID": 2,
+        "B1_IMMUTABLE -> PREAL_IMMUTABLE": 1
+      }
+    },
+    {
+      "source": "staged-o20-recovery-event-evidence.sql",
+      "source_sha256": "0135f00876cdbee7c11474c27605faa038543885ea667b77a1e3a476c841116c",
+      "output": "preal-o20-recovery-event-evidence.sql",
+      "output_sha256": "4072213e6ead5305b65ee7443e62553c044a1d4ade335aa2eb370673a062664a",
+      "source_lines": 55,
+      "output_body_lines": 55,
+      "substitutions": {
+        "staged_o20_b1 -> o20_f_runtime": 5,
+        "staged_o20_host_relay -> o20_host_relay": 1,
+        "staged_o20_job_recovery -> o20_job_recovery": 2,
+        "B1_SCOPE_DENIED -> PREAL_SCOPE_DENIED": 1
+      }
+    },
+    {
+      "source": "staged-o20-consume-locks.sql",
+      "source_sha256": "141d499f981fa8c5f81742519a985c0da2b3b22f354075e1eb9a929cd46ca0d2",
+      "output": "preal-o20-consume-locks.sql",
+      "output_sha256": "e7db0a4109b9c0c4b8203690df8c086392aa621043978986b724ca0699579bfa",
+      "source_lines": 107,
+      "output_body_lines": 107,
+      "substitutions": {
+        "staged_o20_b1 -> o20_f_runtime": 3,
+        "staged_o20_host_relay -> o20_host_relay": 1,
+        "staged_o20_job_recovery -> o20_job_recovery": 1
+      }
+    },
+    {
+      "source": "staged-o20-consume-send-authority.sql",
+      "source_sha256": "eee3ce0fd17a9e64233212c8a5ed9150373bf9d78b4687d8c6bb026f7ae6466d",
+      "output": "preal-o20-consume-send-authority.sql",
+      "output_sha256": "42e895de8866c99f84666c699d0503c4ae39cd4edd607f248441cf3d50d34d5f",
+      "source_lines": 213,
+      "output_body_lines": 213,
+      "substitutions": {
+        "staged_o20_b1 -> o20_f_runtime": 4,
+        "staged_o20_host_relay -> o20_host_relay": 1,
+        "staged_o20_job_recovery -> o20_job_recovery": 1
+      }
+    },
+    {
+      "source": "staged-o20-consumed-send-intent-binding.sql",
+      "source_sha256": "399a3e4d48eec5821f7ef50fdb57509384467bf16150b0c4c1d8725ef3fa7514",
+      "output": "preal-o20-consumed-send-intent-binding.sql",
+      "output_sha256": "a8b0e43211aa1ed7966f3875271aba9889e6c227ecb30efcc3e3ed63e7f27c17",
+      "source_lines": 152,
+      "output_body_lines": 152,
+      "substitutions": {
+        "staged_o20_b1 -> o20_f_runtime": 17,
+        "staged_o20_host_relay -> o20_host_relay": 2,
+        "staged_o20_job_recovery -> o20_job_recovery": 3
+      }
+    },
+    {
+      "source": "staged-o20-q32-binding-reader.sql",
+      "source_sha256": "e020a1f969277c88e3a6acd28f2e16fd396c9b0d7b3cf43bfc89efae68e57eb9",
+      "output": "preal-o20-q32-binding-reader.sql",
+      "output_sha256": "b94579a75f8847de5f57b358752af40799c8c2c7e404907626c579c235fe044b",
+      "source_lines": 63,
+      "output_body_lines": 63,
+      "substitutions": {
+        "staged_o20_host_relay -> o20_host_relay": 2,
+        "staged_o20_job_recovery -> o20_job_recovery": 2
+      }
+    },
+    {
+      "source": "staged-o20-consume-dispatch-codec.sql",
+      "source_sha256": "1b4ad0ac1e45c6884ab1e1323c9edbdedbd687b34b9860f882559ac0f1917420",
+      "output": "preal-o20-consume-dispatch-codec.sql",
+      "output_sha256": "efda27bb2298b0d91a0da444fba8e2a3641ff894497f1c44e4437857bb9e8719",
+      "source_lines": 473,
+      "output_body_lines": 473,
+      "substitutions": {}
+    },
+    {
+      "source": "staged-o20-host-projection-consume-guard.sql",
+      "source_sha256": "a559b808c3f1b4a1a42a5e59d52457a53dd28bc14089aca84d8034911c19814a",
+      "output": "preal-o20-host-projection-consume-guard.sql",
+      "output_sha256": "4c316eb055db27b510d49f3b5642dd61de29d38de1dafc799e0812baeeeb0204",
+      "source_lines": 196,
+      "output_body_lines": 196,
+      "substitutions": {
+        "CHECK (profile = 'ISOLATED_B1_FIXTURE_ONLY') -> CHECK (profile ~ '^DAYU_PRODUCTION_V[0-9]+$')": 1,
+        "l.profile = 'ISOLATED_B1_FIXTURE_ONLY' -> l.profile ~ '^DAYU_PRODUCTION_V[0-9]+$'": 1,
+        "staged_o20_b1 -> o20_f_runtime": 18,
+        "staged_o20_host_relay -> o20_host_relay": 6,
+        "staged_o20_job_recovery -> o20_job_recovery": 3
+      }
+    },
+    {
+      "source": "staged-o30-consumed-research-result.sql",
+      "source_sha256": "d1ff075aa96b5cea57059d593a88c10bbda20c0993544ad823a0e60aefa905a3",
+      "output": "preal-o30-consumed-research-result.sql",
+      "output_sha256": "01c5941651a34a0e7f805a5d3823c1b216d67a94282a4b599337a6bef3be5ed1",
+      "source_lines": 159,
+      "output_body_lines": 159,
+      "substitutions": {}
+    }
+  ],
+  "kept_platform_tokens": [
+    "staged_o20_consumed_send_intent_bindings_v1",
+    "staged_o20_no_send_guards_v1",
+    "staged_q30_dispatch_v1"
+  ]
+}

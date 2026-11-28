@@ -1,0 +1,110 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [],
+    "reference_scope_unresolved": [
+      {
+        "ast_path": "$/body/0/PLpgSQL_function/action/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_block/body/0/PLpgSQL_stmt_if/cond/PLpgSQL_expr.SelectStmt.targetList[0].ResTarget.val.SubLink.subselect.SelectStmt.fromClause[0].JoinExpr.quals.A_Expr.rexpr",
+        "confidence": "unresolved",
+        "consumer": "a083:s0021",
+        "detail": "regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 22117,
+          "asset_sha256": "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31",
+          "kind": "original_byte_selector",
+          "selector": [
+            11705,
+            18965
+          ],
+          "sha256": "eb3439aebad3f5e5149cbcff1c370b8f427d043f0ca8d6055c45ff4e834cd47a",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql"
+        }
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "confidence": "unresolved",
+        "consumer": "a083:s0021",
+        "detail": "to_regprocedure",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 22117,
+          "asset_sha256": "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31",
+          "kind": "original_byte_selector",
+          "selector": [
+            11705,
+            18965
+          ],
+          "sha256": "eb3439aebad3f5e5149cbcff1c370b8f427d043f0ca8d6055c45ff4e834cd47a",
+          "source": "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql"
+        }
+      }
+    ]
+  },
+  "id": "a083:s0021",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "动态范围未闭合；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0055",
+    "a015:p0062",
+    "a015:p0070",
+    "a015:p0071",
+    "a015:p0074",
+    "a073:s0001",
+    "a073:s0004",
+    "a083:s0003",
+    "a083:s0004",
+    "a087:s0020",
+    "a093:s0001",
+    "a095:s0001",
+    "a000:s1481",
+    "a000:s1661",
+    "a000:s1794"
+  ],
+  "source": {
+    "asset_bytes": 22117,
+    "asset_sha256": "aec1a7c84ba4568862952019d5a166a70e341a6571f74a16ad18231db5acfb31",
+    "kind": "original_byte_selector",
+    "selector": [
+      11705,
+      18965
+    ],
+    "sha256": "eb3439aebad3f5e5149cbcff1c370b8f427d043f0ca8d6055c45ff4e834cd47a",
+    "source": "docs/plans/shadow-execution-owner-20261114/human-brief-bounded-pause.sql"
+  },
+  "source_sha256": "eb3439aebad3f5e5149cbcff1c370b8f427d043f0ca8d6055c45ff4e834cd47a",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform._build_bounded_brief_pause_v1(dayu_platform.human_decision_brief_inputs,pg_catalog.timestamptz)"
+}

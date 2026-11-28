@@ -62,6 +62,25 @@ from dayu.cli.commands.init import (
     run_init_command,
 )
 
+@pytest.fixture(autouse=True)
+def owned_home(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """将每例真实持久化限制在 pytest 自有 home。
+
+    Args:
+        tmp_path_factory: pytest 自有临时目录工厂。
+        monkeypatch: 本例替换管理器。
+    Returns:
+        本例独立 home 路径。
+    Raises:
+        OSError: 创建自有目录失败。
+    """
+    home_path = tmp_path_factory.mktemp("init-owned-home")
+    monkeypatch.setattr(Path, "home", home_path.absolute)
+    return home_path
+
+
 _PROVIDER_ENV_KEYS: tuple[str, ...] = (
     "MIMO_PLAN_API_KEY",
     "MIMO_PLAN_SG_API_KEY",
@@ -443,7 +462,15 @@ class TestResetWorkspaceInitTargets:
     """工作区 reset 目标删除测试。"""
 
     def test_reset_removes_dayu_config_and_assets_dirs(self, tmp_path: Path) -> None:
-        """应删除 `.dayu`、`config`、`assets` 三个目录。"""
+        """清理普通状态并保留 .dayu 根目录。
+
+        Args:
+            tmp_path: pytest 自有目录。
+        Returns:
+            无。
+        Raises:
+            AssertionError: 实际清理目标或保留根不符。
+        """
         base = tmp_path / "workspace"
         dayu_dir = base / ".dayu"
         config_dir = base / "config"
@@ -455,25 +482,34 @@ class TestResetWorkspaceInitTargets:
         removed = _reset_workspace_init_targets(base)
 
         assert removed == (dayu_dir, config_dir, assets_dir)
-        assert not dayu_dir.exists()
+        assert dayu_dir.is_dir()
         assert not config_dir.exists()
         assert not assets_dir.exists()
 
     def test_reset_also_removes_file_targets(self, tmp_path: Path) -> None:
-        """若目标被错误占成文件，也应删除以便重新初始化。"""
+        """config/assets 普通文件也按现有语义删除。
+
+        Args:
+            tmp_path: pytest 自有目录。
+        Returns:
+            无。
+        Raises:
+            AssertionError: 实际清理目标或保留根不符。
+        """
         base = tmp_path / "workspace"
         dayu_file = base / ".dayu"
         config_file = base / "config"
         assets_file = base / "assets"
         base.mkdir()
-        dayu_file.write_text("state", encoding="utf-8")
+        dayu_file.mkdir()
+        (dayu_file / "state").write_text("state", encoding="utf-8")
         config_file.write_text("config", encoding="utf-8")
         assets_file.write_text("assets", encoding="utf-8")
 
         removed = _reset_workspace_init_targets(base)
 
         assert removed == (dayu_file, config_file, assets_file)
-        assert not dayu_file.exists()
+        assert dayu_file.is_dir()
         assert not config_file.exists()
         assert not assets_file.exists()
 
@@ -2421,7 +2457,17 @@ class TestInitPrewarm:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """空 reset 时提示文案应基于 reset 目标列表生成。"""
+        """空 reset 文案准确报告清理与保留语义。
+
+        Args:
+            tmp_path: pytest 自有目录。
+            monkeypatch: 本例替换管理器。
+            capsys: 输出捕获器。
+        Returns:
+            无。
+        Raises:
+            AssertionError: 返回码或提示不符。
+        """
 
         base = self._prepare_run_init_environment(tmp_path, monkeypatch)
         monkeypatch.setattr("builtins.input", lambda *_args: "y")
@@ -2445,7 +2491,7 @@ class TestInitPrewarm:
         assert run_init_command(Namespace(base=str(base), overwrite=False, reset=True)) == 0
 
         captured = capsys.readouterr()
-        assert "未发现需要删除的 .dayu、config、assets" in captured.out
+        assert "未发现需要清理的 .dayu、config、assets" in captured.out
 
     def test_run_init_prewarm_failure_only_warns(
         self,
@@ -3081,3 +3127,24 @@ class TestProviderOptionPostInit:
             thinking_model="m-thinking",
         )
         assert option.api_key_name == "SOME_API_KEY"
+
+
+def test_real_persist_uses_owned_profile(
+    owned_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实持久化只能写本例自有 shell profile。
+
+    Args:
+        owned_home: 全模块 fixture 分配的独立 home。
+        monkeypatch: 本例环境替换管理器。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 持久化位置或内容错误。
+    """
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    target, success = _persist_env_var("DAYU_TEST_OWNED_PROFILE", "owned")
+    assert success
+    profile = owned_home / ".zshrc"
+    assert Path(target) == profile
+    assert 'export DAYU_TEST_OWNED_PROFILE="owned"' in profile.read_text(encoding="utf-8")

@@ -34,7 +34,8 @@ from dayu.wechat.arg_parsing import (
     DEFAULT_WECHAT_DELIVERY_MAX_ATTEMPTS,
     MODULE,
     ResolvedWechatContext,
-    _parse_wechat_label_argument,
+    WechatRuntimeIdentityErrorV1,
+    parse_installed_wechat_runtime_identity_v1,
     _resolve_instance_label,
     _resolve_state_dir,
     _resolve_workspace_root,
@@ -405,10 +406,14 @@ def _find_installed_service_definition_for_instance(
 
     resolved_workspace_root = workspace_root.resolve()
     for definition in list_installed_service_definitions(backend):
-        runtime_identity = _parse_installed_service_runtime_identity(definition)
-        if runtime_identity is None:
+        try:
+            runtime_identity = parse_installed_wechat_runtime_identity_v1(
+                program_arguments=definition.program_arguments, working_directory=definition.working_directory,
+            )
+        except WechatRuntimeIdentityErrorV1:
             continue
-        definition_workspace_root, definition_instance_label = runtime_identity
+        definition_workspace_root = runtime_identity.workspace_root
+        definition_instance_label = runtime_identity.instance_label
         if definition_workspace_root != resolved_workspace_root:
             continue
         if definition_instance_label != instance_label:
@@ -817,67 +822,6 @@ def _has_persisted_wechat_login(state_dir: Path) -> bool:
     return bool(FileWeChatStateStore(state_dir).load().bot_token)
 
 
-def _extract_cli_option_value(arguments: tuple[str, ...], option_name: str) -> str | None:
-    """从命令行参数元组中提取一个选项值。
-
-    Args:
-        arguments: 命令行参数元组。
-        option_name: 待提取的选项名。
-
-    Returns:
-        对应的选项值；不存在时返回 ``None``。
-
-    Raises:
-        无。
-    """
-
-    for index, argument in enumerate(arguments):
-        if argument == option_name:
-            if index + 1 >= len(arguments):
-                return None
-            return arguments[index + 1]
-        prefix = f"{option_name}="
-        if argument.startswith(prefix):
-            return argument.removeprefix(prefix)
-    return None
-
-
-def _parse_installed_service_runtime_identity(
-    definition: InstalledServiceDefinition,
-) -> tuple[Path, str] | None:
-    """从已安装 service definition 中解析 WeChat run 的 workspace 与实例标签。
-
-    Args:
-        definition: 已安装的 service definition。
-
-    Returns:
-        ``(workspace_root, instance_label)``；不符合 WeChat run 约定时返回 ``None``。
-
-    Raises:
-        无。
-    """
-
-    arguments = definition.program_arguments
-    if len(arguments) < 4:
-        return None
-    if arguments[1:4] != ("-m", "dayu.wechat", "run"):
-        return None
-    run_arguments = arguments[4:]
-    raw_base = _extract_cli_option_value(run_arguments, "--base")
-    if raw_base is None:
-        return None
-    workspace_root = Path(raw_base).expanduser().resolve()
-    raw_instance_label = _extract_cli_option_value(run_arguments, "--label")
-    if raw_instance_label is None:
-        instance_label = DEFAULT_WECHAT_INSTANCE_LABEL
-    else:
-        try:
-            instance_label = _parse_wechat_label_argument(raw_instance_label)
-        except argparse.ArgumentTypeError:
-            return None
-    return workspace_root, instance_label
-
-
 def _list_installed_wechat_services(workspace_root: Path) -> tuple[InstalledWechatServiceView, ...]:
     """列出当前工作区下已安装的 WeChat service 实例。
 
@@ -895,10 +839,14 @@ def _list_installed_wechat_services(workspace_root: Path) -> tuple[InstalledWech
     installed_services: list[InstalledWechatServiceView] = []
     resolved_workspace_root = workspace_root.resolve()
     for definition in list_installed_service_definitions(backend):
-        runtime_identity = _parse_installed_service_runtime_identity(definition)
-        if runtime_identity is None:
+        try:
+            runtime_identity = parse_installed_wechat_runtime_identity_v1(
+                program_arguments=definition.program_arguments, working_directory=definition.working_directory,
+            )
+        except WechatRuntimeIdentityErrorV1:
             continue
-        definition_workspace_root, instance_label = runtime_identity
+        definition_workspace_root = runtime_identity.workspace_root
+        instance_label = runtime_identity.instance_label
         if definition_workspace_root != resolved_workspace_root:
             continue
         state_dir = _resolve_state_dir(resolved_workspace_root, instance_label)
@@ -968,12 +916,10 @@ __all__ = [
     "_create_login_daemon",
     "_create_run_daemon",
     "_direct_service_env_var_names",
-    "_extract_cli_option_value",
     "_find_installed_service_definition_for_instance",
     "_get_service_backend_display_name",
     "_has_persisted_wechat_login",
     "_list_installed_wechat_services",
-    "_parse_installed_service_runtime_identity",
     "_prepare_wechat_host_dependencies",
     "_purge_tracked_session_data",
     "_query_installed_service_status",

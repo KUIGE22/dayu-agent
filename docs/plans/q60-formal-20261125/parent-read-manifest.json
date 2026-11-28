@@ -1,0 +1,148 @@
+{
+  "format": "DAYU_Q60_PARENT_READ_V1",
+  "scope": "DECLARED_ASSETS_ONLY_NOT_FULL_Q60",
+  "source": {
+    "path": "docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-obligation.sql",
+    "bytes": 18701,
+    "sha256": "27489b14d093fcb3b4e5b7ee8bb487312927c8ecc560c2f5ba35b3d666f97482",
+    "body_sha256": "12ccfcc4e5fc9d783717743e72e6fcdc612c226f23b573a0b2fa875ad4f276a6"
+  },
+  "protected_write_tail": {
+    "start_line": 86,
+    "end_line": 231,
+    "bytes": 12049,
+    "sha256": "22eaf9c09342a2d7d369556c37ff47752a1f3036b0b0150363adb2487071cb04"
+  },
+  "assets": {
+    "parent-read-v1.sql": {
+      "bytes": 10519,
+      "sha256": "934594ff6ccfb48d939793408c1a41432623450be28ca6c2984f64ec37dea7a0"
+    },
+    "o15-obligation-read-successor-v1.sql": {
+      "bytes": 16990,
+      "sha256": "11bd0b11f1c5a28f565afcb9334401fbe803ca68fdbe726a1ce720fca60a2526"
+    }
+  },
+  "read_columns": {
+    "read_execution_lease_v1": {
+      "job_runs": [
+        "cancel_requested_at",
+        "current_attempt_number",
+        "deadline_at",
+        "definition_id",
+        "id",
+        "state",
+        "tenant_id"
+      ],
+      "job_attempts": [
+        "attempt_number",
+        "fence",
+        "id",
+        "job_run_id",
+        "lease_expires_at",
+        "lease_token_sha256",
+        "state",
+        "tenant_id"
+      ],
+      "job_leases": [
+        "attempt_id",
+        "fence",
+        "job_run_id",
+        "released_at",
+        "tenant_id",
+        "token_sha256"
+      ],
+      "job_definitions": [
+        "id",
+        "job_type",
+        "lease_duration_seconds",
+        "max_attempts",
+        "payload_schema_name",
+        "payload_schema_version",
+        "retry_base_seconds",
+        "retry_max_seconds",
+        "status",
+        "tenant_id"
+      ]
+    },
+    "read_t1_definition_v1": {
+      "job_definitions": [
+        "id",
+        "job_type",
+        "lease_duration_seconds",
+        "max_attempts",
+        "payload_schema_name",
+        "payload_schema_version",
+        "retry_base_seconds",
+        "retry_max_seconds",
+        "status",
+        "tenant_id"
+      ]
+    }
+  },
+  "routines": [
+    {
+      "signature": "dayu_q60_parent_read_v1._assert_reader_contract_v1()",
+      "owner": "dayu_platform_function_owner",
+      "execute_roles": [
+        "dayu_platform_app",
+        "dayu_platform_function_owner"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog",
+        "row_security=on",
+        "TimeZone=UTC"
+      ],
+      "prosrc_sha256": "5a6f762e6f8994c306275962728f27d6d074ce48be1b729f7470c15ba823ef77",
+      "result": "void",
+      "returns_set": false
+    },
+    {
+      "signature": "dayu_q60_parent_read_v1.read_execution_lease_v1(uuid,uuid,uuid,bigint,text)",
+      "owner": "dayu_platform_app",
+      "execute_roles": [
+        "dayu_platform_app",
+        "dayu_platform_function_owner"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog",
+        "row_security=on",
+        "TimeZone=UTC"
+      ],
+      "prosrc_sha256": "efa4e9f91125a4ab9edefdfbdec8b06b832f693bad6a823356f2d7b906ae4f95",
+      "result": "TABLE(job_run_id uuid, attempt_id uuid, fence bigint, lease_expires_at timestamp with time zone, deadline_at timestamp with time zone)",
+      "returns_set": true
+    },
+    {
+      "signature": "dayu_q60_parent_read_v1.read_t1_definition_v1(uuid,uuid)",
+      "owner": "dayu_platform_app",
+      "execute_roles": [
+        "dayu_platform_app",
+        "dayu_platform_function_owner"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog",
+        "row_security=on",
+        "TimeZone=UTC"
+      ],
+      "prosrc_sha256": "b6211eb686b0dab68311e18cafe4dd238b93fb13af7ac3299e5b31536542fa3c",
+      "result": "TABLE(definition_id uuid)",
+      "returns_set": true
+    },
+    {
+      "signature": "dayu_shadow_execution._create_o15_buy_t1_obligation_v1(dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_ledger_postings[])",
+      "owner": "dayu_platform_function_owner",
+      "execute_roles": [
+        "dayu_platform_function_owner"
+      ],
+      "proconfig": [
+        "search_path=pg_catalog, dayu_shadow_execution, dayu_platform, pg_temp",
+        "row_security=on",
+        "TimeZone=UTC"
+      ],
+      "prosrc_sha256": "c3a1f074a60e7b384b3fe49577c12800a026514be771b2b35a67a7f77ef32669",
+      "result": "dayu_platform.shadow_settlement_obligations",
+      "returns_set": false
+    }
+  ]
+}

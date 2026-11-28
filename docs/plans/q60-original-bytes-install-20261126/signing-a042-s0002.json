@@ -1,0 +1,85 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$.objects[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a042:s0002",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function",
+        "name": "dayu_shadow_execution._materialize_buy_owner_checkpoint_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8)",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "owner_target",
+        "reference_context": "ddl",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 2651,
+          "asset_sha256": "97a01fb08bb3dd35f5040076d3ec3dee42f13f7a43d150e42ddbf6069ff7dd66",
+          "kind": "original_byte_selector",
+          "selector": [
+            2291,
+            2432
+          ],
+          "sha256": "05ff9b1af91f4957a3362353ac45c1d2f51412507bbe95147cb682c4a86424f3",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-owner-checkpoint.sql"
+        },
+        "statement_sha256": "05ff9b1af91f4957a3362353ac45c1d2f51412507bbe95147cb682c4a86424f3"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a042:s0002",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "本地 DO 生产者待证；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001"
+  ],
+  "source": {
+    "asset_bytes": 2651,
+    "asset_sha256": "97a01fb08bb3dd35f5040076d3ec3dee42f13f7a43d150e42ddbf6069ff7dd66",
+    "kind": "original_byte_selector",
+    "selector": [
+      2291,
+      2432
+    ],
+    "sha256": "05ff9b1af91f4957a3362353ac45c1d2f51412507bbe95147cb682c4a86424f3",
+    "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-owner-checkpoint.sql"
+  },
+  "source_sha256": "05ff9b1af91f4957a3362353ac45c1d2f51412507bbe95147cb682c4a86424f3",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution._materialize_buy_owner_checkpoint_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8)"
+}

@@ -20,6 +20,7 @@
 - [host/README.md](host/README.md)
 - [engine/README.md](engine/README.md)
 - [fins/README.md](fins/README.md)
+- [investment/README.md](investment/README.md)
 - [config/README.md](config/README.md)
 
 ## 0.1 开发环境安装
@@ -133,6 +134,77 @@ flowchart LR
 - `scene preparation` 只把 `Execution Contract` 与 Host 自有状态收敛成 `AgentInput`。
 - `Agent` 不理解业务语义，只执行已经准备好的消息交互。
 
+### Durable platform 进程的分层边界
+
+`platform worker` / `platform scheduler` 的运行链保持同一分层，没有把 Service 下沉到 Host：
+
+```text
+CLI / process composition
+  -> JobService / ShadowExecutionWorkerGateway / ShadowSettlementWorkerGateway / ScheduleService
+  -> Host-local WorkerJobGatewayProtocol / SchedulerGatewayProtocol
+  -> PlatformWorker / PlatformScheduler
+```
+
+Host 在 `dayu.host.worker` 与 `dayu.host.scheduler` 内声明自己需要的最小 structural
+port，不 import `dayu.services`、PostgreSQL store 或业务 handler。上层 startup composition 把结构上
+满足这些 port 的 `JobService` / `ScheduleService` 注入 Host loop；Service 也不需要继承或
+import Host 协议。这是 `Service -> Host` 的稳定装配边界，而不是新的分层。
+显式选择 `--queue shadow-execution` 时，startup 用同一受管 PostgreSQL session factory
+装配 `ShadowExecutionWorkerGateway` 并将其注入 Worker。隔离 `shadow-settlement` 路径在
+只读事务内核对原 O15 领取和提交入口，再用同一 session factory 装配 `ShadowSettlementWorkerGateway`。
+配置同库受限 SYSTEM 登录时，网关通过原应用 RLS 扫描待确认 Q21，复用原 JobStore 入队，
+再通过原 O15 确认函数提交独立的 SYSTEM 事务。领取和完成沿用原 Job 生命周期，持久完成回执绑定原生账本结果。
+
+Service 的 `AgentRunOutcomeSink` 将中立 C1 结果信封交给原 O01 仓储。绑定使用可信租户、当前
+lease 和原预留运行身份，信封内的首次完成 attempt 保留原值。提交响应丢失时按同一键读回持久
+信封，以原提交时间和终态 ordinal 构造中立回执。
+
+PostgreSQL 保持 durable job/schedule truth；Redis adapter 只经上层注入的窄协议提供 wake-up
+hint，Host Worker 不 import concrete Redis adapter。Scheduler 只调用 Service-owned 的高层
+`list/reserve/materialize` work unit，不能看到 store 级 `begin/mark`。当前 platform production
+composition 在原子发布前注册并封存 exact-one Source Sync handler，同时发布 identity、sources、jobs、
+schedules 四项 Service；production execution registry 仍无 research/Agent/Broker handler。
+
+### HostStore v3 P0 分发入口
+
+`dayu.packaging.host_store_v3.runtime_broker` 发布固定的 P0 `NOT_ACTIVATED` 回执，
+console script 为 `dayu-host-store-v3`。`main` 将参数直接交给唯一 stub，
+分发入口只使用标准库完成参数检查和回执输出。
+
+中立 launcher snapshot、provider、clock 和 cancellation 契约归
+`dayu.contracts.official_launcher_evidence`，Host 通过显式注入使用这些契约。
+F0_CORE 接续具体 observation provider 与运行时组合，部署单元接续持久安装及激活。
+源码的分发验收采用临时 wheel 环境，控制台账解析器归外部 Controller 证据。
+
+F0_CORE P2 的只读 manager 观察由 `dayu.wechat.service_manager` 的
+`observe_official_launcher_manager_v1` 完整拥有：先核账户和 catalog，再读取 loaded unit 的
+来源路径、持有全部搜索根、扫描及分类定义，最后复核同一来源图。明确无关定义保留证据；
+未知、不可读或来源变化会失败。`dayu.process_liveness` 只执行八项固定只读 probe，
+约束工具身份、环境、绝对期限、输出与本次子进程组清理。配置存在、无 PID 或查询错误
+不能证明 writer=0；完整六组 provider、真实进程/FD 与 outer 恢复由各自后继组合。
+当前普通 service 安装、查询及停止入口继续使用其原语义；只读 observer 不执行这些动作。
+所有分类均先核 generic origin、执行层与 catalog 共识；NON_DAYU 只跳过 WeChat 状态机。
+Linux 同名定义按完整 root 顺序选首项，再核 FragmentPath；实际 held FD 的 owner 独立授权。
+前后每项 probe 的语义承诺包含工具完整身份。launchd 参数按显式结构前缀逐词保留字面内容，
+不将自由词的百分号、美元号或首尾空白误当 systemd 展开；边界不明确则失败。
+
+`dayu.process_liveness` 的 Linux 私有任务源对指定外部 PID 持有 procfs 和 pidfd，
+在同一挂载中两轮核对所有线程的凭据及文件描述符元数据。它通过同一组时钟和取消能力
+约束原生读取，发现挂载越界、任务漂移或文件表分叉就拒绝返回观察结果。该组件的范围是
+单目标的任务和 FD 证据，适用平台和原生夹具见测试手册。
+
+Linux 私有元数据入口沿用同一持有范围和逐线程 FD 采样，把两轮的启动时间、观察者
+时间视图、目标与父进程身份、cwd 和运行 exe 的 vnode 一起核对。采样前先确认
+procfs 的 PID 视图与当前观察线程一致。cwd 文字路径只有独立核得同一目录 inode 才随
+结果返回。运行文件通过该观察线程已验证的 procfs FD 目录打开，每轮在同一原生对象上
+按精确尺寸计算完整 SHA-256 并验证 ELF 架构。两轮共享字节预算，随后通过 O_PATH
+复验运行对象。该入口提供单目标元数据，正式观察还需独立证明参数来源和账户可见域。
+
+模块内的参数缓冲交接使用同一观察预算，累计读入字节和已验证词数在本次观察内持续计费。
+已接管缓冲仅支持一次同步借用或显式关闭。容器在交给消费者前原位清零，控制失效、格式
+错误和回调异常以固定细分码收敛。当前以合成输入验证交接能力，正式观察入口的参数来源
+须单独建立原生读取和进程身份的绑定。
+
 ### 2.1 组件简要说明
 
 - `UI`
@@ -141,6 +213,8 @@ flowchart LR
   - `dayu.cli` 当前固定拆成四层：`arguments.py` 定义真实的 argparse 参数对象与窄分派协议，`arg_parsing.py` 只负责参数定义，`main.py` 只负责顶层命令分发，`commands/` 负责各子命令执行；CLI 共享运行时装配真源继续集中在 `dependency_setup.py`
   - `commands/write.py` 与 `commands/research_template.py` 只保留入口编排及真实功能绑定；写作与研究模板的具体职责分别由同目录 `_write_*.py` 和 `_research_template_*.py` 私有 owner 模块承载，测试和扩展代码应直接面向真实 owner，而不是新增兼容转发层
   - `dayu.wechat` 当前也固定拆成四层：`arg_parsing.py` 只负责参数定义与上下文解析，`runtime.py` 只负责 WeChat 运行时装配与 service helper，`commands/` 负责 `login / run / service` 子命令执行，`main.py` 只负责顶层分发
+  - 已安装 WeChat runtime 的身份由 `arg_parsing.parse_installed_wechat_runtime_identity_v1` 纯解析，现有 service lookup/list 共用该入口；身份路径和 label 严格校验，非身份 prompt 等原 token 保留，包含长文本和 NFD 文本。它不读取配置、执行 CLI 或核验执行体身份。
+  - `workspace_paths.enumerate_wechat_state_root_evidence_v1` 用 held no-follow 目录 FD、同代绝对期限和取消能力观察完整词法 `wechat-` 候选；坏名字、类型、拥有者和不可读候选保留明确 disposition，根或前后身份不完整则失败。不同大小写且不同 inode 的实例各保留一行；目录存在不代表进程存活。这两个观察 API 尚未组成完整 official-launcher provider。
   - 调用 `dayu.services.startup_preparation` / `dayu.host.startup_preparation` 暴露的启动期 public API，收敛 `Host` 级稳定依赖
   - 不复制 `Host` 装配链，也不显式构造 `SQLiteSessionRegistry`、`SQLiteRunRegistry`、`SQLiteConcurrencyGovernor`、`DefaultScenePreparer`、`DefaultHostExecutor`
   - 显式 `new Service(...)`
@@ -294,9 +368,26 @@ UI / Service 的**消费者视角使用指南**（调用序、稳定接口、必
 - 准备 `ConfigLoader`、`PromptAssetStore`、`WorkspaceResources`、`ModelCatalog`
 - 准备默认 `ResolvedExecutionOptions`
 - 准备金融领域专用 `FinsRuntime`
+- 准备投资平台组合根（`PlatformComposition`，只承载 Service 协议实例）；
+  平台启用但未注入组合提供者时在装配期 fail-fast
 - 调用 `Service` 暴露的 startup preparation API，收敛 `SceneExecutionAcceptancePreparer` 与共享 Host runtime 依赖
 - 调用 `Host` 暴露的 startup preparation API，收敛 `HostStore path`、`lane config`
 - 支持 UI 先准备稳定依赖，再按命令分支惰性创建所需 `Service`
+
+生产 S3 模式下的唯一 Fins 装配边界（S14-CTRL-05/11）：
+
+- `prepare_host_runtime_dependencies` 固定顺序：load settings → resolve paths（只读）→
+  S3 admission（strict JSON + credentials + `S3FileStore` + `head_bucket`）→ 单 writer
+  lease → `build_fs_repository_set(file_store=store)`（唯一一次 recovery）→ provider →
+  composition → HostStore → `DefaultFinsRuntime.create(workspace_root,
+  repository_set=repository_set, ...)`（只收 `repository_set`，不接受 `file_store`）→
+  `build_fins_toolset_registrars(fins_runtime)` → `Host(..., toolset_registrar_overrides=...)`。
+- `fins`/`ingestion` 两个 Fins-owned toolset 的 registrar 由启动期唯一 runtime 注入
+  （`DefaultScenePreparer.toolset_registrar_overrides`），Host 不自行构造或缓存 Fins
+  runtime；Fins-owned toolset 启用但 override 缺失 => 稳定错误
+  `fins_toolset_override_required` fail closed（按 exact toolset name 判定，不按 import
+  path 前缀）。development/in-memory 与 platform-disabled 路径不解析对象存储，继续使用
+  FS；Host/contracts 不 import Fins，bucket/key 不越层。
 
 它不负责：
 
@@ -367,6 +458,73 @@ UI / Service 的**消费者视角使用指南**（调用序、稳定接口、必
 - 进入请求期——`dayu-cli` 任何非 `init` 命令都不会触发该目录
 
 扩展约束：新增一次性迁移时，只在 `dayu/cli/workspace_migrations/` 下新增模块 + 登记到 runner，禁止把规则写回 `dayu/cli/commands/init.py`。
+
+### 3.9 investment 投资域
+
+`dayu.investment` 是投资平台（公司研究、组合、决策与执行）的落地包，
+当前包含 pure 层（domain 骨架与平台配置/组合契约）与 SQL infrastructure
+层（PostgreSQL storage），位于依赖方向图的底部：
+
+```text
+UI -> Service -> Host -> Agent（既有四层）
+dayu.investment.domain（纯域契约，不依赖上述任何一层）
+dayu.investment.config（平台严格设置，只记录环境变量名称）
+dayu.investment.composition（平台组合契约：只承载 Service 协议实例的组合根）
+dayu.investment.storage（PostgreSQL 存储实现：ORM + Alembic migration 真源）
+```
+
+依赖方向与装配边界（按 owner 分组）：
+
+- **pure 层**（`domain` / `config.py` / `composition.py`，含根
+  `__init__.py`）不导入 Web / Service / Host / Agent / ORM 或 Broker
+  SDK；`PlatformComposition` 用类型参数绑定具体 Service 协议，绑定
+  动作发生在 `dayu.startup.platform` 注入点。
+- **infra 层**（`storage/**`）可以依赖 SQLAlchemy / psycopg / Alembic
+  与 pure 层，仍禁止依赖 Web / Service / Host / Agent / CLI / Broker
+  SDK 或未来 slice；schema 的唯一创建真源是 Alembic migration
+  （`dayu/investment/storage/migrations/`），任何 import 路径禁止
+  `metadata.create_all()`。
+- `dayu.startup.platform.build_platform_composition()` 是投资平台的
+  startup 注入点：平台启用但未注入 `PlatformCompositionProviderProtocol`
+  或提供者不满足协议时 fail-fast；组合根只接收/暴露
+  `dayu.investment.composition` 定义的 `PlatformServiceProtocol` 实例
+  （`dayu.services.protocols` 只做稳定 re-export），不暴露 repository
+  / ORM / adapter。注入点只依赖纯层契约，`import dayu.startup.platform`
+  可冷启动直接导入。
+- 旧 workspace 显式导入（`dayu-cli init --import-existing-workspace`）
+  的 owner 链为：CLI staging adapter
+  （`dayu.cli.workspace_migrations.platform_import`）→ one-shot
+  Service（`dayu.services.workspace_import`）→ 唯一单事务 repository
+  （`dayu.investment.storage.postgres_workspace_import`）。CLI 只做
+  read-only staging 与固定 default scope，Service 再次校验
+  `DEFAULT_ORGANIZATION_ID`，repository 以
+  `pg_advisory_xact_lock` + marker 完成 exact no-op/drift 发布；该
+  one-shot 依赖只经
+  `prepare_workspace_import_dependencies()` 构造，不注册进普通 Host
+  runtime composition。
+- 候选接入的 `dayu.services.investment_research` 通过显式 identity/intake/Fins
+  协议及 UTC clock 装配；Service 负责严格 proposal、公共 Fins validation 和
+  citation 回读，SQL 原子 candidate+receipt 由窄 intake repository 持有。
+  当前入口没有注册进 Host runtime composition；包级接口与测试见
+  [investment/README.md](investment/README.md)。
+- 投资域不读取 `workspace/portfolio/...` 私有文件；财报材料存取仍只能
+  走 `dayu.fins.storage` 协议。
+- 依赖方向由 `tests/investment/test_architecture_boundaries.py` 的
+  AST guard 按相对路径守护：pure 集合（根 `__init__.py` / `domain/**`
+  / `config.py` / `composition.py`）使用完整 forbidden set（含 ORM），
+  infra 集合（`storage/**`）只移除 ORM/驱动依赖，未知新增路径默认按
+  pure 规则拒绝。
+
+storage 阅读顺序：先看 `db.py`（engine/session factory、naming
+convention、schema/role/tenant 常量），再看 `models_identity.py` /
+`models_auth.py` / `models_workspace_import.py`（15 张表 ORM），最后看
+`migrations/`（transactional upgrade/downgrade：app/audit group role、
+FORCE RLS 的 `tenant_isolation` policy、最小权限 GRANT、default
+organization seed、downgrade 显式 admission；`0002_workspace_import`
+新增 marker/locator 两表及其 RLS/grants/downgrade）。
+
+`dayu.investment` 的模块 owner、依赖方向硬约束与开发命令见
+[investment/README.md](investment/README.md)。
 
 ## 4. 核心契约
 
@@ -1183,6 +1341,7 @@ sequenceDiagram
 5. `prompting/`
 6. `engine/README.md`
 7. `fins/README.md`
+8. `investment/README.md`
 
 如果你在扩展时发现某个设计需要让：
 
@@ -1192,3 +1351,31 @@ sequenceDiagram
 - `Service` 直接构造 `AsyncAgent`
 
 那通常说明边界已经偏离当前架构。
+
+O20 首 SEND 的跨存储边界保持相同分层：Host 提交后冷读只交付公共事实；Service 将其与独立登记、
+原路由核对后交给 relay 仓储，确认不可变投影已提交或精确重放后，才调用原治理消费写员。
+Service 不持 SQL、Engine 或 DSN，Host 不依赖投资存储。relay 与消费提交未知分别通过原输入换连接重放、
+原操作只读恢复处理；没有确认时停止，不补造新操作或授予额外 ACL。原消费写员由上层按窄协议注入，
+该接口不提供绕过原 owner-only 消费准入的生产登录。
+
+真人会话同样不由公开可构造的主体或普通 bearer 自报：Service 的独立 authority adapter 验证单个已配置
+OIDC issuer、固定 RS256 签名与完整动作挑战，每次新取 JWKS 和断言状态；存储只接收摘要化的验证事实。
+owner 预置 subject 绑定，独立 verifier 登录登记会话，原 app 在原 Q60 授权内原子写确认和动作历史。
+M3 经 init 的独立 Alembic 组件安装：接受原 `0008_candidate_intake`，也接受经原 F0 协议完整核验的
+`0010_agent_run_outcomes` 真实 I 前沿；不改原平台版本，不采纳仅有同名 head 的数据库。
+后者必须具备 owner anchor、真实 P/B/F/E/I、持久 attempt 及逐项相符的实库目录。
+M3 版本表位于 `dayu_human_session_v1.alembic_version`，其组件根为 `0009_human_sessions`；安装不依赖 Q60/Q68/Q69。
+M3 不向原平台新增表、函数、权限或跨 schema FK；仅 owner 可调用的映射入口显式核验原 actor。
+登记和提交时探测原 Q60 表/函数、核对原 writer 权威和完整输入/简报版本摘要，缺失或漂移即拒绝，不补造目标。
+schema 安装和 adapter 存在都不会自动启用 UI 或 production composition，也不证明完整 Q60 已具备正式部署路径。
+
+真人配置完整启用后，ordinary/queue startup 的同一 provider 增加 `human_decisions`，默认组合仍是原四项。
+配置与 provider/DSN 形状先于任何 queue/Host/Fins/PG 副作用校验；保留 S3 只读准入先行，实际 app/verifier 身份和同库只读准入
+先于 Fins 工作区恢复与 Host 构造。app 引擎复用原平台 owner，独立 verifier 与 HTTP client 由同一个生命周期栈逆序关闭。
+业务 Service 只持 authority/仓储协议，不持 engine/session 或进程内授权缓存。
+`challenge → verify → record` 分离验证登记和原子动作：数据库在任何原业务写入前逐字段比较独立 verifier 持久事实，公开 DTO 和普通 bearer 本身不能伪造该事实。
+重验同断言返回原核验时刻，不延长有效期；同操作的新挑战追加不可变替代关系，旧未决会话不能再提交，过期不锁死操作。
+进程重启可携原已登记事实继续 `record`，已提交历史经 `read` 核验；不重新签发或静默更换 operation/session。
+OIDC 新鲜度只按非未来且至多五分钟的 `iat`，不把历史登录 `auth_time` 当作本次签发；会话截止为 token 与挑战截止的较早值。
+独立 `prepare_human_decision_runtime(environment)` 装配同一套 Service，不启动 Host/Fins/Redis，不安装 schema；调用方必须关闭返回 owner。
+这不代表 O20 生产消费已接通：Host 冷读出口与 relay/consume 编排已有局部验证，但生产写员/调用者装配仍未完成。

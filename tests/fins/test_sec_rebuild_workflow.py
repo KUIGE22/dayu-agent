@@ -54,34 +54,53 @@ def test_passes_rebuild_filters_applies_form_and_date_bounds() -> None:
         parse_date=_parse_date,
     )
 
-    assert passes_rebuild_filters(
-        meta={"form_type": "10-K", "filing_date": "2024-06-30"},
-        target_forms=target_forms,
-        start_bound=start_bound,
-        end_bound=end_bound,
-        normalize_form=_normalize_form,
-        parse_date=_parse_date,
-    ) is True
-    assert passes_rebuild_filters(
-        meta={"form_type": "8-K", "filing_date": "2024-06-30"},
-        target_forms=target_forms,
-        start_bound=start_bound,
-        end_bound=end_bound,
-        normalize_form=_normalize_form,
-        parse_date=_parse_date,
-    ) is False
-    assert passes_rebuild_filters(
-        meta={"form_type": "10-K", "filing_date": "2025-01-01"},
-        target_forms=target_forms,
-        start_bound=start_bound,
-        end_bound=end_bound,
-        normalize_form=_normalize_form,
-        parse_date=_parse_date,
-    ) is False
+    assert (
+        passes_rebuild_filters(
+            meta={"form_type": "10-K", "filing_date": "2024-06-30"},
+            target_forms=target_forms,
+            start_bound=start_bound,
+            end_bound=end_bound,
+            normalize_form=_normalize_form,
+            parse_date=_parse_date,
+        )
+        is True
+    )
+    assert (
+        passes_rebuild_filters(
+            meta={"form_type": "8-K", "filing_date": "2024-06-30"},
+            target_forms=target_forms,
+            start_bound=start_bound,
+            end_bound=end_bound,
+            normalize_form=_normalize_form,
+            parse_date=_parse_date,
+        )
+        is False
+    )
+    assert (
+        passes_rebuild_filters(
+            meta={"form_type": "10-K", "filing_date": "2025-01-01"},
+            target_forms=target_forms,
+            start_bound=start_bound,
+            end_bound=end_bound,
+            normalize_form=_normalize_form,
+            parse_date=_parse_date,
+        )
+        is False
+    )
 
 
 def test_rebuild_single_local_filing_rewrites_canonical_meta(tmp_path: Path) -> None:
-    """单 filing 重建应保留版本并覆盖掉历史脏字段。"""
+    """单 filing 重建应保留版本并覆盖掉历史脏字段。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     ticker = "AAPL"
@@ -131,6 +150,7 @@ def test_rebuild_single_local_filing_rewrites_canonical_meta(tmp_path: Path) -> 
         "updated_at": "2025-02-02T00:00:00+00:00",
         "files": [
             {
+                "native_history": None,
                 "name": "sample-10k.htm",
                 "uri": stored_file.uri,
                 "etag": stored_file.etag,
@@ -182,7 +202,17 @@ def test_rebuild_single_local_filing_rewrites_canonical_meta(tmp_path: Path) -> 
 
 
 def test_rebuild_single_local_filing_clears_legacy_6k_fiscal_guess(tmp_path: Path) -> None:
-    """6-K 重建在缺少同源 fiscal 证据时应清空历史猜测值。"""
+    """6-K 重建在缺少同源 fiscal 证据时应清空历史猜测值。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     ticker = "FUTU"
@@ -231,6 +261,7 @@ def test_rebuild_single_local_filing_clears_legacy_6k_fiscal_guess(tmp_path: Pat
         "updated_at": "2026-03-13T00:00:00+00:00",
         "files": [
             {
+                "native_history": None,
                 "name": "sample-6k.htm",
                 "uri": stored_file.uri,
                 "etag": stored_file.etag,
@@ -280,7 +311,17 @@ def test_rebuild_single_local_filing_clears_legacy_6k_fiscal_guess(tmp_path: Pat
 
 
 def test_rebuild_single_local_filing_clears_legacy_6ka_fiscal_guess(tmp_path: Path) -> None:
-    """6-K/A 重建在缺少同源 fiscal 证据时也应清空历史猜测值。"""
+    """6-K/A 重建在缺少同源 fiscal 证据时也应清空历史猜测值。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     context = build_fs_storage_test_context(tmp_path)
     ticker = "FUTU"
@@ -329,6 +370,7 @@ def test_rebuild_single_local_filing_clears_legacy_6ka_fiscal_guess(tmp_path: Pa
         "updated_at": "2026-03-13T00:00:00+00:00",
         "files": [
             {
+                "native_history": None,
                 "name": "sample-6ka.htm",
                 "uri": stored_file.uri,
                 "etag": stored_file.etag,

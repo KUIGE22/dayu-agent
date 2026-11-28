@@ -1,0 +1,41 @@
+{
+  "category": "冲突选版",
+  "id": "a000:s1436",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_closure",
+    "guard_chain",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "version_selection",
+    "writer_unchanged"
+  ],
+  "reason": "后继须单组说明必要性并独立签发；retained 两版均不得擅选，原件目录规格等价不证明真实目录。 运行证据未核实。缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a000:s0153",
+    "a000:s1048",
+    "a000:s1063",
+    "a000:s1258",
+    "a000:s1308"
+  ],
+  "source": {
+    "asset_bytes": 3434331,
+    "asset_sha256": "2bc27aecf3083e29ea7ca04e3241c7861d59d604330d858d9aacd4ebd554bc6e",
+    "kind": "original_byte_selector",
+    "selector": [
+      1965746,
+      1967036
+    ],
+    "sha256": "e41d26230840ef6ea4d8d415bf044240310578c1e72e2b95de974901d1e5b855",
+    "source": "../c9-real-reservation-worktree-20261025/dayu/investment/storage/sql/c9_revocation/original395-native-order.sql"
+  },
+  "source_sha256": "e41d26230840ef6ea4d8d415bf044240310578c1e72e2b95de974901d1e5b855",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform.check_pg_retained_nested_closed_document_v1(pg_catalog.json,pg_catalog.json)"
+}

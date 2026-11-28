@@ -1,0 +1,62 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.0.3, pluggy-1.6.0 -- /Users/wsk/workspace/dayu-agent/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working
+configfile: ../working-validation-1/pytest.ini
+collecting ... collected 21 items
+
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[source] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[protected] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[audit] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_unknown_carrier_survives_direct_entry_cleanup_fault[terminal] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_combined_faults_preserve_order_and_all_attempts PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[source] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[protected] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[audit] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_first_cleanup_io_is_primary_without_old_success_context[terminal] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_audit_enumeration_unknown_still_attempts_terminal PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_direct_entry_success_retains_observed_report_contract TERMINAL working passed 21 sha fc59a49ec2e324735b7e17a16e351ba74e4a8828df29a2e0551194d82649dcf7
+PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_initial_source_failure_still_observes_remaining_and_reports PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_known_original_raw_is_not_lost_when_terminal_unavailable PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_bottom_scandir_eacces_is_not_silent_complete[False] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_bottom_scandir_eacces_is_not_silent_complete[True] PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_mid_iterator_error_keeps_partial_children_and_accessible_sibling PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_per_entry_stat_failure_does_not_skip_other_entries PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_valid_real_nested_tree_is_fully_observed TERMINAL working passed 21 sha 6b4f02abe278b5ce204065c157931b64361267150f9f2f6598e88a088329c07a
+PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_symlink_boundary_is_not_followed_or_reported_complete PASSED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_iterator_and_owned_fd_close_errors_are_both_secondary FAILED
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_actual_synthetic_root_open_error_is_explicit_unknown PASSED
+
+=================================== FAILURES ===================================
+__________ test_iterator_and_owned_fd_close_errors_are_both_secondary __________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x108eec9d0>
+
+    def test_iterator_and_owned_fd_close_errors_are_both_secondary(monkeypatch: MonkeyPatch) -> None:
+        """参数：真实iterator close后错及父ownedFD close后错；原UNKNOWN保留且两个各试一次。"""
+        state=setup(monkeypatch);tree=tree_setup(state,monkeypatch);original_scan=os.scandir;original_close=os.close;iterator_error=OSError(errno.EIO,'iterator close');fd_error=OSError(errno.ENOSPC,'owned fd close');closed:list[str]=[]
+        def scan(fd: int) -> ScanProxy:
+            """参数：实际iterator；仅synthetic根close注错，其他访问照常。"""
+            iterator=original_scan(fd);target=tree.root is not None and os.fstat(fd).st_ino==tree.root.stat().st_ino
+            return ScanProxy(iterator,iterator.close,close_error=iterator_error if target else None)
+        def close(fd: int) -> None:
+            """参数：本ownedFD；真实close后故障，不让调用方盲重试整数。"""
+            target=tree.root is not None and os.fstat(fd).st_ino==tree.root.stat().st_ino;original_close(fd)
+            if target:closed.append('directory-close');raise fd_error
+        monkeypatch.setattr(runner.os,'scandir',scan);monkeypatch.setattr(runner.os,'close',close);error=enter(state)
+>       assert state.carrier is not None and error.primary.error is state.carrier.primary.error
+E       AssertionError: assert (EvidenceFailure('wait') is not None and OSError(28, 'owned fd close') is InterruptedError(4, 'original unit-controlled wait'))
+E        +  where EvidenceFailure('wait') = Entry(root=PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20'), carrier=EvidenceFailure('wait'), source_paths=[PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/lifecycle_controller_r2.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/synthetic_child_r2.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/focused_runner_r4.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py')], protected_paths=[PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20...0-f-s0b-strict-audit-fix-r4-20261122/working/synthetic_child_r2.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/focused_runner_r4.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20/protected-0'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20/protected-1'): 2}, collecting=True, audit=None, io={'source': OSError(5, 'source IO failure'), 'protected': OSError(5, 'protected IO failure'), 'audit': OSError(5, 'audit IO failure'), 'terminal': OSError(28, 'terminal IO failure'), 'enumerate': OSError(5, 'enumerate IO failure'), 'before': OSError(5, 'before IO failure')}).carrier
+E        +  and   OSError(28, 'owned fd close') = FailureEvent(stage='run-body/parent-close', error=OSError(28, 'owned fd close')).error
+E        +    where FailureEvent(stage='run-body/parent-close', error=OSError(28, 'owned fd close')) = RunnerFailure('run-body/parent-close').primary
+E        +  and   InterruptedError(4, 'original unit-controlled wait') = FailureEvent(stage='wait', error=InterruptedError(4, 'original unit-controlled wait')).error
+E        +    where FailureEvent(stage='wait', error=InterruptedError(4, 'original unit-controlled wait')) = EvidenceFailure('wait').primary
+E        +      where EvidenceFailure('wait') = Entry(root=PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20'), carrier=EvidenceFailure('wait'), source_paths=[PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/lifecycle_controller_r2.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/synthetic_child_r2.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/focused_runner_r4.py'), PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py')], protected_paths=[PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20...0-f-s0b-strict-audit-fix-r4-20261122/working/synthetic_child_r2.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/focused_runner_r4.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20/protected-0'): 2, PosixPath('/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/synthetic/entry-20/protected-1'): 2}, collecting=True, audit=None, io={'source': OSError(5, 'source IO failure'), 'protected': OSError(5, 'protected IO failure'), 'audit': OSError(5, 'audit IO failure'), 'terminal': OSError(28, 'terminal IO failure'), 'enumerate': OSError(5, 'enumerate IO failure'), 'before': OSError(5, 'before IO failure')}).carrier
+
+workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py:290: AssertionError
+- generated xml file: /Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working-validation-1/generated-pytest.xml -
+=========================== short test summary info ============================
+FAILED workspace/tmp/o20-f-s0b-strict-audit-fix-r4-20261122/working/test_runner_r4.py::test_iterator_and_owned_fd_close_errors_are_both_secondary
+========================= 1 failed, 20 passed in 0.14s =========================

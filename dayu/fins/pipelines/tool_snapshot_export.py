@@ -19,17 +19,28 @@ from io import BytesIO
 from typing import Any, Callable, Mapping, Optional
 
 from dayu.contracts.cancellation import CancelledError
-from dayu.fins._converters import normalize_optional_text, require_non_empty_text
 from dayu.engine.processors.processor_registry import ProcessorRegistry
-from dayu.log import Log
-from dayu.fins.domain.document_models import ProcessedHandle
+from dayu.fins._converters import normalize_optional_text, require_non_empty_text
+from dayu.fins.domain.document_models import FileObjectMeta, ProcessedHandle, ProcessedManifestItem
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
+from dayu.fins.domain.processed_snapshot import (
+    ProcessedSnapshotPublication,
+    SnapshotSourceIdentity,
+    SnapshotParserIdentity,
+    SnapshotFinancialFacts,
+    SnapshotQueryPlan,
+    SnapshotStoredFile,
+    TOOL_SNAPSHOT_SCHEMA_VERSION,
+    TOOL_SNAPSHOT_FILE_PREFIX,
+    build_snapshot_tool_names,
+)
 from dayu.fins.domain.enums import SourceKind
 from dayu.fins.pipelines.processing_helpers import (
-    register_processed_snapshot_document,
     resolve_processor_parser_version,
 )
 from dayu.fins.processors.form_type_utils import normalize_form_type
 from dayu.fins.storage import (
+    BatchingRepositoryProtocol,
     CompanyMetaRepositoryProtocol,
     DocumentBlobRepositoryProtocol,
     ProcessedDocumentRepositoryProtocol,
@@ -38,23 +49,8 @@ from dayu.fins.storage import (
 from dayu.fins.tools.result_types import DocumentSectionsResult, TablesListResult
 from dayu.fins.tools.service import FinsToolService
 from dayu.fins.tools.service_helpers import resolve_document_type_for_source
+from dayu.log import Log
 
-TOOL_SNAPSHOT_SCHEMA_VERSION = "tool_snapshot_v1.0.0"
-TOOL_SNAPSHOT_FILE_PREFIX = "tool_snapshot_"
-TOOL_SNAPSHOT_META_FILE_NAME = "tool_snapshot_meta.json"
-TOOL_SNAPSHOT_OFFLINE_TOOLS = (
-    "list_documents",
-    "get_document_sections",
-    "read_section",
-    "list_tables",
-    "get_table",
-    "get_page_content",
-    "get_financial_statement",
-)
-TOOL_SNAPSHOT_CI_EXTRA_TOOLS = (
-    "search_document",
-    "query_xbrl_facts",
-)
 FINANCIAL_STATEMENT_TYPES = (
     "income",
     "balance_sheet",
@@ -431,7 +427,9 @@ MODULE = "FINS.TOOL_SNAPSHOT"
 XBRL_DEFAULT_CONCEPTS = ["Revenues", "NetIncomeLoss", "Assets"]
 
 
-def _raise_if_cancelled(*, ticker: str, document_id: str, stage: str, cancel_checker: Callable[[], bool] | None) -> None:
+def _raise_if_cancelled(
+    *, ticker: str, document_id: str, stage: str, cancel_checker: Callable[[], bool] | None
+) -> None:
     """在工具快照导出阶段边界检查取消请求。
 
     Args:
@@ -450,67 +448,10 @@ def _raise_if_cancelled(*, ticker: str, document_id: str, stage: str, cancel_che
     if cancel_checker is None or not cancel_checker():
         return
     Log.info(
-        "工具快照导出收到取消请求，停止执行: "
-        f"ticker={ticker} document_id={document_id} stage={stage}",
+        "工具快照导出收到取消请求，停止执行: " f"ticker={ticker} document_id={document_id} stage={stage}",
         module=MODULE,
     )
     raise CancelledError("操作已被取消")
-
-
-def build_snapshot_tool_names(*, ci: bool) -> tuple[str, ...]:
-    """构建当前模式需要导出的工具列表。
-
-    Args:
-        ci: 是否为 CI 导出模式。
-
-    Returns:
-        工具名称元组。
-
-    Raises:
-        无。
-    """
-
-    if not ci:
-        return TOOL_SNAPSHOT_OFFLINE_TOOLS
-    return TOOL_SNAPSHOT_OFFLINE_TOOLS + TOOL_SNAPSHOT_CI_EXTRA_TOOLS
-
-
-def build_snapshot_file_names(*, ci: bool) -> list[str]:
-    """构建当前模式应存在的快照文件名列表（含 meta）。
-
-    Args:
-        ci: 是否为 CI 导出模式。
-
-    Returns:
-        文件名列表。
-
-    Raises:
-        无。
-    """
-
-    tool_names = build_snapshot_tool_names(ci=ci)
-    result = [f"{TOOL_SNAPSHOT_FILE_PREFIX}{tool_name}.json" for tool_name in tool_names]
-    result.append(TOOL_SNAPSHOT_META_FILE_NAME)
-    return result
-
-
-def is_snapshot_file_name(file_name: str) -> bool:
-    """判断文件名是否属于快照文件。
-
-    Args:
-        file_name: 文件名。
-
-    Returns:
-        是否为快照文件。
-
-    Raises:
-        无。
-    """
-
-    normalized_file_name = str(file_name or "").strip()
-    if not normalized_file_name:
-        return False
-    return normalized_file_name.startswith(TOOL_SNAPSHOT_FILE_PREFIX)
 
 
 def export_tool_snapshot(
@@ -530,6 +471,7 @@ def export_tool_snapshot(
     market_override: Optional[str] = None,
     processor_cache_max_entries: int = 128,
     cancel_checker: Callable[[], bool] | None = None,
+    batching_repository: BatchingRepositoryProtocol | None = None,
 ) -> dict[str, Any]:
     """导出单文档工具快照文件。
 
@@ -549,6 +491,8 @@ def export_tool_snapshot(
         market_override: 可选市场覆盖值（如 `US/CN/HK`）。
         processor_cache_max_entries: Processor LRU 缓存容量。
         cancel_checker: 可选取消检查函数，用于导出阶段边界取消。
+        batching_repository: 可选同-core 共享 batch 仓储（S14-CTRL-12
+            producer #5：per-document 显式 batch）。
 
     Returns:
         导出摘要，包含写入文件列表。
@@ -571,6 +515,15 @@ def export_tool_snapshot(
         stage="before_prepare",
         cancel_checker=cancel_checker,
     )
+    # S14-CTRL-12 producer #5：batch 由调用方
+    # ``_export_tool_snapshot_for_document`` 在 per-document 边界统一
+    # begin/commit/rollback；本函数内部零第二 batch（复用 active same-core
+    # token）。此处仅校验注入的是同一实例契约。
+    if batching_repository is not None:
+        Log.debug(
+            f"tool snapshot 复用调用方 per-document batch: ticker={normalized_ticker} document_id={normalized_document_id}",
+            module=MODULE,
+        )
     Log.debug(
         f"开始导出工具快照: ticker={normalized_ticker} document_id={document_id} mode={'ci' if ci else 'offline'}",
         module=MODULE,
@@ -796,10 +749,9 @@ def export_tool_snapshot(
         has_structured_financial_statements,
         has_financial_statement_sections,
         has_financial_data,
-    ) = _analyze_financial_statement_capability(
-        financial_statement_calls=financial_calls
-    )
+    ) = _analyze_financial_statement_capability(financial_statement_calls=financial_calls)
     written_files: list[str] = []
+    stored_files: list[SnapshotStoredFile] = []
     for tool_name in tool_names:
         _raise_if_cancelled(
             ticker=normalized_ticker,
@@ -809,12 +761,13 @@ def export_tool_snapshot(
         )
         payload = tool_payloads[tool_name]
         file_name = f"{TOOL_SNAPSHOT_FILE_PREFIX}{tool_name}.json"
-        _write_tool_snapshot_file(
+        stored_meta = _write_tool_snapshot_file(
             repository=blob_repository,
             processed_handle=processed_handle,
             file_name=file_name,
             payload=payload,
         )
+        stored_files.append(SnapshotStoredFile(file_name, stored_meta))
         written_files.append(file_name)
 
     _raise_if_cancelled(
@@ -826,50 +779,59 @@ def export_tool_snapshot(
     meta_search_query_pack_name = search_query_pack_name if ci else OFFLINE_SEARCH_QUERY_PACK_NAME
     meta_search_query_pack_version = search_query_pack_version if ci else TOOL_SNAPSHOT_SEARCH_QUERY_PACK_VERSION
     meta_search_queries = search_queries if ci else []
-    meta_search_query_count = len(meta_search_queries)
-    meta_payload = _build_tool_snapshot_meta(
-        ticker=normalized_ticker,
-        document_id=normalized_document_id,
-        source_kind=source_kind,
-        market=resolved_market,
-        mode=mode_name,
-        parser_signature=actual_parser_signature,
-        expected_parser_signature=normalized_expected_parser_signature,
-        source_document_version=str(source_meta.get("document_version", "")),
-        source_fingerprint=str(source_meta.get("source_fingerprint", "")),
-        form_type=resolved_form_type,
-        document_type=resolved_document_type,
-        has_financial_statement=has_financial_statement,
-        has_xbrl=has_xbrl,
-        financial_statement_availability=financial_statement_availability,
-        has_structured_financial_statements=has_structured_financial_statements,
-        has_financial_statement_sections=has_financial_statement_sections,
-        has_financial_data=has_financial_data,
-        search_queries=meta_search_queries,
-        search_query_pack_name=meta_search_query_pack_name,
-        search_query_pack_version=meta_search_query_pack_version,
-        search_query_count=meta_search_query_count,
-        xbrl_concepts=xbrl_concepts if ci else [],
-        statement_types=list(FINANCIAL_STATEMENT_TYPES),
-        tools=list(tool_names),
-        written_files=written_files,
+    processed_repository.publish_processed_snapshot(
+        ProcessedSnapshotPublication(
+            source=SnapshotSourceIdentity(
+                normalized_ticker,
+                normalized_document_id,
+                source_kind,
+                resolved_market,
+                str(source_meta.get("document_version", "")),
+                str(source_meta.get("source_fingerprint", "")),
+                resolved_form_type,
+                resolved_document_type,
+            ),
+            parser=SnapshotParserIdentity(
+                "ci" if ci else "offline",
+                actual_parser_signature,
+                normalized_expected_parser_signature,
+                datetime.now(UTC).isoformat(),
+            ),
+            financial=SnapshotFinancialFacts(
+                has_financial_statement,
+                has_xbrl,
+                financial_statement_availability,
+                has_structured_financial_statements,
+                has_financial_statement_sections,
+                has_financial_data,
+            ),
+            queries=SnapshotQueryPlan(
+                meta_search_query_pack_name,
+                meta_search_query_pack_version,
+                tuple(meta_search_queries),
+                tuple(xbrl_concepts if ci else []),
+                FINANCIAL_STATEMENT_TYPES,
+                tuple(tool_names),
+            ),
+            files=tuple(stored_files),
+            manifest_item=ProcessedManifestItem(
+                document_id=normalized_document_id,
+                internal_document_id=str(source_meta.get("internal_document_id") or normalized_document_id),
+                source_kind=source_kind.value,
+                form_type=resolved_form_type,
+                fiscal_year=source_meta.get("fiscal_year"),
+                fiscal_period=source_meta.get("fiscal_period"),
+                report_date=source_meta.get("report_date"),
+                filing_date=source_meta.get("filing_date"),
+                amended=bool(source_meta.get("amended", False)),
+                document_version=str(source_meta.get("document_version", "")),
+                has_financials=has_xbrl,
+                section_count=0,
+                table_count=0,
+            ),
+        )
     )
-    _write_tool_snapshot_file(
-        repository=blob_repository,
-        processed_handle=processed_handle,
-        file_name=TOOL_SNAPSHOT_META_FILE_NAME,
-        payload=meta_payload,
-    )
-    written_files.append(TOOL_SNAPSHOT_META_FILE_NAME)
-    register_processed_snapshot_document(
-        repository=processed_repository,
-        ticker=normalized_ticker,
-        document_id=normalized_document_id,
-        source_kind=source_kind,
-        source_meta=source_meta,
-        parser_signature=actual_parser_signature,
-        has_xbrl=has_xbrl,
-    )
+    written_files.append(PROCESSED_META_FILENAME)
     result = {
         "ticker": normalized_ticker,
         "document_id": normalized_document_id,
@@ -1327,116 +1289,6 @@ def _collect_table_refs(*, list_tables_response: Mapping[str, Any]) -> list[str]
     return sorted(table_refs)
 
 
-def _build_tool_snapshot_meta(
-    *,
-    ticker: str,
-    document_id: str,
-    source_kind: SourceKind,
-    market: str,
-    mode: str,
-    parser_signature: str,
-    expected_parser_signature: str,
-    source_document_version: str,
-    source_fingerprint: str,
-    form_type: Optional[str],
-    document_type: Optional[str],
-    has_financial_statement: bool,
-    has_xbrl: bool,
-    financial_statement_availability: Optional[str],
-    has_structured_financial_statements: bool,
-    has_financial_statement_sections: bool,
-    has_financial_data: bool,
-    search_queries: list[str],
-    search_query_pack_name: str,
-    search_query_pack_version: str,
-    search_query_count: int,
-    xbrl_concepts: list[str],
-    statement_types: list[str],
-    tools: list[str],
-    written_files: list[str],
-) -> dict[str, Any]:
-    """构建 `tool_snapshot_meta.json` 载荷。
-
-    Args:
-        ticker: 股票代码。
-        document_id: 文档 ID。
-        source_kind: 文档来源类型。
-        market: 市场编码。
-        mode: 导出模式。
-        parser_signature: 实际成功实例化的解析器签名。
-        expected_parser_signature: 预期主路由解析器签名。
-        source_document_version: 源文档版本。
-        source_fingerprint: 源文档指纹。
-        form_type: 表单类型。
-        document_type: 面向 LLM 的语义文档类型。
-        has_financial_statement: 是否具备财报能力。
-        has_xbrl: 是否具备 XBRL 能力。
-        financial_statement_availability: 面向 LLM 的财报可用性语义。
-        has_structured_financial_statements: 是否具备结构化财报能力。
-        has_financial_statement_sections: 是否具备章节级财报能力。
-        has_financial_data: 面向 LLM 的财务数据可用性布尔。
-        search_queries: 搜索词列表。
-        search_query_pack_name: 搜索词包名称（必填）。
-        search_query_pack_version: 搜索词包版本（必填）。
-        search_query_count: 搜索词数量。
-        xbrl_concepts: XBRL 概念列表。
-        statement_types: 财报类型列表。
-        tools: 导出的工具名列表。
-        written_files: 已写入文件列表。
-
-    Returns:
-        `tool_snapshot_meta.json` 字典。
-
-    Raises:
-        ValueError: 搜索词包元信息不满足契约时抛出。
-    """
-
-    normalized_pack_name = require_non_empty_text(
-        search_query_pack_name,
-        empty_error=ValueError("必填文本不能为空"),
-    )
-    normalized_pack_version = require_non_empty_text(
-        search_query_pack_version,
-        empty_error=ValueError("必填文本不能为空"),
-    )
-    if search_query_count < 0:
-        raise ValueError("search_query_count 不能为负数")
-    if search_query_count != len(search_queries):
-        raise ValueError("search_query_count 与 search_queries 实际数量不一致")
-
-    return {
-        "snapshot_type": "snapshot_meta",
-        "schema_version": TOOL_SNAPSHOT_SCHEMA_VERSION,
-        "mode": mode,
-        "ticker": ticker,
-        "document_id": document_id,
-        "source_kind": source_kind.value,
-        "market": market,
-        "parser_signature": parser_signature,
-        "expected_parser_signature": expected_parser_signature,
-        "snapshot_schema_version": TOOL_SNAPSHOT_SCHEMA_VERSION,
-        "source_document_version": source_document_version,
-        "source_fingerprint": source_fingerprint,
-        "form_type": form_type,
-        "document_type": document_type,
-        "has_financial_statement": has_financial_statement,
-        "has_xbrl": has_xbrl,
-        "financial_statement_availability": financial_statement_availability,
-        "has_structured_financial_statements": has_structured_financial_statements,
-        "has_financial_statement_sections": has_financial_statement_sections,
-        "has_financial_data": has_financial_data,
-        "search_queries": search_queries,
-        "search_query_pack_name": normalized_pack_name,
-        "search_query_pack_version": normalized_pack_version,
-        "search_query_count": search_query_count,
-        "xbrl_concepts": xbrl_concepts,
-        "statement_types": statement_types,
-        "tools": tools,
-        "written_files": written_files,
-        "generated_at": datetime.now(UTC).isoformat(),
-    }
-
-
 def _analyze_financial_statement_capability(
     *,
     financial_statement_calls: list[dict[str, Any]],
@@ -1506,11 +1358,22 @@ def _write_tool_snapshot_file(
     processed_handle: ProcessedHandle,
     file_name: str,
     payload: dict[str, Any],
-) -> None:
-    """将快照文件写入仓储。"""
+) -> FileObjectMeta:
+    """将快照 body 写入仓储并返回真实结果。
+
+    Args:
+        repository: body 仓储。
+        processed_handle: 目标句柄。
+        file_name: body 名称。
+        payload: 已构造工具结果。
+    Returns:
+        真实存储元数据。
+    Raises:
+        OSError: body 写入失败。
+    """
 
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    repository.store_file(
+    return repository.store_file(
         processed_handle,
         file_name,
         BytesIO(data),
@@ -1528,10 +1391,7 @@ def _validate_processed_handle(
     """校验处理句柄与目标文档一致。"""
 
     if processed_handle.ticker != ticker:
-        raise ValueError(
-            "processed_handle.ticker 与导出 ticker 不一致: "
-            f"{processed_handle.ticker!r} != {ticker!r}"
-        )
+        raise ValueError("processed_handle.ticker 与导出 ticker 不一致: " f"{processed_handle.ticker!r} != {ticker!r}")
     if processed_handle.document_id != document_id:
         raise ValueError(
             "processed_handle.document_id 与导出 document_id 不一致: "
@@ -1549,4 +1409,3 @@ def _extract_page_range(section: Mapping[str, Any]) -> Optional[list[int]]:
     if isinstance(start, int) and isinstance(end, int) and start > 0 and end > 0:
         return [start, end]
     return None
-

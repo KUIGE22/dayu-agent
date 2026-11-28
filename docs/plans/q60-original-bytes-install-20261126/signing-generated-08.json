@@ -1,0 +1,140 @@
+{
+  "category": "生成物",
+  "generation": {
+    "expected_catalog_candidates": [
+      "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines)",
+      "owner:dayu_platform_function_owner",
+      "acl:PUBLIC EXECUTE revoked"
+    ],
+    "generator": {
+      "bytes": 34264,
+      "path": "utils/build_q60_formal_inputs.py",
+      "sha256": "436d8179746001f43621128a4bc88b31cd5239aee0b5d787d8da66fbe2558560"
+    },
+    "independent_byte_equal": true,
+    "independent_generator": {
+      "path": "utils/q60_signing.py",
+      "sha256": "9dbd666d83028dde52b2de68b8c22c3f846dd6e1440d63c78a6bd55a7f933641"
+    },
+    "inputs": [
+      {
+        "bytes": 72825,
+        "path": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+        "sha256": "6bb84faef47a4eb1be0d30af0fea4e3821e507a1042cd6882ff0918f257587ce"
+      },
+      {
+        "bytes": 66526,
+        "path": "../full88-O15-O28-first-BUY-owner-SCC-source-contract-v3-fallback-20261028/F2-operation-receipt-schema-WORKING.json",
+        "sha256": "f07e92a7798f137e953ec340f89b4f69d23703f2e8b6654a742f352c7362a5cb"
+      }
+    ],
+    "manifest": {
+      "actions": [
+        {
+          "bytes": 5891,
+          "kind": "CREATE FUNCTION",
+          "native_node": "CreateFunctionStmt",
+          "ordinal": 1,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "e56b84d12a0fd3288606a1705ece09bc0734af9e7876426c40c7c5b48ea97de3",
+          "sql_selector": [
+            0,
+            5891
+          ]
+        },
+        {
+          "bytes": 139,
+          "kind": "ALTER OWNER",
+          "native_node": "AlterOwnerStmt",
+          "ordinal": 2,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "3c33a3f8daa048fa872013e0352c1d5c2224a716727a4b9021dfcabafe55e63f",
+          "sql_selector": [
+            5891,
+            6030
+          ]
+        },
+        {
+          "bytes": 122,
+          "kind": "REVOKE",
+          "native_node": "GrantStmt",
+          "ordinal": 3,
+          "selector_space": "derived_sql_bundle_utf8_bytes",
+          "sha256": "4833f5411baa12e0a0983529f5746c41a6a0429692a1865984e03ddd0bccfdd5",
+          "sql_selector": [
+            6030,
+            6152
+          ]
+        }
+      ],
+      "generation": {
+        "bundle_pin": {
+          "bytes": 6152,
+          "sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67"
+        },
+        "fixed_step_sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67",
+        "function": "_admission_pre_e_native_v5",
+        "missing_nullable_allowed": false,
+        "missing_nullable_value": false,
+        "relation": "trade_proposal_lines",
+        "schema": "dayu_platform"
+      },
+      "id": "generated:08",
+      "object": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines)",
+      "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json",
+      "specification": {
+        "entry_bytes": 4181,
+        "entry_sha256": "29566ace3eff4e7d6ae890c23285ac55dd42149faf60f76d122f3bd59a6c3b21",
+        "field_count": 38,
+        "json_pointer": "/ordered_full_native_rows/trade_proposal_lines",
+        "selector_space": "source_json_specification_not_sql",
+        "source_byte_selector": [
+          14517,
+          18698
+        ]
+      }
+    },
+    "runtime_equivalence": "逐字段同序选择相同类型编码器；固定输入、输出及三个动作逐字节等于运行期native_definition；nullable不参与SQL渲染，真实列ABI与编码callee语义尚未验证。",
+    "sql": "\nCREATE FUNCTION dayu_shadow_execution._admission_pre_e_native_v5(p_row dayu_platform.trade_proposal_lines) RETURNS pg_catalog.json\nLANGUAGE sql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT PARALLEL UNSAFE\nSET search_path=pg_catalog,dayu_platform,pg_temp SET row_security=on SET TimeZone='UTC'\nAS $pre_e$\nSELECT ('[' || pg_catalog.array_to_string(ARRAY[\n    '{\"name\":\"tenant_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).tenant_id::pg_catalog.text) || '}',\n    '{\"name\":\"experiment_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).experiment_id::pg_catalog.text) || '}',\n    '{\"name\":\"experiment_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).experiment_version) || '}',\n    '{\"name\":\"experiment_config_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).experiment_config_sha256) || '}',\n    '{\"name\":\"decision_batch_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).decision_batch_id::pg_catalog.text) || '}',\n    '{\"name\":\"decision_batch_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).decision_batch_version) || '}',\n    '{\"name\":\"decision_batch_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).decision_batch_sha256) || '}',\n    '{\"name\":\"arm_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).arm_id::pg_catalog.text) || '}',\n    '{\"name\":\"arm_code\",\"sql_type\":\"varchar(2)\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).arm_code::pg_catalog.text) || '}',\n    '{\"name\":\"portfolio_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).portfolio_id::pg_catalog.text) || '}',\n    '{\"name\":\"portfolio_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).portfolio_version) || '}',\n    '{\"name\":\"portfolio_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).portfolio_sha256) || '}',\n    '{\"name\":\"proposal_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).proposal_id::pg_catalog.text) || '}',\n    '{\"name\":\"proposal_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).proposal_version) || '}',\n    '{\"name\":\"proposal_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).proposal_sha256) || '}',\n    '{\"name\":\"unit_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).unit_id::pg_catalog.text) || '}',\n    '{\"name\":\"unit_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).unit_version) || '}',\n    '{\"name\":\"unit_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).unit_sha256) || '}',\n    '{\"name\":\"candidate_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).candidate_id::pg_catalog.text) || '}',\n    '{\"name\":\"security_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).security_id::pg_catalog.text) || '}',\n    '{\"name\":\"baseline_allocation_batch_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).baseline_allocation_batch_id::pg_catalog.text) || '}',\n    '{\"name\":\"baseline_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).baseline_version) || '}',\n    '{\"name\":\"baseline_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).baseline_sha256) || '}',\n    '{\"name\":\"baseline_line_ordinal\",\"sql_type\":\"integer\",\"value\":' || dayu_platform.knowledge_int4_json_v1((p_row).baseline_line_ordinal) || '}',\n    '{\"name\":\"baseline_line_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).baseline_line_sha256) || '}',\n    '{\"name\":\"treatment_line_id\",\"sql_type\":\"uuid\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).treatment_line_id::pg_catalog.text) || '}',\n    '{\"name\":\"treatment_line_version\",\"sql_type\":\"bigint\",\"value\":' || dayu_platform.knowledge_int8_json_v1((p_row).treatment_line_version) || '}',\n    '{\"name\":\"treatment_line_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).treatment_line_sha256) || '}',\n    '{\"name\":\"line_ordinal\",\"sql_type\":\"integer\",\"value\":' || dayu_platform.knowledge_int4_json_v1((p_row).line_ordinal) || '}',\n    '{\"name\":\"current_quantity\",\"sql_type\":\"numeric(38,0)\",\"value\":' || dayu_platform.knowledge_numeric_json_v1((p_row).current_quantity) || '}',\n    '{\"name\":\"baseline_target_quantity\",\"sql_type\":\"numeric(38,0)\",\"value\":' || dayu_platform.knowledge_numeric_json_v1((p_row).baseline_target_quantity) || '}',\n    '{\"name\":\"proposed_target_quantity\",\"sql_type\":\"numeric(38,0)\",\"value\":' || dayu_platform.knowledge_numeric_json_v1((p_row).proposed_target_quantity) || '}',\n    '{\"name\":\"line_disposition\",\"sql_type\":\"varchar(16)\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).line_disposition::pg_catalog.text) || '}',\n    '{\"name\":\"treatment_reason\",\"sql_type\":\"varchar(24)\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).treatment_reason::pg_catalog.text) || '}',\n    '{\"name\":\"fallback_marker\",\"sql_type\":\"varchar(48)\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).fallback_marker::pg_catalog.text) || '}',\n    '{\"name\":\"closed_reason\",\"sql_type\":\"varchar(64)\",\"value\":' || dayu_platform.knowledge_text_json_v1((p_row).closed_reason::pg_catalog.text) || '}',\n    '{\"name\":\"line_sha256\",\"sql_type\":\"char(64)\",\"value\":' || dayu_platform.knowledge_bpchar_json_v1((p_row).line_sha256) || '}',\n    '{\"name\":\"created_at\",\"sql_type\":\"timestamptz\",\"value\":' || dayu_platform.knowledge_timestamp_json_v1((p_row).created_at) || '}'\n], ',') || ']')::pg_catalog.json\n$pre_e$;\nALTER FUNCTION dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines) OWNER TO dayu_platform_function_owner;\nREVOKE ALL ON FUNCTION dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines) FROM PUBLIC;\n",
+    "sql_sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67"
+  },
+  "id": "generated:08",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "encoding",
+    "independent_sql_review",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "spec_bundle_actions",
+    "writer_unchanged"
+  ],
+  "reason": "双独立生成字节相等；缺真实复合类型ABI、编码callee闭包/NULL反例、owner有效ACL与原准入/保护面证据，拒绝安装签发。",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0043",
+    "barrier:p1-complete",
+    "a000:s1601",
+    "a000:s1611",
+    "a000:s1616",
+    "a000:s1621",
+    "a000:s1656",
+    "a000:s1661",
+    "a017:s0001"
+  ],
+  "source": {
+    "asset_bytes": 72825,
+    "asset_sha256": "6bb84faef47a4eb1be0d30af0fea4e3821e507a1042cd6882ff0918f257587ce",
+    "kind": "generated_preimage_evidence_only",
+    "selector": null,
+    "sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67",
+    "source": "../full88-ADMISSION-native-parent-hash-DAG-contract-v4-stage-20261029/v5/preimage-matrix.json"
+  },
+  "source_sha256": "7e04335b101b6982d394c3fb60d60e79745c0932d9666228d377f38cccde5e67",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution._admission_pre_e_native_v5(dayu_platform.trade_proposal_lines)"
+}

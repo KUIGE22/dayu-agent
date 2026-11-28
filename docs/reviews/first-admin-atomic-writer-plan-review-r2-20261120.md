@@ -1,0 +1,14 @@
+# HostStore V3 首个 ADMIN 原子写入独立计划审查
+
+结论 **PASS，开放 H/M/L = 0/0/0**。R1 `ca0decdc2a21b5c4a861e83a8b55e8d502f69dca1d786fa5706ba77b59b5ea74` 与 R2 `28e023982caa7fdd00de79365183404bdbfa3b62aba4956b54bf1376115953bd` 按覆盖关系合读。复核原隔离树 clean `10da5268bd74aee493088031bb53a40c00dceae2` / tree `525ef07fece2db229443931c08805d14a1203aea`，计划内九个源码 SHA 与磁盘一致。 [R1](plan-20261120-host-v3-first-admin-atomic-writer.md) [R2](plan-20261120-host-v3-first-admin-atomic-writer-r2.md)
+
+- **M1 已关闭。** 原 A0 刻意允许内容自洽但错 key6/key14 的重封回执。R2 把既有 B1a 130B/320B 严格解码、action INIT、两份 payload 裸 SHA、执行 ID/P/PREPARED 相等、P/Q/M 对应物理回执和现有语义键复算都放在任何本地写操作之前。真实外层仍分别验证现任能力、实际 PREPARED 字段、C 和独立 M。结构 goldens 继续测试 A0 自身，过不了初办业务写入口。 [原业务编解码与语义键](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/dayu/host/host_store_v3_operation_contracts.py:3154>)
+- **M2 已关闭。** 原可选 savepoint 留下第一条 INSERT。独立 SQLite 合成验证发现 CAS CHECK ABORT 后根事务仍活动，随后误 COMMIT 会持久化孤立 INSERT。R2 规定固定本地 SAVEPOINT，任意中途 SQLite、CAS 行数、物理读回错误都回到保存点并释放。外层仍负责整体重建回滚，对无法收束连接执行原恢复。真实 CAS UPDATE 与 post-read 两负例要求证明确切到达、回读零回执和原 writer；合成后错误提交根也须无孤立回执。
+- **M3 已关闭。** 原父确定 COMMIT 但 APPLIED 回复丢失时按独立持久读回与原关联走 `complete_committed`。真实未知、死亡或原归属丢失才由受证重启和 fresh VERIFY 走 `complete_verified_readback`，分别验证原 execution/P/PREPARED/C 和现任连接能力。代码切片仅交付底层物理测试。 [原提交/读回](</Users/wsk/Documents/ChatGPT/投资agent/docs/quant-agent-shadow-trading-design.md:1340>) [原重启矩阵](</Users/wsk/Documents/ChatGPT/投资agent/docs/quant-agent-shadow-trading-design.md:1344>)
+- **M4 已关闭。** 独立用实际 c07 约束在 exact seed 和空 live receipt 下插入 native CHECK 合法 SEALED 行，目录和 writer 投影仍过，仅原全 seed 检查拒。R2 明确走既有 `_verify_host_store_v3_seed_integrity`，完整核目录、十九列 exact seed、所有空关系、可见性和真实 FK/integrity，并在无前置误拒条件下演练实际特殊负例。 [原全 seed](</Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/Primary-Host-V3-Runtime-Slot-worktree-20261119/dayu/host/host_store_schema.py:836>)
+
+独立合成 SQLite 3.50.4 实证 c07 的 106 与 19 列顺序，106 列有 59 TEXT、35 INTEGER、12 BLOB。原 A0 31 个 Body digest 映射为 lowerhex TEXT，三派生物理列零基 16/17/105，其余保持声明 storage class。实际 106 参数 INSERT 的完整 A0 读回相等。19 个旧值 `IS ?` 空安全 CAS 上，错误 prior transaction hash 命中零，exact seed 命中一，重复命中零，根回滚后回到 version0。旧 native 三个事务前切点和一个 COMMIT 后切点均是生产重建/C 加测试 SQL 的可行性证明，后继仍须跑同一个产品物理尾。 [旧原子可行性](admin1-native-atomic-r3.jk8we5/result.json)
+
+首次 `last_transaction_sha256` 采用此次拟冻结域 `DAYU_HOST_STORE_FIRST_ADMIN_TRANSACTION_V1`、NUL 和 u64be 长度，内容只绑定版本、完整 A0 Body SHA 和同次 writer monotonic 微秒。独立 stdlib 确认 44B 向量对应 `4b2c11904e20541cbd4a6b8f082ceaf3beced65b7fbfdedee7bddddf99e580bb`，mono0 的 40B 对应 `7b7e294cc0d23c60444c09519c83eae7a5b64519c2f2caa1a1c4a18daafe895f`，i64max 的 48B 对应 `db795c3545bf4af018a0a51f8898b6da2dac353c882ee2c1b3e970e4d8ba1341`。原权威规定该列格式及零种子，以上是首办增量前像，原 archive head、Body key16 与 A0 seal 仍各从原定义。 [原列](</Users/wsk/Documents/ChatGPT/投资agent/docs/quant-agent-shadow-trading-design.md:1122>)
+
+当前可开始私有原子物理实现。正式接线仍须同一持证 F0 owner/安装、完整静态 44 与 M、真实 B1a C/请求和原联合容量入口的精确 INTERNAL PREPARE k0/k1。k0 的未激活状态在 R1 留为独立规范，当前没有虚构生产 PREPARE 和任何新增对外授权。

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.processed_snapshot import ProcessedSnapshotPublication
+
 import json
 from io import BytesIO
 from pathlib import Path
@@ -253,6 +255,31 @@ class FakeRepository:
             return {"has_financial_statement": True, "has_xbrl": True}
         return {"has_financial_statement": False, "has_xbrl": False}
 
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布明确快照。
+
+        Args:
+            request: 发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 发布失败。
+        """
+        return self._build_processed_repository().publish_processed_snapshot(request)
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 恢复失败。
+        """
+        self._build_processed_repository().ensure_processed_snapshot_manifest(ticker, document_id)
+
     def create_processed(self, req: ProcessedCreateRequest) -> DocumentHandle:
         """通过真实文件系统 processed 仓储创建文档。
 
@@ -362,13 +389,7 @@ class FakeRepository:
         """
 
         folder_name = "filings" if source_handle.source_kind == SourceKind.FILING.value else "materials"
-        target_dir = (
-            self._root
-            / "portfolio"
-            / source_handle.ticker
-            / folder_name
-            / source_handle.document_id
-        )
+        target_dir = self._root / "portfolio" / source_handle.ticker / folder_name / source_handle.document_id
         target_dir.mkdir(parents=True, exist_ok=True)
         source_path = target_dir / "primary.html"
         if not source_path.exists():

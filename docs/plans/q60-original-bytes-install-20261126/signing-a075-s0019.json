@@ -1,0 +1,413 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [
+      {
+        "ast_path": "$/decoded_body/1/registry_call.SelectStmt.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "column_path": [],
+        "confidence": "native_registry_literal_syntax_not_oid_binding",
+        "consumer": "a075:s0019",
+        "creator_candidates": [
+          "a079:s0001"
+        ],
+        "decoded_character_range": null,
+        "hard_creation_reference": false,
+        "kind": "function",
+        "name": "dayu_platform._verify_retained_portfolio_outcome_v1(dayu_platform.common_outcome_snapshots,dayu_platform.common_outcome_ledger_cuts)",
+        "phase": "runtime_body_lookup",
+        "presence_implies_creation_predecessor": false,
+        "presence_requirement": true,
+        "reason": "registry_literal:regprocedure",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1/registry_call.SelectStmt.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "column_path": [],
+        "confidence": "native_registry_literal_syntax_not_oid_binding",
+        "consumer": "a075:s0019",
+        "creator_candidates": [
+          "a149:s0001"
+        ],
+        "decoded_character_range": null,
+        "hard_creation_reference": false,
+        "kind": "function",
+        "name": "dayu_platform.experiment_frozen_unit_population_root_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8)",
+        "phase": "runtime_body_lookup",
+        "presence_implies_creation_predecessor": false,
+        "presence_requirement": true,
+        "reason": "registry_literal:regprocedure",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      }
+    ],
+    "external_preconditions": [
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          22666,
+          22713
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._verify_common_forward_present_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          23796,
+          23843
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_missing_outcome_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          23960,
+          24003
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_missing_outcome_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1/registry_call.SelectStmt.targetList[0].ResTarget.val",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_registry_literal_syntax_not_oid_binding",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": false,
+        "kind": "function",
+        "name": "dayu_platform._unit_deadline_failure_expected_v1(dayu_platform.common_outcome_snapshots,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar)",
+        "native_semantics": null,
+        "phase": "runtime_body_lookup",
+        "presence_implies_creation_predecessor": false,
+        "presence_requirement": true,
+        "reason": "registry_literal:regprocedure",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          24607,
+          24655
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_deadline_failure_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          24739,
+          24783
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_deadline_failure_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          24892,
+          24940
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_realized_outcome_expected_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      },
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a075:s0019",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          25057,
+          25101
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_platform._unit_realized_outcome_hash_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 49482,
+          "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+          "kind": "original_byte_selector",
+          "selector": [
+            8345,
+            44558
+          ],
+          "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+          "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+        },
+        "statement_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a075:s0019",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0011",
+    "a015:p0012",
+    "a015:p0014",
+    "a015:p0031",
+    "a015:p0036",
+    "a015:p0039",
+    "a015:p0041",
+    "a015:p0055",
+    "a015:p0056",
+    "a015:p0057",
+    "a015:p0058",
+    "a015:p0059",
+    "a015:p0060",
+    "a015:p0061",
+    "a015:p0069",
+    "a015:p0087",
+    "a027:s0001",
+    "a027:s0002",
+    "a068:s0013",
+    "a071:s0003",
+    "a072:s0006",
+    "a073:s0001",
+    "a073:s0004",
+    "a073:s0006",
+    "a074:s0001",
+    "a075:s0015",
+    "a078:s0002",
+    "a078:s0003",
+    "a079:s0001",
+    "a080:s0002",
+    "a134:s0001",
+    "a140:s0002",
+    "a140:s0003",
+    "a149:s0001"
+  ],
+  "source": {
+    "asset_bytes": 49482,
+    "asset_sha256": "9db2994c871581582a55a367539e4cd877dbd603d5246230dd30562e805fe7ef",
+    "kind": "original_byte_selector",
+    "selector": [
+      8345,
+      44558
+    ],
+    "sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+    "source": "docs/plans/shadow-execution-owner-20261114/common-outcome-final.sql"
+  },
+  "source_sha256": "1f178fa4331ca12a17bfbc3128d3ef252a600a0a0a04e8b06b9e3f49015c4876",
+  "status": "待交付",
+  "target": "function:dayu_platform.finalize_common_outcome_snapshot_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar,pg_catalog.uuid,pg_catalog.int8,pg_catalog.bpchar)"
+}

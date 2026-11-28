@@ -1,0 +1,11 @@
+# O16 D.2 原生装配回滚预检复核
+
+**原生回滚预检 PASS，开放 H/M/L 0/0/0。** 此结论覆盖原资产装配的实物目录增量、实际 verifier 和完整回滚。生产装配与同批次成交、结算、历史冷读仍待独立验证。
+
+- 冻结父态 HEAD `0af548c9ca790ab84a0db3e0928bcedd5bc9efc6`，tree `8aac9b708d624fddc764c2f204d1042634ee8873`。原生记录为 PostgreSQL 16.14、单项通过、66.03 秒、进程退出码 0。运行前后源清单复核相同。回执 89 项的 ID、mode 和 SHA 按序与 V2 可执行清单逐项相等。有序资产、执行投影、实际 runner 和 harness 的运行后摘要复验均通过。回执 SHA-256 `8b8a3648d109015f81ca21fe8fe5593941ab088fe082e06f32a6b3af7daa66c2`。 [回执](d2-phase-a-native.8qYSR3/attempt.VW9BKB/data/receipt.json) · [运行日志](d2-phase-a-native.8qYSR3/attempt.VW9BKB/pytest.log) · [输入复验](d2-phase-a-native.8qYSR3/attempt.VW9BKB/inputs-postflight.log)
+- 实际从同一安装事务读取三个 original verifier，均为非空且各不相同。combined `7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517`，protected SELL `c996057e437183bc98a3b1c5098d93a4e4025ce231a1882496d1ccabf8ee29d2`，mixed BUY `38b2ca0f6c650cc95cd425258f4e4b026cd8ec467966a660c43ba371d133728d`。combined 值与原固定结果一致。该 mixed 值供下一步构造和复核 canonical profile 前像，当前回执尚无产品发行或激活证据。 [实际 verifier 读回](d2-phase-a-native.8qYSR3/attempt.VW9BKB/data/receipt.json)
+- 用完整受管目录 JSON 原样重算差分。16,180 项前像，新增 652、修改 274、删除 0。新增例程 229、触发器 107、策略 21；12 个既有例程均只改变 `prosrc` 和对应定义。对原 P1 七项保护签名独立核验，只有两项 O44 替换为已定后继，OID 与其余原值保持一致。原 posting、O15 economic/effect、事件和 SYSTEM 守卫元数据完整相同。原 O15 economic 的实际正文中，追加 O44 receipt 在 Q15 CAS 更新前。Q16、Q17、Q18、Q48 原触发器实物均为 ALWAYS、type 27，逐个绑定对应关系及原 owner-only SECURITY DEFINER 例程。 [目录前像](d2-phase-a-native.8qYSR3/attempt.VW9BKB/data/catalog-before.json) · [事务内后像](d2-phase-a-native.8qYSR3/attempt.VW9BKB/data/catalog-after-uncommitted.json)
+- 安装 PID 121，回滚后的同库只读核对 PID 122。目录前像与回滚后像逐字节相同，两份 SHA-256 均为 `e91a620370b69405f5692c4749cbef254fbd819227f1eb77e7ce8ef6001284c0`。27 个比较范围的业务行哈希与原像一致，其中配置和来源审批、原 Q15/Q74、ledger transactions/postings 均已有实物行。原 D.1 runtime 和前驱 markers 独立核对一致。原生用例没有 apply error，隔离资源清理退出码 0。 [独立回滚读回](d2-phase-a-native.8qYSR3/attempt.VW9BKB/data/catalog-after-rollback.json) · [清理证据](d2-phase-a-native.8qYSR3/cleanup.exit)
+- 正式阶段仍需按此物理增量冻结实体级投影与权限，验证部署 marker、精准被绑定 APP 的 Q15/Q16/Q17 活跃租户写入护栏、真实 mixed 发行与完整来源闭包。业务链仍需同物理库同批次的原 O19/O20、C1、O49/O29、O26/O27、受保护 APP BUY、Q21/SYSTEM 确认、到期 O15/O44 及结算后独立冷读。此轮没有提交装配或写入新业务结果。
+
+本次独立复核仅读取现有冻结、原生和清理记录，未运行 PostgreSQL 或修改工作树。

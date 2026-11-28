@@ -1,0 +1,83 @@
+{
+  "scenario": "unknown-close-errors",
+  "actual_pid": 58447,
+  "actual_argv": [
+    "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+    "-I",
+    "-B",
+    "-S",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+    "hold",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/release"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "failed_context": {
+    "name": "probe",
+    "argv": [
+      "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+      "-I",
+      "-B",
+      "-S",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+      "hold",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/release"
+    ],
+    "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+    "actual_PID": 58447,
+    "wait_rc": null,
+    "phase": "wait"
+  },
+  "primary": {
+    "stage": "launch/wait",
+    "error_type": "InterruptedError",
+    "errno": 4,
+    "message": "[Errno 4] first interrupted wait"
+  },
+  "secondary": [
+    {
+      "stage": "harvest-wait",
+      "error_type": "TimeoutExpired",
+      "errno": null,
+      "message": "Command '['/Users/wsk/workspace/dayu-agent/.venv/bin/python', '-I', '-B', '-S', '/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py', 'hold', '/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/release']' timed out after 1.0 seconds"
+    },
+    {
+      "stage": "stdout-close",
+      "error_type": "OSError",
+      "errno": 28,
+      "message": "[Errno 28] secondary close"
+    },
+    {
+      "stage": "stderr-close",
+      "error_type": "OSError",
+      "errno": 9,
+      "message": "[Errno 9] secondary close"
+    }
+  ],
+  "lifecycle_at_controller_return": {
+    "successful_Popen_returned": true,
+    "actual_PID": 58447,
+    "terminal_state": "UNKNOWN",
+    "actual_wait_rc": null,
+    "bounded_harvest_attempted": true,
+    "raw_paths": [
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/probe.stdout",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/probe.stderr"
+    ],
+    "unsealed_raw_paths": [
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/probe.stdout",
+      "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/final-validation-1/synthetic/unknown_True/probe.stderr"
+    ],
+    "parent_owned_close_attempted_independently": true
+  },
+  "wait_calls_at_controller_return": [
+    null,
+    1.0
+  ],
+  "seal_calls_while_unknown": [],
+  "parent_closer_attempts": [
+    ".stdout",
+    ".stderr"
+  ],
+  "later_test_cleanup_rc": 0,
+  "later_cleanup_does_not_reclassify_controller_unknown": true
+}

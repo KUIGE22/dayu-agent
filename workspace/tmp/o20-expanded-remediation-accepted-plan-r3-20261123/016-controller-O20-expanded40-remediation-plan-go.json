@@ -1,0 +1,53 @@
+{
+  "kind": "controller bounded expanded legacy strict remediation plan GO",
+  "recorded_UTC": "2026-11-22T21:14:08.903392+00:00",
+  "owner": "/root/c3_publisher_implementation",
+  "gate": "plan only based on actual40/1643 evidence; no N/T or source implementation",
+  "triage_refs": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-diagnostic-triage-r1/triage.md",
+      "sha256": "bca2cf237e8add304802484bd989285ef6804c145def3ee6d4dba3df2ca97e4a",
+      "bytes": 10663
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-diagnostic-triage-r1/inputs.json",
+      "sha256": "f8fc18240a3d74f5492c82335b6a4c3e572375b224f22d84099a52211e717f03",
+      "bytes": 1031369
+    }
+  ],
+  "observed_split": {
+    "new": 1187,
+    "existing373_structural": 442,
+    "missing_map": 604,
+    "new_owner_count": 220,
+    "outside4_provider_refs": 36,
+    "new_nonprivate": 141
+  },
+  "allowed_new_files": [
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/plan.md",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/inputs.json",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/symbol-map.json",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r1/type-decisions.json"
+  ],
+  "scope_decisions": [
+    "Keep original373/26 and immutable originalR1/R2/fourbody/literal15/oldKEEP evidence as historical base; new plan may explicitly supersede only the18 proven KEEP occurrences and necessary corresponding inner/reflection occurrences for a new coherent candidate. Freeze all new qualified names/collisions/import propagation/real callers/slots/reflection/asdict decisions, no global tail replacement.",
+    "Include exactly four known outside providers as proposed source scope, then collect direct actual caller closure of the220 known owners. Additional caller files may be proposed only to update exact references, not to recursively publicize their unrelated declarations. List exact resulting allowlist/count; if still ambiguous, return exact facts to Root, never assume42/final45 blindly.",
+    "Worker body/hash is a coherent new build candidate: preserve wire/domain/IO and startup security; recompute newly materialized worker bytes SHA then update only existing fixed handlers digest binding with actual value before freeze. Oldworker f059f4e24863e2314c28d1841a82b981723066f4fe7bdf42852f724dc8b5219e/history seals remain unchanged authorities, no installation or peer execution/requalification.",
+    "Preserve all real runtime validation/rejection guards, port/authority checks and error order. Explicit precise annotation changes at validation inputs may reflect real nullable/negative input domains while accepted/rejected runtime sets remain unchanged; document the Python typing ABI change and all callers. Do not silently widen public constructors or delete safety guards to satisfy diagnostics.",
+    "ForJSON19: prefer exact closed recursive JSON domain including every stdlib loads type (includingfloat) as honest documented boundary, no Any/object/cast/ignore or invented validator changing allowed values/errorpriority/canonicalbytes. Freeze each actual expression and value/key checks.",
+    "For local process-result None/total redundant checks, only source-proven equivalent flow normalization with all finally/FD/checkpoint order preserved is eligible; external untrusted checks stay. For match unsupported table, explicit no-op default preserves original implicitNone; do not introduce new rejection or narrow callback ABI.",
+    "Memoryview/bytes content comparison must retain original content/offset/cap semantics and no payloadcopy (zero-copy view representation only if original format/domain proof supports equivalence).",
+    "psutil issue: freeze actual documented/create_time type boundary and retain float conversion and originalexception-toNone behavior. No new stubs install/cast/Any/clock backend or liveprobe. A minimal truthful typing-only external interface contract may be proposed with source proof; no runtime facade/compatwrapper or authority stub.",
+    "Exact10factory/4frozenset/8kwargs/82callbacks/umask/unusedbinding fixes preserve values, independentcontainers, wrong-return/NoReturn negativecases and PID/singlethread/umask/errorsequence. Freeze precise replacements and meaningful purevectors.",
+    "NewE baseline must include entire proposed source scope+saved newVVT before any original edit; newunexpected diagnoses STOP Root, no automated recursive expansion. Use new source/tool generations, oldE40/VVT/raw remain immutable. Counts derived exactly; final plusP requires allstrict0/selectedRuff0, newVVT/P full lineANDbranch80/excluded0. OriginalA457/E1643 remain failed history, Brequires separately rebound counts/pins.",
+    "Plan tight implementable slices/equivalence/sourcefreeze/report/rollback/stop and future code+data review/aggregate, reuse only real N5 capture. Do not predict compiler success from mappings. Material unresolved behavior/ABI choices return Root before calling plan ready."
+  ],
+  "prohibited": [
+    "all source/metadata/oldartifact/index/commit changes",
+    "compiler/importtarget/exec/eval/tests/coverage/SQL/PG/Host/Clock/peer/VM/network",
+    "N/T or B implementation, new authority/activation/dispatch",
+    "old installedroot fallback, oldsource reseal, futurequalifiedHost/source claims"
+  ],
+  "new_artifact_protocol": "heldemptyFDnative64beforeANYbody/OEXCLNOFOLLOW/444/fsyncfileactualparent/close/two independentNOFOLLOW full9flagsbytesSHA;Python ns integers",
+  "goal_complete": false
+}

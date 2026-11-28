@@ -1,0 +1,155 @@
+{
+  "schema": "dayu.Root-independent-validation",
+  "version": 2,
+  "at": "2026-10-20T22:44:49.715400+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "candidate": "fix-v2",
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "541c81037ce8f97e3157f3bf56c53d2aafa3e7406e92e83d5ab9b0c5427f51a6",
+      "bytes": 49921
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "sha256": "8df9b5b8e25d656b014cd9f77613cc28d905ac28c11931d2a49e5d9d9d39981b",
+      "bytes": 26445
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "sha256": "dcdf3910adf80e6ef138ab1bcaf0a50348dd1323a0c8b6b043e77a2c98d65147",
+      "bytes": 100590
+    }
+  },
+  "tests": {
+    "passed": 130,
+    "seconds": 17.5,
+    "exit_code": 0,
+    "test_modules": [
+      "tests/fins/test_s3_file_store.py",
+      "tests/fins/test_native_file_history_s3.py"
+    ],
+    "pytest_options": [
+      "--noconftest",
+      "-q",
+      "-o",
+      "addopts=",
+      "-p",
+      "no:cacheprovider",
+      "--cov=dayu/fins/storage",
+      "--cov-config=/dev/null",
+      "--cov-branch"
+    ],
+    "env": {
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7/coverage-fix-v2.data"
+    }
+  },
+  "pyright": {
+    "diagnostics": [
+      0,
+      0,
+      0
+    ],
+    "exit_code": 0,
+    "scope": [
+      "dayu/fins/storage/s3_file_store.py",
+      "dayu/fins/storage/s3_native_versions.py",
+      "tests/fins/test_s3_file_store.py",
+      "tests/fins/test_native_file_history_s3.py"
+    ]
+  },
+  "coverage": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "covered_lines": 402,
+      "num_statements": 466,
+      "percent_covered": 83.54838709677419,
+      "percent_covered_display": "84",
+      "missing_lines": 64,
+      "excluded_lines": 33,
+      "percent_statements_covered": 86.26609442060087,
+      "percent_statements_covered_display": "86",
+      "num_branches": 154,
+      "num_partial_branches": 34,
+      "covered_branches": 116,
+      "missing_branches": 38,
+      "percent_branches_covered": 75.32467532467533,
+      "percent_branches_covered_display": "75"
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "covered_lines": 303,
+      "num_statements": 343,
+      "percent_covered": 84.92569002123142,
+      "percent_covered_display": "85",
+      "missing_lines": 40,
+      "excluded_lines": 3,
+      "percent_statements_covered": 88.33819241982508,
+      "percent_statements_covered_display": "88",
+      "num_branches": 128,
+      "num_partial_branches": 29,
+      "covered_branches": 97,
+      "missing_branches": 31,
+      "percent_branches_covered": 75.78125,
+      "percent_branches_covered_display": "76"
+    }
+  },
+  "coverage_json_sha256": "3d8c4c32c8c209ab9bde7e328d3fee8c9815decd1686a3c6c2b40b2360da5bd9",
+  "source_probes": [
+    {
+      "case": "return second then success finally line440",
+      "same_control_identity": true,
+      "first_closed": true,
+      "second_closed": false
+    },
+    {
+      "case": "return stream then success finally line479",
+      "same_control_identity": true,
+      "stream_closed": false
+    }
+  ],
+  "typed_signature_AST_audit": {
+    "unannotated_callbacks": 8,
+    "lines": [
+      933,
+      993,
+      1056,
+      1360,
+      1443,
+      1622,
+      2301,
+      2365
+    ]
+  },
+  "same_close_handler_RED_GREEN": {
+    "point": "real ordinary_failed=True handler assignment, frozen-v1 line1039/current line1099; not new synthetic marker",
+    "control_types": [
+      "KeyboardInterrupt",
+      "SystemExit",
+      "CancelledError"
+    ],
+    "ordinary_and_native_close_faults": "fixed ordinary OSError each",
+    "frozen_v1_each": {
+      "identity": true,
+      "ordinary_close_attempts": 1,
+      "native_close_attempts": 0,
+      "ordinary_note": false,
+      "native_note": false
+    },
+    "fix_v2_each": {
+      "identity": true,
+      "ordinary_close_attempts": 1,
+      "native_close_attempts": 1,
+      "ordinary_note": true,
+      "native_note": true
+    }
+  },
+  "acceptance": false,
+  "Root_open_HML": [
+    0,
+    2,
+    1
+  ],
+  "all_probe_resources_cleaned": true
+}

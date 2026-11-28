@@ -1,0 +1,15 @@
+{
+  "gate": "planning scope decision; no implementation authority",
+  "parent_GO_sha256": "f7351bfb85bb3598390287d8d11db57204d003e981bfd53c889e664471d48f8a",
+  "decision": "Permit plan to include minimal original pure-codec internal-access evolution in new isolated worktree; prefer ordinary original module imports and no neutral extraction merely for heavy imports",
+  "requirements": [
+    "Exact symbol inventory required before plan ready: necessary private types/functions used by Service become internal crossmodule-callable names with original bodies preserved; update every repository import/reference/test consistently, remove old private definitions/names rather than compatibility reexports or forwarding wrappers. No generic public CBOR reader/facade solely to evadeprivateusage.",
+    "Where a required original NO_IO/SEND result typed decoder truly does not exist, plan precise bounded pure decoder within original Host codec module using original private reader/wire/schema and re-encode relation. New behavior and malformed-input/error contract explicit and independently reviewed; do not duplicate Host schema in Service or call this authentication.",
+    "No moving shared Host codecs across layers unless evidence shows ordinary imports actually cause material startup/IO or another architectural violation; imports of classes alone are not blocker. Inventory real module-init reachable effects; no import execution in planning.",
+    "Allowlisted source changes in future isolated baseline only; preserve original frozen B1/23sources/old pins physically. No Host activation, writer mutation/behavior/SQL/public broker/profile changes; no SourceAuth callback/Qualified flags/privateaccess ignores/casts/dynamicloader.",
+    "Plan separate prerequisite codec slice then canonical F Service slice with exact caller/file list, strict types including touched callsites, meaningful existing purecodec regression tests and new invalid-result cases. Scope validation proportional; no unrelated3491/444/47/68 reruns.",
+    "If original changed-module strict baseline evidence is missing, say so and define honest validation/stop behavior; no predicted zero diagnostics or suppressing baseerrors. Full origin/trusted relay/history G1/G2/G3 remain blocked.",
+    "Still planning artifacts only under approved new planroot; no code/test/import/Host/DB/network/worktree/index/commit now. Root will review concrete plan and independent planreview before any implementation."
+  ],
+  "whole_goal_complete": false
+}

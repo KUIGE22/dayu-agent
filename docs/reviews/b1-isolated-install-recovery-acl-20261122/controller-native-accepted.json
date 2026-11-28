@@ -1,0 +1,21 @@
+{
+  "type": "controller-B1-native-acceptance-observed-pass",
+  "receipt_sha256": "5e62ef72d47934e9c23e3d92c00027094eb41970568f123564423fd7d7d976ed",
+  "witnesses_sha256": "75660634817db07c50c5340450faa7b7de3046d99f0cbaa285abf8efca2cc89b",
+  "xml_sha256": "cedf3954d11b527972fec0b6994972c1205f331fe2735aa9302bf8203d8c0700",
+  "counts": {
+    "passed": 16,
+    "failed": 0,
+    "skipped": 0
+  },
+  "all_diagnostic_files_independently_verified": 52,
+  "real_three_permission_negative_cases_verified": true,
+  "source_and_assets_unchanged": true,
+  "own_resources_returned": true,
+  "actual_Q29_state_fault_injected": false,
+  "Host_A2_qualified": false,
+  "consumer_four_writes_complete": false,
+  "slice_commit_next": true,
+  "aggregate_pass": false,
+  "full_goal_complete": false
+}

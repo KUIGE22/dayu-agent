@@ -1,0 +1,41 @@
+{
+  "category": "冲突选版",
+  "id": "a086:s0033",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_closure",
+    "guard_chain",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "root_rollback",
+    "version_selection",
+    "writer_unchanged"
+  ],
+  "reason": "沿既有条件 guard 链；须完整 DO、紧邻前像、ABI、触发器/配对绑定及真实回滚。 运行证据未核实。缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0070",
+    "a083:s0012",
+    "a083:s0021",
+    "a086:s0013",
+    "a086:s0015"
+  ],
+  "source": {
+    "asset_bytes": 34583,
+    "asset_sha256": "eba4e251f39f620c05e55c0232fa94b5eb8a439631d97e7d59eb515a97b843dd",
+    "kind": "original_byte_selector",
+    "selector": [
+      32698,
+      34582
+    ],
+    "sha256": "e2dc30f37a9ea806300d4fdd8e30b1a3657c7625df96ab39c970d8e61573875a",
+    "source": "docs/plans/shadow-execution-owner-20261114/human-brief-eligible-pause.sql"
+  },
+  "source_sha256": "e2dc30f37a9ea806300d4fdd8e30b1a3657c7625df96ab39c970d8e61573875a",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform._guard_bounded_brief_rows_v1()"
+}

@@ -1,0 +1,25 @@
+{
+  "gate": "planning only for bounded prerequisite exposed by actualbaseline",
+  "triage_report": "qa/o20-A-strict-baseline-triage-r1/triage.md",
+  "triage_report_sha256": "a72a05aba20aeca2a1acf705166bb35e56533a5fe21b5d3a9e37d464fd2a276c",
+  "triage_inputs_sha256": "aa31b2d3fa31ecaded63f0d88a2c2daf4b0b713eee3fbbdd2be8e98ceb35767d",
+  "worktree": "O16-O20-Canonical-F-Decoder-worktree-20261123",
+  "baseline_HEAD": "50876eedaddd41617746107215d0f3d94b04ddeb",
+  "new_plan_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1",
+  "allowed_new_docs": [
+    "plan.md",
+    "inputs.json",
+    "symbol-map.json"
+  ],
+  "requirements": [
+    "Read actual457 compilerfailure andsource-backed218private/241initial/373propagatedbinding inventory,38sourcecaller paths/27namespaces/65reviewcandidates/14scripts. Freeze explicit namespace-qualified old-to-new map, allconstructor/replace/reflection/script occurrences, collision checks including writer_record insteadofcolliding writer. Resolve65candidates or specificSTOPfacts; no naiveglobalunderscorestrip.",
+    "New prerequisite scope stays bounded38files and exact necessary typechanges; first actualstrict baseline on expanded38+savedcontroller/test exactscope before originalsource edits. Newunknown diagnostics must be classified/returnedtoRoot, no recursiveautomaticpublicization or scopecreep. Never predictglobalgreen after373changes.",
+    "Plan meaningful small slices: evidence/diagnostic baseline; qualifiedprovider/caller naming; exacttypes andfieldfactory/reader/global-state/phasegetter fixes; finalfullstrict+purevectors/sourceequivalence. No projectmode/include/rule loosening/Any/object/cast/ignore/newcompatfacade or fakecalls/deletingunusedcapture toquietchecker.",
+    "Preserve originalstubNOTACTIVATED/packageexports/activationregistry/SQL/writer/sourceguards/encoding/domain/literal/errorpriority/body semantics. No publicservice/transport/admission registration added by naming. Acknowledge internalPython reflection/sourcebuild hashes change, retain oldB1/Wb seals and profile; no sameM/oldbuild qualification claim.",
+    "Types must followexistingvalidators: readeroffsetint, concretefactories withindependentcontainers, exactmutableglobalnames andallscriptrefs, existing self.phase getter reads realpostcall state insteadofremovingCOMMIT_ASSOCIATED guard, redundantcastremoval onlyknownone, typedprojectionlambda replacement, exactPopenbytes basewait. Realbehavior changes mustseparateSTOPnotcovertypefix.",
+    "Declare how prerequisite actualacceptedproof supersedes blockedoriginalA (sixneededcodecaccessnames provided once), notfakeA7/A8pass or renameagain. B remainsunimplemented/unqualified until separately reboundacceptedprerequisite and RootBGo,271796/91B12candidate semantics andG1G2G3 unchanged.",
+    "Use existingqualified lifecycle primitives adaptedtosavedactualnewW sources, no oldWdriver/newgenericframework; exactnewsource/expandedstatic counts andcoverageonlynewtools/puretests clearlydefined. Allmodified source/callers actualappropriate strict0 before sourceaccept; baselineunknownfailureSTOP. No oldHost/SQLiteapplication testexecution or original3491/444/47/68 reruns; meaningfulpurecodec bytevectors/factoryisolation/phaseproperty equivalence andnormalizedASTincludingembeddedstrings.",
+    "Only newplanningdocs; no code ortypepolicy edits/reruncompiler/import/parser/tests/Host/SQL/peer/VM/Clock/network/worktree/index/commit. Explicitallowlist andstopboundaries/code-generation-ready decisions, no broadarchitecture extraction orpermission workaround. Newdocs nativeemptyFD64-beforebody/444/fileparentfsync/twosimultaneousfullNOFOLLOWreads/Pythonintegers."
+  ],
+  "whole_goal_complete": false
+}

@@ -30,6 +30,7 @@ from dayu.fins.domain.document_models import (
     SourceHandle,
 )
 from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.processed_snapshot import ProcessedSnapshotPublication
 from dayu.fins.pipelines.tool_snapshot_export import export_tool_snapshot as _export_tool_snapshot
 from dayu.fins.storage import (
     CompanyMetaRepositoryProtocol,
@@ -109,6 +110,31 @@ class LegacyReadRepositoryProtocol(Protocol):
 
 class LegacySnapshotRepositoryProtocol(LegacyReadRepositoryProtocol, Protocol):
     """支持 tool snapshot 导出的旧测试仓储协议。"""
+
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布明确快照。
+
+        Args:
+            request: 发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 发布失败。
+        """
+        ...
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 恢复失败。
+        """
+        ...
 
     def get_processed_handle(self, ticker: str, document_id: str) -> ProcessedHandle:
         """构造 processed 句柄。"""
@@ -323,6 +349,31 @@ class _LegacyProcessedRepositoryAdapter:
 
         self._repository = repository
 
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布明确快照。
+
+        Args:
+            request: 发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 发布失败。
+        """
+        raise NotImplementedError("snapshot_write_not_supported")
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 恢复失败。
+        """
+        raise NotImplementedError("snapshot_write_not_supported")
+
     def create_processed(self, req: ProcessedCreateRequest) -> DocumentHandle:
         """尽量透传 processed 创建请求。"""
 
@@ -373,6 +424,48 @@ class _LegacyProcessedRepositoryAdapter:
         """测试适配器不负责写路径。"""
 
         raise NotImplementedError("测试适配器未实现 mark_processed_reprocess_required")
+
+
+class _LegacySnapshotProcessedRepositoryAdapter(_LegacyProcessedRepositoryAdapter):
+    """专用于 snapshot fake 的明确写入适配器。"""
+
+    def __init__(self, repository: LegacySnapshotRepositoryProtocol) -> None:
+        """持有支持快照发布的专用 fake。
+
+        Args:
+            repository: 专用 snapshot fake。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        super().__init__(repository)
+        self._snapshot_repository = repository
+
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布明确快照。
+
+        Args:
+            request: 发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 发布失败。
+        """
+        return self._snapshot_repository.publish_processed_snapshot(request)
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 恢复失败。
+        """
+        self._snapshot_repository.ensure_processed_snapshot_manifest(ticker, document_id)
 
 
 class _LegacyBlobRepositoryAdapter:
@@ -436,13 +529,23 @@ def build_legacy_repository_adapters(repository: LegacyReadRepositoryProtocol) -
 def build_legacy_snapshot_repository_adapters(
     repository: LegacySnapshotRepositoryProtocol,
 ) -> LegacySnapshotRepositoryAdapters:
-    """把旧测试仓储拆分为 tool snapshot 所需的窄仓储集合。"""
+    """把旧测试仓储拆分为 tool snapshot 所需的窄仓储集合。
+
+    Args:
+        repository: 当前操作使用的窄仓储。
+
+    Returns:
+        当前操作的已验证结果。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     base = build_legacy_repository_adapters(repository)
     return LegacySnapshotRepositoryAdapters(
         company_repository=base.company_repository,
         source_repository=base.source_repository,
-        processed_repository=base.processed_repository,
+        processed_repository=_LegacySnapshotProcessedRepositoryAdapter(repository),
         blob_repository=_LegacyBlobRepositoryAdapter(repository),
     )
 
@@ -538,14 +641,21 @@ def export_tool_snapshot_with_legacy_repository(
     """
 
     if repository is not None:
-        if any(item is not None for item in (company_repository, source_repository, processed_repository, blob_repository)):
+        if any(
+            item is not None for item in (company_repository, source_repository, processed_repository, blob_repository)
+        ):
             raise ValueError("repository 与拆分仓储参数不能同时传入")
         adapters = build_legacy_snapshot_repository_adapters(repository)
         company_repository = adapters.company_repository
         source_repository = adapters.source_repository
         processed_repository = adapters.processed_repository
         blob_repository = adapters.blob_repository
-    if company_repository is None or source_repository is None or processed_repository is None or blob_repository is None:
+    if (
+        company_repository is None
+        or source_repository is None
+        or processed_repository is None
+        or blob_repository is None
+    ):
         raise ValueError("必须提供 repository 或完整的拆分仓储参数")
     return _export_tool_snapshot(
         company_repository=company_repository,

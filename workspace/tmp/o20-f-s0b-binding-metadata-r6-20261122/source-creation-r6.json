@@ -1,0 +1,84 @@
+{
+  "kind": "S0b-R6-final-source-first-materialization",
+  "working_terminal": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/working-validation-1/terminal.json",
+    "byte_count": 28146,
+    "sha256": "7fa9b19647b79ab05dd0590c3c0a9a995ea5d7e03ae266816ef9852eadc5de9b",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437879,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 28146,
+      "mtime_ns": 1795364001229101502,
+      "ctime_ns": 1795364001229110252,
+      "flags": 64
+    }
+  },
+  "candidate": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/working2/binding_driver_r6.py",
+    "byte_count": 10781,
+    "sha256": "30c8a161bafa273cae926fa4931ec77c42426008745e45bcc93c725668deb8d4",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437842,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 10781,
+      "mtime_ns": 1795363980028303592,
+      "ctime_ns": 1795363980028319177,
+      "flags": 64
+    }
+  },
+  "initial_empty": {
+    "dev": 16777232,
+    "ino": 106437932,
+    "uid": 501,
+    "gid": 20,
+    "mode": 33152,
+    "nlink": 1,
+    "size": 0,
+    "mtime_ns": 1795364046835269285,
+    "ctime_ns": 1795364046835305993,
+    "flags": 0
+  },
+  "native_return": 0,
+  "prepared_before_ANYbody": {
+    "dev": 16777232,
+    "ino": 106437932,
+    "uid": 501,
+    "gid": 20,
+    "mode": 33152,
+    "nlink": 1,
+    "size": 0,
+    "mtime_ns": 1795364046835269285,
+    "ctime_ns": 1795364046835376411,
+    "flags": 64
+  },
+  "final": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/binding_driver_r6.py",
+    "byte_count": 10781,
+    "sha256": "30c8a161bafa273cae926fa4931ec77c42426008745e45bcc93c725668deb8d4",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437932,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 10781,
+      "mtime_ns": 1795364046835419412,
+      "ctime_ns": 1795364046835433328,
+      "flags": 64
+    }
+  },
+  "simultaneous_independent_full_readback": true,
+  "new_final_sources": 1,
+  "actual_strict_sources": 6,
+  "qualified_canonical_and_probe_unchanged": true,
+  "trusted_outer_bootstrap": "actual inline materialization invocation; full typed R6 driver already saved before tools"
+}

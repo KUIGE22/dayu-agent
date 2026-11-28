@@ -1,0 +1,34 @@
+{
+  "kind": "controller-O20-F-architecture-direction-adopted-contract-planning-go",
+  "created_utc": "2026-11-22T10:28:02.346646+00:00",
+  "proposal_review_references": {
+    "qa/o20-independent-f-storage-plan-r1/plan.md": "ae19f0b8fdce0aa8d7e6bab27de75d3ff24a8b9e74581d14a0be9a2a54d5e393",
+    "qa/o20-independent-f-storage-plan-r1/inputs.json": "e95b67c87fcc8e4bf236a6784165b67f32eb22b2a95956722728bd753e2a96ab",
+    "qa/o20-independent-f-storage-plan-review-r1.md": "b013e701935c89d0f474af3d9856d5647db37cdfe680199e7c4a5372244fc7da"
+  },
+  "review_scope_HML": [
+    0,
+    0,
+    0
+  ],
+  "adoption_scope": "Architecture direction and invariant choices only; NOT code-generation-ready plan/owner deployment profile/sourcequalification/implementation GO",
+  "root_decisions": {
+    "D1": "adopt Linux dedicated local F root /var/lib/dayu/o20-original-f/v1, separate noninteractive Fstore/relay/recovery roles, admin-controlled ancestors/socket/config, only put_once/load_history. Storeowner and admin/root explicitlyTCB; no maliciousTCB/hardwareWORM claim. No role/path actuallyprovisioned.",
+    "D2": "adopt original K tenant/invocation/version/intent and fixed directoryrepresentation, original canonicalF/12fields/271796cap/91Bbinding unchanged, non-dispatchable results and no replace/delete/reset. Exactprivate IPC/typedconstructors/decoder/authenticateddelivery NOTyetapproved; must nextsource-bound plan.",
+    "D3": "adopt logical separatecaller/action/job authorization and originalB1 RRRO snapshot semantics; actualUID/GID/OID/DB/profile/config bytes deployment observations remainunknown. No implicit B1production or OS-right grants, no realtime revocation claim beyondB1snapshot.",
+    "D4": "retain original authenticated B2 source, historical independentorigin/definition/floor/registration preservation, no rollback/reopen/deletion or PG/QA expectedhost construction. All actualHostA2/peer qualification and priorSTOP remainhard prerequisites, not satisfied by Finterface."
+  },
+  "write_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-independent-f-contract-refinement-plan-r1",
+  "gate": "exact interface/origin contract refinement plan only",
+  "required_outputs": [
+    "Identify existing actual producer/canonicalF wire/decoder/relay/registration/history artifacts and exact function signatures from frozen sources. Distinguish present/accepted/component/notimplemented; no newF0encoding or canonicalFwire/body.",
+    "Propose exact smallest private typed put_once/load_history request/result/error/IPC framing/authcaller-to-job scope and canonicalF validation seams, full bound budget/partial framing/duplicate/unknown rejection, originalK32B intent transformations, source-preserving errors/unknownACK/history read. No arbitrary callbacks/maps/verified=True or privilegedcallerUIDalone as Hostsourceauth.",
+    "Define precise independent originalorigin archive schema/items/keys/provenance/retention needed to verify endedadmission historicalF without currentafterimage/PGproof/path. Derive actualfield names and parsingrules from originalcontract/code; unresolved sourceowner gaps explicit, never invent existing product/helper.",
+    "Keep Service/Host/neutral layering; smallest codegenerationready slices with exact files/functions and tests. If fullsourceauth/B2 decoder is not yet contract-complete, explicitly separate any eligible finite storagealgorithm component from blocked authenticatedproduction/loader and keep fullobjective, do not present stub/opaque bytes as qualifiedF.",
+    "Formalprofile/UID/root inode futureactualvalues remainunfilled, but exact proposed schemas and owner decisions must be concrete for review; root will accept only after independent0 and allmaterial ABI questionsresolved."
+  ],
+  "prohibited": "No implementation/schema/SQL/code edits/tests/build/VM/Clock/Dayu/reader/peer/native/proc qualification/substitution/actualstore/broker/socket service/permission/users/PG/networkservice actions or oldmetadata/source5/90 changes. No credentials/.env, no realfunds/broker. Onlynewplanningdocs/actualinputs using newFD64 firstfreeze. Necessary primarydocumentation read-only if specific technicalfact uncertain, no externalwrites.",
+  "next_gate": "independent exactcontract plan review and root decision, accepted ready plan checkpoint only when truly code-generation-ready; implementation and deployment separateGOs",
+  "implementation_authorized": false,
+  "full_goal_complete": false
+}

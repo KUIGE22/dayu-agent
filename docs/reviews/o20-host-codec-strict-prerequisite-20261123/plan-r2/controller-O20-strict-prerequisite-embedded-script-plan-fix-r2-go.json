@@ -1,0 +1,108 @@
+{
+  "kind": "controller accepted plan finding and bounded document fix GO",
+  "recorded_UTC": "2026-11-22T19:03:57.087108+00:00",
+  "finding": "M-O20-PREQ-01",
+  "decision": "accepted",
+  "current_open_H_M_L": [
+    0,
+    1,
+    0
+  ],
+  "refs": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-review-r1.md",
+      "sha256": "b65791e8a2b874705be65e32ba0c6051d471f26a75270df79ed1e2bd80c90bc5",
+      "full_stat": {
+        "st_dev": 16777232,
+        "st_ino": 106463091,
+        "st_uid": 501,
+        "st_gid": 20,
+        "st_mode": 33060,
+        "st_nlink": 1,
+        "st_size": 11906,
+        "st_mtime_ns": 1795374182297004162,
+        "st_ctime_ns": 1795374182297016578
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/plan.md",
+      "sha256": "aee26c1ad0ff005d16083a46937e920b2255368b8a60b61ac61865240a5295df",
+      "full_stat": {
+        "st_dev": 16777232,
+        "st_ino": 106460880,
+        "st_uid": 501,
+        "st_gid": 20,
+        "st_mode": 33060,
+        "st_nlink": 1,
+        "st_size": 14487,
+        "st_mtime_ns": 1795373624835603829,
+        "st_ctime_ns": 1795373624835611829
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/inputs.json",
+      "sha256": "c46b2f60223f83a4539d95ad6ccd4c9a0b5c53eb428d3c2b9b98ff5c7102df90",
+      "full_stat": {
+        "st_dev": 16777232,
+        "st_ino": 106460879,
+        "st_uid": 501,
+        "st_gid": 20,
+        "st_mode": 33060,
+        "st_nlink": 1,
+        "st_size": 26770,
+        "st_mtime_ns": 1795373624835387578,
+        "st_ctime_ns": 1795373624835397786
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/symbol-map.json",
+      "sha256": "e4d5fd51c1326b44260fb43368c144ee4aaf0ea5d8a06123b9aa0bd257461d70",
+      "full_stat": {
+        "st_dev": 16777232,
+        "st_ino": 106460878,
+        "st_uid": 501,
+        "st_gid": 20,
+        "st_mode": 33060,
+        "st_nlink": 1,
+        "st_size": 3057929,
+        "st_mtime_ns": 1795373624832297983,
+        "st_ctime_ns": 1795373624832333108
+      },
+      "flags": 64
+    }
+  ],
+  "owner": "/root/c3_publisher_implementation",
+  "gate": "plan fix only; independent rereview required",
+  "allowed_new_files": [
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/plan-r2.md",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/inputs-r2.json",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/symbol-map-r2.json",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/fix-r2.md"
+  ],
+  "fix_scope": [
+    "For the four existing embedded script bodies, freeze complete inner AST occurrence MAP or KEEP with alias/receiver/return owner evidence, body SHA and inner/physical coordinates. Cover all impacted imports/attributes/call keywords and reflective string/slots/asdict occurrences without inferring by spelling.",
+    "Keep 373 mapping/38 sources/65 decisions/511 outer reflection boundaries unchanged. Explicitly distinguish admin first._writer to writer from history snapshot._writer to writer_record.",
+    "Freeze bidirectional per-body qualified AST normalization including all KEEP nodes and unchanged SQL/domain/error/JSON literals; no script execution. Missing owner is STOP for Root, not implementer discretion.",
+    "R2 plan and inputs reference already closed new map and original review; no self/future hash cycles. Findings title mapping only in new fix/rereview, old R1 remains frozen."
+  ],
+  "preserve": [
+    "Expanded40 baseline before edits; any newly observed diagnostic STOP; final41 strict0 and V/VT/P each full line AND branch80 excluded0",
+    "Original permanent peer/Host/Clock STOP; no authority relaxation; original A457 remains failed and B needs separate GO"
+  ],
+  "prohibited": [
+    "product/source edits",
+    "compiler or import target or tests or script execution",
+    "DB/Host/Clock/peer/VM/network",
+    "new mappings/files beyond stated scope",
+    "index/commit",
+    "editing existing frozen artifacts"
+  ],
+  "report": [
+    "new file SHA/full readbacks",
+    "per finding status and residuals; do not selfaccept"
+  ],
+  "authoritative_file_protocol": "OEXCL NOFOLLOW held empty FD native64 before any body; 0444, file+actual parent fsync, close, two independent NOFOLLOW complete full9/flags/SHA readbacks"
+}

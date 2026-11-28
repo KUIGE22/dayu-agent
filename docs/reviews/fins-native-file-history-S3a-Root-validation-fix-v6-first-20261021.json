@@ -1,0 +1,210 @@
+{
+  "schema": "dayu.Root-final-validation",
+  "at": "2026-10-21T03:00:20.916696+00:00",
+  "slice": "S3a",
+  "status": "NOT_ACCEPTED_COVERAGE_GATE_FAILED",
+  "source_scope": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S3a-review-scope-fix-v6-early-20261021.json",
+    "bytes": 11892,
+    "sha256": "97c9d8d0b5c0979dae60974b3b2e76ddfebccf45048b8c873822c8b9b3a913c8"
+  },
+  "pytest": "1080 passed in 405.92s;37 modules fresh nonappend",
+  "pyright": "exact12 zero errors warnings informations",
+  "whole_module_coverage": {
+    "dayu/file_lock.py": {
+      "covered_lines": 72,
+      "num_statements": 82,
+      "percent_covered": 83.9622641509434,
+      "percent_covered_display": "84",
+      "missing_lines": 10,
+      "excluded_lines": 8,
+      "percent_statements_covered": 87.8048780487805,
+      "percent_statements_covered_display": "88",
+      "num_branches": 24,
+      "num_partial_branches": 7,
+      "covered_branches": 17,
+      "missing_branches": 7,
+      "percent_branches_covered": 70.83333333333333,
+      "percent_branches_covered_display": "71"
+    },
+    "dayu/fins/storage/_fs_storage_infra.py": {
+      "covered_lines": 911,
+      "num_statements": 1138,
+      "percent_covered": 77.14285714285714,
+      "percent_covered_display": "77",
+      "missing_lines": 227,
+      "excluded_lines": 0,
+      "percent_statements_covered": 80.05272407732865,
+      "percent_statements_covered_display": "80",
+      "num_branches": 332,
+      "num_partial_branches": 61,
+      "covered_branches": 223,
+      "missing_branches": 109,
+      "percent_branches_covered": 67.16867469879519,
+      "percent_branches_covered_display": "67"
+    },
+    "dayu/fins/storage/_fs_company_meta_core.py": {
+      "covered_lines": 108,
+      "num_statements": 122,
+      "percent_covered": 82.96703296703296,
+      "percent_covered_display": "83",
+      "missing_lines": 14,
+      "excluded_lines": 0,
+      "percent_statements_covered": 88.52459016393442,
+      "percent_statements_covered_display": "89",
+      "num_branches": 60,
+      "num_partial_branches": 15,
+      "covered_branches": 43,
+      "missing_branches": 17,
+      "percent_branches_covered": 71.66666666666667,
+      "percent_branches_covered_display": "72"
+    },
+    "dayu/fins/storage/_fs_source_document_core.py": {
+      "covered_lines": 249,
+      "num_statements": 284,
+      "percent_covered": 83.58208955223881,
+      "percent_covered_display": "84",
+      "missing_lines": 35,
+      "excluded_lines": 0,
+      "percent_statements_covered": 87.67605633802818,
+      "percent_statements_covered_display": "88",
+      "num_branches": 118,
+      "num_partial_branches": 21,
+      "covered_branches": 87,
+      "missing_branches": 31,
+      "percent_branches_covered": 73.72881355932203,
+      "percent_branches_covered_display": "74"
+    },
+    "dayu/fins/storage/_fs_processed_core.py": {
+      "covered_lines": 162,
+      "num_statements": 186,
+      "percent_covered": 82.55813953488372,
+      "percent_covered_display": "83",
+      "missing_lines": 24,
+      "excluded_lines": 0,
+      "percent_statements_covered": 87.09677419354838,
+      "percent_statements_covered_display": "87",
+      "num_branches": 72,
+      "num_partial_branches": 11,
+      "covered_branches": 51,
+      "missing_branches": 21,
+      "percent_branches_covered": 70.83333333333333,
+      "percent_branches_covered_display": "71"
+    },
+    "dayu/fins/storage/_fs_blob_core.py": {
+      "covered_lines": 102,
+      "num_statements": 116,
+      "percent_covered": 83.75,
+      "percent_covered_display": "84",
+      "missing_lines": 14,
+      "excluded_lines": 0,
+      "percent_statements_covered": 87.93103448275862,
+      "percent_statements_covered_display": "88",
+      "num_branches": 44,
+      "num_partial_branches": 12,
+      "covered_branches": 32,
+      "missing_branches": 12,
+      "percent_branches_covered": 72.72727272727273,
+      "percent_branches_covered_display": "73"
+    },
+    "dayu/fins/storage/_fs_maintenance_core.py": {
+      "covered_lines": 165,
+      "num_statements": 190,
+      "percent_covered": 85.29411764705883,
+      "percent_covered_display": "85",
+      "missing_lines": 25,
+      "excluded_lines": 0,
+      "percent_statements_covered": 86.84210526315789,
+      "percent_statements_covered_display": "87",
+      "num_branches": 82,
+      "num_partial_branches": 15,
+      "covered_branches": 67,
+      "missing_branches": 15,
+      "percent_branches_covered": 81.70731707317073,
+      "percent_branches_covered_display": "82"
+    },
+    "dayu/fins/storage/workspace_migration_fence.py": {
+      "covered_lines": 301,
+      "num_statements": 346,
+      "percent_covered": 85.74660633484163,
+      "percent_covered_display": "86",
+      "missing_lines": 45,
+      "excluded_lines": 0,
+      "percent_statements_covered": 86.99421965317919,
+      "percent_statements_covered_display": "87",
+      "num_branches": 96,
+      "num_partial_branches": 12,
+      "covered_branches": 78,
+      "missing_branches": 18,
+      "percent_branches_covered": 81.25,
+      "percent_branches_covered_display": "81"
+    }
+  },
+  "failed_gate": "infra combined77.14285714285714 <80; remaining7 >=80",
+  "raw_artifacts": [
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/results.json",
+      "bytes": 3864,
+      "sha256": "d9c619e6d1e81a65ed96b13a94ae570addf2cbe1f6dba97d8ae07b6087e137d4"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/pytest.stdout",
+      "bytes": 1531,
+      "sha256": "4996236534bd3e6ade9c5b99978bcd6bfd59c9fd84acfa820bd9605ff53c714d"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/pytest.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/pytest.xml",
+      "bytes": 167544,
+      "sha256": "fc75622e30aa550557221f7ee1658eabfb4fe0899b6de76cf3619d2bda5a4a7a"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/fresh-coverage.json",
+      "bytes": 494427,
+      "sha256": "870b3a09b3c5d6242712d14b0d40168a72e408513cba77c027af85dbb4fc737b"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/pyright.stdout",
+      "bytes": 37,
+      "sha256": "6d88a1b220adb7a3d62092b6e38431f0b3fe8babe9864fab90e5849766260332"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-final-0fokm56y/pyright.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "Root_actual_probes": [
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-8kbrmc87/Root-fix-v6-nine-independent-probes.json",
+      "bytes": 1410,
+      "sha256": "9f57512cb22d20e6bea132161dee851fe26f58947ed22ea82465aae84a966917"
+    },
+    {
+      "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S3a-Root-8kbrmc87/Root-fix-v6-four-pair-independent-probes.json",
+      "bytes": 855,
+      "sha256": "d503320c07d64d2404d60771e07c93e6e3301090628041926f02df44d79617ac"
+    }
+  ],
+  "A_early_HML": [
+    0,
+    0,
+    0
+  ],
+  "B_early_HML": [
+    0,
+    0,
+    0
+  ],
+  "Root_early_HML": [
+    0,
+    0,
+    0
+  ],
+  "source_pins_unchanged": true,
+  "next": "Only meaningful missing-behavior tests; production remains byte frozen. Final complete37 repeats only after test amendment because concrete required coverage gate failed. Preserve this failed artifact."
+}

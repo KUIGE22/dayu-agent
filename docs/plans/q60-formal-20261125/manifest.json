@@ -1,0 +1,54 @@
+{
+  "format": "DAYU_Q60_FORMAL_BOUNDARY_V1",
+  "status": "BLOCKED_F0_CATALOG_COEXISTENCE_REQUIRED",
+  "installable": false,
+  "execution_plan": null,
+  "platform_head": "0008_candidate_intake",
+  "m3_head": "0009_human_sessions",
+  "m3_version_schema": "dayu_human_session_v1",
+  "structure_manifest": {
+    "path": "docs/plans/m3-f3-predecessor-20261125/structure-manifest.json",
+    "bytes": 150492,
+    "sha256": "f3bdce0ba771fe4e13461d662d2a5a700746a095a77fad72eae28609b5fda0b2"
+  },
+  "m3_manifest": {
+    "path": "docs/plans/m3-decoupled-install-20261125/manifest.json",
+    "sha256": "548afb557354d05409d4e183c120a096180872062b79ce9353bcb1bc5ad5b19f"
+  },
+  "p1_source": {
+    "path": "../full88-native-original-schema-bootstrap-v2-parent-source-20261025/p1.sql",
+    "bytes": 1412633,
+    "sha256": "e4c93ffe4eb3e1ff241d6de8b2eb35d04ff30f523032f78505fba1bcecb3b3ac"
+  },
+  "required_structure": {
+    "p1_tables": 68,
+    "existing_parents": 5,
+    "foreign_keys": 316,
+    "original_order_blocks": 2610
+  },
+  "counterexample_blocks": [
+    {
+      "ordinal": 62,
+      "table": "human_decision_briefs",
+      "bytes": 1400,
+      "sha256": "730049767da6cfec161cc843f5123a8f7d28e5ca9c8e95f9d9e2586c4b16cad1"
+    },
+    {
+      "ordinal": 70,
+      "table": "human_decision_brief_inputs",
+      "bytes": 2650,
+      "sha256": "2a0bde206d2a41d0d48710ce0c033ca9d822ced394a5ece547ecc89f8cc82b55"
+    },
+    {
+      "ordinal": 71,
+      "table": "human_decision_brief_precedence_traces",
+      "bytes": 1351,
+      "sha256": "267f0ddbc4206070c687ef544de5cc96e6b0273319f2ec1abcfbf37213b624be"
+    }
+  ],
+  "formal_q60_install_verified": false,
+  "formal_q60_replay_verified": false,
+  "formal_q60_middle_failure_verified": false,
+  "counterexample_root_rollback_verified": true,
+  "formal_end_to_end_verified": false
+}

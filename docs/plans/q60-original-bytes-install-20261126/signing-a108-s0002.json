@@ -1,0 +1,85 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$.objects[0]",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_ast_syntax_not_binding",
+        "consumer": "a108:s0002",
+        "creator_candidates": [],
+        "decoded_character_range": null,
+        "hard_creation_reference": true,
+        "kind": "function",
+        "name": "dayu_platform._read_brief_scalar_threshold_observations_v2(dayu_platform.common_outcome_snapshots,pg_catalog.bool)",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "owner_target",
+        "reference_context": "ddl",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 3323,
+          "asset_sha256": "c39f39bcaad75ad65da25a50dab681a3af93860b0f749e357d2bb27ccddfbefa",
+          "kind": "original_byte_selector",
+          "selector": [
+            2941,
+            3107
+          ],
+          "sha256": "1549cebbf3a1340bd8fab0c0a3eb150e5566d07010591fd95e8bac674a112fd9",
+          "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-composed-thresholds.sql"
+        },
+        "statement_sha256": "1549cebbf3a1340bd8fab0c0a3eb150e5566d07010591fd95e8bac674a112fd9"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a108:s0002",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "本地 DO 生产者待证；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0055"
+  ],
+  "source": {
+    "asset_bytes": 3323,
+    "asset_sha256": "c39f39bcaad75ad65da25a50dab681a3af93860b0f749e357d2bb27ccddfbefa",
+    "kind": "original_byte_selector",
+    "selector": [
+      2941,
+      3107
+    ],
+    "sha256": "1549cebbf3a1340bd8fab0c0a3eb150e5566d07010591fd95e8bac674a112fd9",
+    "source": "docs/plans/shadow-execution-owner-20261114/p09-brief-composed-thresholds.sql"
+  },
+  "source_sha256": "1549cebbf3a1340bd8fab0c0a3eb150e5566d07010591fd95e8bac674a112fd9",
+  "status": "仍拒绝",
+  "target": "function:dayu_platform._read_brief_scalar_threshold_observations_v2(dayu_platform.common_outcome_snapshots,pg_catalog.bool)"
+}

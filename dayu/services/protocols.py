@@ -1,4 +1,10 @@
-"""服务层协议定义。"""
+"""服务层协议定义。
+
+``PlatformServiceProtocol`` 与 ``PlatformCompositionProviderProtocol``
+是投资平台组合契约，真源定义在纯层 ``dayu.investment.composition``；
+本模块只做稳定 re-export，避免 ``dayu.startup.platform`` 冷启动导入时
+触发服务层包初始化。
+"""
 
 from __future__ import annotations
 
@@ -8,14 +14,31 @@ from typing import AsyncIterator, Protocol, runtime_checkable
 
 from dayu.contracts.events import PublishedRunEventProtocol
 from dayu.fins.domain.document_models import FilingSummary
+from dayu.fins.domain.evidence_locator import (
+    CitationProjection,
+    EvidenceLocatorProjection,
+    EvidenceLocatorRequest,
+)
+from dayu.fins.domain.source_sync import FinsWorkerSyncRequest, FinsWorkerSyncResult
 from dayu.host.protocols import ConversationSessionTurnExcerpt
+from dayu.investment.composition import (
+    PlatformCompositionProviderProtocol,
+    PlatformIdentityServiceProtocol,
+    PlatformHumanDecisionServiceProtocol,
+    PlatformOwnedLifecycleProtocol,
+    PlatformServiceProtocol,
+    PlatformSourceSyncServiceProtocol,
+)
+from dayu.investment.domain.candidate_intake import CandidateIntakeContext, CandidateIntakeReceipt
+from dayu.investment.domain.identifiers import TenantScope
+from dayu.investment.domain.jobs import JobCancellationSignalProtocol
 from dayu.services.contracts import (
     ChatPendingTurnView,
     ChatResumeRequest,
     ChatTurnRequest,
     ChatTurnSubmission,
-    FinsSubmitRequest,
     FinsSubmission,
+    FinsSubmitRequest,
     HostCleanupResult,
     HostStatusView,
     PromptRequest,
@@ -185,6 +208,14 @@ class FinsServiceProtocol(BaseServiceProtocol, Protocol):
         """
         ...
 
+    async def sync_worker_source(
+        self,
+        request: FinsWorkerSyncRequest,
+        cancellation: JobCancellationSignalProtocol,
+    ) -> FinsWorkerSyncResult:
+        """Synchronize one worker source request through the typed runtime seam."""
+
+        ...
 
     def list_filings(self, ticker: str) -> list[FilingSummary]:
         """查询指定股票的已下载财报列表。
@@ -196,6 +227,74 @@ class FinsServiceProtocol(BaseServiceProtocol, Protocol):
             财报源文件摘要列表。
         """
 
+        ...
+
+    def resolve_evidence_locator(self, request: EvidenceLocatorRequest) -> EvidenceLocatorProjection:
+        """解析并验证证据定位器请求。
+
+        Args:
+            request: 证据定位器请求。
+
+        Returns:
+            与当前 owner 状态一致的证据定位器投影。
+
+        Raises:
+            EvidenceLocatorError: identity/content 校验或读取中状态漂移不满足时抛出。
+        """
+
+        ...
+
+    def validate_evidence_locator(self, locator: EvidenceLocatorProjection) -> None:
+        """重算并逐字段验证持久化的证据定位器投影。
+
+        Args:
+            locator: 待验证的证据定位器投影。
+
+        Returns:
+            无。
+
+        Raises:
+            EvidenceLocatorError: 投影与当前 owner 状态不一致时抛出。
+        """
+
+        ...
+
+    def read_citation_projection(self, locator: EvidenceLocatorProjection) -> CitationProjection:
+        """验证定位器并读取 canonical citation 结果。
+
+        Args:
+            locator: 已验证的证据定位器投影。
+
+        Returns:
+            只读 citation 结果。
+
+        Raises:
+            EvidenceLocatorError: 投影验证失败或读取中状态漂移时抛出。
+        """
+
+        ...
+
+
+@runtime_checkable
+class InvestmentResearchServiceProtocol(BaseServiceProtocol, Protocol):
+    """只接入候选，不批准或晋升权威 Fact/Claim 的 Service 契约。"""
+
+    def ingest_candidate(
+        self, scope: TenantScope, context: CandidateIntakeContext, raw_output: bytes,
+    ) -> CandidateIntakeReceipt:
+        """严格解析、Fins readback 后原子保存一次 intake 首结果。
+
+        Args:
+            scope: 可信租户。
+            context: caller 提供的 immutable 身份。
+            raw_output: 原始 Agent bytes。
+        Returns:
+            原 immutable receipt；历史重试不表示当前 source 仍有效。
+        Raises:
+            ResearchContextError: caller context 非法。
+            ResearchDependencyError: Fins/identity 不可用，零写入。
+            EvidenceRepositoryError: 原子事务或 operation 冲突。
+        """
         ...
 
 
@@ -314,6 +413,12 @@ __all__ = [
     "ChatServiceProtocol",
     "FinsServiceProtocol",
     "HostAdminServiceProtocol",
+    "PlatformCompositionProviderProtocol",
+    "PlatformIdentityServiceProtocol",
+    "PlatformHumanDecisionServiceProtocol",
+    "PlatformOwnedLifecycleProtocol",
+    "PlatformServiceProtocol",
+    "PlatformSourceSyncServiceProtocol",
     "PromptServiceProtocol",
     "ReplyDeliveryServiceProtocol",
     "WriteServiceProtocol",

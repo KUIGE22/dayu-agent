@@ -1,0 +1,21 @@
+{
+  "gate": "planning only; canonical F parser required portion of full integration",
+  "source_discovery": "qa/o20-G1-G2-source-contract-discovery-r1/discovery.md",
+  "source_discovery_sha256": "736e7b7504d4df79aec594e570a9632b4f926686e307524542a5ebc37b7ab85e",
+  "discovery_inputs_sha256": "6979058a76b4c764fb3f5973330fdc770f438950ad04e1a2a419aaf30d4fd04e",
+  "new_plan_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1",
+  "future_worktree_name": "O16-O20-Canonical-F-Decoder-worktree-20261123",
+  "future_baseline": "19ce80b5a54b8054c483b57830df96cf85c5bf42",
+  "decision": "Refine necessary pure-decoder portion of S1 only; full S1 origin/trusted relay and S2 remain blocked G1/G2/G3. No source qualification or substitute success.",
+  "requirements": [
+    "Read accepted canonical R1/553026/e7d0/d3c4, uncovered R0 only original F wire table, original23 pinned source/parsers and approved S0a/b refinement plan. Exact8blocks/domain29/route112/scope181/definition244/authority466/fingerprint32/twoA0cap262504/leaf8228 total271796; no new F0 encoding or old writer mapping.",
+    "Plan Service-private bounded canonical F parser/structural and original codec relation checks, neutral candidate data and original12field projection with91B writer digest. Define exact types, all fields/order/length/canonical/raw retention and every relation; no Qualified/Verified source flags or portable permit.",
+    "Reuse original request/receipt/leaf parsers and digest domains, no duplicated Host codecs or Service->Host reverse import. Store/PG equality is not authentication. Distinguish parser-valid opaque fields from missing G1/G2 original provenance.",
+    "All inputs explicit untrusted synthetic bytes, no filesystem/DB/Host calls/service/transport. Parser cannot invoke capture/history or repair/reconstruct old origin. No callback or test signer/auth stub.",
+    "Meaningful synthetic tests for every truncation/length/domain/UUID/int/cap/trailing-byte/hash/request/result/leaf and12projection relation; strict types/no Any/object/cast/ignore; actual imported dependency behavior and package initialization reviewed. Each source>=80 required metrics, no implementation-mirroring-only tests.",
+    "Plan exact new files/private APIs and bounded validation source placement, before command parse actualraw/PID/waitdurability reuse already qualified harness; no new general framework. No rerun unrelated444/47/68/3491.",
+    "Planning artifacts only new plan-r1.md and actual-inputs-r1.json; no implementation/tests/import source/parser/library/Host/peer/VM/PG/network/new worktree/index/commit. New docs frozen protocol; after independent planreview0 root will isolate approved baseline and checkpoint.",
+    "Keep explicit full target: original authenticated F independently durable, complete history expected_host, original4writes/Q32 and same cohort; pure decoder alone does not close G1/G2/G3 or full goal. Original peerSTOP unchanged."
+  ],
+  "whole_goal_complete": false
+}

@@ -40,6 +40,62 @@ Host 对外承担九项稳定能力：
 - **稳定契约**：能力语义、状态机、事件类型、错误分类（如 `SessionClosedError`、`PendingTurnResumeConflictError`）、配置键名。下游代码只应依赖这一层。
 - **当前默认实现**：SQLite 持久化、内存事件总线、in-process 并发治理、threading 执行器。随版本演进可替换。
 
+HostStore v3 的目录校验以 `host_store_schema.py` 为准。它核对 SQLite 主库对象的完整定义和版本，识别两种旧库目录，并核验未激活的 v3 种子。暂存初始化需要调用者持有空白库写事务并启用外键。当前 Host 启动仍使用现有存储入口，v3 暂存初始化由隔离测试调用。
+
+V3 暂存 `runs.run_visibility` 保存 `ORDINARY`、`PREPARATION` 或 `OUTCOME_VISIBLE`，在原十九列之后。旧目录重建逐行保留前像并写入 ORDINARY。当前目录检查拒绝早期暂存 V3 摘要，现有早期暂存文件保持原样。触发器验证物理转移，运行发布仍待接入专用 owner。
+
+V3 普通 RUN 取消合同以原行、可见性和预期版本判定首办、历史查询或非提交观察。首办计划保留完整前后像及原始字节。回执比对核对同一申请、原取消字段和相同版本的完整后像。该组件只处理数据和字节，现有 Host 取消入口与持久化仍由原路径负责。
+
+V3 writer 的 Linux ARM64 时钟由当前进程的 leader 采样。它在同一轮复核实际 procfs 挂载、时间命名空间、零偏移和内核 boot UUID 后返回 UTC 与单调微秒。连续性校验只在同一 boot 比较单调时间。样本和纯校验均不持有数据库或运行权限。
+
+`host_store_v3_operation_contracts.py` 固定 44 项操作顺序和十一项已编译的私有读组件。中心 broker 的私有读处理函数使用已建立的 SQLite 只读快照，核验原 V3 目录、读取十九列 writer，以及读取 Session、并发 lane 和待办摘要。Session 观察隐藏完整清理墓碑。两类列表按原库 BINARY 规则排序有界主键，再在同一快照逐行读取观察字段。并发读使用 owner 已解析的生效配置并计入实际 permit，待办摘要保留原正文和交付上下文。字符列按原库编码严格解码，重测 UTF-8 上限。RUN 读取在同一快照核对 writer epoch 和 receipt-chain head，以原生 BINARY 窄键排序后逐主键读回十九个公开字段，隐藏未发布父行。回复发件箱 READ 按原始 ID 或唯一 key 精确读取，LIST 按会话、场景和状态筛选。两者从同一绑定工作区的 SQLite 只读快照返回公开行与 writer 观察，公开行省略投递租约值。操作目录报告剩余 33 项。P0 启动状态为 `NOT_ACTIVATED`，普通 broker 路由和实际准入由运行层管理。
+
+私有切换传输原语使用匿名 AF_UNIX SEQPACKET socketpair。Linux 创建时原子设置 CLOEXEC，Darwin 逐端设置并读回。平台或内核无法证明该通道时固定拒绝。切换子端核对唯一原继承 FD，恢复 CLOEXEC 后才交还端点及本地读回；失败由当前 owner 关闭所选 FD。父端在同一匿名通道先排入 54 字节挑战，随后启用 Linux 逐包凭据。实际子端完成唯一 FD 和 CLOEXEC 核验后，使用共享 115 字节编解码器回送首帧。父端在收包前后用原 F0 观察同一个仍未回收的直系子，核验实际父子、解释器、三个标准槽和原 bootstrap 槽。子端等待原通道真实关闭才退出。当前 P0 console 返回 `NOT_ACTIVATED`，切换首帧不签发 ADMIN。
+
+`host_store_schema_fence.py` 在规范 Host 数据库的父目录验证并持有 `.host_store_schema_generation.lock`。独占初始化须持有原维护范围和本进程的私有创建掩码授权。普通获取只打开已有锁，可按操作要求选择共享或独占模式。进程在获取时复核原 F0 数据库槽位，持有期内复核祖先及锁 inode。fork 子进程只关闭继承副本，父进程继续持锁。此模块目前由合成测试调用。
+
+`host_store_legacy_content.py` 在调用者持有的同一 SQLite 快照内读取旧库内容证明。五张表各自按二进制主键顺序编码，帧保留 UTF-8 原始字节、精确存储类型和 NULL 标记。发生内容表示错误时，诊断绑定表、列和可用的主键摘要。
+
+`preflight_legacy_host_store` 在计算同一快照的五表内容根时，逐行检查旧 Host 的枚举、时间、交付 JSON、恢复快照、租约和父链。活动 run 携带的旧取消请求单独拒绝。精确旧库预检只读，调用者持有维护事务。
+
+`normalize_legacy_run_cancel_columns` 在调用者的维护写事务中先运行原始旧库预检，再通过保存点补齐三列。它核验中间目录、三列的初始 NULL 和全量旧列投影。返回的同代证明可用于独立连接核验中间态，事务提交和证明持久化由维护所有者负责。
+
+维护所有者可以通过 `prepare_legacy_run_cancel_normalization` 在 SQLite 提交前持久化补列回执。重新打开时，它根据当前目录验证原始前像能否重放，或直接核验已提交的补列库。`write_or_verify_legacy_host_store_backup` 在调用者持有的写事务内，经独立只读连接执行 SQLite 在线备份并核验备份，随后公布按字节哈希寻址的数据库和规范清单。缺少清单的已公布备份会停止迁移。
+
+`prepare_legacy_host_store_v3_upgrade` 在维护写事务内验证持久前像，复制五张替换表，核对原列目录、存储值和新列初始值后交换表。提交响应丢失时，`verify_legacy_host_store_v3_upgrade` 可在独立连接上核对新库种子、五表内容和原备份清单。
+
+首个 ADMIN 的内部只读观察在调用者的 SQLite 快照中识别原始 `L0-CURRENT-FIVE`。首笔提交的冷读检查目标目录、SQLite 物理完整性、单条定义回执和原五表，并用独立提供的原迁移身份核对持久备份。规范请求与 INITIALIZED 结果分别固定为 130 和 320 字节，都关联原 PREPARED 记录的自摘要。观察和字节合同不授予运行或写入权限。
+
+首办物理写入在已持有的 SQLite 根事务内验证完整 V3 种子与规范业务字节。它将回执映射成原 106 列，保留请求与结果的原 BLOB，并在创建保存点前用 INIT 提案的同次时钟精确测量写入前、写入后的两条 PREPARE 预报。同一容量预检供持有原事务的 owner 在目标 DDL 前调用。保存点保护 INIT 回执 INSERT、十九列种子 CAS 和完整读回。失败撤销保存点内的写入，根事务由调用方结算。原首次事务摘要绑定回执摘要与同次单调微秒。目前该物理入口由合成 SQLite 试验调用。
+
+首段私有 PREPARE 在已持有的 SQLite 写事务内核对原 INIT、逐条验证仅含 identity 索引的实际回执，并精确测量写入后该段的归档字节。原保存点保护 PREPARE 回执和十九列 CAS，将状态从 OPEN 转为 ROTATING。提交无应答时，新只读快照从同一段复核原持久回执和事务摘要。该入口由合成 SQLite 试验调用，正式 broker 的触发条件和归档文件处理仍需接线。
+
+旧 HostStore 在配置 SQLite 写连接前只读查询版本，复用句柄和取得写锁后再次核对。v3 文件要求对应的运行时所有者，旧 Host 装配会在构造仓储和执行启动恢复前拒绝。未知非零版本要求显式迁移。
+
+`resolve_host_store_maintenance_scope` 按原始 UTF-8 路径和持有的 POSIX 目录描述符计算维护范围。槽位身份在数据库由缺席变为首次创建时保持稳定，数据库本身的 inode 仍进入独立观察哈希。同目录维护标记以规范 JSON 表示，标记哈希覆盖其余字段。
+
+POSIX 上，原 Host 连接入口把同一范围交给 `require_host_store_connection_admission`，标记存在时在打开 SQLite 前拒绝。受信分支先核对标记和部署身份，再读取一次可信 UTC 并核对外部回执，返回前重新观察槽位和标记。非 POSIX 的既有入口继续核对 SQLite 版本。
+
+准入和维护异常使用固定代码与原因配对，属性只读。维护异常始终提供 `scope_sha256` 和 `path`，公有边界已取得实际范围时附上同一范围及数据库规范路径，前置失败使用显式 `None`。文件系统限制、可信 UTC 和内部核验器的三个 Host Protocol 支持运行时结构检查，精确方法签名由静态类型和合同测试校验。
+
+同槽位的维护标记发布和移除使用同一把永久发布锁。发布进程先取得当前进程的私有创建权限，核对同目录暂存文件后再以硬链接公布。协议读取在同一描述符上核对完整大小、EOF 和前后元数据，短读或 EOF 缺失时保留原文件并拒绝。移除前先持久化精确意图，解除标记后持久化完成回执。同一标记代的后续发布会被拒绝。
+
+`attest_host_store_legacy_writer_quiescence` 按 BEGIN、首样本、续接第二样本、最终核验四个公开步骤组合。调用者显式提供中立启动器快照 provider、单调时钟及取消令牌。成功路径包含五次取消、时钟代和 fresh clock 检查，两次 provider 调用，以及一次指向 BEGIN 既定目标的等待。provider 和等待返回后先检查取消、时钟代、时间及 deadline，再处理外部错误和完整 snapshot 的字节关系。
+
+首样本及第二样本 continuation 带完整 snapshot、文件摘要、请求与前驱指针以及 Host inventory 根。持久所有者可以编码保存首样本，重开后只调用 `resume_host_store_legacy_writer_quiescence_sample2_v1`，第二样本保存后只调用纯 `finalize_host_store_legacy_writer_quiescence_v1`。公开步骤验证这些关系并返回完整证据，持久保存与现场进程观察由调用者所有者负责。最终回执保留规定的 roots、counts、时钟和请求绑定字段。
+
+`host_store_v3_quiescence_evidence.py` 是 F0_CORE V2 记录的唯一字节与持久链 owner。它公开八个冻结 DTO、七种持久记录的 typed union、只读闭集错误，以及 `build_quiescence_attempt_key_v2` 和单条记录的 encode/decode。codec 核对规范 JSON、域分离自摘要、记录本地前驱相等关系和嵌套 P0 public codec 的完整字节。`HostStoreQuiescenceEvidenceStateV2` 仅为只读聚合，不具有 wire codec。
+
+attempt builder 只消费调用方明确提供的 scope 摘要和原始十六字节 outer ID。该纯接口不分配 epoch、不创建 outer request，也不证明 ID 已持久化。`HostStoreQuiescenceEvidenceOwnerV2` 绑定同一真实 L0 lease、完整 scope 和已持久 outer/PREPARED，提供 epoch 分配、请求绑定、BEGIN/双样本/final 发布、完整读取及可归责终态七个方法。首次 epoch 为零；counter CAS 与不可变 attempt mapping 在同一实际事务提交。每次读取核完整已选前驱图，包含第二样本时调用原 P0 纯 finalize。已有完整相同记录先精确返回，新写才核当前 scope 全部 outer/关闭谱系、连续 counter、实际 target 和 ACTIVE marker。新绑定分别报告 scope 和 database identity 漂移。
+
+`run_host_store_quiescence_evidence_v2` 从持久边界组合原 P0 四步骤。已保存首样本只 resume，第二样本只 pure finalize，final/terminal 历史重放不再调用 provider、时钟、取消或等待。BEGIN 的单次观测适配器仅记录原步骤实际读取；明确的同次时钟代变化、到期及四个 later-phase 诊断可以终态化，其他失败保留原错误。开始下一次 BEGIN/capture/resume 前先退出准入短事务，发布时再次确认并 CAS。实际 COMMIT 后另开短读事务完整重建 ACK；COMMIT、读回或关闭结果不确定会永久失效旧能力，恢复须 fresh L0 open/acquire 后按同 key 核原字节。owner 不另建连接、DDL、ID、nonce 或业务 source FD。
+
+`host_store_v3_cutover_protocol.py` 提供外层 intent、PREPARED 和可归责 abort 的三个不可变记录、规范字节 codec，以及固定控制存储 owner。调用者传入 workspace、真实 P0 scope 和当前进程的私有创建权限，存储路径固定为 `.dayu/host-store-v3/quiescence-evidence-v2/evidence.sqlite3`。永久 `owner.lock` 保护完整 lease，SQLite 短事务不跨 provider 或等待。首次按同一个原始十六字节 outer ID 读取，真正不存在才创建 intent；已存在时重读原 nonce、UTC、R0 和 issue，不重新生成。PREPARED 发布前核对原 intent 对应的实际 public marker；关闭前核对真实前驱摘要。
+
+已有 control 文件先经持锁只读 main/WAL/SHM 快照、私有 scratch 内的 native SQLite 完整目录分类、原文件精确复核及归责清理，之后才打开实际写连接。副本不能提供 ACK。actual 连接使用 WAL、FULL、外键、递归触发器及非阻塞 busy timeout，提交后从同一实际控制库精确读回并再次核对路径与 held FD。COMMIT 响应不确定会永久失效旧 Control/Lease，确认关闭后只能重新 open/acquire；关闭或解锁不确定则拒绝该父进程再次打开，要求其退出后由新进程恢复。
+
+L0 owner 不打开业务 SQLite 连接、不停止 launcher、不执行切换或解除维护。统一五表格式由 L0 创建；E2 仅通过同源 lease 的私有短事务能力分配 epoch 和追加后三表，outer 两表仍由 L0 所有。旧 L0 公共读取保留全局格式、外键及 counter 校验；E2 的历史精确重放只核完整已选图，新写另核全 scope。真实 scope resolver 的短暂业务叶文件身份观察在返回前关闭；control metadata FD 不成为业务 source FD。PREPARED 消费显式 typed 输入，现场 stop/provider、broker 和运行时装配各有独立验收边界。
+
 ---
 
 ## 3. 公共入口与装配
@@ -144,6 +200,13 @@ SUCCEEDED FAILED    CANCELLED       UNSETTLED
 - `metadata` 的类型是 **`ExecutionDeliveryContext`**（强类型结构体），**不是** 自由 dict、不是业务参数袋。
 - 承载字段仅限"把一次 run 的回复送回正确的外部通道"所需的投递坐标：`delivery_channel` / `delivery_target` / `delivery_thread_id` / `delivery_group_id` / `interactive_key` / `chat_key`。
 - 业务参数（模型选择、工具开关、prompt 变量等）走 `ExecutionOptions` / scene preparer，禁止塞进 metadata。这是"Host 不感知业务语义"的硬边界。
+
+**确定性 reserved run 身份（Slice 2.1 稳定契约）**：
+
+- `RunRegistryProtocol.ensure_reserved_run(reserved_run_id=...)` 是 Host 侧 reserved ID 格式校验的唯一 owner：只接受 `run_` + 32 位小写 hex 的确定性 ID，非法值在任何 SQLite 写入前抛 `ValueError("invalid_reserved_run_id")`，零 side effect。
+- 通过校验后在**唯一一个 `write_transaction()`**（`BEGIN IMMEDIATE`）内完成 `INSERT OR IGNORE -> SELECT -> immutable compare`：插入胜出返回 `ReservedRunEnsureResult(created=True)`；精确既有记录返回 `created=False`；任一 identity 字段（run_id/session_id/service_type/scene_name/normalized metadata）差异抛 `ReservedRunIdentityConflictError(existing_record)`。两个 reserved 错误（`ReservedRunIdentityConflictError` / `ReservedAgentRunExistsError`）的 `.record` 只承载已持久化的安全 `RunRecord`，`args` 只含固定 safe code，绝不序列化 record/metadata/token。
+- reserved ID 与既有 `register_run()` 的 `run_` + 12 位随机 hex **永久共存**：SQLite `runs` schema 不加固定长度 CHECK，`get_run`/`list_runs` 与下游不得按长度推断来源或类型。
+- `HostExecutorProtocol.run_agent_stream / run_prepared_turn_stream / run_agent_and_wait / run_agent_and_wait_replayable`（及 `Host` 同名委托）新增 keyword-only `reserved_run_id: str | None = None`；非空时 executor 先 `ensure_reserved_run`，仅 `created=True` 才构造 Agent / 调用模型，`created=False` 立即抛 `ReservedAgentRunExistsError(record)`。这是"同一 reserved 身份至多一次进入本地模型"的 Host 侧栅栏；无 reserved 值时既有随机 run 行为逐字不变。`replay_agent_and_wait` 与 generic operation 不扩展。
 
 ---
 
@@ -589,6 +652,28 @@ Host 内部的 `scene_preparer` 把"这一次运行需要哪些材料"集中起�
 
 设计理由：让 Agent 启动参数在 Host 边界内完成规范化，避免 UI/Service 直接把"未完成的半成品输入"下发到 Engine。这也是所有 run 之所以能被 Host 重建（resume）的前提——材料来源稳定，所以同一 pending turn 可以重新构造等价的 run 输入。
 
+### 11.1 Fins toolset runtime override 装配（S14-CTRL-11）
+
+生产装配下，`fins`/`ingestion` 两个 Fins-owned toolset 的 registrar 由启动期唯一的 Fins
+runtime 注入，Host 不自行构造或缓存 Fins runtime：
+
+- `DefaultScenePreparer.toolset_registrar_overrides`（只读映射，默认空）由
+  `prepare_host_runtime_dependencies` 在构造 `Host` 时传入；`_build_tool_registry` 对每个
+  启用 toolset **先查 override**，命中则直接用 override callable，否则才走配置 path
+  registrar。
+- **Fins-owned toolset 判定只用 exact name**（模块级 `_FINS_OWNED_TOOLSET_NAMES =
+  frozenset({"fins", "ingestion"})`）：启用但 override 缺失 => 抛稳定错误
+  `fins_toolset_override_required` fail closed，**绝不回退配置 path** 构造本地 runtime；
+  判定不比较配置 import path 前缀（workspace 把 `fins` 映射到任意 alternate path 仍
+  fail-closed）。该判定不 import Fins。
+- 非 Fins toolset（web/doc/utils 等）无 override 时保持既有配置 path 行为。
+- `Host.__init__` 的 keyword-only `toolset_registrar_overrides` 经
+  `_build_default_host_components` 透传；Host/contracts 不 import Fins，类型只引用
+  `dayu.contracts.toolset_registrar.ToolsetRegistrarProtocol`，bucket/key 不越层进入 Host。
+- startup 是构造 toolset override 的唯一位置；S3 模式下 override 闭包内的 runtime 即
+  S3-backed 唯一 Fins runtime（`build_fins_toolset_registrars(fins_runtime)`，
+  `dayu/fins/toolset_registrars.py`，无模块级 runtime 缓存）。
+
 ---
 
 ## 11b. Agent replay 能力
@@ -640,6 +725,37 @@ Host 启动时按固定顺序执行：
 - atexit：`settle_active_runs(trigger="atexit")` 兜底覆盖未走信号路径的退出。
 
 退出码由 `dayu.process_lifecycle.exit_codes` 统一：`EXIT_CODE_SIGINT=130`、`EXIT_CODE_SIGTERM=0`，禁止散落魔法数。
+
+### 12.2 Durable Worker / Scheduler 进程
+
+`PlatformWorker` 与 `PlatformScheduler` 是 Host 内的 generic、单租户 process loop。两者只依赖本模块
+声明的 structural gateway，由上层 startup 把 `JobService` / `ScheduleService` 注入；Host 不 import
+Service、store 或 source/research/Agent/Broker 业务类型。
+
+Worker 每进程同时最多处理一个 attempt，状态主链是：
+
+```text
+RUNNING -> PG claim -> HANDLING + HEARTBEATING -> complete/fail
+                                      \-> WAITING_FOR_CORRELATION
+Redis EVENT_ASSISTED -> POLLING_DEGRADED -> EVENT_ASSISTED
+POSTGRES_ONLY -> 纯 PG polling（不构造 Redis 对象）
+```
+
+Redis 只是提前唤醒 PG claim 的 tenant-scoped hint；queue、attempt、lease、fence、cancel、dedupe
+与 receipt 均以 PostgreSQL 为真源。运行中 Redis 连续失败达到 settings 阈值后才降级为 PG
+polling，健康检查成功后重建订阅并恢复 event-assisted；hint 丢失、重复、乱序不改变 PG
+状态。
+
+Scheduler 每 tick 先读取 bounded replay page，再至多执行一次 bounded due scan；分别维护
+replay/due 两个 process-local cursor。PostgreSQL 内的 schedule definition、cursor 和 occurrence
+outbox 是真源；`MATERIALIZING` 是不可撤销的入队承诺，崩溃后使用冻结 snapshot 与同一
+idempotency key 重放。
+
+platform CLI 不使用本页 §12.1 的通用 `cancel_run_and_settle()` 信号语义。它与两个 loop
+共享 `ProcessIntakeGate`：第一个 `SIGINT` / `SIGTERM` 关闭 intake，不再启动新 claim/tick/
+handler/materialization，已线性化的当前工作进入 cooperative drain。非协作 handler 可以让首信号
+的 drain 延长，不承诺固定时限内退出。第二个信号由 CLI 直接 `os._exit(1)` hard stop：
+不写 PG/Host 业务终态，未完成 lease 随后由过期与 recovery 收敛。
 
 ---
 
@@ -777,5 +893,12 @@ Service 单测写"如何调 Host"时：
 8. `dayu/host/conversation_*.py` — 两层记忆与 compaction；
 9. `dayu/host/startup_preparation.py` — 配置规范化与默认值；
 10. `dayu/host/host_cleanup.py` — Host 包对装配期一次性会话残留清理的稳定 API（`purge_sessions_from_host_db`），由 UI 装配点在构造新 Host 之前 / 拆 service 时按 `host_db_path + session_ids` 直接调用。
+
+### 首 SEND 提交后冷读
+
+`host_send_projection` 定义公共提交范围、提交事实与冷读协议，不导入 Service 或投资存储。
+原 runtime owner 在 SQLite 外层 COMMIT 完成后（或提交结果未知但冷读确认后），通过同一物理历史根核对
+原 SEND A0、实际首叶、W19 和写前范围。只有历史 owner 完成健康退出重核，公共 reader 才返回 DTO；
+保存点释放、F 解码成功或调用方自报都不能替代这一步。该事实不包含 PostgreSQL 授权或数据库连接。
 
 最后，任何与本文叙述冲突之处以代码为准；发现不一致请修正 README，而不是反过来。

@@ -1,0 +1,56 @@
+{
+  "source_records": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/workspace/tmp/o20-f-s0a-harness-context-fix-r4-20261122/validation_harness_r4.py",
+      "byte_count": 20802,
+      "sha256": "dc0ed09721ad5dc53e2564df401e74985d9657278f02480741f17b1c676b7947",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106204560,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 20802,
+        "mtime_ns": 1795350914625321047,
+        "ctime_ns": 1795350914625329838,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/workspace/tmp/o20-f-s0a-harness-context-fix-r4-20261122/test_validation_harness_r4.py",
+      "byte_count": 18284,
+      "sha256": "c8c67df3c2a7f0d4745c2851404ef4377a35c1550b202f4af7fa28f2cb13d1fa",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106204561,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 18284,
+        "mtime_ns": 1795350914625632921,
+        "ctime_ns": 1795350914625640755,
+        "flags": 64
+      }
+    }
+  ],
+  "policy": "actual held OEXCL NOFOLLOW FD; exclusive returns after beforebody64;0444/file+parentfsync/independent double read",
+  "protected_before": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0a-Fix-worktree-20261122/workspace/tmp/o20-f-s0a-harness-context-fix-r4-20261122/protected-before.json",
+    "byte_count": 2156,
+    "sha256": "53886f290fb5d08981c81817d93c1f1eac5d2d29b6e0860f3cfa401918817b87",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106204559,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 2156,
+      "mtime_ns": 1795350914624511381,
+      "ctime_ns": 1795350914624523006,
+      "flags": 64
+    }
+  }
+}

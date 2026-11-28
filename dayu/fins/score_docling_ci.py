@@ -8,6 +8,8 @@ processor 或工具 schema。
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+
 import argparse
 import json
 import math
@@ -247,24 +249,236 @@ class DiscoveryResult:
 ANNUAL_KEY_GROUPS = (
     KeywordGroup("company_profile", ("公司简介", "公司資料", "公司资料")),
     KeywordGroup("main_business", ("主营业务", "主營業務", "业务概要", "業務概覽")),
-    KeywordGroup("mda", ("管理层讨论", "管理層討論", "董事会报告", "董事會報告", "业务回顾", "業務回顧", "业务表现", "業務表現", "主营业务分析", "主營業務分析", "财务回顾", "財務回顧", "财务表现", "財務表現", "财务及营运回顾", "財務及營運回顧", "集团回顾", "集團回顧", "经营亮点", "經營亮點", "业绩综述", "業績綜述", "主席报告书", "主席報告書", "行政总裁报告书", "行政總裁報告書", "行政總裁之回顧", "首席财务总监回顾", "首席財務總監回顧"), True),
+    KeywordGroup(
+        "mda",
+        (
+            "管理层讨论",
+            "管理層討論",
+            "董事会报告",
+            "董事會報告",
+            "业务回顾",
+            "業務回顧",
+            "业务表现",
+            "業務表現",
+            "主营业务分析",
+            "主營業務分析",
+            "财务回顾",
+            "財務回顧",
+            "财务表现",
+            "財務表現",
+            "财务及营运回顾",
+            "財務及營運回顧",
+            "集团回顾",
+            "集團回顧",
+            "经营亮点",
+            "經營亮點",
+            "业绩综述",
+            "業績綜述",
+            "主席报告书",
+            "主席報告書",
+            "行政总裁报告书",
+            "行政總裁報告書",
+            "行政總裁之回顧",
+            "首席财务总监回顾",
+            "首席財務總監回顧",
+        ),
+        True,
+    ),
     KeywordGroup("key_financials", ("主要会计数据", "主要財務資料", "财务指标", "財務指標")),
     KeywordGroup("governance", ("公司治理", "企業管治")),
     KeywordGroup("shareholders", ("股东信息", "股東資料", "主要股东", "主要股東")),
     KeywordGroup("risk", ("重大事项", "重大事項", "风险提示", "風險提示", "风险因素")),
-    KeywordGroup("audit", ("审计意见", "审计报告", "審計報告", "財務報表審計報告", "财务报表审计报告", "核數師報告", "独立审计", "獨立核數師", "關鍵審計事項", "关键审计事项", "我們已審計的內容", "我们已审计的内容", "已审财务报表", "已審財務報表", "注册会计师对财务报表审计", "註冊會計師對財務報表審計"), True),
-    KeywordGroup("notes", ("附注", "附註", "財務報表附註", "财务报表附注", "綜合財務報表附註", "综合财务报表附注", "会计报表注释", "會計報表註釋", "财务报表注释", "財務報表註釋", "财务报表项目注释", "会计报表主要项目注释", "會計報表主要項目註釋", "合并财务报表项目注释", "合并财务报表主要项目注释", "合併會計報表註釋", "合併會計報表主要項目註釋", "母公司财务报表主要项目注释", "綜合財務報表說明", "综合财务报表说明"), True),
+    KeywordGroup(
+        "audit",
+        (
+            "审计意见",
+            "审计报告",
+            "審計報告",
+            "財務報表審計報告",
+            "财务报表审计报告",
+            "核數師報告",
+            "独立审计",
+            "獨立核數師",
+            "關鍵審計事項",
+            "关键审计事项",
+            "我們已審計的內容",
+            "我们已审计的内容",
+            "已审财务报表",
+            "已審財務報表",
+            "注册会计师对财务报表审计",
+            "註冊會計師對財務報表審計",
+        ),
+        True,
+    ),
+    KeywordGroup(
+        "notes",
+        (
+            "附注",
+            "附註",
+            "財務報表附註",
+            "财务报表附注",
+            "綜合財務報表附註",
+            "综合财务报表附注",
+            "会计报表注释",
+            "會計報表註釋",
+            "财务报表注释",
+            "財務報表註釋",
+            "财务报表项目注释",
+            "会计报表主要项目注释",
+            "會計報表主要項目註釋",
+            "合并财务报表项目注释",
+            "合并财务报表主要项目注释",
+            "合併會計報表註釋",
+            "合併會計報表主要項目註釋",
+            "母公司财务报表主要项目注释",
+            "綜合財務報表說明",
+            "综合财务报表说明",
+        ),
+        True,
+    ),
 )
 SEMIANNUAL_KEY_GROUPS = (
     KeywordGroup("main_business", ("主营业务", "主營業務", "业务概要", "業務概覽")),
-    KeywordGroup("mda", ("管理层讨论", "管理層討論", "董事会报告", "董事會報告", "业务回顾", "業務回顧", "业务表现", "業務表現", "主营业务分析", "主營業務分析", "财务回顾", "財務回顧", "财务表现", "財務表現", "财务及营运回顾", "財務及營運回顧", "集团回顾", "集團回顧", "经营亮点", "經營亮點", "业绩综述", "業績綜述", "主席报告书", "主席報告書", "行政总裁报告书", "行政總裁報告書", "行政總裁之回顧", "首席财务总监回顾", "首席財務總監回顧"), True),
-    KeywordGroup("key_financials", ("主要会计数据", "主要會計數據", "主要財務資料", "主要财务数据", "主要財務數據", "财务指标", "財務指標", "财务资料", "財務資料", "财务摘要", "財務摘要", "财务概要", "財務概要", "财务概览", "財務概覽", "财务撮要", "財務撮要", "财务要点", "財務要點", "财务表现", "財務表現", "财务表现摘要", "財務表現摘要", "财务表现指标", "財務表現指標", "业绩摘要", "業績摘要", "业绩概览", "業績概覽", "经营亮点", "經營亮點", "中期业绩", "中期業績", "HIGHLIGHTS"), True),
+    KeywordGroup(
+        "mda",
+        (
+            "管理层讨论",
+            "管理層討論",
+            "董事会报告",
+            "董事會報告",
+            "业务回顾",
+            "業務回顧",
+            "业务表现",
+            "業務表現",
+            "主营业务分析",
+            "主營業務分析",
+            "财务回顾",
+            "財務回顧",
+            "财务表现",
+            "財務表現",
+            "财务及营运回顾",
+            "財務及營運回顧",
+            "集团回顾",
+            "集團回顧",
+            "经营亮点",
+            "經營亮點",
+            "业绩综述",
+            "業績綜述",
+            "主席报告书",
+            "主席報告書",
+            "行政总裁报告书",
+            "行政總裁報告書",
+            "行政總裁之回顧",
+            "首席财务总监回顾",
+            "首席財務總監回顧",
+        ),
+        True,
+    ),
+    KeywordGroup(
+        "key_financials",
+        (
+            "主要会计数据",
+            "主要會計數據",
+            "主要財務資料",
+            "主要财务数据",
+            "主要財務數據",
+            "财务指标",
+            "財務指標",
+            "财务资料",
+            "財務資料",
+            "财务摘要",
+            "財務摘要",
+            "财务概要",
+            "財務概要",
+            "财务概览",
+            "財務概覽",
+            "财务撮要",
+            "財務撮要",
+            "财务要点",
+            "財務要點",
+            "财务表现",
+            "財務表現",
+            "财务表现摘要",
+            "財務表現摘要",
+            "财务表现指标",
+            "財務表現指標",
+            "业绩摘要",
+            "業績摘要",
+            "业绩概览",
+            "業績概覽",
+            "经营亮点",
+            "經營亮點",
+            "中期业绩",
+            "中期業績",
+            "HIGHLIGHTS",
+        ),
+        True,
+    ),
     KeywordGroup("risk", ("重大事项", "重大事項", "风险提示", "風險提示")),
-    KeywordGroup("notes", ("附注", "附註", "簡明附註", "简明附注", "綜合財務報表附註", "综合财务报表附注", "财务报表注释", "財務報表註釋", "财务报表项目注释", "合并财务报表项目注释", "合并财务报表主要项目注释", "母公司财务报表主要项目注释", "綜合財務報表說明", "综合财务报表说明"), True),
+    KeywordGroup(
+        "notes",
+        (
+            "附注",
+            "附註",
+            "簡明附註",
+            "简明附注",
+            "綜合財務報表附註",
+            "综合财务报表附注",
+            "财务报表注释",
+            "財務報表註釋",
+            "财务报表项目注释",
+            "合并财务报表项目注释",
+            "合并财务报表主要项目注释",
+            "母公司财务报表主要项目注释",
+            "綜合財務報表說明",
+            "综合财务报表说明",
+        ),
+        True,
+    ),
 )
 QUARTERLY_KEY_GROUPS = (
-    KeywordGroup("key_financials", ("主要会计数据", "主要會計數據", "主要財務資料", "主要财务数据", "主要財務數據", "财务指标", "財務指標", "财务资料", "財務資料", "财务概要", "財務概要", "财务表现", "財務表現", "财务表现摘要", "財務表現摘要", "主要财务衡量指标", "主要財務衡量指標", "关键数据摘要", "關鍵數據摘要", "主要经营业绩", "主要經營業績"), True),
-    KeywordGroup("operations", ("经营情况", "經營情況", "管理层讨论", "管理層討論", "业务回顾", "業務回顧", "主营业务分析", "主營業務分析", "财务回顾", "財務回顧")),
+    KeywordGroup(
+        "key_financials",
+        (
+            "主要会计数据",
+            "主要會計數據",
+            "主要財務資料",
+            "主要财务数据",
+            "主要財務數據",
+            "财务指标",
+            "財務指標",
+            "财务资料",
+            "財務資料",
+            "财务概要",
+            "財務概要",
+            "财务表现",
+            "財務表現",
+            "财务表现摘要",
+            "財務表現摘要",
+            "主要财务衡量指标",
+            "主要財務衡量指標",
+            "关键数据摘要",
+            "關鍵數據摘要",
+            "主要经营业绩",
+            "主要經營業績",
+        ),
+        True,
+    ),
+    KeywordGroup(
+        "operations",
+        (
+            "经营情况",
+            "經營情況",
+            "管理层讨论",
+            "管理層討論",
+            "业务回顾",
+            "業務回顧",
+            "主营业务分析",
+            "主營業務分析",
+            "财务回顾",
+            "財務回顧",
+        ),
+    ),
     KeywordGroup("risk", ("重大事项", "重大事項", "风险提示", "風險提示")),
 )
 MATERIAL_KEY_GROUPS = (
@@ -272,9 +486,37 @@ MATERIAL_KEY_GROUPS = (
     KeywordGroup("body", ("事项", "交易", "影响", "風險", "风险", "董事会", "董事會"), True),
 )
 FINANCIAL_GROUPS_FULL = (
-    KeywordGroup("balance_sheet", ("资产负债表", "資產負債表", "財務狀況表", "财务状况表", "財務狀況報表", "财务状况报表"), True),
-    KeywordGroup("income_statement", ("利润表", "利潤表", "合併利潤表", "損益表", "合併損益表", "收益表", "全面收益表", "綜合收益表", "综合收益表", "經營狀況表", "经营状况表", "合併經營狀況表", "合并经营状况表", "綜合虧損表", "综合亏损表", "合併綜合虧損表", "合并综合亏损表", "損益及其他全面收入", "損益及其他全面收益"), True),
-    KeywordGroup("cash_flow", ("现金流量表", "現金流量表", "現金流動表", "现金流动表", "綜合現金流動表", "综合现金流动表"), True),
+    KeywordGroup(
+        "balance_sheet", ("资产负债表", "資產負債表", "財務狀況表", "财务状况表", "財務狀況報表", "财务状况报表"), True
+    ),
+    KeywordGroup(
+        "income_statement",
+        (
+            "利润表",
+            "利潤表",
+            "合併利潤表",
+            "損益表",
+            "合併損益表",
+            "收益表",
+            "全面收益表",
+            "綜合收益表",
+            "综合收益表",
+            "經營狀況表",
+            "经营状况表",
+            "合併經營狀況表",
+            "合并经营状况表",
+            "綜合虧損表",
+            "综合亏损表",
+            "合併綜合虧損表",
+            "合并综合亏损表",
+            "損益及其他全面收入",
+            "損益及其他全面收益",
+        ),
+        True,
+    ),
+    KeywordGroup(
+        "cash_flow", ("现金流量表", "現金流量表", "現金流動表", "现金流动表", "綜合現金流動表", "综合现金流动表"), True
+    ),
 )
 FINANCIAL_GROUPS_QUARTERLY = (
     KeywordGroup("financial_data", ("主要财务数据", "主要会计数据", "主要財務資料"), True),
@@ -420,11 +662,7 @@ def _as_json_objects(value: JsonValue) -> list[JsonObject]:
         无。
     """
 
-    return [
-        cast(JsonObject, item)
-        for item in _as_json_list(value)
-        if isinstance(item, dict)
-    ]
+    return [cast(JsonObject, item) for item in _as_json_list(value) if isinstance(item, dict)]
 
 
 def _string_value(data: JsonObject, key: str) -> str:
@@ -566,13 +804,13 @@ def _load_json_snapshot(
 def _load_snapshot_meta_required(
     *,
     snapshot: ProcessedSnapshotDocument,
-    blob_repository: DocumentBlobRepositoryProtocol,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
 ) -> JsonObject:
     """读取并校验 ``tool_snapshot_meta.json``。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         snapshot: processed 快照访问对象。
-        blob_repository: blob 仓储。
 
     Returns:
         已校验的 meta 对象。
@@ -580,18 +818,13 @@ def _load_snapshot_meta_required(
     Raises:
         ValueError: meta 缺失或字段不满足当前 CI 契约时抛出。
         OSError: 底层仓储读取失败时可能抛出。
+        NativeHistoryError: 权威metadata损坏、待迁移或其它原生历史校验错误原样传播。
     """
 
-    load = _load_json_snapshot(
-        snapshot=snapshot,
-        blob_repository=blob_repository,
-        file_name=TOOL_SNAPSHOT_META_FILE_NAME,
-    )
-    if not load.exists:
-        raise ValueError(f"缺少 {TOOL_SNAPSHOT_META_FILE_NAME}")
-    if not load.valid:
-        raise ValueError(f"{TOOL_SNAPSHOT_META_FILE_NAME} 不是合法 JSON 对象")
-    meta = load.payload
+    try:
+        meta = processed_repository.get_processed_meta(snapshot.ticker, snapshot.document_id)
+    except FileNotFoundError as exc:
+        raise ValueError(f"缺少 {TOOL_SNAPSHOT_META_FILE_NAME}") from exc
     if _string_value(meta, "snapshot_schema_version") != REQUIRED_SNAPSHOT_SCHEMA_VERSION:
         raise ValueError("tool_snapshot_meta.snapshot_schema_version 不匹配")
     if _string_value(meta, "source_kind") != snapshot.source_kind.value:
@@ -895,9 +1128,7 @@ def _discover_docling_snapshots(
                 DocumentQuery(source_kind=source_kind.value),
             )
             summary_by_document_id = {
-                summary.document_id: summary
-                for summary in processed_summaries
-                if not summary.is_deleted
+                summary.document_id: summary for summary in processed_summaries if not summary.is_deleted
             }
             for document_id in sorted(source_document_ids):
                 try:
@@ -921,6 +1152,18 @@ def _discover_docling_snapshots(
                         )
                     )
                     continue
+                try:
+                    handle = processed_repo.get_processed_handle(ticker, document_id)
+                except FileNotFoundError:
+                    failures.append(
+                        CompletenessFailure(
+                            ticker=ticker,
+                            document_id=document_id,
+                            source_kind=source_kind.value,
+                            reason="缺少 tool_snapshot_meta.json",
+                        )
+                    )
+                    continue
                 snapshots.append(
                     ProcessedSnapshotDocument(
                         ticker=ticker,
@@ -928,7 +1171,7 @@ def _discover_docling_snapshots(
                         source_kind=source_kind,
                         report_kind=report_kind,
                         source_meta=source_meta,
-                        handle=processed_repo.get_processed_handle(ticker, document_id),
+                        handle=handle,
                     )
                 )
     return DiscoveryResult(snapshots=snapshots, completeness_failures=failures)
@@ -1006,11 +1249,7 @@ def _matched_group_labels(text: str, groups: tuple[KeywordGroup, ...]) -> list[s
         无。
     """
 
-    return [
-        group.label
-        for group in groups
-        if _text_contains_any(text, group.keywords)
-    ]
+    return [group.label for group in groups if _text_contains_any(text, group.keywords)]
 
 
 def _section_titles_text(sections: list[JsonObject]) -> str:
@@ -1207,11 +1446,7 @@ def _table_refs_from_list_tables(tables: list[JsonObject]) -> set[str]:
         无。
     """
 
-    return {
-        _string_value(table, "table_ref")
-        for table in tables
-        if _string_value(table, "table_ref")
-    }
+    return {_string_value(table, "table_ref") for table in tables if _string_value(table, "table_ref")}
 
 
 def _section_refs(sections: list[JsonObject]) -> set[str]:
@@ -1227,11 +1462,7 @@ def _section_refs(sections: list[JsonObject]) -> set[str]:
         无。
     """
 
-    return {
-        _string_value(section, "ref")
-        for section in sections
-        if _string_value(section, "ref")
-    }
+    return {_string_value(section, "ref") for section in sections if _string_value(section, "ref")}
 
 
 def _table_section_refs(tables: list[JsonObject], get_table_map: dict[str, JsonObject]) -> set[str]:
@@ -1368,7 +1599,8 @@ def _score_structure(
         count_points = 0.0
 
     titled_sections = [
-        section for section in sections
+        section
+        for section in sections
         if _string_value(section, "title") and len(_string_value(section, "title")) <= 120
     ]
     title_ratio = len(titled_sections) / section_count if section_count else 0.0
@@ -1388,10 +1620,13 @@ def _score_structure(
     )
 
     child_sections = [
-        section for section in sections
+        section
+        for section in sections
         if _string_value(section, "parent_ref") or (_int_value(section, "level") or 1) > 1
     ]
-    hierarchy_points = 1.0 if child_sections or profile.report_kind in {REPORT_KIND_MATERIAL, REPORT_KIND_QUARTERLY} else 0.0
+    hierarchy_points = (
+        1.0 if child_sections or profile.report_kind in {REPORT_KIND_MATERIAL, REPORT_KIND_QUARTERLY} else 0.0
+    )
 
     points = count_points + title_points + key_points + financial_points + hierarchy_points
     return DimensionScore(
@@ -1438,8 +1673,7 @@ def _score_text(
 
     sections = list(read_map.values())
     nonempty = [
-        section for section in sections
-        if len(_string_value(section, "content").strip()) > NEAR_EMPTY_SECTION_CHARS
+        section for section in sections if len(_string_value(section, "content").strip()) > NEAR_EMPTY_SECTION_CHARS
     ]
     nonempty_ratio = len(nonempty) / len(sections) if sections else 0.0
     nonempty_points = _score_ratio_points(nonempty_ratio, 4.0)
@@ -1804,7 +2038,12 @@ def _score_table(
             null_noise += 1
 
     table_count = len(tables)
-    if profile.report_kind == REPORT_KIND_MATERIAL and table_count == 0 and not placeholder_refs and not financial_groups:
+    if (
+        profile.report_kind == REPORT_KIND_MATERIAL
+        and table_count == 0
+        and not placeholder_refs
+        and not financial_groups
+    ):
         return DimensionScore(
             points=MAX_D_TABLE,
             max_points=MAX_D_TABLE,
@@ -1925,8 +2164,12 @@ def _score_traceability(
     get_table_refs = set(get_table_map.keys())
     missing_get_table_refs = sorted(ref for ref in table_refs if ref not in get_table_refs)
     dangling_placeholders = sorted(ref for ref in placeholder_refs if ref not in table_refs)
-    table_section_dangling = sorted(ref for ref in _table_section_refs(tables, get_table_map) if ref not in section_refs)
-    table_points = 5.0 if not missing_get_table_refs and not dangling_placeholders and not table_section_dangling else 0.0
+    table_section_dangling = sorted(
+        ref for ref in _table_section_refs(tables, get_table_map) if ref not in section_refs
+    )
+    table_points = (
+        5.0 if not missing_get_table_refs and not dangling_placeholders and not table_section_dangling else 0.0
+    )
 
     meta_errors = _meta_consistency_errors(meta, snapshot)
     expected_search_query_count = _int_value(meta, "search_query_count") or 0
@@ -1950,8 +2193,9 @@ def _score_traceability(
             "expected_search_query_count": expected_search_query_count,
             "search_call_count": search_call_count,
             "missing_search_call_count": max(0, expected_search_query_count - search_call_count),
-            "extra_search_call_count": max(0, search_call_count - expected_search_query_count)
-            if expected_search_query_count else 0,
+            "extra_search_call_count": (
+                max(0, search_call_count - expected_search_query_count) if expected_search_query_count else 0
+            ),
             "missing_snapshots": missing_snapshots,
         },
     )
@@ -1988,7 +2232,9 @@ def _score_page(
     section_points = _score_ratio_points(section_page_ratio, 4.0)
 
     table_pages = sum(1 for table in tables if _table_page_no(table, get_table_map) is not None)
-    table_page_ratio = table_pages / len(tables) if tables else (1.0 if profile.report_kind == REPORT_KIND_MATERIAL else 0.0)
+    table_page_ratio = (
+        table_pages / len(tables) if tables else (1.0 if profile.report_kind == REPORT_KIND_MATERIAL else 0.0)
+    )
     table_points = _score_ratio_points(table_page_ratio, 3.0)
 
     if not page_exists:
@@ -2058,7 +2304,8 @@ def _evaluate_hard_gate(
     reasons: list[str] = []
     required_key_labels = [group.label for group in profile.key_groups if group.required]
     missing_key_groups = [
-        label for label in _as_json_list(dim_a.details.get("missing_key_groups", []))
+        label
+        for label in _as_json_list(dim_a.details.get("missing_key_groups", []))
         if _json_text(label) in required_key_labels
     ]
     if missing_key_groups:
@@ -2066,7 +2313,8 @@ def _evaluate_hard_gate(
 
     required_financial_labels = [group.label for group in profile.financial_groups if group.required]
     missing_financial_groups = [
-        label for label in _as_json_list(dim_d.details.get("missing_financial_groups", []))
+        label
+        for label in _as_json_list(dim_d.details.get("missing_financial_groups", []))
         if _json_text(label) in required_financial_labels
     ]
     if missing_financial_groups and profile.report_kind != REPORT_KIND_MATERIAL:
@@ -2091,7 +2339,10 @@ def _evaluate_hard_gate(
     if meta_errors:
         reasons.append("snapshot 元信息不一致: " + ", ".join(_json_text(item) for item in meta_errors))
 
-    if _int_value(dim_b.details, "toc_line_count") is not None and (_int_value(dim_b.details, "toc_line_count") or 0) > 20:
+    if (
+        _int_value(dim_b.details, "toc_line_count") is not None
+        and (_int_value(dim_b.details, "toc_line_count") or 0) > 20
+    ):
         reasons.append("目录污染过高")
 
     if profile.require_page_evidence:
@@ -2106,11 +2357,13 @@ def _evaluate_hard_gate(
 def score_document(
     snapshot: ProcessedSnapshotDocument,
     blob_repository: DocumentBlobRepositoryProtocol,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
     cfg: ScoreConfig,
 ) -> DocumentScore:
     """对单个 CN/HK Docling snapshot 评分。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         snapshot: processed 快照访问对象。
         blob_repository: blob 仓储。
         cfg: 评分配置。
@@ -2121,9 +2374,15 @@ def score_document(
     Raises:
         ValueError: ``tool_snapshot_meta.json`` 缺失或非法时抛出。
         OSError: 底层仓储读取失败时可能抛出。
+        NativeHistoryError: 非INVALID_RECORD的原生历史错误原对象传播。
     """
 
-    meta = _load_snapshot_meta_required(snapshot=snapshot, blob_repository=blob_repository)
+    try:
+        meta = _load_snapshot_meta_required(snapshot=snapshot, processed_repository=processed_repository)
+    except NativeHistoryError as exc:
+        if exc.code != NativeHistoryErrorCode.INVALID_RECORD:
+            raise
+        raise ValueError("tool_snapshot_meta.INVALID_RECORD") from exc
     profile = PROFILES[snapshot.report_kind]
 
     sections_load = _load_json_snapshot(
@@ -2157,7 +2416,8 @@ def score_document(
         file_name=TOOL_SNAPSHOT_PAGE_FILE_NAME,
     )
     missing_snapshots = [
-        file_name for file_name, load in (
+        file_name
+        for file_name, load in (
             (TOOL_SNAPSHOT_SECTIONS_FILE_NAME, sections_load),
             (TOOL_SNAPSHOT_READ_SECTION_FILE_NAME, read_load),
             (TOOL_SNAPSHOT_SEARCH_FILE_NAME, search_load),
@@ -2171,7 +2431,9 @@ def score_document(
     sections = _sections_from_calls(_calls_from_payload(sections_load.payload)) if sections_load.valid else []
     read_map = _read_map_from_calls(_calls_from_payload(read_load.payload)) if read_load.valid else {}
     tables = _tables_from_list_calls(_calls_from_payload(list_tables_load.payload)) if list_tables_load.valid else []
-    get_table_map = _get_table_map_from_calls(_calls_from_payload(get_table_load.payload)) if get_table_load.valid else {}
+    get_table_map = (
+        _get_table_map_from_calls(_calls_from_payload(get_table_load.payload)) if get_table_load.valid else {}
+    )
     search_calls = _calls_from_payload(search_load.payload) if search_load.valid else []
     page_calls = _calls_from_payload(page_load.payload) if page_load.valid else []
     table_refs = _table_refs_from_list_tables(tables)
@@ -2324,7 +2586,9 @@ def score_batch(
     if normalized_report_kind not in REPORT_KIND_CHOICES:
         raise ValueError(f"不支持的 report_kind: {report_kind}")
     workspace_root = _resolve_workspace_root(base)
+    processed_repository = FsProcessedDocumentRepository(workspace_root)
     discovery = _discover_docling_snapshots(
+        processed_repository=processed_repository,
         base=base,
         tickers=tickers,
         report_kind_filter=normalized_report_kind,
@@ -2335,7 +2599,7 @@ def score_batch(
     completeness_failures = list(discovery.completeness_failures)
     for snapshot in discovery.snapshots:
         try:
-            docs.append(score_document(snapshot, blob_repository, cfg))
+            docs.append(score_document(snapshot, blob_repository, processed_repository, cfg))
         except ValueError as exc:
             completeness_failures.append(
                 CompletenessFailure(
@@ -2417,10 +2681,7 @@ def _serialize_document(doc: DocumentScore) -> JsonObject:
             "passed": doc.hard_gate.passed,
             "reasons": doc.hard_gate.reasons,
         },
-        "dimensions": {
-            name: _serialize_dimension(dimension)
-            for name, dimension in doc.dimensions.items()
-        },
+        "dimensions": {name: _serialize_dimension(dimension) for name, dimension in doc.dimensions.items()},
     }
 
 
@@ -2594,16 +2855,18 @@ def write_markdown_report(
         os.makedirs(directory, exist_ok=True)
     rows = [["Ticker", "Document", "SourceKind", "ReportKind", "Market", "Score", "Grade", "HardGate"]]
     for doc in batch.documents:
-        rows.append([
-            doc.ticker,
-            doc.document_id,
-            doc.source_kind,
-            doc.report_kind,
-            doc.market,
-            f"{doc.total_score:.2f}",
-            doc.grade,
-            "PASS" if doc.hard_gate.passed else "FAIL",
-        ])
+        rows.append(
+            [
+                doc.ticker,
+                doc.document_id,
+                doc.source_kind,
+                doc.report_kind,
+                doc.market,
+                f"{doc.total_score:.2f}",
+                doc.grade,
+                "PASS" if doc.hard_gate.passed else "FAIL",
+            ]
+        )
 
     lines = [
         "# CN/HK Docling CI 评分报告",

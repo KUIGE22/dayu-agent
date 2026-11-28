@@ -1,0 +1,78 @@
+{
+  "schema": "dayu.slice-fix-artifact",
+  "version": 4,
+  "at": "2026-10-20T22:55:51.838608+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "gate": "re-review",
+  "status": "author claimed fixes; Root/A/B acceptance pending",
+  "source_review": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/code-review-20261021-065227.md",
+    "sha256": "99b5c56f81bc23263e40cc2f94a6bf3c6a5e602b1532fd025abe434d38dc17db"
+  },
+  "SDK_mechanism_decision": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S2-SDK-event-decision-v2-20261021.json",
+    "sha256": "5398f731ff01022711d00e4fcf2079b80ec6415212b94996091e32cd8b5c8c4f"
+  },
+  "allowed_files": [
+    "dayu/fins/storage/s3_file_store.py",
+    "dayu/fins/storage/s3_native_versions.py",
+    "tests/fins/test_s3_file_store.py",
+    "tests/fins/test_native_file_history_s3.py"
+  ],
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446",
+      "bytes": 50204
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "sha256": "8d468f69247346474ed50cd77588f16ef9ccb74598588e0c6eba1334737b0b17",
+      "bytes": 26225
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "sha256": "758596d2b3e6fe1dc79e956b306db5cab7bb04eb5d38443e41c2fc8e5e780f0d",
+      "bytes": 110988
+    }
+  },
+  "per_finding_author_claim": {
+    "S2-01": "previously closed, preserved",
+    "S2-02": "first-phase regression claimed fixed, independent verification pending",
+    "S2-03": "previously closed, preserved",
+    "S2-04": "previously closed, preserved",
+    "S2-05": "previously closed, preserved",
+    "S2-06": "previously closed, preserved",
+    "S2-07": "previously closed, preserved",
+    "S2-08": "previously closed, preserved",
+    "S2-09": "previously closed, preserved"
+  },
+  "author_validation": {
+    "passed": 138,
+    "pyright": [
+      0,
+      0,
+      0
+    ],
+    "Ruff": "pass",
+    "Black": "two modified files pass",
+    "AST": "annotations/docs no issues",
+    "coverage": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-fix-v4-final/coverage.json",
+    "combined_coverage": {
+      "s3_file_store": 83.521809,
+      "s3_native_versions": 85.620915
+    }
+  },
+  "docs_decision": "Root only after final tests",
+  "residual_risks": {
+    "native_MinIO": "S5 real isolated provider lane not executed",
+    "actual_Fins_repository_wiring": "S4b/S4c pending",
+    "metadata_and_migration_fence": "S3a/S3b pending",
+    "full_quant_authority_and_business_loop": "later original-goal work units remain open",
+    "preexisting_dirty_files": "S2 increment must be staged separately from original working baseline; no unrelated baseline staged."
+  },
+  "Root_snapshot_dir": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-Root-z1eer3y7",
+  "author_stop": "No further writes; no S3a advance"
+}

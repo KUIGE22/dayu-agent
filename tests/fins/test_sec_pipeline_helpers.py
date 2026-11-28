@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError
+
 import asyncio
 import datetime as dt
 from io import BytesIO
@@ -29,7 +31,7 @@ from dayu.fins.pipelines import sec_upload_workflow as _sec_upload_workflow
 from dayu.fins.pipelines import processed_snapshot_helpers as _processed_snapshot_helpers
 from dayu.fins.pipelines.sec_pipeline import SecPipeline
 from dayu.fins.processors.registry import build_fins_processor_registry
-from tests.fins.storage_testkit import build_fs_storage_test_context, build_storage_core
+from tests.fins.storage_testkit import build_fs_storage_test_context
 
 
 class _NoFinancialProcessor:
@@ -198,7 +200,9 @@ def test_map_file_status_and_event_payload_mapping() -> None:
         error="network",
     )
 
-    assert _sec_download_event_mapping.build_file_result_from_downloader_event(downloaded_event)["status"] == "downloaded"
+    assert (
+        _sec_download_event_mapping.build_file_result_from_downloader_event(downloaded_event)["status"] == "downloaded"
+    )
     skipped_result = _sec_download_event_mapping.build_file_result_from_downloader_event(skipped_event)
     failed_result = _sec_download_event_mapping.build_file_result_from_downloader_event(failed_event)
     assert skipped_result["status"] == "skipped"
@@ -350,14 +354,20 @@ def test_date_version_and_sc13_helpers() -> None:
     assert _sec_form_utils.increment_document_version("v1") == "v2"
     assert _sec_form_utils.increment_document_version("invalid") == "v2"
 
-    assert _sec_sc13_filtering.should_warn_missing_sc13(
-        {"SC 13D": dt.date(2025, 1, 1)},
-        [],
-    ) is True
-    assert _sec_sc13_filtering.should_warn_missing_sc13(
-        {"10-K": dt.date(2025, 1, 1)},
-        [],
-    ) is False
+    assert (
+        _sec_sc13_filtering.should_warn_missing_sc13(
+            {"SC 13D": dt.date(2025, 1, 1)},
+            [],
+        )
+        is True
+    )
+    assert (
+        _sec_sc13_filtering.should_warn_missing_sc13(
+            {"10-K": dt.date(2025, 1, 1)},
+            [],
+        )
+        is False
+    )
 
 
 @pytest.mark.unit
@@ -374,25 +384,6 @@ def test_6k_selection_and_filenum_index_helpers() -> None:
         AssertionError: 断言失败时抛出。
     """
 
-    remote_files = [
-        RemoteFileDescriptor(
-            name="a.htm",
-            source_url="https://x/a.htm",
-            http_etag=None,
-            http_last_modified=None,
-            remote_size=None,
-            http_status=None,
-        ),
-        RemoteFileDescriptor(
-            name="q12025pressrelease.htm",
-            source_url="https://x/d123dex991.htm",
-            http_etag=None,
-            http_last_modified=None,
-            remote_size=None,
-            http_status=None,
-            sec_document_type="EX-99.1",
-        ),
-    ]
     assert _sec_6k_rules._score_6k_filename("d123dex992.htm", "a.htm")[0] == 1
     assert _sec_6k_rules._score_6k_filename("unknown.htm", "a.htm")[0] == 4
     # Edgar Filing Services 格式: ex99-1, ex99_1
@@ -421,15 +412,17 @@ def test_6k_selection_and_filenum_index_helpers() -> None:
     indexed = _sec_download_state._index_file_entries(
         {
             "files": [
-                {"name": "a.htm", "uri": "local://x/a.htm"},
-                {"uri": "local://x/b.htm"},
-                "bad",
+                {"native_history": None, "name": "a.htm", "uri": "local://x/a.htm"},
+                {"native_history": None, "name": "b.htm", "uri": "local://x/b.htm"},
             ]
         }
     )
     assert set(indexed.keys()) == {"a.htm", "b.htm"}
     assert _sec_download_state._index_file_entries(None) == {}
-    assert _sec_download_state._index_file_entries({"files": "bad"}) == {}
+    with pytest.raises(NativeHistoryError):
+        _sec_download_state._index_file_entries({"files": "bad"})
+    with pytest.raises(NativeHistoryError):
+        _sec_download_state._index_file_entries({"files": [{"uri": "local://missing-name"}, "bad"]})
 
     assert _sec_6k_rules._infer_filename_from_uri("local://AAPL/filings/a.htm") == "a.htm"
     with pytest.raises(ValueError, match="文件列表为空"):
@@ -457,44 +450,36 @@ def test_classify_6k_text_and_match_any() -> None:
     # BABA 格式: "Announces December Quarter 2024 Results"
     assert _sec_6k_rules._classify_6k_text("Announces December Quarter 2024 Results") == "RESULTS_RELEASE"
     assert (
-        _sec_6k_rules._classify_6k_text("Copa Holdings Reports Fourth-Quarter Financial Results")
-        == "RESULTS_RELEASE"
+        _sec_6k_rules._classify_6k_text("Copa Holdings Reports Fourth-Quarter Financial Results") == "RESULTS_RELEASE"
     )
+    assert _sec_6k_rules._classify_6k_text("Copa Holdings Reports Third-Quarter Financial Results") == "RESULTS_RELEASE"
     assert (
-        _sec_6k_rules._classify_6k_text("Copa Holdings Reports Third-Quarter Financial Results")
-        == "RESULTS_RELEASE"
-    )
-    assert (
-        _sec_6k_rules._classify_6k_text(
-            "Copa Holdings Reports Fourth-Quarter and Full-Year 2025 Financial Results"
-        )
+        _sec_6k_rules._classify_6k_text("Copa Holdings Reports Fourth-Quarter and Full-Year 2025 Financial Results")
         == "RESULTS_RELEASE"
     )
     # BABA 格式: "announced its financial results for the quarter ended"
-    assert _sec_6k_rules._classify_6k_text(
-        "today announced its financial results for the quarter ended December 31, 2024"
-    ) == "RESULTS_RELEASE"
+    assert (
+        _sec_6k_rules._classify_6k_text("today announced its financial results for the quarter ended December 31, 2024")
+        == "RESULTS_RELEASE"
+    )
     # BABA 格式: "QUARTER 2025 RESULTS AND"
     assert _sec_6k_rules._classify_6k_text("QUARTER 2025 RESULTS AND") == "RESULTS_RELEASE"
     # 时间段短语必须与财务语义共同出现，避免误命中董事会通知
-    assert _sec_6k_rules._classify_6k_text(
-        "Financial results for the six months ended September 30, 2025"
-    ) == "RESULTS_RELEASE"
+    assert (
+        _sec_6k_rules._classify_6k_text("Financial results for the six months ended September 30, 2025")
+        == "RESULTS_RELEASE"
+    )
     # 通用季报财务报表: "unaudited consolidated results"
     assert _sec_6k_rules._classify_6k_text("unaudited consolidated results of the company") == "IFRS_RECON"
-    assert _sec_6k_rules._classify_6k_text(
-        "unaudited consolidated financial statements have been prepared"
-    ) == "IFRS_RECON"
-    assert _sec_6k_rules._classify_6k_text("Announcement from Trip.com Group") == "NO_MATCH"
     assert (
-        _sec_6k_rules._classify_6k_text("Announcement from Example Holdings")
-        == "NO_MATCH"
+        _sec_6k_rules._classify_6k_text("unaudited consolidated financial statements have been prepared")
+        == "IFRS_RECON"
     )
+    assert _sec_6k_rules._classify_6k_text("Announcement from Trip.com Group") == "NO_MATCH"
+    assert _sec_6k_rules._classify_6k_text("Announcement from Example Holdings") == "NO_MATCH"
     # 预告型新闻稿：应排除
     assert (
-        _sec_6k_rules._classify_6k_text(
-            "Ascentage Pharma to Report 2025 Six Month Interim Results and provide updates"
-        )
+        _sec_6k_rules._classify_6k_text("Ascentage Pharma to Report 2025 Six Month Interim Results and provide updates")
         == "EXCLUDE_NON_QUARTERLY"
     )
     assert (
@@ -593,12 +578,7 @@ def test_classify_6k_text_and_match_any() -> None:
         )
         == "NO_MATCH"
     )
-    assert (
-        _sec_6k_rules._classify_6k_text(
-            "Invitation to the Annual General Meeting 2025"
-        )
-        == "EXCLUDE_NON_QUARTERLY"
-    )
+    assert _sec_6k_rules._classify_6k_text("Invitation to the Annual General Meeting 2025") == "EXCLUDE_NON_QUARTERLY"
     assert (
         _sec_6k_rules._classify_6k_text(
             "2025 Interim Report Unaudited Condensed Consolidated Balance Sheets Record date for the 2025 annual general meeting will be announced separately."
@@ -636,9 +616,7 @@ def test_classify_6k_text_and_match_any() -> None:
         == "EXCLUDE_NON_QUARTERLY"
     )
     assert (
-        _sec_6k_rules._classify_6k_text(
-            "Interim financial results for the six months ended June 30, 2025"
-        )
+        _sec_6k_rules._classify_6k_text("Interim financial results for the six months ended June 30, 2025")
         == "RESULTS_RELEASE"
     )
     assert (
@@ -1134,9 +1112,7 @@ def test_classify_6k_text_and_match_any() -> None:
         == "RESULTS_RELEASE"
     )
     assert (
-        _sec_6k_rules._classify_6k_text(
-            "1Q 2025 Results April 28, 2025 HIGHLIGHTS Monterrey, Mexico"
-        )
+        _sec_6k_rules._classify_6k_text("1Q 2025 Results April 28, 2025 HIGHLIGHTS Monterrey, Mexico")
         == "RESULTS_RELEASE"
     )
     assert (
@@ -1338,10 +1314,7 @@ def test_classify_6k_text_and_match_any() -> None:
         )
         == "EXCLUDE_NON_QUARTERLY"
     )
-    assert (
-        _sec_6k_rules._classify_6k_text("Q3 2025 RESULTS CALL")
-        == "EXCLUDE_NON_QUARTERLY"
-    )
+    assert _sec_6k_rules._classify_6k_text("Q3 2025 RESULTS CALL") == "EXCLUDE_NON_QUARTERLY"
     assert (
         _sec_6k_rules._classify_6k_text(
             "MESOBLAST FINANCIAL RESULTS AND CORPORATE UPDATE WEBCAST Mesoblast Limited will host a webcast to discuss operational highlights and financial results for the half year ended December 31, 2025."
@@ -1513,7 +1486,10 @@ def test_financial_payload_and_fiscal_extract_helpers() -> None:
     assert _sec_fiscal_fields._extract_fiscal_from_financials(financials_payload) == (2024, "Q4")
 
     assert _sec_fiscal_fields._extract_fiscal_from_xbrl_query(object()) == (None, None)
-    assert _sec_fiscal_fields._extract_fiscal_from_xbrl_query(_QueryProcessor(result={}, raise_error=True)) == (None, None)
+    assert _sec_fiscal_fields._extract_fiscal_from_xbrl_query(_QueryProcessor(result={}, raise_error=True)) == (
+        None,
+        None,
+    )
     assert _sec_fiscal_fields._extract_fiscal_from_xbrl_query(_QueryProcessor(result=[])) == (None, None)
     assert _sec_fiscal_fields._extract_fiscal_from_xbrl_query(_QueryProcessor(result={"facts": "bad"})) == (None, None)
 
@@ -1908,7 +1884,17 @@ def test_filter_filings_and_collect_filenums_from_history(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_filter_filings_keeps_latest_sc13_per_filer(tmp_path: Path) -> None:
-    """覆盖 SC 13 在 `_filter_filings` 阶段按申报主体仅保留最新 1 份。"""
+    """覆盖 SC 13 在 `_filter_filings` 阶段按申报主体仅保留最新 1 份。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     pipeline = SecPipeline(
         workspace_root=tmp_path,
@@ -1917,6 +1903,7 @@ def test_filter_filings_keeps_latest_sc13_per_filer(tmp_path: Path) -> None:
     )
     submissions = {
         "filings": {
+            "file_history": {},
             "recent": {
                 "form": ["SC 13G", "SC 13G/A", "SC 13D", "8-K"],
                 "filingDate": ["2025-01-10", "2025-02-10", "2025-01-15", "2025-01-20"],
@@ -2486,7 +2473,17 @@ def test_precheck_6k_filter_keeps_positive_primary_when_exhibits_mislead(
 
 @pytest.mark.unit
 def test_meta_skip_and_file_entries_helpers(tmp_path: Path) -> None:
-    """覆盖 meta 读取、skip 判断与文件条目构建辅助逻辑。"""
+    """覆盖 meta 读取、skip 判断与文件条目构建辅助逻辑。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     pipeline = SecPipeline(
         workspace_root=tmp_path,
@@ -2496,62 +2493,77 @@ def test_meta_skip_and_file_entries_helpers(tmp_path: Path) -> None:
 
     assert pipeline._can_skip(None, "fp", overwrite=False) is None
     assert pipeline._can_skip({"ingest_complete": False}, "fp", overwrite=False) is None
-    assert pipeline._can_skip(
-        {
-            "ingest_complete": True,
-            "download_version": "legacy",
-            "source_fingerprint": "fp",
-        },
-        "fp",
-        overwrite=False,
-    ) is None
-    assert pipeline._can_skip(
-        {
-            "ingest_complete": True,
-            "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
-            "source_fingerprint": " ",
-        },
-        "fp",
-        overwrite=False,
-    ) is None
-    assert pipeline._can_skip(
-        {
-            "ingest_complete": True,
-            "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
-            "source_fingerprint": "fp",
-        },
-        "fp",
-        overwrite=False,
-    ) == "source_fingerprint_matched"
-    assert pipeline._can_skip(
-        {
-            "ingest_complete": True,
-            "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
-            "source_fingerprint": "legacy-fp",
-            "files": [
-                {
-                    "name": "a.htm",
-                    "http_etag": "\"etag-core\"",
-                    "http_last_modified": "Mon, 01 Jan 2025 00:00:00 GMT",
-                    "size": 123,
-                }
+    assert (
+        pipeline._can_skip(
+            {
+                "ingest_complete": True,
+                "download_version": "legacy",
+                "source_fingerprint": "fp",
+            },
+            "fp",
+            overwrite=False,
+        )
+        is None
+    )
+    assert (
+        pipeline._can_skip(
+            {
+                "ingest_complete": True,
+                "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
+                "source_fingerprint": " ",
+            },
+            "fp",
+            overwrite=False,
+        )
+        is None
+    )
+    assert (
+        pipeline._can_skip(
+            {
+                "ingest_complete": True,
+                "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
+                "source_fingerprint": "fp",
+            },
+            "fp",
+            overwrite=False,
+        )
+        == "source_fingerprint_matched"
+    )
+    assert (
+        pipeline._can_skip(
+            {
+                "ingest_complete": True,
+                "download_version": sec_pipeline.SEC_PIPELINE_DOWNLOAD_VERSION,
+                "source_fingerprint": "legacy-fp",
+                "files": [
+                    {
+                        "name": "a.htm",
+                        "uri": "local://AAPL/filings/doc/a.htm",
+                        "native_history": None,
+                        "http_etag": '"etag-core"',
+                        "http_last_modified": "Mon, 01 Jan 2025 00:00:00 GMT",
+                        "size": 123,
+                    }
+                ],
+            },
+            "new-fp",
+            overwrite=False,
+            remote_files=[
+                RemoteFileDescriptor(
+                    name="a.htm",
+                    source_url="https://x/a.htm",
+                    http_etag='W/"etag-core-gzip"',
+                    http_last_modified="Mon, 01 Jan 2025 00:00:00 GMT",
+                    remote_size=20,
+                    http_status=200,
+                )
             ],
-        },
-        "new-fp",
-        overwrite=False,
-        remote_files=[
-            RemoteFileDescriptor(
-                name="a.htm",
-                source_url="https://x/a.htm",
-                http_etag="W/\"etag-core-gzip\"",
-                http_last_modified="Mon, 01 Jan 2025 00:00:00 GMT",
-                remote_size=20,
-                http_status=200,
-            )
-        ],
-    ) == "remote_files_equivalent"
+        )
+        == "remote_files_equivalent"
+    )
 
     file_meta = SimpleNamespace(
+        native_history=None,
         uri="local://AAA/a.htm",
         etag="e1",
         last_modified="Mon, 01 Jan 2025 00:00:00 GMT",
@@ -2573,7 +2585,7 @@ def test_meta_skip_and_file_entries_helpers(tmp_path: Path) -> None:
             {"status": "skipped", "name": "a_prev.htm"},
             {"status": "skipped", "name": "a_keep.htm"},
         ],
-        previous_files={"a_keep.htm": {"name": "a_keep.htm", "uri": "local://AAA/a_keep.htm"}},
+        previous_files={"a_keep.htm": {"native_history": None, "name": "a_keep.htm", "uri": "local://AAA/a_keep.htm"}},
     )
     assert len(entries) == 2
     assert {item["name"] for item in entries} == {"a.htm", "a_keep.htm"}
@@ -2762,15 +2774,16 @@ def test_resolve_download_fiscal_fields_covers_period_only_and_20f_fallback(
         "DEF 14A": dt.date(2023, 1, 1),
     }
     enough_results = (
-        [_result("10-K", "downloaded")] * 5
-        + [_result("10-Q", "downloaded")] * 3
-        + [_result("DEF 14A", "skipped")] * 2
+        [_result("10-K", "downloaded")] * 5 + [_result("10-Q", "downloaded")] * 3 + [_result("DEF 14A", "skipped")] * 2
     )
-    assert _sec_download_diagnostics.warn_insufficient_filings(
-        form_windows=form_windows_domestic,
-        filing_results=enough_results,
-        rejection_registry={},
-    ) == []
+    assert (
+        _sec_download_diagnostics.warn_insufficient_filings(
+            form_windows=form_windows_domestic,
+            filing_results=enough_results,
+            rejection_registry={},
+        )
+        == []
+    )
 
     # ── FUTU 外国公司情景：form_windows 含 10-K/20-F/10-Q/6-K，
     #    实际只有 20-F 和 6-K 落盘 → 年报组+季报组都满足，无 warning ──
@@ -2786,19 +2799,24 @@ def test_resolve_download_fiscal_fields_covers_period_only_and_20f_fallback(
         + [_result("6-K", "downloaded")] * 3
         + [_result("DEF 14A", "downloaded")] * 3
     )
-    assert _sec_download_diagnostics.warn_insufficient_filings(
-        form_windows=form_windows_futu,
-        filing_results=futu_results,
-        rejection_registry={},
-    ) == []
+    assert (
+        _sec_download_diagnostics.warn_insufficient_filings(
+            form_windows=form_windows_futu,
+            filing_results=futu_results,
+            rejection_registry={},
+        )
+        == []
+    )
 
     # ── 联合补足情景：10-K 3 份 + 20-F 2 份 = 5 → 年报组满足，无 warning ──
-    assert _sec_download_diagnostics.warn_insufficient_filings(
-        form_windows={"10-K": dt.date(2021, 1, 1), "20-F": dt.date(2021, 1, 1)},
-        filing_results=[_result("10-K", "downloaded")] * 3
-        + [_result("20-F", "skipped")] * 2,
-        rejection_registry={},
-    ) == []
+    assert (
+        _sec_download_diagnostics.warn_insufficient_filings(
+            form_windows={"10-K": dt.date(2021, 1, 1), "20-F": dt.date(2021, 1, 1)},
+            filing_results=[_result("10-K", "downloaded")] * 3 + [_result("20-F", "skipped")] * 2,
+            rejection_registry={},
+        )
+        == []
+    )
 
     # ── 年报组：form_windows 只含 10-K，季报组未请求 ──
     # 10-K=0 < 5 → 年报 warning；10-Q 未请求 → 无季报 warning
@@ -2824,10 +2842,20 @@ def test_resolve_download_fiscal_fields_covers_period_only_and_20f_fallback(
 
     # ── 6-K：有效数不足 + rejection_registry 有记录 → 提示 _classify_6k_text ──
     registry_with_6k = {
-        "fil_001": {"form_type": "6-K", "reason": "6k_filtered", "category": "NO_MATCH",
-                    "filing_date": "2025-01-01", "download_version": "v1"},
-        "fil_002": {"form_type": "6-K", "reason": "6k_filtered", "category": "EXCLUDE_NON_QUARTERLY",
-                    "filing_date": "2025-03-01", "download_version": "v1"},
+        "fil_001": {
+            "form_type": "6-K",
+            "reason": "6k_filtered",
+            "category": "NO_MATCH",
+            "filing_date": "2025-01-01",
+            "download_version": "v1",
+        },
+        "fil_002": {
+            "form_type": "6-K",
+            "reason": "6k_filtered",
+            "category": "EXCLUDE_NON_QUARTERLY",
+            "filing_date": "2025-03-01",
+            "download_version": "v1",
+        },
     }
     warns = _sec_download_diagnostics.warn_insufficient_filings(
         form_windows={"6-K": dt.date(2025, 1, 1)},
@@ -2888,9 +2916,9 @@ def test_clear_filings_dir(tmp_path: Path) -> None:
 
     # 创建若干子目录和文件
     (filings_dir / "fil_001").mkdir()
-    (filings_dir / "fil_001" / "meta.json").write_text("{}")
+    (filings_dir / "fil_001" / "meta.json").write_text('{"files": []}')
     (filings_dir / "fil_002").mkdir()
-    (filings_dir / "fil_002" / "meta.json").write_text("{}")
+    (filings_dir / "fil_002" / "meta.json").write_text('{"files": []}')
     (filings_dir / "filing_manifest.json").write_text('{"documents":[]}')
     (filings_dir / "_download_rejections.json").write_text("{}")
     repository = build_fs_storage_test_context(tmp_path).filing_maintenance_repository
@@ -2926,9 +2954,9 @@ def test_clear_processed_dir(tmp_path: Path) -> None:
 
     # 创建子目录（filing 快照）和顶层文件
     (processed_dir / "fil_001").mkdir()
-    (processed_dir / "fil_001" / "tool_snapshot_meta.json").write_text("{}")
+    (processed_dir / "fil_001" / "tool_snapshot_meta.json").write_text('{"files": [], "file_history": {}}')
     (processed_dir / "mat_001").mkdir()
-    (processed_dir / "mat_001" / "tool_snapshot_meta.json").write_text("{}")
+    (processed_dir / "mat_001" / "tool_snapshot_meta.json").write_text('{"files": [], "file_history": {}}')
     (processed_dir / "processed_manifest.json").write_text('{"documents":[]}')
 
     repository = build_fs_storage_test_context(tmp_path).processed_repository
@@ -2966,14 +2994,24 @@ def test_cleanup_stale_filing_dirs(tmp_path: Path) -> None:
     repository = build_fs_storage_test_context(tmp_path).filing_maintenance_repository
 
     def _mk_filing(doc_id: str, form_type: str) -> None:
+        """创建明确新格式的源文档测试目录。
+
+        Args:
+            doc_id: 文档身份。
+            form_type: 表单类型。
+        Returns:
+            无。
+        Raises:
+            OSError: 测试文件写入失败。
+        """
         d = filings_dir / doc_id
         d.mkdir()
-        (d / "meta.json").write_text(json.dumps({"form_type": form_type}))
+        (d / "meta.json").write_text(json.dumps({"files": [], "form_type": form_type}))
 
-    _mk_filing("fil_001", "10-K")   # 本次返回（valid）
-    _mk_filing("fil_002", "10-K")   # 本次未返回（stale）
-    _mk_filing("fil_003", "10-Q")   # form_type 不在 form_windows，跳过
-    _mk_filing("fil_004", "10-K")   # 本次 downloaded（valid）
+    _mk_filing("fil_001", "10-K")  # 本次返回（valid）
+    _mk_filing("fil_002", "10-K")  # 本次未返回（stale）
+    _mk_filing("fil_003", "10-Q")  # form_type 不在 form_windows，跳过
+    _mk_filing("fil_004", "10-K")  # 本次 downloaded（valid）
 
     # 写入 manifest（包含 4 条）
     manifest = {
@@ -3004,9 +3042,9 @@ def test_cleanup_stale_filing_dirs(tmp_path: Path) -> None:
 
     assert cleaned == 1  # fil_002 被删除
     assert not (filings_dir / "fil_002").exists()
-    assert (filings_dir / "fil_001").exists()   # valid，保留
-    assert (filings_dir / "fil_003").exists()   # form 不在 form_windows，保留
-    assert (filings_dir / "fil_004").exists()   # valid，保留
+    assert (filings_dir / "fil_001").exists()  # valid，保留
+    assert (filings_dir / "fil_003").exists()  # form 不在 form_windows，保留
+    assert (filings_dir / "fil_004").exists()  # valid，保留
 
     # manifest 中 fil_002 已移除，其余 3 条保留
     updated = json.loads(manifest_path.read_text())
@@ -3038,12 +3076,15 @@ def test_cleanup_stale_filing_dirs(tmp_path: Path) -> None:
     assert not (filings_dir / "fil_005").exists()
 
     # ── 目录不存在时返回 0 ──
-    assert sec_pipeline._cleanup_stale_filing_dirs(
-        repository=repository,
-        ticker="NONEXISTENT",
-        form_windows=form_windows,
-        filing_results=[],
-    ) == 0
+    assert (
+        sec_pipeline._cleanup_stale_filing_dirs(
+            repository=repository,
+            ticker="NONEXISTENT",
+            form_windows=form_windows,
+            filing_results=[],
+        )
+        == 0
+    )
 
 
 @pytest.mark.unit

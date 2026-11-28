@@ -1,0 +1,51 @@
+{
+  "kind": "Root-O20-plan-r3-cache-absence-addendum-GO",
+  "gate": "bounded-plan-fix-only",
+  "review": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-rereview-r2.md",
+    "sha256": "c605956f9b7237fa408b9d3c56809bfc20a15daacf5e606253bc55b896fb1df2"
+  },
+  "accepted_finding": "M-O20-EXP-PLAN-02 missing cache ancestor evidence branch",
+  "closed_preserved": [
+    "M-O20-EXP-PLAN-01",
+    "L-O20-EXP-PLAN-03"
+  ],
+  "material_decision": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-missing-cache-ancestor-plan-decision.json",
+    "sha256": "27689f884e0b4644525d042bd2d8d4781cb2adf4ce801c6b0ceb67eb599649c3"
+  },
+  "allow_new_directory": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-expanded40-remediation-plan-r3",
+  "allow_new_files": [
+    "plan.md",
+    "inputs.json",
+    "fix.md"
+  ],
+  "scope": [
+    "R3 is a bounded authoritative addendum: only supersede the unconditional cache-parent-held requirement for actual missing-ancestor cases in R2 plan35-42 and finite_ordinary_import_boundary first_h_import_order/actual_observation_fields. Explicitly enumerate precedence, exact base paths and immutable SHA.",
+    "All R2 symbol-map and type-decisions stay at their original R2 physical paths/hashes. Do not copy unchanged2MB tables into another generation. No active-role ambiguity: R3 effective plan + original R2 exact symbol/type/base roles plus this one explicit branch override.",
+    "Implementable finite NOFOLLOW walk/held-safe-existing-ancestor/first ENOENT/fullsuffix record and immediate recheck rules exactly per27689f decision; symlink/EACCES/unknown drift STOP, no directory creation/rebase/metadata repair.",
+    "Preserve existing10 planned import-source cases; explicitly distinguish missingleaf-existingparent, missingparent and deeper missing suffix, plus retained refusal boundaries. Derive planned count from exact case matrix; no claim execution.",
+    "Keep593/49/604/141/C1exact8 and all other import/runtime/validation boundaries unchanged. Acyclic plan -> inputs -> fix allowed with only closed predecessors; no future/selfhash."
+  ],
+  "forbidden": [
+    "source/tool implementation",
+    "compiler/tests/target import",
+    "package seed copy or executionroot creation",
+    "cache or old source modification",
+    "Host/Clock/peer/VM/PG/network",
+    "Git mutation/push/PR"
+  ],
+  "completion": "Three fresh frozen docs, complete contemporaneous initial/beforebody emptyFD full9/flags64 and final dualNOFOLLOW readback, exact per-findingstatus and material gaps; stop for independent rereview.",
+  "before_ANYbody": {
+    "dev": 16777232,
+    "ino": 106491075,
+    "mode": 33152,
+    "uid": 501,
+    "gid": 20,
+    "nlink": 1,
+    "size": 0,
+    "mtime_ns": 1795386914115498289,
+    "ctime_ns": 1795386914115605331,
+    "flags": 64
+  }
+}

@@ -63,6 +63,10 @@ python -m dayu.fins.score_sec_ci \\
 
 from __future__ import annotations
 
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+
+from dayu.fins.storage.repository_protocols import ProcessedDocumentRepositoryProtocol
+
 import argparse
 import json
 import math
@@ -82,7 +86,6 @@ from dayu.fins.storage import (
     FsSourceDocumentRepository,
 )
 
-
 # ---------------------------------------------------------------------------
 # 通用常量
 # ---------------------------------------------------------------------------
@@ -96,21 +99,17 @@ DEFAULT_STATEMENT_TYPES = [
     "comprehensive_income",
 ]
 REQUIRED_SNAPSHOT_SCHEMA_VERSION = "tool_snapshot_v1.0.0"
-SEARCH_THRESHOLD_CONFIG_PATH = (
-    Path(__file__).resolve().parent / "config" / "search_c_thresholds_v1.json"
-)
+SEARCH_THRESHOLD_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "search_c_thresholds_v1.json"
 SEARCH_STRATEGY_EXACT = "exact"
 
-MOJIBAKE_RE = re.compile(
-    r"Ã.|Â.|â€.|ï¿½|\uFFFD|[\x80-\x9f]"
-)
+MOJIBAKE_RE = re.compile(r"Ã.|Â.|â€.|ï¿½|\uFFFD|[\x80-\x9f]")
 
 # S 维度：识别封面页 section（Cover Page 无 topic 属于正常，排除在语义覆盖率评分之外）
 _COVER_PAGE_TITLE_RE = re.compile(r"(?i)^cover\s+page$")
 TOC_PAGE_LINE_RE = re.compile(
     r"(?im)"
     r"^\s*"
-    r"(?!Item[\s\xa0]+\d)"   # 排除 "Item N" 型节标题行（如 "Item 18" 或 "ITEM\xa018."）
+    r"(?!Item[\s\xa0]+\d)"  # 排除 "Item N" 型节标题行（如 "Item 18" 或 "ITEM\xa018."）
     r"(?!Part[\s\xa0]+[IVX])"  # 排除 "Part I/II/III/IV" 型节标题行
     r"[A-Za-z][^\n]{0,180}\b\d{1,3}\s*$"
 )
@@ -126,76 +125,84 @@ TRUNCATION_TAIL_RE = re.compile(
 
 # 边界溢出检测：section 末尾出现下一个 Part/Item 的标题文本
 BOUNDARY_LEAK_RE = re.compile(
-    r"PART\s+I{1,4}"
-    r"(?:\s*[\-\u2013\u2014]\s*(?:OTHER\s+INFORMATION|FINANCIAL\s+INFORMATION)"
-    r"|\s*$)",
+    r"PART\s+I{1,4}" r"(?:\s*[\-\u2013\u2014]\s*(?:OTHER\s+INFORMATION|FINANCIAL\s+INFORMATION)" r"|\s*$)",
     re.IGNORECASE,
 )
 
 # SEC 规定内容可为 "None" / "N/A" / "Not applicable" 的 Item 白名单
 # 10-K 白名单：这些 Item 在多数公司中是合法的极短章节
-_NEAR_EMPTY_WHITELIST_10K = frozenset({
-    "Item 1B",   # Unresolved Staff Comments → "None"
-    "Item 1C",   # Cybersecurity → 部分公司内容很短
-    "Item 3",    # Legal Proceedings → "None"
-    "Item 4",    # Mine Safety Disclosures → "Not applicable"
-    "Item 5",    # Market for Common Equity → 简短声明
-    "Item 6",    # [Reserved]
-    "Item 9",    # Changes and Disagreements → "None"
-    "Item 9C",   # Disclosure Regarding Foreign Jurisdictions → "None"
-})
+_NEAR_EMPTY_WHITELIST_10K = frozenset(
+    {
+        "Item 1B",  # Unresolved Staff Comments → "None"
+        "Item 1C",  # Cybersecurity → 部分公司内容很短
+        "Item 3",  # Legal Proceedings → "None"
+        "Item 4",  # Mine Safety Disclosures → "Not applicable"
+        "Item 5",  # Market for Common Equity → 简短声明
+        "Item 6",  # [Reserved]
+        "Item 9",  # Changes and Disagreements → "None"
+        "Item 9C",  # Disclosure Regarding Foreign Jurisdictions → "None"
+    }
+)
 
 # 10-Q 白名单：Item 编号在 Part I/II 间有重叠，白名单必须保留 Part 前缀，
 # 避免误将 Part I（关键内容）按 Part II 规则豁免。
-_NEAR_EMPTY_WHITELIST_10Q = frozenset({
-    "Part I - Item 3",    # Quantitative and Qualitative Disclosures About Market Risk
-    "Part I - Item 4",    # Controls and Procedures
-    "Part II - Item 1",   # Legal Proceedings → 常见 "None"
-    "Part II - Item 1A",  # Risk Factors → 允许 "no material changes" 简短声明
-    "Part II - Item 2",   # Unregistered Sales → 常见 "None"
-    "Part II - Item 3",   # Defaults Upon Senior Securities → 常见 "None"
-    "Part II - Item 4",   # Mine Safety Disclosures → 常见 "Not applicable"
-    "Part II - Item 5",   # Other Information → 常见 "None"
-})
+_NEAR_EMPTY_WHITELIST_10Q = frozenset(
+    {
+        "Part I - Item 3",  # Quantitative and Qualitative Disclosures About Market Risk
+        "Part I - Item 4",  # Controls and Procedures
+        "Part II - Item 1",  # Legal Proceedings → 常见 "None"
+        "Part II - Item 1A",  # Risk Factors → 允许 "no material changes" 简短声明
+        "Part II - Item 2",  # Unregistered Sales → 常见 "None"
+        "Part II - Item 3",  # Defaults Upon Senior Securities → 常见 "None"
+        "Part II - Item 4",  # Mine Safety Disclosures → 常见 "Not applicable"
+        "Part II - Item 5",  # Other Information → 常见 "None"
+    }
+)
 
 # 20-F 白名单：FPI 年报中大量监管披露项允许 "N/A"
-_NEAR_EMPTY_WHITELIST_20F = frozenset({
-    "Item 2",    # Offer Statistics and Expected Timetable → 已上市公司通常 N/A
-    "Item 9",    # The Offer and Listing → 已上市公司通常极短
-    "Item 12",   # Description of Securities Other Than Equity → 多数公司 N/A
-    "Item 13",   # Defaults, Dividend Arrearages → 通常 "None"
-    "Item 14",   # Material Modifications to Rights of Securities → 通常 "None"
-    "Item 16",   # [Reserved]
-    "Item 16A",  # Audit Committee Financial Expert
-    "Item 16B",  # Code of Ethics
-    "Item 16C",  # Principal Accountant Fees and Services
-    "Item 16D",  # Exemptions from Listing Standards
-    "Item 16E",  # Purchases of Equity Securities
-    "Item 16F",  # Change in Registrant's Certifying Accountant
-    "Item 16G",  # Corporate Governance
-    "Item 16H",  # Mine Safety Disclosure
-    "Item 16I",  # Disclosure Regarding Foreign Jurisdictions
-    "Item 16J",  # Insider Trading Policies
-    "Item 17",   # Financial Statements (alternative) → 极少使用，通常 N/A
-})
+_NEAR_EMPTY_WHITELIST_20F = frozenset(
+    {
+        "Item 2",  # Offer Statistics and Expected Timetable → 已上市公司通常 N/A
+        "Item 9",  # The Offer and Listing → 已上市公司通常极短
+        "Item 12",  # Description of Securities Other Than Equity → 多数公司 N/A
+        "Item 13",  # Defaults, Dividend Arrearages → 通常 "None"
+        "Item 14",  # Material Modifications to Rights of Securities → 通常 "None"
+        "Item 16",  # [Reserved]
+        "Item 16A",  # Audit Committee Financial Expert
+        "Item 16B",  # Code of Ethics
+        "Item 16C",  # Principal Accountant Fees and Services
+        "Item 16D",  # Exemptions from Listing Standards
+        "Item 16E",  # Purchases of Equity Securities
+        "Item 16F",  # Change in Registrant's Certifying Accountant
+        "Item 16G",  # Corporate Governance
+        "Item 16H",  # Mine Safety Disclosure
+        "Item 16I",  # Disclosure Regarding Foreign Jurisdictions
+        "Item 16J",  # Insider Trading Policies
+        "Item 17",  # Financial Statements (alternative) → 极少使用，通常 N/A
+    }
+)
 
 # 8-K 白名单：附件列表通常极短
-_NEAR_EMPTY_WHITELIST_8K = frozenset({
-    "Item 9.01",  # Financial Statements and Exhibits → 仅为附件索引
-})
+_NEAR_EMPTY_WHITELIST_8K = frozenset(
+    {
+        "Item 9.01",  # Financial Statements and Exhibits → 仅为附件索引
+    }
+)
 
 # 6-K 白名单：无——6-K 章节数少，每个章节都应有意义内容
 _NEAR_EMPTY_WHITELIST_6K = frozenset()
 
 # SC 13G 白名单：多数为 "N/A" 或简短法定声明
-_NEAR_EMPTY_WHITELIST_SC13G = frozenset({
-    "Item 5",   # Ownership of 5% or Less → 通常 "N/A"
-    "Item 6",   # Ownership Attributable to Another → 通常 "N/A"
-    "Item 7",   # Identification and Classification of Subsidiary
-    "Item 8",   # Identification and Classification of Members
-    "Item 9",   # Notice of Dissolution of Group → 通常 "N/A"
-    "Item 10",  # Certification → 简短声明
-})
+_NEAR_EMPTY_WHITELIST_SC13G = frozenset(
+    {
+        "Item 5",  # Ownership of 5% or Less → 通常 "N/A"
+        "Item 6",  # Ownership Attributable to Another → 通常 "N/A"
+        "Item 7",  # Identification and Classification of Subsidiary
+        "Item 8",  # Identification and Classification of Members
+        "Item 9",  # Notice of Dissolution of Group → 通常 "N/A"
+        "Item 10",  # Certification → 简短声明
+    }
+)
 
 # DEF 14A 白名单：无——使用关键词匹配，非关键词章节不进入 Item 评估
 _NEAR_EMPTY_WHITELIST_DEF14A = frozenset()
@@ -222,15 +229,12 @@ _CROSS_REFERENCE_RE = re.compile(
     # 10-Q Part II Item 1A：引用 Annual Report / Form 10-K 中的 Risk Factors
     r"|see\s+(?:the\s+)?(?:information|discussion)\s+(?:under|in)\s+.*?(?:Annual\s+Report|Form\s+10-K)"
     # 20-F：常见简短交叉引用模式（"See page F-1"、"responded to Item 18"）
-    r"|see\s+(?:the\s+)?(?:beginning\s+(?:on|at)\s+)?page(?:s)?\s+F-\d+"
-    r"|(?:has\s+)?responded\s+to\s+Item\s+\d+"
+    r"|see\s+(?:the\s+)?(?:beginning\s+(?:on|at)\s+)?page(?:s)?\s+F-\d+" r"|(?:has\s+)?responded\s+to\s+Item\s+\d+"
     # 20-F Item 18：财报位于文档末尾交叉引用变体（"starting on page F-1"、
     # "beginning on/at page F-1"、"Reference is made to pages F-1"）
-    r"|(?:beginning|starting)\s+(?:on|at)\s+pages?\s+F-"
-    r"|reference\s+is\s+made\s+to\s+pages?\s+F-"
+    r"|(?:beginning|starting)\s+(?:on|at)\s+pages?\s+F-" r"|reference\s+is\s+made\s+to\s+pages?\s+F-"
     # 20-F Item 18："information required in this item is included" 变体
-    r"|information\s+required\s+in\s+this\s+item\s+is\s+(?:contained|included|set\s+forth)"
-    r")",
+    r"|information\s+required\s+in\s+this\s+item\s+is\s+(?:contained|included|set\s+forth)" r")",
     re.IGNORECASE,
 )
 # 交叉引用内容长度上限（超过此长度不视为交叉引用）
@@ -252,6 +256,7 @@ PART_ITEM_RE = re.compile(
 # ---------------------------------------------------------------------------
 # FormProfile — 表单类型评分参数
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True, slots=True)
 class FormProfile:
@@ -301,12 +306,29 @@ class FormProfile:
 TEN_K_PROFILE = FormProfile(
     form_type="10-K",
     item_order=(
-        "Item 1", "Item 1A", "Item 1B", "Item 1C",
-        "Item 2", "Item 3", "Item 4",
-        "Item 5", "Item 6", "Item 7", "Item 7A",
-        "Item 8", "Item 9", "Item 9A", "Item 9B", "Item 9C",
-        "Item 10", "Item 11", "Item 12", "Item 13", "Item 14",
-        "Item 15", "Item 16",
+        "Item 1",
+        "Item 1A",
+        "Item 1B",
+        "Item 1C",
+        "Item 2",
+        "Item 3",
+        "Item 4",
+        "Item 5",
+        "Item 6",
+        "Item 7",
+        "Item 7A",
+        "Item 8",
+        "Item 9",
+        "Item 9A",
+        "Item 9B",
+        "Item 9C",
+        "Item 10",
+        "Item 11",
+        "Item 12",
+        "Item 13",
+        "Item 14",
+        "Item 15",
+        "Item 16",
     ),
     key_items_required=("Item 1", "Item 1A", "Item 7", "Item 7A", "Item 8", "Item 15"),
     content_thresholds={
@@ -334,16 +356,22 @@ TEN_K_PROFILE = FormProfile(
 TEN_Q_PROFILE = FormProfile(
     form_type="10-Q",
     item_order=(
-        "Part I - Item 1", "Part I - Item 2",
-        "Part I - Item 3", "Part I - Item 4",
-        "Part II - Item 1", "Part II - Item 1A", "Part II - Item 2",
-        "Part II - Item 3", "Part II - Item 4",
-        "Part II - Item 5", "Part II - Item 6",
+        "Part I - Item 1",
+        "Part I - Item 2",
+        "Part I - Item 3",
+        "Part I - Item 4",
+        "Part II - Item 1",
+        "Part II - Item 1A",
+        "Part II - Item 2",
+        "Part II - Item 3",
+        "Part II - Item 4",
+        "Part II - Item 5",
+        "Part II - Item 6",
     ),
     key_items_required=(
-        "Part I - Item 1",   # Financial Statements (condensed)
-        "Part I - Item 2",   # MD&A
-        "Part II - Item 1A", # Risk Factor Updates
+        "Part I - Item 1",  # Financial Statements (condensed)
+        "Part I - Item 2",  # MD&A
+        "Part II - Item 1A",  # Risk Factor Updates
     ),
     content_thresholds={
         "Part I - Item 1": 5000,
@@ -370,28 +398,50 @@ TEN_Q_PROFILE = FormProfile(
 TWENTY_F_PROFILE = FormProfile(
     form_type="20-F",
     item_order=(
-        "Item 1", "Item 2", "Item 3", "Item 4", "Item 4A",
-        "Item 5", "Item 6", "Item 7", "Item 8", "Item 9",
-        "Item 10", "Item 11", "Item 12",
-        "Item 13", "Item 14", "Item 15",
-        "Item 16", "Item 16A", "Item 16B", "Item 16C",
-        "Item 16D", "Item 16E", "Item 16F", "Item 16G",
-        "Item 16H", "Item 16I", "Item 16J",
-        "Item 17", "Item 18", "Item 19",
+        "Item 1",
+        "Item 2",
+        "Item 3",
+        "Item 4",
+        "Item 4A",
+        "Item 5",
+        "Item 6",
+        "Item 7",
+        "Item 8",
+        "Item 9",
+        "Item 10",
+        "Item 11",
+        "Item 12",
+        "Item 13",
+        "Item 14",
+        "Item 15",
+        "Item 16",
+        "Item 16A",
+        "Item 16B",
+        "Item 16C",
+        "Item 16D",
+        "Item 16E",
+        "Item 16F",
+        "Item 16G",
+        "Item 16H",
+        "Item 16I",
+        "Item 16J",
+        "Item 17",
+        "Item 18",
+        "Item 19",
     ),
     key_items_required=(
-        "Item 3",   # Key Information / Risk Factors
-        "Item 4",   # Information on the Company
-        "Item 5",   # Operating and Financial Review (MD&A)
-        "Item 8",   # Financial Information
+        "Item 3",  # Key Information / Risk Factors
+        "Item 4",  # Information on the Company
+        "Item 5",  # Operating and Financial Review (MD&A)
+        "Item 8",  # Financial Information
         "Item 11",  # Quant & Qual Market Risk Disclosures
         "Item 18",  # Financial Statements
     ),
     content_thresholds={
-        "Item 3": 5000,    # Key Information / Risk Factors ≈ 10-K Item 1A
-        "Item 5": 5000,    # Operating and Financial Review ≈ 10-K Item 7
+        "Item 3": 5000,  # Key Information / Risk Factors ≈ 10-K Item 1A
+        "Item 5": 5000,  # Operating and Financial Review ≈ 10-K Item 7
         "Item 18": 10000,  # Financial Statements ≈ 10-K Item 8
-        "Item 11": 500,    # Market Risk Disclosures ≈ 10-K Item 7A
+        "Item 11": 500,  # Market Risk Disclosures ≈ 10-K Item 7A
     },
     content_weights={
         "Item 3": 8,
@@ -416,8 +466,8 @@ SIX_K_PROFILE = FormProfile(
     item_order=(),  # 无标准 Item 顺序
     key_items_required=(),  # 无固定必需 Item
     content_thresholds={
-        "Financial Results": 300,   # 季度财务结果
-        "Safe Harbor": 100,         # 安全港声明
+        "Financial Results": 300,  # 季度财务结果
+        "Safe Harbor": 100,  # 安全港声明
     },
     content_weights={
         "Financial Results": 20,
@@ -431,8 +481,10 @@ SIX_K_PROFILE = FormProfile(
     near_empty_whitelist=_NEAR_EMPTY_WHITELIST_6K,
     section_keyword_map={
         "Financial Results": (
-            "financial results", "key highlights",
-            "results of operations", "financial and business",
+            "financial results",
+            "key highlights",
+            "results of operations",
+            "financial and business",
         ),
         "Safe Harbor": ("safe harbor", "forward-looking"),
     },
@@ -445,14 +497,36 @@ SIX_K_PROFILE = FormProfile(
 EIGHT_K_PROFILE = FormProfile(
     form_type="8-K",
     item_order=(
-        "Item 1.01", "Item 1.02", "Item 1.03", "Item 1.04", "Item 1.05",
-        "Item 2.01", "Item 2.02", "Item 2.03", "Item 2.04",
-        "Item 2.05", "Item 2.06",
-        "Item 3.01", "Item 3.02", "Item 3.03",
-        "Item 4.01", "Item 4.02",
-        "Item 5.01", "Item 5.02", "Item 5.03", "Item 5.04",
-        "Item 5.05", "Item 5.06", "Item 5.07", "Item 5.08",
-        "Item 6.01", "Item 6.02", "Item 6.03", "Item 6.04", "Item 6.05", "Item 6.06",
+        "Item 1.01",
+        "Item 1.02",
+        "Item 1.03",
+        "Item 1.04",
+        "Item 1.05",
+        "Item 2.01",
+        "Item 2.02",
+        "Item 2.03",
+        "Item 2.04",
+        "Item 2.05",
+        "Item 2.06",
+        "Item 3.01",
+        "Item 3.02",
+        "Item 3.03",
+        "Item 4.01",
+        "Item 4.02",
+        "Item 5.01",
+        "Item 5.02",
+        "Item 5.03",
+        "Item 5.04",
+        "Item 5.05",
+        "Item 5.06",
+        "Item 5.07",
+        "Item 5.08",
+        "Item 6.01",
+        "Item 6.02",
+        "Item 6.03",
+        "Item 6.04",
+        "Item 6.05",
+        "Item 6.06",
         "Item 7.01",
         "Item 8.01",
         "Item 9.01",
@@ -475,13 +549,21 @@ EIGHT_K_PROFILE = FormProfile(
 SC_13G_PROFILE = FormProfile(
     form_type="SC 13G",
     item_order=(
-        "Item 1", "Item 2", "Item 3", "Item 4", "Item 5",
-        "Item 6", "Item 7", "Item 8", "Item 9", "Item 10",
+        "Item 1",
+        "Item 2",
+        "Item 3",
+        "Item 4",
+        "Item 5",
+        "Item 6",
+        "Item 7",
+        "Item 8",
+        "Item 9",
+        "Item 10",
     ),
     key_items_required=("Item 2", "Item 4"),  # 申报人身份 + 持股详情
     content_thresholds={
-        "Item 2": 50,   # 申报人身份信息
-        "Item 4": 50,   # 持股比例详情
+        "Item 2": 50,  # 申报人身份信息
+        "Item 4": 50,  # 持股比例详情
     },
     content_weights={
         "Item 2": 15,
@@ -504,8 +586,8 @@ DEF_14A_PROFILE = FormProfile(
     key_items_required=(),  # 无固定 Item
     content_thresholds={
         "Executive Compensation": 2000,  # 高管薪酬
-        "Directors": 500,                # 董事信息
-        "Security Ownership": 300,       # 股权结构
+        "Directors": 500,  # 董事信息
+        "Security Ownership": 300,  # 股权结构
     },
     content_weights={
         "Executive Compensation": 12,
@@ -520,7 +602,8 @@ DEF_14A_PROFILE = FormProfile(
     near_empty_whitelist=_NEAR_EMPTY_WHITELIST_DEF14A,
     section_keyword_map={
         "Executive Compensation": (
-            "executive compensation", "compensation discussion",
+            "executive compensation",
+            "compensation discussion",
         ),
         "Directors": ("election of director", "directors"),
         "Security Ownership": ("security ownership", "beneficial ownership"),
@@ -546,13 +629,14 @@ _FINANCIAL_COVERAGE_THRESHOLDS: dict[str, float] = {
     "10-K": 0.99,  # XBRL 强制，近乎全量可提取；< 99% 表明 processor 有系统性 bug
     "10-Q": 0.99,  # XBRL 同样强制；< 99% 与 10-K 同等含义，表明 processor 有系统性 bug
     "20-F": 0.99,  # FPI 同样要求 XBRL（2021 年后）；< 99% 信号：taxonomy 解析问题
-    "6-K":  0.90,  # HTML 提取，pipeline 已过滤为季报；< 90% 信号：表格识别有盲区
+    "6-K": 0.90,  # HTML 提取，pipeline 已过滤为季报；< 90% 信号：表格识别有盲区
 }
 
 
 # ---------------------------------------------------------------------------
 # ScoreConfig — CI 阈值配置
 # ---------------------------------------------------------------------------
+
 
 @dataclass(slots=True)
 class ScoreConfig:
@@ -601,6 +685,7 @@ class SearchThresholdProfile:
 # ---------------------------------------------------------------------------
 # 评分结果数据类
 # ---------------------------------------------------------------------------
+
 
 @dataclass(slots=True)
 class DimensionScore:
@@ -832,28 +917,27 @@ def _load_truth_calls_result(
 def _load_snapshot_meta_required(
     *,
     snapshot: ProcessedSnapshotDocument,
-    blob_repository: DocumentBlobRepositoryProtocol,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
 ) -> dict[str, Any]:
     """加载并校验 `tool_snapshot_meta.json` 强制契约。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         snapshot: processed 快照访问对象。
-        blob_repository: 文档文件仓储。
 
     Returns:
         通过校验的 meta 字典。
 
     Raises:
         ValueError: 缺失或不满足 v2 契约时抛出。
+        NativeHistoryError: 权威metadata损坏、待迁移或其它原生历史校验错误原样传播。
+        OSError: 权威metadata底层读取失败时原样传播。
     """
 
-    payload = _load_json(
-        snapshot=snapshot,
-        blob_repository=blob_repository,
-        file_name="tool_snapshot_meta.json",
-    )
-    if not payload:
-        raise ValueError(f"缺少 tool_snapshot_meta.json: {_format_snapshot_locator(snapshot)}")
+    try:
+        payload = processed_repository.get_processed_meta(snapshot.ticker, snapshot.document_id)
+    except FileNotFoundError as exc:
+        raise ValueError("缺少 tool_snapshot_meta.json") from exc
 
     snapshot_schema_version = str(payload.get("snapshot_schema_version", "")).strip()
     if snapshot_schema_version != REQUIRED_SNAPSHOT_SCHEMA_VERSION:
@@ -970,20 +1054,19 @@ def _resolve_search_threshold_profile(
             continue
         if normalized_form_type in profile.form_types:
             return profile
-    raise ValueError(
-        "未找到 C 维阈值配置: "
-        f"pack={normalized_pack_name!r} form_type={normalized_form_type!r}"
-    )
+    raise ValueError("未找到 C 维阈值配置: " f"pack={normalized_pack_name!r} form_type={normalized_form_type!r}")
 
 
 # ---------------------------------------------------------------------------
 # 目录发现
 # ---------------------------------------------------------------------------
 
+
 def _detect_form_type(
     *,
     snapshot: ProcessedSnapshotDocument,
     blob_repository: DocumentBlobRepositoryProtocol,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
 ) -> Optional[str]:
     """检测 processed 快照的 form 类型。
 
@@ -992,21 +1075,25 @@ def _detect_form_type(
     中首个文档条目的 ``form_type`` 字段。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         snapshot: processed 快照访问对象。
         blob_repository: 文档文件仓储。
 
     Returns:
         大写 form 类型字符串（如 ``10-K``），无法识别时返回 ``None``。
+
+    Raises:
+        OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+        ValueError: 输入或快照语义不合法时抛出。
     """
 
-    meta = _load_json(
-        snapshot=snapshot,
-        blob_repository=blob_repository,
-        file_name="tool_snapshot_meta.json",
-    )
-    raw = meta.get("form_type", "")
-    if str(raw).strip():
-        return str(raw).upper()
+    try:
+        meta = processed_repository.get_processed_meta(snapshot.ticker, snapshot.document_id)
+    except FileNotFoundError:
+        meta = None
+    if meta is not None:
+        raw = meta.get("form_type")
+        return raw.upper() if isinstance(raw, str) and raw.strip() else None
 
     list_documents_payload = _load_json(
         snapshot=snapshot,
@@ -1060,6 +1147,7 @@ def _normalize_form_type(raw: str) -> str:
 def _discover_form_snapshots(
     base: str,
     tickers: list[str],
+    processed_repository: ProcessedDocumentRepositoryProtocol,
     form_type: str,
 ) -> FormDiscoveryResult:
     """发现指定 form 类型的 processed 快照与完整性缺陷。
@@ -1067,6 +1155,7 @@ def _discover_form_snapshots(
     支持修订版归一化：SC 13G/A 与 SC 13G 使用相同的评估配置。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         base: 组合根目录（如 ``workspace/portfolio``）。
         tickers: ticker 列表。
         form_type: 目标表单类型（如 ``10-K``、``SC 13G``）。
@@ -1075,12 +1164,16 @@ def _discover_form_snapshots(
         样本发现结果。active source filing 若缺失 processed、processed form_type
         不可识别、或 processed form_type 与 source form_type 不一致，都会记为
         完整性硬门禁失败，而不是在发现阶段被静默忽略。
+
+    Raises:
+        OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+        ValueError: 输入或快照语义不合法时抛出。
+        NativeHistoryError: 非INVALID_RECORD的control原生历史错误原对象传播。
     """
 
     target = _normalize_form_type(form_type)
     workspace_root = _resolve_workspace_root(base)
     source_repository = FsSourceDocumentRepository(workspace_root)
-    processed_repository = FsProcessedDocumentRepository(workspace_root)
     blob_repository = FsDocumentBlobRepository(workspace_root)
     found: list[ProcessedSnapshotDocument] = []
     completeness_failures: list[CompletenessFailure] = []
@@ -1107,10 +1200,7 @@ def _discover_form_snapshots(
             ticker,
             DocumentQuery(source_kind=SourceKind.FILING.value),
         )
-        summary_by_document_id = {
-            summary.document_id: summary
-            for summary in processed_summaries
-        }
+        summary_by_document_id = {summary.document_id: summary for summary in processed_summaries}
         for document_id in sorted(active_document_ids):
             summary = summary_by_document_id.get(document_id)
             if summary is None:
@@ -1128,10 +1218,23 @@ def _discover_form_snapshots(
             )
             detected = summary.form_type
             if not str(detected or "").strip():
-                detected = _detect_form_type(
-                    snapshot=snapshot,
-                    blob_repository=blob_repository,
-                )
+                try:
+                    detected = _detect_form_type(
+                        processed_repository=processed_repository,
+                        snapshot=snapshot,
+                        blob_repository=blob_repository,
+                    )
+                except NativeHistoryError as exc:
+                    if exc.code != NativeHistoryErrorCode.INVALID_RECORD:
+                        raise
+                    completeness_failures.append(
+                        CompletenessFailure(
+                            ticker=ticker,
+                            document_id=document_id,
+                            reason="tool_snapshot_meta.INVALID_RECORD",
+                        )
+                    )
+                    continue
             if detected is None:
                 completeness_failures.append(
                     CompletenessFailure(
@@ -1171,9 +1274,15 @@ def find_form_dirs(
 
     Returns:
         可进入评分的 processed 快照访问对象列表。
+
+    Raises:
+        OSError: 底层仓储读取、格式校验或持久化失败时抛出。
+        ValueError: 输入或快照语义不合法时抛出。
     """
 
-    return _discover_form_snapshots(base, tickers, form_type).snapshots
+    return _discover_form_snapshots(
+        base, tickers, FsProcessedDocumentRepository(_resolve_workspace_root(base)), form_type
+    ).snapshots
 
 
 def _resolve_workspace_root(base: str) -> Path:
@@ -1198,6 +1307,7 @@ def _resolve_workspace_root(base: str) -> Path:
 # ---------------------------------------------------------------------------
 # Item 提取
 # ---------------------------------------------------------------------------
+
 
 def _extract_item(title: str, *, profile: FormProfile) -> Optional[str]:
     """从标题提取标准化 Item 编号或关键词匹配标签。
@@ -1228,11 +1338,7 @@ def _extract_item(title: str, *, profile: FormProfile) -> Optional[str]:
             if roman_match is not None:
                 roman = roman_match.group(1).upper()
                 item_raw = re.sub(r"\s+", " ", match.group(2)).strip()
-                item_normalized = (
-                    "Item" + item_raw[4:]
-                    if item_raw.lower().startswith("item")
-                    else item_raw
-                )
+                item_normalized = "Item" + item_raw[4:] if item_raw.lower().startswith("item") else item_raw
                 return f"Part {roman} - {item_normalized}"
 
     # 模式 2: 8-K 小数编号格式（Item X.XX）
@@ -1262,6 +1368,7 @@ def _extract_item(title: str, *, profile: FormProfile) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # payload 构建
 # ---------------------------------------------------------------------------
+
 
 def _build_section_payload_maps(
     sections_calls: list[dict[str, Any]],
@@ -1442,6 +1549,7 @@ def _is_sec_cross_reference(content: str) -> bool:
 # 维度 A：结构完整性（25 分）
 # ---------------------------------------------------------------------------
 
+
 def _score_structure(
     sections: list[dict[str, Any]],
     item_content_len: dict[str, int],
@@ -1493,10 +1601,7 @@ def _score_structure(
 
     # A2: 关键 Item 存在（10 分，缺一个扣 2）
     recognized_items = set(sequence)
-    missing_required = [
-        item for item in profile.key_items_required
-        if item not in recognized_items
-    ]
+    missing_required = [item for item in profile.key_items_required if item not in recognized_items]
     points += max(0.0, 10.0 - 2.0 * len(missing_required))
     details["missing_required_items"] = missing_required
 
@@ -1517,6 +1622,7 @@ def _score_structure(
 # ---------------------------------------------------------------------------
 # 维度 B：内容充足性（30 分）
 # ---------------------------------------------------------------------------
+
 
 def _score_content(
     item_content_len: dict[str, int],
@@ -1577,6 +1683,7 @@ def _score_content(
 # ---------------------------------------------------------------------------
 # 维度 C：检索可用性（15 分）
 # ---------------------------------------------------------------------------
+
 
 def _tokenize_query(query: str) -> list[str]:
     """将查询词切分为可匹配 token。
@@ -1659,9 +1766,7 @@ def _validate_search_request_contract(request: dict[str, Any], *, index: int) ->
         raise ValueError(f"search_document.calls[{index}] 请求字段不能为空")
     query_weight = request.get("query_weight")
     if not isinstance(query_weight, (int, float)) or float(query_weight) <= 0:
-        raise ValueError(
-            f"search_document.calls[{index}].request.query_weight 必须为正数"
-        )
+        raise ValueError(f"search_document.calls[{index}].request.query_weight 必须为正数")
     return query_text, float(query_weight)
 
 
@@ -1779,9 +1884,7 @@ def _score_search_v2(
             raise ValueError(f"search_document.calls[{index}].response.diagnostics 必须是对象")
         strategy_hit_counts = diagnostics.get("strategy_hit_counts", {})
         if not isinstance(strategy_hit_counts, dict):
-            raise ValueError(
-                f"search_document.calls[{index}].response.diagnostics.strategy_hit_counts 必须是对象"
-            )
+            raise ValueError(f"search_document.calls[{index}].response.diagnostics.strategy_hit_counts 必须是对象")
         exact_hits = strategy_hit_counts.get(SEARCH_STRATEGY_EXACT, 0)
         if has_hit and isinstance(exact_hits, (int, float)) and float(exact_hits) > 0:
             exact_hit_query_count += 1
@@ -1790,12 +1893,8 @@ def _score_search_v2(
         raise ValueError("search_document 查询权重总和必须大于 0")
 
     coverage_rate_weighted = weighted_hit_sum / weighted_query_sum
-    evidence_quality_rate = (
-        high_quality_query_count / hit_query_count if hit_query_count > 0 else 0.0
-    )
-    efficiency_rate = (
-        exact_hit_query_count / all_hit_query_count if all_hit_query_count > 0 else 0.0
-    )
+    evidence_quality_rate = high_quality_query_count / hit_query_count if hit_query_count > 0 else 0.0
+    efficiency_rate = exact_hit_query_count / all_hit_query_count if all_hit_query_count > 0 else 0.0
 
     c1_points = 0.0
     if coverage_rate_weighted >= threshold_profile.t9:
@@ -1860,6 +1959,7 @@ def _score_search_v2(
 # 维度 D：一致性与数据质量（15 分）
 # ---------------------------------------------------------------------------
 
+
 def _extract_table_refs_from_sections(read_map: dict[str, dict[str, Any]]) -> set[str]:
     """从 read_section 响应提取表格引用集合。
 
@@ -1916,7 +2016,7 @@ def _markdown_has_data(markdown: str) -> bool:
             break
 
     # 标准 markdown 表格：分隔行后的行才算数据行。
-    candidate_rows = lines[separator_idx + 1:] if separator_idx >= 0 else lines
+    candidate_rows = lines[separator_idx + 1 :] if separator_idx >= 0 else lines
     for row in candidate_rows:
         if _row_has_nonempty_cell(row):
             return True
@@ -1938,15 +2038,9 @@ def _rows_has_data(rows: Any) -> bool:
     if not isinstance(rows, list):
         return False
     for row in rows:
-        if isinstance(row, dict) and any(
-            v is not None and str(v).strip()
-            for v in row.values()
-        ):
+        if isinstance(row, dict) and any(v is not None and str(v).strip() for v in row.values()):
             return True
-        if isinstance(row, (list, tuple)) and any(
-            v is not None and str(v).strip()
-            for v in row
-        ):
+        if isinstance(row, (list, tuple)) and any(v is not None and str(v).strip() for v in row):
             return True
     return False
 
@@ -2136,9 +2230,7 @@ def _evaluate_financial_statement_depth(
             periods = response.get("periods", [])
             period_counts.append(len(periods) if isinstance(periods, list) else 0)
 
-    missing_count = len(
-        [st for st in DEFAULT_STATEMENT_TYPES if st not in available_statements]
-    )
+    missing_count = len([st for st in DEFAULT_STATEMENT_TYPES if st not in available_statements])
 
     # D3a: 五大报表存在且可用（2 分）
     d3a = 2.0 if missing_count == 0 else max(0.0, 2.0 - float(missing_count) * 0.5)
@@ -2201,9 +2293,7 @@ def _evaluate_six_k_financial_statement_depth(
             usable_calls[statement_type] = response
 
     core_available = [
-        statement_type
-        for statement_type in ("income", "balance_sheet")
-        if statement_type in usable_calls
+        statement_type for statement_type in ("income", "balance_sheet") if statement_type in usable_calls
     ]
     d3a = float(len(core_available))
 
@@ -2346,6 +2436,7 @@ def _score_consistency(
 # ---------------------------------------------------------------------------
 # 维度 E：噪声与完整性（15 分）
 # ---------------------------------------------------------------------------
+
 
 def _detect_truncated_sections(
     read_map: dict[str, dict[str, Any]],
@@ -2495,9 +2586,7 @@ def _score_noise_integrity(
     parent_refs: Optional[set[str]] = None
     if sections:
         parent_refs = {
-            str(s.get("parent_ref", "") or "").strip()
-            for s in sections
-            if str(s.get("parent_ref", "") or "").strip()
+            str(s.get("parent_ref", "") or "").strip() for s in sections if str(s.get("parent_ref", "") or "").strip()
         }
 
     # 截断和边界溢出检测
@@ -2553,6 +2642,7 @@ def _score_noise_integrity(
 # 维度 S：语义可寻址性（10 分）
 # ---------------------------------------------------------------------------
 
+
 def _score_semantic_coverage(
     sections: list[dict[str, Any]],
     profile: FormProfile,
@@ -2596,9 +2686,7 @@ def _score_semantic_coverage(
 
     # 排除 Cover Page 和 SIGNATURE——这两类无 topic 属于设计如此
     scored = [
-        s for s in lv1
-        if s.get("topic") != "signature"
-        and not _COVER_PAGE_TITLE_RE.match(str(s.get("title", "")))
+        s for s in lv1 if s.get("topic") != "signature" and not _COVER_PAGE_TITLE_RE.match(str(s.get("title", "")))
     ]
 
     total = len(scored)
@@ -2624,9 +2712,7 @@ def _score_semantic_coverage(
 
     # 列出未填充 topic 的 section（为调试提供上下文）
     missing_topic: list[dict[str, Any]] = [
-        {"ref": s.get("ref"), "title": s.get("title")}
-        for s in scored
-        if s.get("topic") is None
+        {"ref": s.get("ref"), "title": s.get("title")} for s in scored if s.get("topic") is None
     ]
 
     return DimensionScore(
@@ -2672,14 +2758,13 @@ def _is_snapshot_meta_contract_error(exc: ValueError) -> bool:
     """判断异常是否来自 meta 完整性契约。"""
 
     message = str(exc)
-    return message.startswith("缺少 tool_snapshot_meta.json") or message.startswith(
-        "tool_snapshot_meta."
-    )
+    return message.startswith("缺少 tool_snapshot_meta.json") or message.startswith("tool_snapshot_meta.")
 
 
 # ---------------------------------------------------------------------------
 # ToC 污染检测与硬门禁
 # ---------------------------------------------------------------------------
+
 
 def _detect_toc_contamination(
     item_content_len: dict[str, int],
@@ -2713,10 +2798,7 @@ def _detect_toc_contamination(
                 continue
             content = str(payload.get("content", ""))
             # 交叉引用豁免项且内容确认为交叉引用 → 合法短内容，跳过 ToC 检测
-            if (
-                item in profile.cross_reference_exempt_items
-                and _is_sec_cross_reference(content)
-            ):
+            if item in profile.cross_reference_exempt_items and _is_sec_cross_reference(content):
                 break
             if TOC_PAGE_LINE_RE.search(content) is not None:
                 suspicious.append(item)
@@ -2802,15 +2884,18 @@ def _evaluate_hard_gate(
 # 文档 & 批量评分
 # ---------------------------------------------------------------------------
 
+
 def score_document(
     snapshot: ProcessedSnapshotDocument,
     blob_repository: DocumentBlobRepositoryProtocol,
+    processed_repository: ProcessedDocumentRepositoryProtocol,
     cfg: ScoreConfig,
     profile: FormProfile,
 ) -> DocumentScore:
     """对单个文档执行评分。
 
     Args:
+        processed_repository: 权威 processed metadata 仓储。
         snapshot: processed 快照访问对象。
         blob_repository: 文档文件仓储。
         cfg: CI 阈值配置。
@@ -2821,12 +2906,19 @@ def score_document(
 
     Raises:
         ValueError: 快照缺失或不满足 v2 契约时抛出。
+        NativeHistoryError: 非INVALID_RECORD的原生历史错误原对象传播。
+        OSError: 底层仓储读取失败时原对象传播。
     """
 
-    snapshot_meta = _load_snapshot_meta_required(
-        snapshot=snapshot,
-        blob_repository=blob_repository,
-    )
+    try:
+        snapshot_meta = _load_snapshot_meta_required(
+            snapshot=snapshot,
+            processed_repository=processed_repository,
+        )
+    except NativeHistoryError as exc:
+        if exc.code != NativeHistoryErrorCode.INVALID_RECORD:
+            raise
+        raise ValueError("tool_snapshot_meta.INVALID_RECORD") from exc
     sections_load = _load_truth_calls_result(
         snapshot=snapshot,
         blob_repository=blob_repository,
@@ -3062,11 +3154,12 @@ def score_batch(
     workspace_root = _resolve_workspace_root(base)
     blob_repository = FsDocumentBlobRepository(workspace_root)
     docs: list[DocumentScore] = []
-    discovery = _discover_form_snapshots(base, tickers, form_type)
+    processed_repository = FsProcessedDocumentRepository(workspace_root)
+    discovery = _discover_form_snapshots(base, tickers, processed_repository, form_type)
     completeness_failures = list(discovery.completeness_failures)
     for snapshot in discovery.snapshots:
         try:
-            docs.append(score_document(snapshot, blob_repository, cfg, profile))
+            docs.append(score_document(snapshot, blob_repository, processed_repository, cfg, profile))
         except ValueError as exc:
             if not _is_snapshot_meta_contract_error(exc):
                 raise
@@ -3123,6 +3216,7 @@ def score_batch(
 # ---------------------------------------------------------------------------
 # 报告输出
 # ---------------------------------------------------------------------------
+
 
 def _serialize_document(doc: DocumentScore) -> dict[str, Any]:
     """将单文档评分对象序列化为 JSON 友好结构。"""
@@ -3185,10 +3279,7 @@ def write_json_report(
             "document_count": len(batch.documents),
         },
         "documents": [_serialize_document(doc) for doc in batch.documents],
-        "completeness_failures": [
-            _serialize_completeness_failure(failure)
-            for failure in batch.completeness_failures
-        ],
+        "completeness_failures": [_serialize_completeness_failure(failure) for failure in batch.completeness_failures],
     }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
@@ -3249,11 +3340,16 @@ def _build_caption_summary_rows(
             rows.append([doc.ticker, doc.document_id, str(total), str(filled), "skip", "2.0"])
         elif ratio is not None:
             has_data = True
-            rows.append([
-                doc.ticker, doc.document_id,
-                str(total), str(filled),
-                f"{ratio:.1%}", f"{_d5_points_from_ratio(ratio):.1f}",
-            ])
+            rows.append(
+                [
+                    doc.ticker,
+                    doc.document_id,
+                    str(total),
+                    str(filled),
+                    f"{ratio:.1%}",
+                    f"{_d5_points_from_ratio(ratio):.1f}",
+                ]
+            )
     return rows if has_data else []
 
 
@@ -3330,7 +3426,8 @@ def write_markdown_report(
                 f"- 财报提取覆盖率: **{batch.financial_coverage_rate:.1%}**"
                 f"（阈值 {_FINANCIAL_COVERAGE_THRESHOLDS.get(_normalize_form_type(form_type), 0):.0%}）"
             ]
-            if batch.financial_coverage_rate is not None else []
+            if batch.financial_coverage_rate is not None
+            else []
         ),
         f"- CI 判定: **{'PASS' if batch.passed else 'FAIL'}**",
         "",
@@ -3370,6 +3467,7 @@ def write_markdown_report(
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
 
 def _parse_tickers(raw: str) -> list[str]:
     """解析 CLI ticker 参数。"""
@@ -3469,10 +3567,7 @@ def _print_console_summary(batch: BatchScore, form_type: str) -> None:
     print("=" * 80)
     for doc in batch.documents:
         gate = "PASS" if doc.hard_gate.passed else "FAIL"
-        print(
-            f"- {doc.ticker:5s} {doc.document_id}: "
-            f"score={doc.total_score:6.2f}, grade={doc.grade}, gate={gate}"
-        )
+        print(f"- {doc.ticker:5s} {doc.document_id}: " f"score={doc.total_score:6.2f}, grade={doc.grade}, gate={gate}")
     print("-" * 80)
     print(
         f"average={batch.average_score:.2f}, "

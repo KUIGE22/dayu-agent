@@ -1,0 +1,21 @@
+# O16 运行计划 R2 · 原分支与混合生产者授权
+
+本文覆盖 `o16-runtime-plan.md` SHA-256 `739aa72c1536fbe37267e7d171bc7b40fab5136e69c03e6ed98a87c0006f4077` 中 C.1 的分支表述及 D.2 的混合部署前驱。其余原生写入、冷读完整性、重放与真后推验收不变。实际工作树已复核干净，HEAD `38d7e8e857ff30797bb37fa02c972d73603b6974` tree `193ad5c19ab4e93922dd1fc4477997ecfeff40dd`。Q0 accepted source `018703923f09689d31c1f9a94836c04b07cc7a23` tree `2a05643b4adf55f3c01af4ba9c30d80b9eefe190`。
+
+## 原 fast path 以总人口计数
+
+`o16-baseline-materialization.sql:621–646` 的 fast path 同时要求 `cardinality(cohort.members)=1`，且唯一成员的 `eligibility_result='ELIGIBLE'`。所有其他原可接受人口进入 C13 分支。只数 eligible 会把一个 eligible 加一个 ineligible 错判成 fast。历史验证器按完整已验证 C13 人口、成员顺序和资格判定后再构造两类 issuance 前像和 capture ID；不能从 Q02 自报 branch 形成期望。R1 的 fast 与 C13 exact execution array、scope bytes 和 hash 公式保留。
+
+除恰一 eligible 及 2 eligible + 1 ineligible 的一般混合样例，加一个真实 PostgreSQL cohort，恰 1 eligible + 1 `REFERENCE_QUOTE_MISSING`。使用原 C13 guard、完整已审核的正/缺价 R21 来源和真实生产 O16_RUN。三臂每臂两条 Q23，缺价为 `UNIT_INELIGIBLE`。新物理 RR READ ONLY 解各臂两个真实 Q02 的 `authentication.execution_bytes_base64`，按原 serializer 逐字节断言 baseline `[scope_identity,"C13",input_fingerprint]`、capture `["C13",scope_identity]`，核各自原域和派生 capture ID，且产品冷读返回三臂原结果。独立拒绝把其中标签或 scope 换成 fast 前像。两条路径均经生产入口；选择 helper 的假回执不能满足验收。
+
+## 混合执行真正授权才可后推
+
+Q0 现有受审发行档案固定 `SHADOW_FILL_CONFIG_V1` profile SHA `474582eca928ed78ba882bf0fdc947686d62616e0740aad7a8d6a5e9e1e55b2f` 及 combined BUY 实物 producer body `7d8aaf6f7a747e8fc7c9487c4a7dfe03bf0ee7db0b2f90bafa37b9bc399ce517`。`utils/install_shadow_o16_q0_owner.py::_release_document/_returned_config/_published` 各把它当成固定边界。原 `test_b0_o26_eligible_preproposal_sources.py::_install_mixed_buy_profile` 安装 `buy-mixed-execution.sql`（SHA `0a996e51618e5911722fe607cd5d0737e0662fe9f464b56809077dd87c2c2018`），实际选 `dayu_shadow_execution._verify_mixed_buy_deployment_v1()`。该函数把原 combined 和 protected SELL 前驱摘要、原 SQL 确切 routine definitions/owner/ACL 按 C 排序编码为 `DAYU_SHADOW_MIXED_BUY_DEPLOYMENT_V1`，其结果不同于当前 combined body 及 SELL body。原 fixture 接着修改测试模块的 `_BODY`，直接用老 release/source fixture 写行并发布，绕开当前产品审批的 profile/闭包门。不能把该流程当作本次原生验收的授权路径。
+
+完成 D.2 前另审并实施一个有实际写入的 **混合成交来源授权扩展**，范围为同一已批准合成 cohort 下列操作，先物理验证再允许新的受审 body：
+
+1. 以已验 Q0 与真实部署后的 O16 为 base，沿原受保护 V9 资产调用顺序锁定 exact mixed execution 依赖（原 O27、member request、SELL admission/producer 和 `_verify_sell_t0_deployment_v1()` 身份、mixed BUY、原 G02 funding 权限/bridge）。冻结每个执行 SQL、旧/新受影响 routine 的 schema/ABI/OID/body/owner/ACL、顺序及 dispatcher/request binder 变化；已覆盖的原资产只验不重放。以本阶段实际隔离 PostgreSQL 上的 `_verify_mixed_buy_deployment_v1()` 和原保护链为必要原生读回，签明具体 mixed producer body、实际成本/选择规则/DB profile、原体与 profile 前像。用真实 G02 reviewer 独立登录走原 `dayu_g02_funding.approve_funding_v1` 和相应 sealed funding 读取，禁止用 direct INSERT、伪造 G02 授权或提高现有 R21/O16_RUN 权限。
+2. mixed body 的配置发行档案以 independently reviewed 固定 canonical profile 前像 + domain/SHA 发布，映射到本次核过的 exact source/order、真实 verifier body、config schema、原 publisher/owner/approval relation 和依赖属性。原 combined profile SHA 及含义保留，不能通过调用者传 body/hash/profile 选发行能力；有效 pair 应由受物理复验的阶段、可达原 scope 和封闭映射确定。只在该 exact native deployment 完整后，原产品 release 借用同一管理员审核、封存 Q02 身份验证和固定权限，真独立原 publisher 走现有原 publish，逐项走原 `approve-source` 核真实全闭包，再用原 activate CAS。把 release body/profile、发布器 OID、配置/receipt 前像、当前 scope/状态和原 APP 绑定按相同已审 descriptor 复验。必要的 Q0 owner 改动以新 phase 的窄目录复验扩展 R1 A 中的精确 delta，不能刷新原 marker、改写旧批准/receipt、将 active body 充当旧 scope 或授 publisher 无界写能力。原 config row/receipt 结构、原 publish/activation 函数与旧 binding 的原字节保留。单纯 profile 存在或可读 body 不能视为已授权。批准前 body/profile、跨样本配置、部署 pin/role 或成本规则错误，及已发布但缺实际原来源审批的情形须各拒绝且行集不变。
+3. 用已批准的新 generation 发 genuine APP mixed member request，冷读验证原 ALWAYS binding 确切绑定 body/profile 所在的 true config generation，旧请求仍指向原 combined generation。通过真实 O27 risk、原 protected execution CLI、原 Q21 和 O15 worker 让同一混合 cohort 的 head 确切前移，再执行 R1 D.2 B 等待 A 的竞争、干净重启 cold replay 和 O44 原 receipt 顺序证明。下游若使用端到端用例中的另一个 SELL generation，它也必须得到独立冻结、真实批准的 exact SELL body/profile 并通过同一轮原发布、审批、CAS，不可顺手将 SELL body 加入 mixed descriptor 的许可。单证券或只验结算 fixture 不构成这项后推通过；不能手动改 Q15 head 或 Q74、也不能提交外部来源诊断代替。
+
+当前首次实施只进 R1 A–C 和 D.1 的真 O16 生产写、收据恢复及隔离 cold read，可用已验原 combined Q0 前驱。把本节真实 mixed 权限部署作为独立 source review/实装验收切片，待它和值得信任的同一混合 cohort O15/O44 真后推均通过才验收整个 R1 D.2 与 P2b。首批原生写入完成可单独交付和记录，未完成的联合验收继续推进。该划分不允许任何新 production fixture bridge。

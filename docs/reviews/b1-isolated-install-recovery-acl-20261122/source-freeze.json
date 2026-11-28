@@ -1,0 +1,543 @@
+{
+  "kind": "B1 proposed plan source references; static byte verification, no native install",
+  "git_commit": "505c4338d25640d2d37efc399d8a510443992cd3",
+  "tree": "309c1b52e785b89d3658618bfee4c977e405ca78",
+  "git_sha256": {
+    "AGENTS.md": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e",
+    "docs/plans/shadow-execution-owner-20261114/staged-o20-issue-send-authority.sql": "4c5a285a932e64377ac7520332f0d615439bfda86711a84c56052940e7f52d84",
+    "docs/plans/shadow-execution-owner-20261114/staged-o20-no-send-close.sql": "54f7c9d305da10429e1cef3241a65a056672ba59b515c38d7f33ecd8a1a37d9e",
+    "docs/plans/shadow-execution-owner-20261114/staged-o20-consume-dispatch-codec.sql": "1b4ad0ac1e45c6884ab1e1323c9edbdedbd687b34b9860f882559ac0f1917420",
+    "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py": "316537fd61d07230b96acc479e5ac7fdd4104a14c7ffeab913679781e7ee1bbf",
+    "dayu/investment/storage/migrations/_migration_authority_carrier.py": "2890881b997b16e84ff41a2ece1c0f4d32da59b3993bbc4c2dffd083979aec39",
+    "dayu/investment/storage/migrations/_f0_parent_security.py": "95f386fe903048c56b4487da5b47620d4547a7057e5000137bce573897326204",
+    "tests/integration/investment/conftest.py": "19274389bfa3efdde0a4bb160d566d14edd368eee5cd844db958c4afa0a559fb",
+    "tests/integration/investment/test_b0_staged_o20_issue_send_authority.py": "d1d89eecda48fdc8c8e93eddfa3e81ad378164eaada231b138890d473f936b86",
+    "tests/integration/investment/test_b0_staged_primary_hold_bind.py": "e6a7e05901512ca583f409722d5f9f0480003c8b14b821d6a369a8f02a4cfafe",
+    "dayu/investment/storage/_provider_lifecycle_receipts.py": "e989a94d8014a99945a31225ac35e4da67410e8a21ec86be2c2f052330dd7594",
+    "dayu/investment/storage/_o20_consumed_send_intent_binding.py": "968d3bc91df1d4a5e0534aa1959544d2557be7bd781b853ab3ef18aeb32d7412"
+  },
+  "original_document_sha256": {
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/o20-pg-owner-plan-native.zk7gika1/controller-preflight.json": "ffbda167985fb7979da5c55bfd04c0782527686ed26e895182e00fbcc0eedb2c",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-host-mapping-adopted.json": "e7d0a827535211c856e21da4a50f3d3f3349f3bef98447852654357061ee7564",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal/proposal.md": "15e065f55394c94b48990f126e5783a22cfef4847e3fae5de360a11741026d66",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal/sources.json": "e21de9c94f168abc7b1a3a122a0ce5115e379677c9c1b72472e48b16b12b4402",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal-r1/proposal-r1.md": "553026f30720ab81c450b84a60eb52b380f1c7891e9e95a3f8fa2055f6d86b62",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal-r1/mapping-vectors.json": "ed986ba5b86dcc21fd2a206c442a775690d8bb2e6fb7d8c954acfb625065e67f",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal-r1/plan-rereview.md": "d3c4ab57cfdc393ab366e4c345d34d56271bcbf540dda86746c14db4812889c5",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-predecessor-contract-proposal-r1/freeze.json": "1aa70bde683fee2f2ba0e8b868858e69a93d1e16a2dc5b410059048f5d048680",
+    "/Users/wsk/Documents/ChatGPT/投资agent/docs/quant-agent-shadow-trading-design.md": "6feb0ec20c47b81efcec0be27bfb3831bf6ae1a7521d51fb5c3871604f9ee82a",
+    "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-same-cohort-controlled-provider-ponr-plan-r3-20261121.md": "9e8771aed0d1f0da7e7da2032f02a9f4a8a158eaca5cd4b7f3494d4a755e4c33"
+  },
+  "original_archive_assets": [
+    {
+      "ordinal": 0,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/c9-real-reservation-worktree-20261025/dayu/investment/storage/sql/c9_revocation/original395-native-order.sql",
+      "sha256": "2bc27aecf3083e29ea7ca04e3241c7861d59d604330d858d9aacd4ebd554bc6e"
+    },
+    {
+      "ordinal": 1,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-confirmation.sql",
+      "sha256": "4af13aeb500b170811e6d4aa1ba9e0541fa43410d77e2cad0ec699596b2ca8f6"
+    },
+    {
+      "ordinal": 2,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/shadow-fill-config-binding.sql",
+      "sha256": "0914c3989e5c302e94b6c3e28f965092f4733d6f117a324b2227925bd41363f1"
+    },
+    {
+      "ordinal": 3,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/o44-exact-frozen-successor.sql",
+      "sha256": "e3afc5256e4a40ba441dfc1d393d5ca09097e6bd504efa2bfcb6081d007ad6b8"
+    },
+    {
+      "ordinal": 4,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-claim-economic-inputs.sql",
+      "sha256": "a543703d43f5334e9cfd28af36e875ec66da7924662d8446788dbd62d0276f71"
+    },
+    {
+      "ordinal": 5,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-opening-funding-preflight.sql",
+      "sha256": "267f291bbb87bc3553c088001f96083aafd58f3ab1f7f6402813ca655aae460f"
+    },
+    {
+      "ordinal": 6,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-reserve-plan.sql",
+      "sha256": "b8235e58c43829053373c8b368a9880d1085d6858530e6c13468521a5c47232f"
+    },
+    {
+      "ordinal": 7,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-intent.sql",
+      "sha256": "3688112f3435f2b0bb271385a04cea3aed4eedfa31b0bc0e2f498e2c42ffeb59"
+    },
+    {
+      "ordinal": 8,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-checkpoint-before.sql",
+      "sha256": "15197899972ac7a3e4166310e00d0973b31b2edf8ab3fa57c16e734debbf04d3"
+    },
+    {
+      "ordinal": 9,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-checkpoint-treatment.sql",
+      "sha256": "ac074271a37c0e5cddae96bb21a6c210bf54330e5b124bb84abb50037d6a3ee0"
+    },
+    {
+      "ordinal": 10,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-checkpoint-proposal-ready.sql",
+      "sha256": "c9844749154cd4aa98904be9bd0161354be75bcefbfffd4f4c722eb88035eef0"
+    },
+    {
+      "ordinal": 11,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/shadow-execution-late-claim.sql",
+      "sha256": "8eafe607e420617552c5ac29aa2b8c4105758af837cce7b5043e71474b86686d"
+    },
+    {
+      "ordinal": 12,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-owner-plan.sql",
+      "sha256": "83ed50242b7eaaa477ff8c3396a9f4194398eced63eaf63563669405976ec3e9"
+    },
+    {
+      "ordinal": 13,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/shadow-fill-intent.sql",
+      "sha256": "aeb66654bad25e6c8e2f49b4e4e4be7a287fb20337c4fd7b713af7d5d3a09424"
+    },
+    {
+      "ordinal": 14,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql",
+      "sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260"
+    },
+    {
+      "ordinal": 15,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/buy-locked-capture-owner-grants.sql",
+      "sha256": "1044fdbbb7e0ab07e64f725fb8fd0fff41b1e3735c991f9c35cd203c45da9904"
+    },
+    {
+      "ordinal": 16,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/admission-pre-e-codecs.sql",
+      "sha256": "4f4d8188688b206397ef72534ff88b61b88d76e575bc9854e677fd659908d642"
+    },
+    {
+      "ordinal": 17,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-pre-e.sql",
+      "sha256": "649de2dbcac306e0838b18d7d525b982e3788087e0d20837d15a1ae408cb9cfa"
+    },
+    {
+      "ordinal": 18,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/admission-projection-recipe-coinstall.sql",
+      "sha256": "b52fd9e96617b7171aedb2eb27cb3f526606fbda8fce2f62fc8a009adf635df2"
+    },
+    {
+      "ordinal": 19,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-reservation-hashes.sql",
+      "sha256": "201e6dcacd137481b037d79510c50d9c5f19c8e5c0c6e2d91f19ca8d1669b09d"
+    },
+    {
+      "ordinal": 20,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-ledger-plan.sql",
+      "sha256": "9b2f40fe8184fbd7596e9a50765f2c5c8f5ee3da8f1ffa2e47755b8a0f35a99e"
+    },
+    {
+      "ordinal": 21,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-effect-carrier.sql",
+      "sha256": "b4ba8fee26fd2597aa955b897c7bcc359918a1108c2aaede9af130a39330dd2d"
+    },
+    {
+      "ordinal": 22,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-reservation-rows.sql",
+      "sha256": "64361ae74810a2a9d97193217604f3c9b4e36e31d43c7d2a36d5342b3e9c7319"
+    },
+    {
+      "ordinal": 23,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-order.sql",
+      "sha256": "713a564b58a3bb3546a2f28c54ea7e25d24297673d6b36020a59b1b7dd0ced4d"
+    },
+    {
+      "ordinal": 24,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-replay.sql",
+      "sha256": "9b37e14dd0c70d9edc4952dafe9290b241b58ef8342b670aba69e1f45040c889"
+    },
+    {
+      "ordinal": 25,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-child-manifest.sql",
+      "sha256": "130cd97434bcef68c51dacd995ad6aeccbb4fd2ed522fc80c71a40425c394f7a"
+    },
+    {
+      "ordinal": 26,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-owner-checkpoint.sql",
+      "sha256": "97a01fb08bb3dd35f5040076d3ec3dee42f13f7a43d150e42ddbf6069ff7dd66"
+    },
+    {
+      "ordinal": 27,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-write.sql",
+      "sha256": "b05f65fab44875db27f488c14fe8231de4ed9365c2539725a0e4a5f1d22e07f7"
+    },
+    {
+      "ordinal": 28,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/buy-fill-native-key-codecs.sql",
+      "sha256": "1a5c3d1cba9b68f3ec6424eba18436345462ed955b8825db0b95f734e9f2827f"
+    },
+    {
+      "ordinal": 29,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-deployment-pin.sql",
+      "sha256": "84ea0b25daab6db4bf05d8265f828cd100f37b6ae7bc5e5dbef40d1b9f780d27"
+    },
+    {
+      "ordinal": 30,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-economic-source.sql",
+      "sha256": "bf5be3d62075bada12803aff88370aeafd27665c8d35ed61e0609aa2c6f3ee26"
+    },
+    {
+      "ordinal": 31,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-native-leaves.sql",
+      "sha256": "1fe482a8d00f32428749dbab0d197b86917418dc0cf514c02ff2d62e66c99146"
+    },
+    {
+      "ordinal": 32,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-state-roots.sql",
+      "sha256": "59a76662b9a4886522879ebff902bde5456edb33c50eb48a60bcf2a131941247"
+    },
+    {
+      "ordinal": 33,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-pre-e.sql",
+      "sha256": "cb45a143a5981358aff25159b71f2e49106ab46c7d319e54548f9c81f83a12ae"
+    },
+    {
+      "ordinal": 34,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/staged-o14-buy-t1-parent.sql",
+      "sha256": "b6ebc6097e17586dcc0d8644077f1f6de2979531d790a1fbd574400d3b98350b"
+    },
+    {
+      "ordinal": 35,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-obligation.sql",
+      "sha256": "27489b14d093fcb3b4e5b7ee8bb487312927c8ecc560c2f5ba35b3d666f97482"
+    },
+    {
+      "ordinal": 36,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-t1-plan.sql",
+      "sha256": "a83800229893086a2941f59d9424f9f09effa59492241d5cc6abdd886fe317f2"
+    },
+    {
+      "ordinal": 37,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-ledger-plan.sql",
+      "sha256": "1bd89cbe54649684ef63ca333bd8fd56edbb6bc5c4a8f2e75edce330a677201e"
+    },
+    {
+      "ordinal": 38,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-t1-detached.sql",
+      "sha256": "4f240f251ba43a3ae1bcfc7a52030d3ecc8d8f8e86bd9fc24a7a609303bde2f3"
+    },
+    {
+      "ordinal": 39,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-native-transitions.sql",
+      "sha256": "fcac29c1bd5d35416f1235eb3790793959349cb93ce83a00d64a7c59fea1b025"
+    },
+    {
+      "ordinal": 40,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-child-manifest.sql",
+      "sha256": "7bddf01500bc7b6256ad6d6237693d6e5ee59f3b389143d2a478c1e85a124d9d"
+    },
+    {
+      "ordinal": 41,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-fill-write.sql",
+      "sha256": "d055665c37cfbfdf7c2cb1ec1befd0b79a076d512050d2e57d4479b8601771ab"
+    },
+    {
+      "ordinal": 42,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/buy-fill-owner-grants.sql",
+      "sha256": "7ef748ad7dd83b0defdbbad25f710f2956c151f8ffa5b4cc96c720129e3aa4a0"
+    },
+    {
+      "ordinal": 43,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-admission-fill-combined.sql",
+      "sha256": "e0acef1b2d36ca1e9208ca9fc447e9deedeac03eb8b710dc7bf90fea8d982d5c"
+    },
+    {
+      "ordinal": 44,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/g02-restore-r5-quote.sql",
+      "sha256": "866e1049887352e0b374d4a885ee04bface619cb7c6e7876b4227c944bad0ebb"
+    },
+    {
+      "ordinal": 45,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-combined-deployment-pin.sql",
+      "sha256": "e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989"
+    },
+    {
+      "ordinal": 46,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/ineligible-treatment-lines.sql",
+      "sha256": "84d607500a08e04becfb27debcd3b7c0c56dad9853518279b8cbc2e86830d45f"
+    },
+    {
+      "ordinal": 47,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/o29-eligible-treatment.sql",
+      "sha256": "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b"
+    },
+    {
+      "ordinal": 48,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql",
+      "sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3"
+    },
+    {
+      "ordinal": 49,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/o26-mixed-proposal.sql",
+      "sha256": "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d"
+    },
+    {
+      "ordinal": 50,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/ineligible-checkpoints.sql",
+      "sha256": "4f9c8d8d31d677cae08e5e275c7710c7841469f9194a9e5f057ceab7ac7c4c70"
+    },
+    {
+      "ordinal": 51,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/guard-q016-native-always.sql",
+      "sha256": "78f8f89be9b102658209948feddd95f0d75c250b10da775e47fdf28aca8649e6"
+    },
+    {
+      "ordinal": 52,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/guard-q017-native-always.sql",
+      "sha256": "581576420613d641ca28f37c379ea07834115b87ca1554e489d7efd178ea1876"
+    },
+    {
+      "ordinal": 53,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-members.sql",
+      "sha256": "0d20b9de2477266b2d5bcaacacdfab3eed10aceb1a16ee18f275a48e42d20e0d"
+    },
+    {
+      "ordinal": 54,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-locked-resources.sql",
+      "sha256": "dca228728569b6c16e755053b7c3c3fa9f08f4b1b93cafbc1fb4005ca991bc25"
+    },
+    {
+      "ordinal": 55,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-reservation-rows.sql",
+      "sha256": "206c6af550d93cc81d430ba5119ed0ab966b8737766b3cf46206db75e8dadd10"
+    },
+    {
+      "ordinal": 56,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-ledger-plan.sql",
+      "sha256": "eb4af439a7139afb5b2a68efa566cb72d66b294d00cb201a7dc5995cf302b380"
+    },
+    {
+      "ordinal": 57,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-effect-plan.sql",
+      "sha256": "f808b10569c05692fd9d805b0d909edb7e04697f322735eb878976f80d520091"
+    },
+    {
+      "ordinal": 58,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-commit.sql",
+      "sha256": "b3f47684d541a46dc2f625e07d26c78e1c3836f2fa5b8c31bb0df00d409a75ac"
+    },
+    {
+      "ordinal": 59,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/guard-q048-native-always.sql",
+      "sha256": "d6d0be20241bca5b87f91260b5a06b0996d40f55e8dbc12ad1458ef30f14a653"
+    },
+    {
+      "ordinal": 60,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-protected-admission-source.sql",
+      "sha256": "88076a2d2f39e759f006d171a9e50834b9996c345107c95eb6e77ab64e101a52"
+    },
+    {
+      "ordinal": 61,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-protected-admission-checkpoint.sql",
+      "sha256": "a5d47a465cfe89de01670b124d4dd154493a64de41944f7a32d4da4223f34610"
+    },
+    {
+      "ordinal": 62,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-protected-admission-job.sql",
+      "sha256": "a69d55c9fceeeae6d952f32684e6761f584b0f0994dda5fc58c998c46662ebe3"
+    },
+    {
+      "ordinal": 63,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-protected-admission-deployment.sql",
+      "sha256": "fd7904bfe6780b702e3a3166422167ec3bb4bf257b6bdef0f8ad2742c1b95d4c"
+    },
+    {
+      "ordinal": 64,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-source.sql",
+      "sha256": "f938d46a913f36bf4ea4d397d069508cc7900fcac9300a43f8e23f5702d0ff44"
+    },
+    {
+      "ordinal": 65,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-native-leaves.sql",
+      "sha256": "ea16dde0e9a1bdf86ddccee6e7f349318764cfdb8dbe8ccdc89e89693374fbcc"
+    },
+    {
+      "ordinal": 66,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-ledger-plan.sql",
+      "sha256": "a3c7db7d9bdba6bcac1f2180023ec8367a50d2c31dbf5f6b6f9bb0f3bd1101f5"
+    },
+    {
+      "ordinal": 67,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-locked-plan.sql",
+      "sha256": "dabdc26d8c39d2ce0d5af89001517ee2ed0bace56b73ac7a15229039afdb141c"
+    },
+    {
+      "ordinal": 68,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-candidate.sql",
+      "sha256": "0238757c078fb3a25f7a4335e0fd7229e5da4ffd6dc3b33b44018df2da8f85fc"
+    },
+    {
+      "ordinal": 69,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-legacy-compat.sql",
+      "sha256": "05cc5baf8e55d948b71322b3aeff74dc74a8800ab2ee6f7d3957f3b3d0064872"
+    },
+    {
+      "ordinal": 70,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/guard-q018-native-always.sql",
+      "sha256": "5e29a9b0d1d68a3a440c8d0983796c73b37192acae11a0f36167238990cc97ee"
+    },
+    {
+      "ordinal": 71,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-fee-population.sql",
+      "sha256": "e34c32e2badb81a9d82f6d6fb29af4eae10299f4d941eaca5c81b44e2cd698c5"
+    },
+    {
+      "ordinal": 72,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-checkpoint.sql",
+      "sha256": "f42c17799518cf5f630961b47d30135e0cf5dfb3a17e5b5b8ad3d061df58fb90"
+    },
+    {
+      "ordinal": 73,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-effect-manifest.sql",
+      "sha256": "4cc12c7697341aa0fbc6d480d01a66fc7547e74f859880c5dc4530ebb2796f4c"
+    },
+    {
+      "ordinal": 74,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-positive-native.sql",
+      "sha256": "eca5e4eb5bff8a8f1695bdbed74037ca3a79e31ffc9463984c2163ab04e12608"
+    },
+    {
+      "ordinal": 75,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-reservation-close.sql",
+      "sha256": "8f10d014b43e39e63a5b8a5a5d190866edda19ae77f8ac6a1b49648dbf997ce5"
+    },
+    {
+      "ordinal": 76,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-surplus-native.sql",
+      "sha256": "4285a4611dff5ce83b1fbe63e27a854c72bf0479c64b63bed055f45036ac68df"
+    },
+    {
+      "ordinal": 77,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-native-install.sql",
+      "sha256": "d13ccfdef9a14ddf251cde8bc5c6d4718df53a379530f349ad0d709cf9067946"
+    },
+    {
+      "ordinal": 78,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-fill-t0-write.sql",
+      "sha256": "112900fda11adf12c54905e3c844e12ba1acd3b48c451088e4b050def1eddc2b"
+    },
+    {
+      "ordinal": 79,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-admission-fill-t0-combined.sql",
+      "sha256": "9ec808282163b63a13263bb7f0dfa446cbc3bf0d704e92d2bb6e7a6acf54637b"
+    },
+    {
+      "ordinal": 80,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-protected-fill-t0-deployment.sql",
+      "sha256": "b5d0434b45f271b679ea328ab8ca36c4aa4b7860f1970c16c24171be15cc9e3f"
+    },
+    {
+      "ordinal": 81,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/o27-opening-risk.sql",
+      "sha256": "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9"
+    },
+    {
+      "ordinal": 82,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/shadow-execution-member-request.sql",
+      "sha256": "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098"
+    },
+    {
+      "ordinal": 83,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/sell-mixed-execution.sql",
+      "sha256": "84dbaac985fc106d5688583c456a2b349cf8a8047e843d3cd2ae75ca18a25560"
+    },
+    {
+      "ordinal": 84,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/g02-funding-source-authority.sql",
+      "sha256": "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671"
+    },
+    {
+      "ordinal": 85,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/g02-native-opening-bridge.sql",
+      "sha256": "0435fc993b01d9adb95bb463241b17811dcd11503b7754b9574f8f0325c4a56c"
+    },
+    {
+      "ordinal": 86,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/buy-mixed-execution-a2-baseline-v2.sql",
+      "sha256": "f60c1e5f9eec996c12e7064ccadc3ac829415276442eebf97762162736d8a863"
+    },
+    {
+      "ordinal": 87,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/dayu/investment/storage/sql/shadow_o16/d2/assets/o15-settlement-owner-grants.sql",
+      "sha256": "7c88e8687b0d0c047ea528199da09e4fc47485f86dfd626ae3dbc4bc0e1f6eee"
+    },
+    {
+      "ordinal": 88,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-fill-proposal.sql",
+      "sha256": "e73986c494e462092a23bda075d203b97962a2fb94ae7d0e1f66a3fcd0f298a9"
+    },
+    {
+      "ordinal": 89,
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-Host-Reply-Outbox-Reads-worktree-20261122/docs/plans/shadow-execution-owner-20261114/staged-o15-mixed-buy-t1-fill-proposal.sql",
+      "sha256": "d3c9925cc0c309484e5aec358201216f7f053b32f0ae1a1f6799e4e1829d10ec"
+    }
+  ],
+  "revision_evidence": {
+    "finding": "B1-M1",
+    "original_artifacts": {
+      "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/b1-isolated-install-recovery-acl-plan/plan.md": "5b8554d53b4389332b94cc89d61caecc72b5bc9b56647a52ab6d3e716a793408",
+      "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/b1-isolated-install-recovery-acl-plan/source-freeze.json": "0ba03014378882c18d00bdf5c51a39788768517e7f82cdae86315abef37790b2",
+      "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/b1-isolated-install-recovery-acl-plan/planreview.md": "4e529c8ec110bcb91a078e0012ccaa3e22f9fb4d398545ac922a764e4c482b87"
+    },
+    "verification": "All original source groups and committed source bytes rehashed. Range hashes include the original line endings. Static plan evidence only.",
+    "source_byte_ranges": [
+      {
+        "file": "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py",
+        "first_line": 1626,
+        "last_line_inclusive": 1632,
+        "bytes": 318,
+        "sha256": "3c05a6e6dc067ffb39bfdef92a2f9f9105b038df8862920bfe88ec1daf8a01f8"
+      },
+      {
+        "file": "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py",
+        "first_line": 1654,
+        "last_line_inclusive": 1689,
+        "bytes": 1508,
+        "sha256": "6b4ba9a4483436be89eb24470507c78c31d1c9a9d8da056ec5547829d9fa7194"
+      },
+      {
+        "file": "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py",
+        "first_line": 1690,
+        "last_line_inclusive": 1754,
+        "bytes": 2624,
+        "sha256": "5e82e24efb6296312b4512fec911f012536c8eb6ee45e58f6dbb58fa4869fbc9"
+      },
+      {
+        "file": "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py",
+        "first_line": 1903,
+        "last_line_inclusive": 1906,
+        "bytes": 241,
+        "sha256": "f4291b3f60aa30beba3348719dc2f0da0b9ecc646184dc04b5b87a7f7a7b95dc"
+      },
+      {
+        "file": "dayu/investment/storage/migrations/_f0_correlation_v2_sql.py",
+        "first_line": 1935,
+        "last_line_inclusive": 1953,
+        "bytes": 1289,
+        "sha256": "c3403c841148faecb8dfe485daa074710c82ecbd6bf6b0928c18d59ce108900a"
+      },
+      {
+        "file": "docs/plans/shadow-execution-owner-20261114/staged-o20-issue-send-authority.sql",
+        "first_line": 270,
+        "last_line_inclusive": 274,
+        "bytes": 428,
+        "sha256": "4bd209e8c2a39bda49f7ddfc8ca740248283b1981f736b6aca2c75611bda8934"
+      },
+      {
+        "file": "docs/plans/shadow-execution-owner-20261114/staged-o20-issue-send-authority.sql",
+        "first_line": 286,
+        "last_line_inclusive": 309,
+        "bytes": 1921,
+        "sha256": "d8787a8ecc056c51b2e5459507d277516120fb845cf3cfda5aa6ce94603eecb6"
+      }
+    ]
+  }
+}

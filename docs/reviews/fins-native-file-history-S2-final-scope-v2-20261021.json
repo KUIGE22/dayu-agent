@@ -1,0 +1,62 @@
+{
+  "schema": "dayu.final-slice-review-scope",
+  "version": 2,
+  "at": "2026-10-20T23:15:29.347305+00:00",
+  "work_unit": "FINS_NATIVE_FILE_HISTORY",
+  "slice": "S2",
+  "HEAD": "18108a2ab9e09769f27c033fb99004b2bfc5d788",
+  "fix_manifest": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S2-fix-v5-20261021.json",
+    "sha256": "2e5084d986b1600084b1e4990d3903dc6495bb103376b8a924d94ee633b2e19a",
+    "bytes": 5056
+  },
+  "files": {
+    "dayu/fins/storage/s3_file_store.py": {
+      "sha256": "b5714c4045ebd1d979a01752f1aa23a028d9db44b9bef70a42fc2a0b71956446",
+      "bytes": 50204
+    },
+    "dayu/fins/storage/s3_native_versions.py": {
+      "sha256": "60f2b71d00228b3a54a54dc22e3e1b6a0d725cf05eb69a7d9c0ea8950dc23ea7",
+      "bytes": 27176
+    },
+    "tests/fins/test_s3_file_store.py": {
+      "sha256": "1e07ab26227c859027ff88169d1b69eeee3e93dc7a86c828ca529a104a187227",
+      "bytes": 46104
+    },
+    "tests/fins/test_native_file_history_s3.py": {
+      "sha256": "775075c1775b2b24262383b889d9615a2f99e7e639b795fe4a733862f4be436b",
+      "bytes": 120699
+    },
+    "dayu/fins/README.md": {
+      "bytes": 82745,
+      "sha256": "755a3414f407b5b0c82ed340f8eb457ccbf38f6e9f092b88dd83d2da2042322e",
+      "own_append_bytes": 1601,
+      "before_working_sha256": "8d8ccb44f6375d9c9deae38cea7b67d0800d90ee45120e685857664b2e9b00da",
+      "before_HEAD_sha256": "696b9343dfeae95c5166a15466ae610c4b6462f4c823f2d38719b6f9cff7b14d"
+    },
+    "tests/README.md": {
+      "bytes": 153845,
+      "sha256": "dff8996a599f618625dd8270027891ee6aa8713322c0dec2bd394897c5acfbb9",
+      "own_append_bytes": 1564,
+      "before_working_sha256": "c66cf3ac69110e5e4bab2b814651e53ff064c71f900e182ccac3dc32b2d868ff",
+      "before_HEAD_sha256": "4d5c68a7b4d9a2b7e455f4be4c6731d831f8a5beb9e43fad302fbd26393624e7"
+    }
+  },
+  "Root_validation": {
+    "path": "/Users/wsk/workspace/dayu-agent/docs/reviews/fins-native-file-history-S2-Root-validation-fix-v5-20261021.json",
+    "sha256": "dff0405b3fbcf44f4dabfc6a3c924307191d3100470a693f6fd5d547dda72795",
+    "bytes": 8101
+  },
+  "pending_index_store_projection": {
+    "path": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-stage-analysis-fast/projected-final-S2-store.py",
+    "bytes": 45800,
+    "sha256": "715a2dc97b20b3b928d0115f28caf75abdd220e1089d44dd526e51e7c5443f72",
+    "derivation": "3-way HEAD-before / original-working-before / reviewed-final-working. Remove only preexisting GET3 constants/helper, restore original HEAD module doc/get_object. Whole-module AST equality proves all S2 nodes exact; all original working bytes remain untouched.",
+    "projection_notes": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S2-stage-analysis-fast/Root-final-S2-store-projection-notes.txt",
+    "real_index_mutated": false,
+    "runtime_validation": "Root126passed/17.28s with exact pinnedprojection and currenthelper, HEADlegacytests; scoped overlay only, notcleancheckout."
+  },
+  "README_ownership": "Append-only own additions, snapshots in Root tmp; later index HEAD+own-append only.",
+  "old_test_ownership": "Actual reviewed oldtest untouched working baseline1e07...; original HEAD oldtestf214... stays unstaged.",
+  "residual": "No startup/repository/source/history consumer integration or native MinIO acceptance. Full original business goal remains active."
+}

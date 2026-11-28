@@ -21,6 +21,15 @@ readability-lxml==0.8.1
 markdownify==0.13.1
 html2text==2024.2.26
 tabulate==0.9.0
+# 投资平台 PostgreSQL 存储依赖（Slice 1.1）Python 3.11 最低边界。
+alembic==1.18.5
+psycopg==3.3.4
+psycopg-binary==3.3.4
+SQLAlchemy==2.0.51
+# durable queue wake-up 依赖（Slice 2.2）Python 3.11 最低边界。
+croniter==6.2.4
+redis==8.1.0
+async-timeout==5.0.1 ; python_full_version < "3.11.3"
 playwright==1.40.0
 playwright-stealth==2.0.3
 torch==2.2.2
@@ -34,6 +43,11 @@ huggingface_hub==1.11.0
 streamlit==1.49.0
 
 # 已验证的测试/静态检查工具版本。
+PyNaCl==1.6.2
+cffi==2.1.1
+pycparser==3.12
+cryptography==50.0.2
+PyJWT==2.15.1
 mypy==1.20.1
 pyright==1.1.408
 ruff==0.15.11
@@ -44,3 +58,11 @@ pytest-cov==7.1.0
 pytest-mock==3.15.1
 pytest-timeout==2.4.0
 requests-mock==1.12.1
+boto3==1.34.0
+botocore==1.34.0
+s3transfer==0.9.0
+jmespath==1.0.1
+boto3-stubs==1.34.0
+botocore-stubs==1.34.0
+mypy-boto3-s3==1.34.0
+types-s3transfer==0.9.0

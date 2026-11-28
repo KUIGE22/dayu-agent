@@ -1,0 +1,31 @@
+{
+  "S0b_or_runtime_go": false,
+  "accepted_scope": "S0a candidate pure data component and evidence tool, not full F storage/authenticated loader",
+  "aggregate_base": "3456a5b55134a95eb8169c41787e6009d8c574be",
+  "created_utc": "2026-11-22T12:57:12.200912+00:00",
+  "creation": {
+    "before_body_flags": 64,
+    "initial_flags": 0,
+    "pid": 49702
+  },
+  "full_goal_complete": false,
+  "kind": "controller-accepted-O20-F-S0a-aggregate",
+  "next": "Separately assign approved finite S0b filesystem slice; no implicit runtime/source qualification",
+  "open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "proof": "34 deduplicated frozenrecords/57raw matched, actual444 codec and23currentharness separate; no repeated tests",
+  "remaining": [
+    "S0b actualfilesystem component",
+    "G1 trusted original delivery",
+    "G2 actualorigin closure/export",
+    "G3 formal deployment/profile",
+    "O20 atomicfourwrites/Q32/full samecohort business acceptance"
+  ],
+  "review_sha256": "f2dd7c9717afa2f62843bc1e1da47b8e2f6db7db14905f98ef69b36410c47ed6",
+  "reviewed_head": "94d788317258f8db12b9d5085c8bfdbd61cbba00",
+  "reviewed_scope": "24committed files current purecodec/test/README and r4qualifiedharness/test with immutable historicalr2/r3 evidence",
+  "reviewed_tree": "e2bdd1f92fcf4a7824bebd675721d082972f4cd7"
+}

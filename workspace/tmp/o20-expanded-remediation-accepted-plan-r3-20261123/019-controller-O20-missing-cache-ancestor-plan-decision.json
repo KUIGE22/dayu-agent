@@ -1,0 +1,30 @@
+{
+  "kind": "Root-O20-missing-cache-ancestor-plan-decision",
+  "gate": "material-decision-for-future-bounded-plan-fix",
+  "parent_plan_fix_GO_sha256": "3123b1b6f14d9f34cd28f8ee10c9f273b9d4581b39d65a83286c6aea99bbaa97",
+  "decision": [
+    "Existing valid CPython active cache route can have an absent cache parent. Do not create directories or fabricate FD/identity; missing parent is not by itself invalid.",
+    "Derive exact active path from actual cache_from_source/prefix/optimization. Hold the nearest real existing safe directory, verify held/named identity/security/names, walk components NOFOLLOW to the first ENOENT, and record that missing component plus full unresolved suffix. Only ENOENT means absent.",
+    "Recheck the same held/named ancestor and exact missing fact immediately before ordinary import under existing cooperative source window. A new ancestor, symlink, permission error or unknown mutation is STOP, never rebase or repair.",
+    "Default fixed N5 may bind its existing source parent and missing __pycache__ directly. Deeper selected prefix suffixes require equally exact evidence. Existing-cache rejection and first-module/preload/actual route/post identity guards remain."
+  ],
+  "not_granted": [
+    "No change to frozen R2 text by interpretation",
+    "No implementation/import/test/cachecreation/modulemutation",
+    "No plan gate acceptance",
+    "No new generic loader or framework"
+  ],
+  "future_fix_scope": "After final independent R2 review, prefer an explicit bounded addendum with fixed precedence for this one missing-parent branch; keep already-correct immutable mapping/type data rather than copying unchanged tables. Final plan/reference consistency remains mandatory.",
+  "before_ANYbody": {
+    "dev": 16777232,
+    "ino": 106490950,
+    "mode": 33152,
+    "uid": 501,
+    "gid": 20,
+    "nlink": 1,
+    "size": 0,
+    "mtime_ns": 1795386788565649699,
+    "ctime_ns": 1795386788565739657,
+    "flags": 64
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "kind": "controller exact frozen literal-site count clarification",
+  "recorded_UTC": "2026-11-22T19:23:54.572436+00:00",
+  "base_ref": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/symbol-map.json",
+    "sha256": "e4d5fd51c1326b44260fb43368c144ee4aaf0ea5d8a06123b9aa0bd257461d70"
+  },
+  "plan_ref": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-host-codec-strict-prerequisite-plan-r1/plan-r2.md",
+    "sha256": "5a0be34cc66e360f756960150f6e87323fea5ff999319afc0b31f9f9b2908a98"
+  },
+  "observation": "R2 section0 summary says14; exact frozen R1 table actually15. Same paragraph normatively retains entire base table. The summary numeral is a typo, never permission to truncate the table.",
+  "controller_decision": "Use all15 unchanged frozen rows:4 embedded bodies+11 named patch/lookup sites including first_admin_preimage.py1096. This clarifies existing scope and adds or removes no mapping/file/operation.",
+  "existing_frozen_sites": [
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_history_owner.py",
+      "line": 100,
+      "kind": "embedded_source_or_literal_review",
+      "text_sha256": "571d63463170b2370d8d15034e403ec8b2621ec6807fdd9ac765e37567978483"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_history_owner.py",
+      "line": 1642,
+      "kind": "embedded_source_or_literal_review",
+      "text_sha256": "aa086c3b2e57befe683996ab374b6523e1d187c7ae61d1201439be997c272de2"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_receipt_history_owner.py",
+      "line": 392,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "6b921057eccf0353266a3b65ef128a9093484fc1613b762f9e72612301ea966f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_reply_outbox_reads.py",
+      "line": 1284,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "d7e41de07246c50ddaf62a6a6079f0a73b4490cfe51be978bd30a80404f7508f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_reply_outbox_reads.py",
+      "line": 1875,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "d7e41de07246c50ddaf62a6a6079f0a73b4490cfe51be978bd30a80404f7508f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_reply_outbox_reads.py",
+      "line": 1876,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "6b921057eccf0353266a3b65ef128a9093484fc1613b762f9e72612301ea966f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_send_intent_commit_capture.py",
+      "line": 61,
+      "kind": "embedded_source_or_literal_review",
+      "text_sha256": "e13e6fdce79c02a1b0d13991bb1c31537e23e917e10ebc06b3293735b9d6abe6"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_send_intent_commit_capture.py",
+      "line": 469,
+      "kind": "embedded_source_or_literal_review",
+      "text_sha256": "f1dff929793bf56e80fe63081f0b5ba84b55ee4f2a9c4383579c8e8a7884facc"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_send_intent_commit_capture.py",
+      "line": 401,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "6b921057eccf0353266a3b65ef128a9093484fc1613b762f9e72612301ea966f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_send_intent_commit_capture.py",
+      "line": 659,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "d7e41de07246c50ddaf62a6a6079f0a73b4490cfe51be978bd30a80404f7508f"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_writer_clock.py",
+      "line": 41,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "8ac12d25193854632c20fb9deabe18801baca21b8baa1e96d497148e6c6e885a"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_writer_clock.py",
+      "line": 55,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "8ac12d25193854632c20fb9deabe18801baca21b8baa1e96d497148e6c6e885a"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_writer_clock.py",
+      "line": 74,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "8ac12d25193854632c20fb9deabe18801baca21b8baa1e96d497148e6c6e885a"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_writer_clock.py",
+      "line": 66,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "8ac12d25193854632c20fb9deabe18801baca21b8baa1e96d497148e6c6e885a"
+    },
+    {
+      "file": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123/tests/application/test_host_store_v3_first_admin_preimage.py",
+      "line": 1096,
+      "kind": "literal_named_patch_or_lookup",
+      "text_sha256": "c89ca099dffad624ce48371262dde58dad39bf626fe50508b035988151c957bf"
+    }
+  ],
+  "implementation_contract": "Full15 enumeration and no unresolved/old qualified caller remain mandatory. R2 fourbody refinement is additive detail of original rows, not four extra rows. Root acceptance and implementation handoff must bind this clarification.",
+  "no_source_or_plan_or_map_edit": true,
+  "no_runtime_permission": true,
+  "scope_373_38_65_511_26_unchanged": true
+}

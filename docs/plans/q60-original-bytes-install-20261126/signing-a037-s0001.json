@@ -1,0 +1,102 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [
+      {
+        "ast_path": "$/decoded_body/1",
+        "baseline_present": false,
+        "classification": "Q60_EXTERNAL_PRECONDITION_MISSING",
+        "column_path": [],
+        "confidence": "native_lexer_conservative_candidate",
+        "consumer": "a037:s0001",
+        "creator_candidates": [],
+        "decoded_character_range": [
+          2592,
+          2650
+        ],
+        "hard_creation_reference": true,
+        "kind": "function_name",
+        "name": "dayu_shadow_execution._materialize_buy_owner_checkpoint_v1",
+        "native_semantics": null,
+        "phase": "hard_creation_reference",
+        "presence_implies_creation_predecessor": null,
+        "presence_requirement": false,
+        "reason": "lexer_qualified_call",
+        "reference_context": "runtime_body",
+        "runtime_binding_verified": false,
+        "runtime_validation_status": "not_run",
+        "source": {
+          "asset_bytes": 6788,
+          "asset_sha256": "e0acef1b2d36ca1e9208ca9fc447e9deedeac03eb8b710dc7bf90fea8d982d5c",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            6425
+          ],
+          "sha256": "0046156da478ce5785844d986cc288628a3353b2433fe2ad6d3ec90ca4baf381",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-fill-combined.sql"
+        },
+        "statement_sha256": "0046156da478ce5785844d986cc288628a3353b2433fe2ad6d3ec90ca4baf381"
+      }
+    ],
+    "reference_scope_unresolved": []
+  },
+  "id": "a037:s0001",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "外部待确认；UUIDv5 接扩展交付；未穷尽本地生产者；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a015:p0016",
+    "a015:p0050",
+    "a000:s1481",
+    "a017:s0001",
+    "a017:s0005",
+    "a017:s0009",
+    "a021:s0002",
+    "a033:s0001",
+    "a045:s0001",
+    "a049:s0008",
+    "a062:s0006",
+    "a062:s0018",
+    "a065:s0005",
+    "a121:s0002",
+    "a135:s0001"
+  ],
+  "source": {
+    "asset_bytes": 6788,
+    "asset_sha256": "e0acef1b2d36ca1e9208ca9fc447e9deedeac03eb8b710dc7bf90fea8d982d5c",
+    "kind": "original_byte_selector",
+    "selector": [
+      0,
+      6425
+    ],
+    "sha256": "0046156da478ce5785844d986cc288628a3353b2433fe2ad6d3ec90ca4baf381",
+    "source": "docs/plans/shadow-execution-owner-20261114/buy-admission-fill-combined.sql"
+  },
+  "source_sha256": "0046156da478ce5785844d986cc288628a3353b2433fe2ad6d3ec90ca4baf381",
+  "status": "待交付",
+  "target": "function:dayu_shadow_execution._execute_locked_buy_admission_fill_v1(pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.uuid,pg_catalog.int8)"
+}

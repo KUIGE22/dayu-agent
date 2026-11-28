@@ -1,0 +1,54 @@
+{
+  "name": "probe",
+  "actual_argv": [
+    "/Users/wsk/workspace/dayu-agent/.venv/bin/python",
+    "-P",
+    "-B",
+    "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122/binding_probe_r5.py"
+  ],
+  "cwd": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+  "actual_PID": 70730,
+  "wait_rc": 0,
+  "env_whitelist": {
+    "HOME": "/Users/wsk",
+    "PATH": "/bin:/usr/bin",
+    "LANG": "C",
+    "PYTHONPATH": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/services:/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-canonical-validation-r5-20261122",
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "stdout": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/final-validation-1/probe.stdout",
+    "byte_count": 4023,
+    "sha256": "aab35bb9183257db9ff74aed4c14d728434a54d9b84ad50450a4184b84e7346b",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437948,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 4023,
+      "mtime_ns": 1795364047693934294,
+      "ctime_ns": 1795364047702932918,
+      "flags": 64
+    }
+  },
+  "stderr": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-binding-metadata-r6-20261122/final-validation-1/probe.stderr",
+    "byte_count": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106437949,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 0,
+      "mtime_ns": 1795364047618037203,
+      "ctime_ns": 1795364047703208463,
+      "flags": 64
+    }
+  },
+  "raw_fsync_closed_before_parse": true
+}

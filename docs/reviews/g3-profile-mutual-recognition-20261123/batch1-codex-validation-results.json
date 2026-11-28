@@ -1,0 +1,123 @@
+{
+  "version": "160014",
+  "identity": {
+    "expected_database": "preal_batch1",
+    "expected_system_identifier": 7711692878616023079,
+    "expected_database_oid": 16384
+  },
+  "asset_hashes": [
+    [
+      "001_schema.sql",
+      "fc2b000267493b1314249c75207f717e7b345030efa93567723667ed0aed9cf8",
+      "fc2b000267493b1314249c75207f717e7b345030efa93567723667ed0aed9cf8"
+    ],
+    [
+      "002_codecs.sql",
+      "5cc18ec595b219702b358e5f373aec275ff70df60169ea724fc14aca2cf7ff4b",
+      "5cc18ec595b219702b358e5f373aec275ff70df60169ea724fc14aca2cf7ff4b"
+    ],
+    [
+      "003_auth.sql",
+      "85d461ae55da1386f0c5f83d4ad04eeaced28f6dcbee6236ca825dd9201272aa",
+      "85d461ae55da1386f0c5f83d4ad04eeaced28f6dcbee6236ca825dd9201272aa"
+    ],
+    [
+      "004_requests.sql",
+      "dd7dcb4392247fb9560fc3921c11e2545c923b52cde65de3b7192ec9e1a62671",
+      "dd7dcb4392247fb9560fc3921c11e2545c923b52cde65de3b7192ec9e1a62671"
+    ],
+    [
+      "005_execution.sql",
+      "bc22246284a63cbd9a8503780e2cb5dbbdc6dd801466e8fa72dfe643bc1f581b",
+      "bc22246284a63cbd9a8503780e2cb5dbbdc6dd801466e8fa72dfe643bc1f581b"
+    ],
+    [
+      "006_finalizer.sql",
+      "38fe68ef59844f82d9954468ad8fda37014efdcf4f0c6b58a26caea9d52e9a36",
+      "38fe68ef59844f82d9954468ad8fda37014efdcf4f0c6b58a26caea9d52e9a36"
+    ],
+    [
+      "007_grants.sql",
+      "5050bca2eed30ae51b36ca7cb7a565a978b409623f070283426dff5c5978a963",
+      "5050bca2eed30ae51b36ca7cb7a565a978b409623f070283426dff5c5978a963"
+    ],
+    [
+      "p1.sql",
+      "1d20303a7261be1eb4ca7178864311b117b562b1fe68ddcd9bb6bdfb88d843d1",
+      "1d20303a7261be1eb4ca7178864311b117b562b1fe68ddcd9bb6bdfb88d843d1"
+    ],
+    [
+      "phase.sql",
+      "867bef14f122d5f0b4a64c3ae5c164c4012e31c53a7f0ec70709a1b0695e7975",
+      "867bef14f122d5f0b4a64c3ae5c164c4012e31c53a7f0ec70709a1b0695e7975"
+    ]
+  ],
+  "baseline": [],
+  "X1": {
+    "error": "PrealPredecessorInstallError: installation failed at 001_schema.sql / UndefinedObject: role \"dayu_platform_function_owner\" does not exist",
+    "sqlstate": "42704",
+    "ddl_calls": 1,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "FAIL"
+  },
+  "X2": {
+    "error": "PrealPredecessorInstallError: installation failed at 001_schema.sql / UndefinedObject: role \"dayu_platform_function_owner\" does not exist",
+    "sqlstate": "42704",
+    "ddl_calls": 1,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "BLOCKED_BY_X1"
+  },
+  "X3": {
+    "error": "PrealPredecessorInstallError: installation failed at 001_schema.sql / UndefinedObject: role \"dayu_platform_function_owner\" does not exist",
+    "sqlstate": "42704",
+    "ddl_calls": 1,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "BLOCKED_BY_X1"
+  },
+  "X4_database": {
+    "error": "PrealPredecessorInstallError: target database/system identifier/OID/version mismatch",
+    "sqlstate": "",
+    "ddl_calls": 0,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "PASS"
+  },
+  "X4_system_identifier": {
+    "error": "PrealPredecessorInstallError: target database/system identifier/OID/version mismatch",
+    "sqlstate": "",
+    "ddl_calls": 0,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "PASS"
+  },
+  "X4_database_oid": {
+    "error": "PrealPredecessorInstallError: target database/system identifier/OID/version mismatch",
+    "sqlstate": "",
+    "ddl_calls": 0,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "PASS"
+  },
+  "digest_last_asset": {
+    "error": "PrealPredecessorInstallError: SQL digest mismatch: phase.sql",
+    "sqlstate": "",
+    "ddl_calls": 0,
+    "last_step_entered": false,
+    "root_rolled_back": true,
+    "catalog_after": [],
+    "result": "PASS"
+  },
+  "no_transaction": "requires a PostgreSQL root transaction",
+  "nested_transaction": "requires a PostgreSQL root transaction",
+  "autocommit": "requires a non-autocommit psycopg connection",
+  "acl_query_syntax": "PASS (catalog syntax only; target success path remains blocked)"
+}

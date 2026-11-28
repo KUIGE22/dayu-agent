@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from io import BytesIO
+from dayu.fins.domain.document_models import ProcessedHandle
+from dayu.fins.domain.processed_snapshot import SnapshotStoredFile, build_snapshot_file_names
 from typing import Any
 
 import pytest
@@ -20,7 +23,7 @@ from dayu.fins.ground_truth_baseline import (
     parse_args,
     promote_ground_truth_sample,
 )
-from tests.fins.storage_testkit import build_fs_storage_test_context
+from tests.fins.storage_testkit import build_fs_storage_test_context, build_snapshot_publication_fixture
 
 
 def _prepare_source_truth_dir(*, workspace_root: Path, ticker: str, document_id: str) -> Path:
@@ -54,19 +57,24 @@ def _prepare_source_truth_dir(*, workspace_root: Path, ticker: str, document_id:
         )
     )
     source_dir.mkdir(parents=True, exist_ok=True)
-    for file_name in GROUND_TRUTH_REQUIRED_FILES:
-        file_path = source_dir / file_name
-        payload: dict[str, Any] = {"file": file_name}
-        if file_name == "tool_snapshot_meta.json":
-            payload = {
-                "schema_version": "tool_snapshot_v1",
-                "ticker": ticker,
-                "document_id": document_id,
-                "source_kind": "filing",
-                "market": "US",
-                "generated_at": "2026-02-25T00:00:00+00:00",
-            }
-        file_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    handle = ProcessedHandle(ticker, document_id)
+    files: list[SnapshotStoredFile] = []
+    for file_name in build_snapshot_file_names(ci=True)[:-1]:
+        stored = context.blob_repository.store_file(
+            handle, file_name, BytesIO(json.dumps({"file": file_name}).encode("utf-8"))
+        )
+        files.append(SnapshotStoredFile(file_name, stored))
+    context.processed_repository.publish_processed_snapshot(
+        build_snapshot_publication_fixture(
+            ticker=ticker,
+            document_id=document_id,
+            source_kind=SourceKind.FILING,
+            market="US",
+            form_type="10-K",
+            ci=True,
+            files=tuple(files),
+        )
+    )
     return source_dir
 
 
@@ -216,13 +224,22 @@ def test_parse_args_defaults_and_required_fields() -> None:
 
 @pytest.mark.unit
 def test_normalize_required_text_and_required_files_errors(tmp_path: Path) -> None:
-    """验证必填文本与必需文件校验的异常路径。"""
+    """验证必填文本与必需文件校验的异常路径。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     with pytest.raises(ValueError, match="ticker 不能为空"):
         require_non_empty_text("  ", empty_error=ValueError("ticker 不能为空"))
 
     workspace_root = tmp_path / "workspace"
-    source_dir = workspace_root / "portfolio" / "AAPL" / "processed" / "fil_missing"
     context = build_fs_storage_test_context(workspace_root)
     context.processed_repository.create_processed(
         ProcessedCreateRequest(

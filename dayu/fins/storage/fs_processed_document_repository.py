@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.processed_snapshot import ProcessedSnapshotPublication
+
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +25,33 @@ from .repository_protocols import ProcessedDocumentRepositoryProtocol
 
 class FsProcessedDocumentRepository(ProcessedDocumentRepositoryProtocol):
     """基于文件系统的 processed 文档仓储实现。"""
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 仓储操作失败。
+            ValueError: 快照格式非法。
+        """
+        self._repository_set.core.ensure_processed_snapshot_manifest(ticker, document_id)
+
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布类型化快照。
+
+        Args:
+            request: 本次发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 仓储操作失败。
+            ValueError: 快照格式非法。
+        """
+        return self._repository_set.core.publish_processed_snapshot(request)
 
     def __init__(
         self,

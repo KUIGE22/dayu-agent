@@ -1,0 +1,160 @@
+{
+  "kind": "S0b-M02-r3-first-source-materialization",
+  "source4": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/lifecycle_controller_r2.py",
+      "byte_count": 23059,
+      "sha256": "e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106388317,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 23059,
+        "mtime_ns": 1795357794400983766,
+        "ctime_ns": 1795357794400997974,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/synthetic_child_r2.py",
+      "byte_count": 797,
+      "sha256": "b33c1a8de4a3f5f1bc1692770352f3c8762563a1df31a8e3dffaeb915127a892",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106388318,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 797,
+        "mtime_ns": 1795357794401227101,
+        "ctime_ns": 1795357794401236601,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/focused_runner_r3.py",
+      "byte_count": 12906,
+      "sha256": "f5440c4b6fc92d50982582f0b19c5fc691b2f112c6dd6b4bacbba5abaf14c1be",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106388319,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 12906,
+        "mtime_ns": 1795357794401426019,
+        "ctime_ns": 1795357794401435602,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py",
+      "byte_count": 12180,
+      "sha256": "e353bd60fd0f8477800b18d1fa2405d34274f51f022168aac34a729eea278a0b",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106388320,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 12180,
+        "mtime_ns": 1795357794401635270,
+        "ctime_ns": 1795357794401646562,
+        "flags": 64
+      }
+    }
+  ],
+  "prebody_empty64": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/lifecycle_controller_r2.py",
+      "actual_post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106388317,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795357794400854556,
+        "ctime_ns": 1795357794400941807,
+        "flags": 64
+      },
+      "native64_beforebody_enforced_by_closed_exclusive": true
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/synthetic_child_r2.py",
+      "actual_post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106388318,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795357794401156850,
+        "ctime_ns": 1795357794401206184,
+        "flags": 64
+      },
+      "native64_beforebody_enforced_by_closed_exclusive": true
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/focused_runner_r3.py",
+      "actual_post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106388319,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795357794401356727,
+        "ctime_ns": 1795357794401402602,
+        "flags": 64
+      },
+      "native64_beforebody_enforced_by_closed_exclusive": true
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/source-final/test_runner_r3.py",
+      "actual_post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106388320,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795357794401565186,
+        "ctime_ns": 1795357794401607562,
+        "flags": 64
+      },
+      "native64_beforebody_enforced_by_closed_exclusive": true
+    }
+  ],
+  "actual_working_terminal": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-runner-primary-fix-r3-20261122/working-validation-2/terminal.json",
+    "byte_count": 40111,
+    "sha256": "671c6b08b934cfbaf701f1ab87df83c326c1f2f04fefe3fa03116558db7872ff",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106388090,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 40111,
+      "mtime_ns": 1795357677527883060,
+      "ctime_ns": 1795357677527889351,
+      "flags": 64
+    }
+  },
+  "closed_M01_body_unchanged": true,
+  "closed_child_body_unchanged": true,
+  "formal_materialization_count": 1,
+  "self_sha_not_preclaimed": true
+}

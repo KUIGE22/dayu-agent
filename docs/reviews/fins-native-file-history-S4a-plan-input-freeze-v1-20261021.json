@@ -1,0 +1,89 @@
+{
+  "schema": "dayu.fins.native-history.S4a.plan-input-freeze.v1",
+  "at": "2026-10-21T09:26:48.958038+00:00",
+  "status": "FROZEN_FOR_PLAN_DRAFT_REVIEW_ONLY",
+  "repo": "/Users/wsk/workspace/dayu-agent",
+  "branch": "codex/fact-promotion-auth",
+  "HEAD": "7369acdbdc6f36d74a13c35c2756658823f864e4",
+  "index_empty": true,
+  "accepted_parent_S3b_commit": "5b82e92cc8cb36fee679fd32b6df26791fee6221",
+  "source_pins": {
+    "AGENTS.md": {
+      "bytes": 7200,
+      "sha256": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e"
+    },
+    "docs/reviews/fins-native-file-history-plan-v3.md": {
+      "bytes": 80639,
+      "sha256": "6d97bb821798f9c66c189dce68993d083d517b849c0b3bebbdcaf0c001f347ff"
+    },
+    "docs/reviews/fins-native-file-history-S3b-parent-aggregate-20261021.md": {
+      "bytes": 6533,
+      "sha256": "066d883912863564cf8a3223264e88466ab29d768a6bfc53a0b40327d309c4a8"
+    },
+    "docs/reviews/fins-native-file-history-controller-state.json": {
+      "bytes": 32419,
+      "sha256": "effcc3e6c94c04e7800e9cacc47ddbe13aa82585c896b5eef33f8b6612a7d46c"
+    },
+    "dayu/fins/domain/file_history.py": {
+      "bytes": 62121,
+      "sha256": "cbc37eacd9b5d81cbcd26c05fbe2d279253328e509557117c775af23629eb6a7"
+    },
+    "dayu/fins/storage/native_history_records.py": {
+      "bytes": 24506,
+      "sha256": "dc8c99764d3d26af93a6939bfb3f7f1a814656affe4d36338620a77e1cbd30a1"
+    },
+    "dayu/fins/storage/writer_lease.py": {
+      "bytes": 14519,
+      "sha256": "0ef64df17a46c3e11931c88e3ba2df0aa5d0ca4914bd279c0c4385c956c4a830"
+    },
+    "tests/fins/test_native_file_history_models.py": {
+      "bytes": 40866,
+      "sha256": "cb7641b54f2b60cf2f7a920274c4486200a5bbebcebad054e92edde0cb7ebd9c"
+    },
+    "tests/fins/test_native_file_history_records.py": {
+      "bytes": 57678,
+      "sha256": "c4e323f148971f636fcb388f4505a20293334a93b7214f2bed287c3d1f37e463"
+    }
+  },
+  "other_input_pins": {
+    "/Users/wsk/workspace/dayu-agent/workspace/tmp/s4a-draft-fast/s4a-native-journal-plan-draft.md": {
+      "bytes": 16118,
+      "sha256": "97c205143ab030dcfc8ebcfc691e2d0c3ed85955982efabb6435a66d1967e83c"
+    },
+    "/Users/wsk/workspace/dayu-agent/workspace/tmp/s4a-contract-inventory-fast/inventory.md": {
+      "bytes": 12600,
+      "sha256": "25c91c37afe1dbc90fde870c78e1468b2ba5445d72d4162158926b9e94e9671c"
+    },
+    "/Users/wsk/Documents/ChatGPT/投资agent/docs/reviews/fins-native-file-history-S3b-parent-local-checkpoint-20261021.json": {
+      "bytes": 2657,
+      "sha256": "80e3986b337daa6a2e53d13740a1f4c98e32b362def0baa823f5b9537b52d211"
+    }
+  },
+  "required_absences": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "proposed_implementation_allowlist": [
+    "dayu/fins/storage/native_history_journal.py",
+    "tests/fins/test_native_file_history_batch.py"
+  ],
+  "protected_other48_count": 48,
+  "protected_README_working_pins": {
+    "README.md": {
+      "bytes": 154534,
+      "sha256": "1ef782ca6e62d5fd68b464eeaa7d38870227ab3fe042be30d2cd38b4eff3e505"
+    },
+    "dayu/fins/README.md": {
+      "bytes": 87032,
+      "sha256": "5d41a7ad1ef6d862a03870cfb584cc973860aa822d721cdf73f82b188ac3680d"
+    },
+    "tests/README.md": {
+      "bytes": 159910,
+      "sha256": "f5037fcb4499f919f74d83e2e65b0f172f4dabf6468d55f1e6c3d90736a28911"
+    }
+  },
+  "tracked_dirty_count": 50,
+  "scope_note": "No code author, reviewer, or implementation authorization follows from this plan freeze. writer_lease.py is protected dirty current working code and has no native_operation method.",
+  "native_feature_enabled": false,
+  "business_loop_accepted": false
+}

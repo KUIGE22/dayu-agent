@@ -1,0 +1,74 @@
+{
+  "category": "依赖",
+  "graph_edges": {
+    "deferred_presence_blockers": [],
+    "deferred_presence_requirements": [],
+    "external_preconditions": [],
+    "reference_scope_unresolved": [
+      {
+        "ast_path": "$/body/decoded_literal/1/statement/1.SelectStmt.targetList[0].ResTarget.val.FuncCall.args[0].FuncCall.args[0].FuncCall.args[0].TypeCast.arg.FuncCall.args[0].FuncCall.args[11].SubLink.subselect.SelectStmt.targetList[0].ResTarget.val.FuncCall.args[0].FuncCall.args[3].SubLink.subselect.SelectStmt.fromClause[0].RangeSubselect.subquery.SelectStmt.targetList[0].ResTarget.val.CaseExpr.defresult.TypeCast.arg",
+        "confidence": "unresolved",
+        "consumer": "a052:s0001",
+        "detail": "regrole",
+        "fallback_inspection_required": false,
+        "must_resolve_before_execution": true,
+        "phase": "runtime_body",
+        "reason": "unresolved_dynamic_registry_reference",
+        "runtime_binding_verified": false,
+        "source": {
+          "asset_bytes": 78601,
+          "asset_sha256": "e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989",
+          "kind": "original_byte_selector",
+          "selector": [
+            0,
+            3202
+          ],
+          "sha256": "582973e300cb69a9df7e9f4c53f3df4031cd157c2d53833983d62b61ca19edfc",
+          "source": "docs/plans/shadow-execution-owner-20261114/buy-combined-deployment-pin.sql"
+        }
+      }
+    ]
+  },
+  "id": "a052:s0001",
+  "installable": false,
+  "live_acl_verified": false,
+  "missing_checks": [
+    "admission",
+    "adversarial",
+    "consumer_binding",
+    "finite_scope",
+    "owner_acl",
+    "positive",
+    "protected_zero_write",
+    "provider_identity",
+    "root_rollback",
+    "writer_unchanged"
+  ],
+  "provider_evidence_template": {
+    "consumer_binding": null,
+    "finite_dynamic_scope": null,
+    "full_signature_oid": null,
+    "owner": null,
+    "raw_effective_acl": null,
+    "source_package_sha256": null
+  },
+  "reason": "动态范围未闭合；缺逐项独立签发及真实PG正例/错语义负例/整根恢复、原锁F0/0010/I/M3准入与保护面证据",
+  "requires": [
+    "external:original-0010-real-I-and-M3-0009",
+    "a017:s0001"
+  ],
+  "source": {
+    "asset_bytes": 78601,
+    "asset_sha256": "e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989",
+    "kind": "original_byte_selector",
+    "selector": [
+      0,
+      3202
+    ],
+    "sha256": "582973e300cb69a9df7e9f4c53f3df4031cd157c2d53833983d62b61ca19edfc",
+    "source": "docs/plans/shadow-execution-owner-20261114/buy-combined-deployment-pin.sql"
+  },
+  "source_sha256": "582973e300cb69a9df7e9f4c53f3df4031cd157c2d53833983d62b61ca19edfc",
+  "status": "仍拒绝",
+  "target": "function:dayu_shadow_execution._combined_buy_replay_catalog_v1()"
+}

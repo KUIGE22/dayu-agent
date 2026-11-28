@@ -12,12 +12,22 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from dayu.host.host_store_schema import HOST_STORE_USER_VERSION, _execute_schema_ddl, _LEGACY_USER_VERSION, _tuple_cursor
+from dayu.host.host_store_v3_quiescence import (
+    HOST_STORE_FILESYSTEM_LIMITS_V1,
+    HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+    HostStoreMaintenanceDatabaseStateV1,
+    HostStoreMaintenancePersistenceError,
+    require_host_store_connection_admission,
+    resolve_host_store_maintenance_scope,
+)
 from dayu.log import Log
 
 MODULE = "HOST.STORE"
@@ -25,6 +35,8 @@ _SQLITE_LOCK_TIMEOUT_SEC = 30.0
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _SQLITE_JOURNAL_MODE = "WAL"
 _SQLITE_SYNCHRONOUS_MODE = "FULL"
+_MIGRATION_REQUIRED = "HOST_STORE_MIGRATION_REQUIRED"
+_V3_RUNTIME_BOUNDARY_INVALID = "HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID"
 
 # ── Schema 定义 ──────────────────────────────────────────────────────
 
@@ -193,6 +205,7 @@ class HostStore:
 
         conn = getattr(self._local, "conn", None)
         if conn is not None:
+            _require_legacy_host_store_version(conn)
             return conn
 
         conn = create_host_store_connection(self._db_path)
@@ -210,86 +223,87 @@ class HostStore:
         应在应用启动时调用一次。
         """
         conn = self.get_connection()
-        conn.executescript(_SCHEMA_SQL)
-        _ensure_runs_cancel_intent_columns(conn)
-        _require_table_columns(
-            conn,
-            table_name="pending_conversation_turns",
-            required_columns=(
-                "pending_turn_id",
-                "session_id",
-                "scene_name",
-                "user_text",
-                "source_run_id",
-                "created_at",
-                "updated_at",
-                "resumable",
-                "state",
-                "resume_source_json",
-                "resume_attempt_count",
-                "last_resume_error_message",
-                "pre_resume_state",
-                "resume_lease_id",
-                "metadata_json",
-            ),
-            db_path=self._db_path,
-        )
-        _require_table_columns(
-            conn,
-            table_name="reply_outbox",
-            required_columns=(
-                "delivery_id",
-                "delivery_key",
-                "session_id",
-                "scene_name",
-                "source_run_id",
-                "reply_content",
-                "state",
-                "delivery_attempt_count",
-                "last_error_message",
-                "created_at",
-                "updated_at",
-                "metadata_json",
-                "lease_id",
-            ),
-            db_path=self._db_path,
-        )
-        _require_table_columns(
-            conn,
-            table_name="runs",
-            required_columns=(
-                "run_id",
-                "session_id",
-                "service_type",
-                "scene_name",
-                "state",
-                "created_at",
-                "started_at",
-                "completed_at",
-                "error_summary",
-                "cancel_requested_at",
-                "cancel_requested_reason",
-                "cancel_reason",
-                "owner_pid",
-                "owner_process_start_time",
-                "owner_boot_id",
-                "metadata_json",
-            ),
-            db_path=self._db_path,
-        )
-        _require_table_columns(
-            conn,
-            table_name="permits",
-            required_columns=(
-                "permit_id",
-                "lane",
-                "owner_pid",
-                "owner_process_start_time",
-                "owner_boot_id",
-                "acquired_at",
-            ),
-            db_path=self._db_path,
-        )
+        with write_transaction(conn):
+            _execute_schema_ddl(_tuple_cursor(conn), _SCHEMA_SQL)
+            _ensure_runs_cancel_intent_columns(conn)
+            _require_table_columns(
+                conn,
+                table_name="pending_conversation_turns",
+                required_columns=(
+                    "pending_turn_id",
+                    "session_id",
+                    "scene_name",
+                    "user_text",
+                    "source_run_id",
+                    "created_at",
+                    "updated_at",
+                    "resumable",
+                    "state",
+                    "resume_source_json",
+                    "resume_attempt_count",
+                    "last_resume_error_message",
+                    "pre_resume_state",
+                    "resume_lease_id",
+                    "metadata_json",
+                ),
+                db_path=self._db_path,
+            )
+            _require_table_columns(
+                conn,
+                table_name="reply_outbox",
+                required_columns=(
+                    "delivery_id",
+                    "delivery_key",
+                    "session_id",
+                    "scene_name",
+                    "source_run_id",
+                    "reply_content",
+                    "state",
+                    "delivery_attempt_count",
+                    "last_error_message",
+                    "created_at",
+                    "updated_at",
+                    "metadata_json",
+                    "lease_id",
+                ),
+                db_path=self._db_path,
+            )
+            _require_table_columns(
+                conn,
+                table_name="runs",
+                required_columns=(
+                    "run_id",
+                    "session_id",
+                    "service_type",
+                    "scene_name",
+                    "state",
+                    "created_at",
+                    "started_at",
+                    "completed_at",
+                    "error_summary",
+                    "cancel_requested_at",
+                    "cancel_requested_reason",
+                    "cancel_reason",
+                    "owner_pid",
+                    "owner_process_start_time",
+                    "owner_boot_id",
+                    "metadata_json",
+                ),
+                db_path=self._db_path,
+            )
+            _require_table_columns(
+                conn,
+                table_name="permits",
+                required_columns=(
+                    "permit_id",
+                    "lane",
+                    "owner_pid",
+                    "owner_process_start_time",
+                    "owner_boot_id",
+                    "acquired_at",
+                ),
+                db_path=self._db_path,
+            )
         Log.verbose(f"HostStore schema 初始化完成: {self._db_path}", module=MODULE)
 
     def close(self) -> None:
@@ -308,6 +322,62 @@ class HostStore:
             self._local.conn = None
 
 
+class LegacyHostStoreAdmissionError(RuntimeError):
+    """旧 SQLite 写入入口拒绝已切换或未知版本的库。"""
+
+
+def _require_legacy_host_store_version(connection: sqlite3.Connection) -> None:
+    """在当前快照中校验原生旧库版本。
+
+    Args:
+        connection: 旧入口打开的 SQLite 连接。
+
+    Returns:
+        无。
+
+    Raises:
+        LegacyHostStoreAdmissionError: v3 需要其运行时所有者或版本未知。
+        sqlite3.Error: SQLite 无法读取版本。
+    """
+    version = connection.execute("PRAGMA main.user_version").fetchone()[0]
+    if version == HOST_STORE_USER_VERSION:
+        raise LegacyHostStoreAdmissionError(_V3_RUNTIME_BOUNDARY_INVALID)
+    if version != _LEGACY_USER_VERSION:
+        raise LegacyHostStoreAdmissionError(_MIGRATION_REQUIRED)
+
+
+def check_legacy_host_store_path(db_path: Path) -> None:
+    """在任何旧库打开或改写前只读检查现有文件。
+
+    Args:
+        db_path: 当前工作区配置指定的 HostStore 路径。
+
+    Returns:
+        无。文件缺席时继续原始初始化。
+
+    Raises:
+        LegacyHostStoreAdmissionError: 已有文件不属于当前旧入口。
+        HostStoreConnectionAdmissionDenied: 当前槽位正在维护。
+        sqlite3.Error: SQLite 无法只读打开或查询。
+    """
+    if os.name == "posix":
+        if not db_path.parent.exists():
+            return
+        scope = resolve_host_store_maintenance_scope(os.fspath(db_path), filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)
+        require_host_store_connection_admission(
+            scope=scope, request=HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+            trusted_admission_clock=None, trusted_internal_verifier=None,
+        )
+        exists = scope.database_state is HostStoreMaintenanceDatabaseStateV1.EXISTING
+        canonical_path = scope.canonical_db_path
+    else:
+        exists, canonical_path = db_path.exists(), db_path.absolute()
+    if exists:
+        uri = f"{canonical_path.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as reader:
+            _require_legacy_host_store_version(reader)
+
+
 def create_host_store_connection(db_path: Path) -> sqlite3.Connection:
     """创建一个配置好的 SQLite 连接。
 
@@ -319,22 +389,49 @@ def create_host_store_connection(db_path: Path) -> sqlite3.Connection:
         ``write_transaction`` 作为真源负责开启 / 提交 / 回滚。
 
     Raises:
+        LegacyHostStoreAdmissionError: 已切换或未知版本拒绝旧入口。
+        HostStoreMaintenancePersistenceError: 请求的数据库路径无法绑定到已验证的槽位。
+        HostStoreConnectionAdmissionDenied: 当前槽位正在维护或身份已漂移。
         sqlite3.Error: SQLite 建连或 PRAGMA 配置失败时抛出。
     """
+    if not isinstance(db_path, Path):
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_TYPE_INVALID", scope_sha256=None, path=None,
+        )
+    try:
+        db_path_text = os.fspath(db_path)
+    except TypeError:
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING", scope_sha256=None, path=None,
+        ) from None
+    if type(db_path_text) is not str:
+        raise HostStoreMaintenancePersistenceError(
+            "HOST_STORE_MAINTENANCE_SCOPE_INVALID", detail_code="PATH_FSPATH_NON_STRING", scope_sha256=None, path=None,
+        )
+    if os.name == "posix":
+        scope = resolve_host_store_maintenance_scope(db_path_text, filesystem_limits=HOST_STORE_FILESYSTEM_LIMITS_V1)
+        require_host_store_connection_admission(
+            scope=scope, request=HOST_STORE_OFFICIAL_LEGACY_ADMISSION_V1,
+            trusted_admission_clock=None, trusted_internal_verifier=None,
+        )
+        db_path_text = os.fspath(scope.canonical_db_path)
     conn = sqlite3.connect(
-        str(db_path),
+        db_path_text,
         timeout=_SQLITE_LOCK_TIMEOUT_SEC,
         check_same_thread=False,  # per-thread 模式下由 threading.local 保证线程安全
         isolation_level=None,  # autocommit；写事务统一经 write_transaction 显式开启
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA journal_mode={_SQLITE_JOURNAL_MODE}")
-    # WAL + FULL：锁竞争的根因已经由 `write_transaction`(BEGIN IMMEDIATE) 承担，
-    # 同步级别保持 FULL 以守住宿主真源（runs / pending_conversation_turns /
-    # reply_outbox / sessions）在崩溃/掉电后的持久化语义，不借放松 fsync 来换并发。
-    conn.execute(f"PRAGMA synchronous={_SQLITE_SYNCHRONOUS_MODE}")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+    try:
+        _require_legacy_host_store_version(conn)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA journal_mode={_SQLITE_JOURNAL_MODE}")
+        # 写事务通过 BEGIN IMMEDIATE 排队，同时保留 FULL 的落盘语义。
+        conn.execute(f"PRAGMA synchronous={_SQLITE_SYNCHRONOUS_MODE}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -365,6 +462,7 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
         None。调用方在 ``with`` 块内执行任意写语句，块结束时自动提交。
 
     Raises:
+        LegacyHostStoreAdmissionError: 取得写锁时发现库已经切换。
         sqlite3.Error: ``BEGIN IMMEDIATE`` / ``COMMIT`` / ``ROLLBACK`` 本身
             抛出的 SQLite 异常（``COMMIT`` 失败时已经先触发 ``ROLLBACK``）。
         BaseException: 事务体中出现的任何异常将触发回滚后原样再抛出。
@@ -372,6 +470,7 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        _require_legacy_host_store_version(conn)
         yield
     except BaseException:
         try:
@@ -406,11 +505,8 @@ def _ensure_runs_cancel_intent_columns(conn: sqlite3.Connection) -> None:
         missing_ddl.append("ALTER TABLE runs ADD COLUMN cancel_requested_reason TEXT")
     if "cancel_reason" not in columns:
         missing_ddl.append("ALTER TABLE runs ADD COLUMN cancel_reason TEXT")
-    if not missing_ddl:
-        return
-    with write_transaction(conn):
-        for ddl in missing_ddl:
-            conn.execute(ddl)
+    for ddl in missing_ddl:
+        conn.execute(ddl)
 
 
 def _require_table_columns(

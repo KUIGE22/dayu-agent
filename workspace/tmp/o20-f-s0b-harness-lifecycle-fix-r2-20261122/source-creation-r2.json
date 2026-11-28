@@ -1,0 +1,159 @@
+{
+  "kind": "S0b-M01-r2-first-source-materialization",
+  "source_prebody_observations": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/lifecycle_controller_r2.py",
+      "post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106368436,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795356153165583624,
+        "ctime_ns": 1795356153165664207,
+        "flags": 64
+      },
+      "actual_method": "exclusive OEXCL NOFOLLOW checks size0/flags0or64 then native64 before returning; no body before this snapshot"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/test_lifecycle_r2.py",
+      "post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106368437,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795356153165866417,
+        "ctime_ns": 1795356153165914792,
+        "flags": 64
+      },
+      "actual_method": "exclusive OEXCL NOFOLLOW checks size0/flags0or64 then native64 before returning; no body before this snapshot"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+      "post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106368438,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795356153166081543,
+        "ctime_ns": 1795356153166127126,
+        "flags": 64
+      },
+      "actual_method": "exclusive OEXCL NOFOLLOW checks size0/flags0or64 then native64 before returning; no body before this snapshot"
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/focused_runner_r2.py",
+      "post_exclusive_before_any_body": {
+        "dev": 16777232,
+        "ino": 106368439,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33152,
+        "nlink": 1,
+        "size": 0,
+        "mtime_ns": 1795356153166270461,
+        "ctime_ns": 1795356153166313336,
+        "flags": 64
+      },
+      "actual_method": "exclusive OEXCL NOFOLLOW checks size0/flags0or64 then native64 before returning; no body before this snapshot"
+    }
+  ],
+  "source_final": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/lifecycle_controller_r2.py",
+      "byte_count": 23059,
+      "sha256": "e9e581291588f8a84c184e3cd84402d4dd2b559140862f2e26a372cdecf36abc",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106368436,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 23059,
+        "mtime_ns": 1795356153165697333,
+        "ctime_ns": 1795356153165709666,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/test_lifecycle_r2.py",
+      "byte_count": 13596,
+      "sha256": "6aefc5b7beb357b807af8d562fac9a8716c8a67f5d2c1e5e03451219d85204b7",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106368437,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 13596,
+        "mtime_ns": 1795356153165943542,
+        "ctime_ns": 1795356153165953501,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/synthetic_child_r2.py",
+      "byte_count": 797,
+      "sha256": "b33c1a8de4a3f5f1bc1692770352f3c8762563a1df31a8e3dffaeb915127a892",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106368438,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 797,
+        "mtime_ns": 1795356153166145502,
+        "ctime_ns": 1795356153166154793,
+        "flags": 64
+      }
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/source-final/focused_runner_r2.py",
+      "byte_count": 7268,
+      "sha256": "0bd6a4b9d25792b0248683ff44a8bc6fa67f2490115f89f6982d1b932023586f",
+      "stat": {
+        "dev": 16777232,
+        "ino": 106368439,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 7268,
+        "mtime_ns": 1795356153166327628,
+        "ctime_ns": 1795356153166336794,
+        "flags": 64
+      }
+    }
+  ],
+  "working_terminal": {
+    "path": "/Users/wsk/Documents/ChatGPT/\u6295\u8d44agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/workspace/tmp/o20-f-s0b-harness-lifecycle-fix-r2-20261122/working-validation-4/terminal.json",
+    "byte_count": 22340,
+    "sha256": "8f635c35beee87cb4edbc97f8a4e8a643efe7216678770709a4b1e1b938ef0e7",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106368246,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 22340,
+      "mtime_ns": 1795356055284999770,
+      "ctime_ns": 1795356055285007728,
+      "flags": 64
+    }
+  },
+  "initial_native_branch_not_fabricated_from_final_flags": true,
+  "one_final_materialization": true,
+  "source_metadata_or_product_mutations": false
+}

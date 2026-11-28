@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+from dayu.fins.domain.document_models import ProcessedHandle
+from dayu.fins.domain.enums import SourceKind
+from dayu.fins.domain.processed_snapshot import SnapshotStoredFile
+from dayu.fins.domain.file_history import NativeHistoryError
+from tests.fins.storage_testkit import build_snapshot_publication_fixture
+
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
 from dayu.engine.processors.processor_registry import ProcessorRegistry
-from dayu.fins.domain.enums import SourceKind
 from dayu.fins.pipelines import cn_pipeline as module
-from dayu.fins.pipelines.tool_snapshot_export import TOOL_SNAPSHOT_META_FILE_NAME
+from dayu.fins.domain.file_metadata import PROCESSED_META_FILENAME
 
 
 @pytest.mark.unit
@@ -33,20 +39,26 @@ def test_cn_pipeline_wrappers_and_process_branches(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(module, "_run_async_pipeline_sync", lambda coro: {"status": "ok"})
     monkeypatch.setattr(module, "_collect_upload_result_from_events", lambda stream, stream_name: "coro")
 
-    assert pipeline.upload_filing(
-        ticker="000001",
-        action="create",
-        files=[],
-        fiscal_year=2025,
-        fiscal_period="FY",
-    )["status"] == "ok"
-    assert pipeline.upload_material(
-        ticker="000001",
-        action="create",
-        form_type="MATERIAL_OTHER",
-        material_name="Deck",
-        files=[],
-    )["status"] == "ok"
+    assert (
+        pipeline.upload_filing(
+            ticker="000001",
+            action="create",
+            files=[],
+            fiscal_year=2025,
+            fiscal_period="FY",
+        )["status"]
+        == "ok"
+    )
+    assert (
+        pipeline.upload_material(
+            ticker="000001",
+            action="create",
+            form_type="MATERIAL_OTHER",
+            material_name="Deck",
+            files=[],
+        )["status"]
+        == "ok"
+    )
 
     monkeypatch.setattr(module, "_log_process_document_result_common", lambda **kwargs: None)
     meta_by_document_id: dict[str, dict[str, Any]] = {
@@ -101,7 +113,17 @@ def test_cn_pipeline_wrappers_and_process_branches(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.unit
 def test_cn_pipeline_snapshot_skip_and_cleanup_helpers(tmp_path: Path) -> None:
-    """覆盖 snapshot 版本判定、目录匹配、清理与 meta 读取分支。"""
+    """覆盖 snapshot 版本判定、目录匹配、清理与 meta 读取分支。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+
+    Returns:
+        无。
+
+    Raises:
+        AssertionError: 行为不满足断言时抛出。
+    """
 
     pipeline = module.CnPipeline(
         processor_registry=ProcessorRegistry(),
@@ -110,6 +132,8 @@ def test_cn_pipeline_snapshot_skip_and_cleanup_helpers(tmp_path: Path) -> None:
 
     base_source_meta = {"document_version": "v1", "source_fingerprint": "fp"}
     snapshot_meta = {
+        "files": [],
+        "file_history": {},
         "snapshot_schema_version": module.TOOL_SNAPSHOT_SCHEMA_VERSION,
         "source_document_version": "v1",
         "source_fingerprint": "fp",
@@ -117,60 +141,88 @@ def test_cn_pipeline_snapshot_skip_and_cleanup_helpers(tmp_path: Path) -> None:
         "expected_parser_signature": "sig",
     }
 
-    assert pipeline._can_skip_snapshot_export(
-        source_meta=base_source_meta,
-        snapshot_meta=snapshot_meta,
-        overwrite=True,
-        expected_parser_signature="sig",
-        ci=False,
-        ticker="AAPL",
-        document_id="d1",
-    ) is False
+    assert (
+        pipeline._can_skip_snapshot_export(
+            source_meta=base_source_meta,
+            snapshot_meta=snapshot_meta,
+            overwrite=True,
+            expected_parser_signature="sig",
+            ci=False,
+            ticker="AAPL",
+            document_id="d1",
+        )
+        is False
+    )
 
-    assert pipeline._can_skip_snapshot_export(
-        source_meta=base_source_meta,
-        snapshot_meta={**snapshot_meta, "snapshot_schema_version": "bad"},
-        overwrite=False,
-        expected_parser_signature="sig",
-        ci=False,
-        ticker="AAPL",
-        document_id="d1",
-    ) is False
-    assert pipeline._can_skip_snapshot_export(
-        source_meta={"document_version": "v2", "source_fingerprint": "fp"},
-        snapshot_meta=snapshot_meta,
-        overwrite=False,
-        expected_parser_signature="sig",
-        ci=False,
-        ticker="AAPL",
-        document_id="d1",
-    ) is False
-    assert pipeline._can_skip_snapshot_export(
-        source_meta={"document_version": "v1", "source_fingerprint": "fp2"},
-        snapshot_meta=snapshot_meta,
-        overwrite=False,
-        expected_parser_signature="sig",
-        ci=False,
-        ticker="AAPL",
-        document_id="d1",
-    ) is False
-    assert pipeline._can_skip_snapshot_export(
-        source_meta=base_source_meta,
-        snapshot_meta={**snapshot_meta, "expected_parser_signature": "other"},
-        overwrite=False,
-        expected_parser_signature="sig",
-        ci=False,
-        ticker="AAPL",
-        document_id="d1",
-    ) is False
+    assert (
+        pipeline._can_skip_snapshot_export(
+            source_meta=base_source_meta,
+            snapshot_meta={"files": [], "file_history": {}, **snapshot_meta, "snapshot_schema_version": "bad"},
+            overwrite=False,
+            expected_parser_signature="sig",
+            ci=False,
+            ticker="AAPL",
+            document_id="d1",
+        )
+        is False
+    )
+    assert (
+        pipeline._can_skip_snapshot_export(
+            source_meta={"document_version": "v2", "source_fingerprint": "fp"},
+            snapshot_meta=snapshot_meta,
+            overwrite=False,
+            expected_parser_signature="sig",
+            ci=False,
+            ticker="AAPL",
+            document_id="d1",
+        )
+        is False
+    )
+    assert (
+        pipeline._can_skip_snapshot_export(
+            source_meta={"document_version": "v1", "source_fingerprint": "fp2"},
+            snapshot_meta=snapshot_meta,
+            overwrite=False,
+            expected_parser_signature="sig",
+            ci=False,
+            ticker="AAPL",
+            document_id="d1",
+        )
+        is False
+    )
+    assert (
+        pipeline._can_skip_snapshot_export(
+            source_meta=base_source_meta,
+            snapshot_meta={**snapshot_meta, "expected_parser_signature": "other"},
+            overwrite=False,
+            expected_parser_signature="sig",
+            ci=False,
+            ticker="AAPL",
+            document_id="d1",
+        )
+        is False
+    )
 
     snapshot_dir = tmp_path / "portfolio" / "AAPL" / "processed" / "d1"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     assert pipeline._match_snapshot_files(ticker="AAPL", document_id="d1", ci=False) is False
 
     expected_files = module.build_snapshot_file_names(ci=False)
-    for name in expected_files:
-        (snapshot_dir / name).write_text("{}", encoding="utf-8")
+    files: list[SnapshotStoredFile] = []
+    handle = ProcessedHandle("AAPL", "d1")
+    for name in expected_files[:-1]:
+        files.append(SnapshotStoredFile(name, pipeline._blob_repository.store_file(handle, name, BytesIO(b"{}"))))
+    pipeline._processed_repository.publish_processed_snapshot(
+        build_snapshot_publication_fixture(
+            ticker="AAPL",
+            document_id="d1",
+            source_kind=SourceKind.FILING,
+            market="CN",
+            form_type="10-K",
+            ci=False,
+            files=tuple(files),
+        )
+    )
     assert pipeline._match_snapshot_files(ticker="AAPL", document_id="d1", ci=False) is True
 
     (snapshot_dir / "nested").mkdir()
@@ -188,8 +240,10 @@ def test_cn_pipeline_snapshot_skip_and_cleanup_helpers(tmp_path: Path) -> None:
     assert not nested_dir.exists()
     assert not extra_file.exists()
 
-    meta_path = snapshot_dir / TOOL_SNAPSHOT_META_FILE_NAME
+    meta_path = snapshot_dir / PROCESSED_META_FILENAME
     meta_path.write_text("not-json", encoding="utf-8")
-    assert pipeline._safe_read_snapshot_meta(ticker="AAPL", document_id="d1") is None
+    with pytest.raises(NativeHistoryError):
+        pipeline._safe_read_snapshot_meta(ticker="AAPL", document_id="d1")
     meta_path.write_text("[]", encoding="utf-8")
-    assert pipeline._safe_read_snapshot_meta(ticker="AAPL", document_id="d1") is None
+    with pytest.raises(NativeHistoryError):
+        pipeline._safe_read_snapshot_meta(ticker="AAPL", document_id="d1")

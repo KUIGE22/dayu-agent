@@ -1,0 +1,302 @@
+{
+  "kind": "O20_CANONICAL_F_PLAN_M01_M02_FIX_R2_ACTUAL_INPUTS",
+  "created_utc": "2026-11-22T17:26:50.955930+00:00",
+  "read_count": 9,
+  "inputs": [
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-canonical-F-plan-M01-M02-fix-go.json",
+      "bytes": 2315,
+      "sha256": "d547611f83cfb844765a3a4ed55b500eb54b978397b8dba7ab2ebca955ead8a3",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106445043,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 2315,
+        "mtime_ns": 1795367731392823259,
+        "ctime_ns": 1795367731392834300
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-review-r1.md",
+      "bytes": 10955,
+      "sha256": "c9387bbdee166827fd6fa6c6d4909c292a3e549888c3cea33d264d41d3f30fdf",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106444721,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 10955,
+        "mtime_ns": 1795367427887316452,
+        "ctime_ns": 1795367427887332119
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1/plan-r1.md",
+      "bytes": 30662,
+      "sha256": "4fecca3627b483472967f236a68a4eff8dfdd7fdee3f9f6edb5aa0b3c2dc8813",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106444138,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 30662,
+        "mtime_ns": 1795366973798626085,
+        "ctime_ns": 1795366973798637461
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1/actual-inputs-r1.json",
+      "bytes": 121333,
+      "sha256": "bdf74d0e7244a8ad421e48c795edad31a9438b02dd3490e8de1750b7177508fd",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106444137,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 121333,
+        "mtime_ns": 1795366973798259622,
+        "ctime_ns": 1795366973798273372
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-canonical-F-pure-decoder-plan-go.json",
+      "bytes": 3073,
+      "sha256": "f7351bfb85bb3598390287d8d11db57204d003e981bfd53c889e664471d48f8a",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106440885,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 3073,
+        "mtime_ns": 1795365868574847368,
+        "ctime_ns": 1795365868574858994
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-O20-pure-F-original-codec-access-plan-addendum.json",
+      "bytes": 2520,
+      "sha256": "74832d9a5a19435804fe8cc1e30030b111ea3316b01dcbd017d65c6365072ad8",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106442350,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33060,
+        "nlink": 1,
+        "size": 2520,
+        "mtime_ns": 1795366509430342257,
+        "ctime_ns": 1795366509430352924
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/packaging/host_store_v3/runtime_broker_handlers.py",
+      "bytes": 414010,
+      "sha256": "fd602c3113c53d3bee326647c9e8d5978cd52a926f5cc90567de4974f78514d7",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106259564,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33188,
+        "nlink": 1,
+        "size": 414010,
+        "mtime_ns": 1795352310298579729,
+        "ctime_ns": 1795352311481944291
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/host/host_store_v3_operation_contracts.py",
+      "bytes": 167199,
+      "sha256": "8b8917882a9155b8113ea701595c23d265762b44ee999d4575f471be6c4d047d",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106259355,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33188,
+        "nlink": 1,
+        "size": 167199,
+        "mtime_ns": 1795352310133972968,
+        "ctime_ns": 1795352311046722878
+      },
+      "flags": 64
+    },
+    {
+      "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122/dayu/contracts/agent_execution.py",
+      "bytes": 215091,
+      "sha256": "6998e84de0673fb6020852df387536954254b608ef2ed0b279eded91a6b32d45",
+      "stat9": {
+        "dev": 16777232,
+        "ino": 106259055,
+        "uid": 501,
+        "gid": 20,
+        "mode": 33188,
+        "nlink": 1,
+        "size": 215091,
+        "mtime_ns": 1795352310049627307,
+        "ctime_ns": 1795352310414689545
+      },
+      "flags": 64
+    }
+  ],
+  "baseline": {
+    "worktree": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Independent-F-S0b-worktree-20261122",
+    "HEAD": "19ce80b5a54b8054c483b57830df96cf85c5bf42",
+    "tree": "778312f051b8270eaf2e13d0b2f408296344ccd4",
+    "porcelain": "",
+    "git_optional_locks": false
+  },
+  "R1_172_input_index": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1/actual-inputs-r1.json",
+    "bytes": 121333,
+    "sha256": "bdf74d0e7244a8ad421e48c795edad31a9438b02dd3490e8de1750b7177508fd",
+    "stat9": {
+      "dev": 16777232,
+      "ino": 106444137,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 121333,
+      "mtime_ns": 1795366973798259622,
+      "ctime_ns": 1795366973798273372
+    },
+    "flags": 64
+  },
+  "R1_full172_reobserved_this_fix": false,
+  "three_time_sources_equal_R1_fullstat9_flags_bytes_SHA": true,
+  "M01_relation": "issued <= NO_IO.committedUTC <= SEND.committedUTC < expiry",
+  "M01_future_resealed_vectors": [
+    [
+      "time-issued-minus-one",
+      200,
+      199,
+      201,
+      300,
+      "RELATION/no_io"
+    ],
+    [
+      "time-issued-equality",
+      200,
+      200,
+      201,
+      300,
+      "candidate"
+    ],
+    [
+      "time-expiry-equality",
+      200,
+      200,
+      300,
+      300,
+      "RELATION/send"
+    ],
+    [
+      "time-noio-after-send",
+      200,
+      201,
+      200,
+      300,
+      "RELATION/send"
+    ]
+  ],
+  "M02_stage_sets": {
+    "A_baseline": [
+      "F1",
+      "F2",
+      "F3",
+      "F4",
+      "F5",
+      "V",
+      "VT"
+    ],
+    "A_final": [
+      "F1",
+      "F2",
+      "F3",
+      "F4",
+      "F5",
+      "C",
+      "V",
+      "VT"
+    ],
+    "B_final": [
+      "F1",
+      "F2",
+      "F3",
+      "F4",
+      "F5",
+      "C",
+      "V",
+      "VT",
+      "D",
+      "DT"
+    ]
+  },
+  "M02_expected_actual_counts": [
+    7,
+    8,
+    10
+  ],
+  "B_entry_baseline": "accepted A8 exact pins and actual validation; not newly claimed baseline8 run",
+  "M02_pytest": [
+    [
+      "VT"
+    ],
+    [
+      "C",
+      "VT"
+    ],
+    [
+      "C",
+      "VT",
+      "DT"
+    ]
+  ],
+  "M02_coverage_sources": [
+    [
+      "V",
+      "VT"
+    ],
+    [
+      "C",
+      "V",
+      "VT"
+    ],
+    [
+      "C",
+      "V",
+      "VT",
+      "D",
+      "DT"
+    ]
+  ],
+  "each_line_and_branch_minimum": 80,
+  "excluded_lines": 0,
+  "strict_nonzero": "STOP, no suppression/scope expansion",
+  "old_R1_report_pins_unchanged": true,
+  "runtime_import_parser_tests_Host_DB_VM_peer_Clock_network_executed": false,
+  "worktree_index_commit_modified": false,
+  "G1_G2_G3_admitted": false,
+  "peer_STOP_preserved": true,
+  "whole_goal_complete": false,
+  "self_or_future_hash": false
+}

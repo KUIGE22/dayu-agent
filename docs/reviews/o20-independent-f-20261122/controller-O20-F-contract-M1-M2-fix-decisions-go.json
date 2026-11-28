@@ -1,0 +1,52 @@
+{
+  "allowed_new_files": [
+    "plan-r2.md",
+    "actual-inputs-r2.json",
+    "fix-r2.md"
+  ],
+  "created_utc": "2026-11-22T10:49:43.733327+00:00",
+  "creation": {
+    "fd": 4,
+    "flags_before_body": 64,
+    "initial_flags": 0,
+    "pid": 36479
+  },
+  "decisions": {
+    "M1": [
+      "Only a put invocation with all its own returned barriers can produce CREATED_CANDIDATE_DURABLE or EQUAL_CANDIDATE_DURABLE.",
+      "Readonly _read_candidate_v1 returns distinct OpaqueObservedCandidateV1 with exact read facts and literal COMPLETE_BYTES_OBSERVED, historical_completion UNKNOWN; no durable success or persisted completion marker invented.",
+      "Missing/incomplete/conflict remains bounded error/observation as explicitly specified; intact bytes never establish historical barrier return. Loader never fsync/repair/reput, nor grant PG/provider permission.",
+      "Enumerate link/unlink/second-parent-fsync/close/readback/ACK unknown cases and required assertions."
+    ],
+    "M2": [
+      "For candidate origin schema only, exact singleton item refs are JSON objects with exactly role(enum) and index(int rejecting bool), bound to declared item role/index. No raw path in ref.",
+      "Single refs install_item/admission_item/grant_item/bootstrap_item/delivery_item and definition.wrapper_item have fixed corresponding role; singleton index0 and wrapper index1..3.",
+      "Use plural host_install_items and history_items, each nonempty ordered arrays of exact refs, fixed role and continuous index0..n-1, matching all declared items of that role exactly.",
+      "Reject dangling/wrong-role/out-of-range/duplicate/omitted/extra/out-of-order references and noncanonical bytes. Declared-item coverage only; actual required Host/origin closure remains G2 unresolved, never self-certified by metadata.",
+      "Preserve canonical F/271796/12 fields/91B original bytes and original domain. Private new origin shape remains proposal pending review, not production authorization."
+    ]
+  },
+  "findings": {
+    "M1": "accepted",
+    "M2": "accepted"
+  },
+  "full_goal_complete": false,
+  "gate": "plan-fix-only",
+  "implementation_or_runtime_go": false,
+  "kind": "controller-O20-F-contract-review-M1-M2-accepted-fix-go",
+  "open_H_M_L": [
+    0,
+    2,
+    0
+  ],
+  "requirements": [
+    "Only new r2 documents, preserve all r1/review/baselines; all fullstat integers through Python direct JSON without floats/JS Number.",
+    "Update exact result types, schema, slices, tests, error/unknown semantics and fix status mapping.",
+    "Retain G1 trusted B2 delivery, G2 actual fixed origin/export closure ABI, G3 actual formal profile hard prerequisites.",
+    "Do not substitute framing-only success for complete F storage or overall goal; no implementation/runtime/PG/source qualification authority.",
+    "New docs OEXCL NOFOLLOW heldFD initialflags0/64 then64 beforebody,0444/fsyncfile+parent/independent readback.",
+    "No tests, pip, VM, SSH, source/peer/Clock qualification, code/schema/SQL mutation or source publication. Return paths/SHA then stop for independent re-review."
+  ],
+  "review_sha256": "7eee3aaaa57303c80b83e6efce4d815502ea7886cb91efa8ccd06c1019b73b0d",
+  "write_root": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-independent-f-contract-refinement-plan-r1"
+}

@@ -129,6 +129,9 @@ pip install -e ".[test,dev,browser,web]" -c constraints/lock-macos-arm64-py311.t
 - Linux 开发环境改用 `constraints/lock-linux-x64-py311.txt`
 - Windows 开发环境改用 `constraints/lock-windows-x64-py311.txt`
 - `web` extras 启用 `dayu-web`（streamlit）入口；不需要 Web UI 时可从 extras 列表中省略
+- durable platform 的 Python 客户端依赖已纳入基础安装：`redis>=8.1.0,<8.2.0`
+  与 `croniter>=6.2.4,<6.3.0`；production 运行还需要外部 PostgreSQL
+  与 Redis 服务，本仓库当前不提供 production Compose。
 
 #### 1.1.4 安装额外依赖
 
@@ -160,6 +163,20 @@ dayu-render --help
 dayu-web --help
 ```
 
+`dayu-host-store-v3` 提供 HostStore v3 P0 分发诊断，接受空参数并输出固定回执。
+
+```bash
+dayu-host-store-v3
+```
+
+```json
+{"disposition":"NOT_ACTIVATED","schema_name":"HOST_STORE_V3_P0_RUNTIME_BROKER_READBACK_V1","schema_version":1}
+```
+
+空参数退出码为 0。传入参数时，命令向标准错误输出
+`HOST_STORE_V3_P0_RUNTIME_NOT_ACTIVATED:ARGV`，退出码为 64。
+分发验收采用临时 wheel 环境，核对构建、安装、导入和入口回执。持久运行时安装与激活由后续部署单元验收。
+
 ### 1.3 初始化工作区与配置
 
 安装后运行一次 `init`，交互式完成配置复制、模型供应商选择和 API Key 设置：
@@ -185,9 +202,55 @@ dayu-cli init
 
 ```bash
 dayu-cli init --base ./my_workspace    # 指定工作区目录（默认 ./workspace）
-dayu-cli init --reset                  # 删除 .dayu / config / assets 后重新初始化
+dayu-cli init --reset                  # 清理普通状态并重建 config/assets，保留 Fins 历史与 writer 文件
 dayu-cli init --overwrite              # 覆盖已有配置
 ```
+
+#### 可选 PostgreSQL 身份与 O20 schema
+
+未设置 `DAYU_HUMAN_SESSION_VERIFIER_DSN` 时，init 保留原平台迁移路径。显式配置后，
+init 通过同一 Alembic 版本表升级到 `0009_human_sessions`；原八个 revision 和 F0 校验不变。
+`DAYU_PLATFORM_POSTGRES_DSN` 此时必须是同库 bootstrap 管理登录；verifier 必须使用独立的
+`dayu_human_session_verifier` 登录，不得复用 app、bootstrap、recovery 或 relay 身份。
+原 Q60、发布确认与应用授权前驱必须已安装，缺失时整体回滚；新建 verifier 不带密码，
+凭据签发、轮换和吊销由 deployment owner 负责。安装 schema 不会启用真人会话 UI。
+
+`DAYU_O20_PROFILE_SCHEMA` 接受 `DISABLED|B1|PREAL`，默认 `DISABLED`，禁用时不读取身份文件。
+`B1` 只供隔离测试安装，普通 init 拒绝。`PREAL` 要求 PostgreSQL 16.14 及既有前驱，且
+`DAYU_O20_PREAL_IDENTITY_FILE` 指向 owner 已签发、当前用户所有的私有普通 JSON 文件，
+仅含 `database_name`（字符串）、`system_identifier` 和 `database_oid`（正整数）。
+缺失、权限开放、链接、重复字段或实际身份失配均拒绝，不以运行时发现值代替预期身份。
+P-REAL 资源按固定字节安装，重复 init 核验实际函数源体、ACL/RLS 和触发器，不自动修复漂移。
+Host relay 独立使用 `DAYU_O20_HOST_RELAY_DSN`；代码不签发、不持久化其凭据。
+
+#### 旧 workspace 显式导入（`--import-existing-workspace`）
+
+把旧 filesystem workspace 中可证明的 company/security/source identity 与
+research bundle locator/hash 显式登记进 `dayu_platform`（仅 identity/locator
+桥接，不搬迁、删除、改写或复制任何 Host/Fins 原始字节）：
+
+```bash
+dayu-cli init --import-existing-workspace \
+  --base /path/to/legacy/workspace \
+  --import-manifest /path/to/legacy/workspace/operator.manifest.json \
+  --target-tenant-id 00000000-0000-0000-0000-000000000001
+```
+
+- `--import-manifest` 必填：strict operator manifest（schema_version=1、
+  migration_id=`legacy-workspace-import-v1`），显式补齐 legacy `CompanyMeta`
+  缺失的 MIC/currency/security type；manifest 与 bundle 必须位于
+  `--base` 指向的 source root 内。
+- `--target-tenant-id` 必填且当前只能为 default organization；`--reset` /
+  `--overwrite` 与 import mode 互斥。
+- import mode 是独立分支，不执行普通 init 的 mkdir/reset/copy config/
+  assets/legacy in-place migrations/provider prompt/API key 持久化/prewarm。
+- 前置要求：先完成 PostgreSQL 平台 schema 迁移（含 `0002_workspace_import`），
+  并配置 `DAYU_PLATFORM_*` production 环境变量；建议先备份 legacy workspace
+  与平台数据库。import 成功/精确 no-op 返回 0，失败返回 1 并输出稳定错误码
+  （`workspace_import_*`）。重复运行同一 manifest 为 exact no-op。
+- 不扫描任意目录、不启动 scheduler/Agent/LLM/网络/模型/Broker；运行时 legacy
+  root 解析与旧资料移动/删除由后续独立迁移工作承担，本命令只登记
+  `repository_key + relative_locator + hashes`。
 
 API Key 申请地址：
 - MIMO_PLAN_API_KEY / MIMO_PLAN_SG_API_KEY / MIMO_API_KEY：https://platform.xiaomimimo.com/#/console/api-keys
@@ -202,8 +265,11 @@ API Key 申请地址：
 - 海外用户选Mimo Token Plan SG。
 - 如需接入 OpenRouter 等聚合服务，可在 `init` 中选择”自定义 OpenAI 兼容 API”，填写 `CUSTOM_OPENAI_API_KEY`、Base URL、模型 ID 与最大上下文 tokens。
 - 本地 Ollama 模型和自定义 OpenAI 兼容 API 在 `init` 时会根据最大上下文 tokens 自动配置 `conversation_memory`（>= 100 万 tokens 扩大工作记忆上限，< 100 万收紧情景记忆预算）；Ollama 的 `write_chapter` 并发 lane 默认设为 2。
-- `--reset` 确认后会删除 `workspace/.dayu/`、`workspace/config/`、`workspace/assets/`，再按首次初始化流程重建；它比 `--overwrite` 更彻底，会一并清空运行时状态。
-- 升级 dayu 后若运行命令时看到 `HostStore 检测到旧版 SQLite schema 与当前实现不兼容` 报错，按提示处理：优先删除报错信息里 `db_path` 指向的数据库文件后重启（仅丢失 host 运行状态，保留 conversation 历史与 `run.json`）；如果不方便定位也可以直接跑 `dayu-cli init --reset` 完整重建工作区。
+- `--reset` 确认后会保留 `workspace/.dayu/` 根目录及其中的 Fins 历史、writer 锁和诊断文件，清理其余内部状态，再删除并重建 `workspace/config/` 与 `workspace/assets/`。执行前先停止使用该工作区的 CLI 运行时。当前重置支持 macOS/Linux 的 POSIX 本地文件系统；有活动 Fins 操作、恢复目录非空或保护路径异常时，会在删除任何目标前拒绝本次重置。
+- 升级后的 Fins 文件 metadata 若提示需要迁移，先停止该工作区的 CLI 运行时，再运行 `dayu-cli init`。init 会在工作区排他锁内为现有 source/rejected 清单补齐显式 `native_history: null`，为 processed body 清单补齐 `file_history` 空引用映射；已有合法引用和文件字节保持原样。有未完成恢复状态、非法清单或路径别名时迁移失败，修复后可重试；普通业务读取不会自动升级格式。此迁移不生成原生版本或历史记录。
+- 升级 dayu 后若运行命令时看到 `HostStore 检测到旧版 SQLite schema 与当前实现不兼容` 报错，按提示处理：优先删除报错信息里 `db_path` 指向的数据库文件后重启（仅丢失 host 运行状态，保留 conversation 历史与 `run.json`）；如果不方便定位，也可以先停止该工作区的 CLI 运行时，再用 `dayu-cli init --reset` 重建初始化产物并清理普通运行状态（保留 Fins 历史与 writer 文件）。
+- `HOST_STORE_WORKSPACE_OWNER_RUNTIME_BOUNDARY_INVALID` 表示旧入口遇到已切换的 v3 HostStore。此时普通启动和 `dayu-cli init --reset` 会拒绝打开该工作区的旧写入路径。
+- 在 macOS 和 Linux 上，HostStore 使用拥有者受控的绝对路径。工作区数据库的路径组件不得经过符号链接或可由其他用户写入的目录。维护标记存在时，普通启动和初始化会停止，保留工作区内容。
 - 联网搜索默认可走 `auto`，若配置了 Tavily / Serper，会优先使用对应 provider。
 - 若运行环境需要访问 `localhost`、私网 IP 或内网域名，可在 `workspace/config/run.json` 的 `web_tools_config.allow_private_network_url` 中显式打开内网访问开关。
 - 修改默认模型请参考 [8. 模型配置](#model-config)。
@@ -278,6 +344,8 @@ dayu-cli <subcommand> [参数]
 | `runs` | 列出运行记录（最终用户可无视） |
 | `cancel` | 取消运行中的 run（最终用户可无视） |
 | `host` | 宿主维护（清理孤儿运行/查看状态，最终用户可无视） |
+| `platform worker` | 运行单租户 durable job Worker（运维入口） |
+| `platform scheduler` | 运行单租户 durable schedule Scheduler（运维入口） |
 > 注：预处理命令仅供开发使用，最终用户可忽略。
 
 共享参数：
@@ -306,6 +374,193 @@ dayu-cli <subcommand> [参数]
 - `prompt`、`interactive`、`write` 还支持更多 Agent 运行参数，例如 `--tool-timeout-seconds`、`--max-iterations`、`--doc-limits-json`、`--fins-limits-json`；需要时可用 `dayu-cli <subcommand> --help` 查看完整列表。
 - 宿主管理命令同样支持 `--base` / `--config` / 日志参数；例如 `dayu-cli host --base ./workspace status`、`dayu-cli sessions --base ./workspace --source cli --scene interactive`、`dayu-cli conv --base ./workspace list`。
 - `interactive` 默认会续接本地绑定的同一个多轮会话；如果上一次回答还没完整回显到终端，重启 CLI 会先把那次回答补完，再进入新的输入循环。
+
+#### 2.1.1 Durable platform 进程
+
+`platform worker` 和 `platform scheduler` 是运维用的长运行进程。每个进程只服务一个由外部
+operator 已授权的 tenant，`--tenant-id` 必须是小写 canonical 且非全零的 UUID；CLI
+不提供默认 tenant，也不从 ticker、payload 或 Redis channel 推断 tenant。
+
+```bash
+dayu-cli platform worker \
+  --tenant-id 00000000-0000-0000-0000-000000000001 \
+  --worker-id worker_a
+
+dayu-cli platform scheduler \
+  --tenant-id 00000000-0000-0000-0000-000000000001 \
+  --scheduler-id scheduler_a
+```
+
+`--worker-id` / `--scheduler-id` 可省略，程序会生成不含 hostname 或 secret 的安全标签。
+`--base` / `--config` 与其它 CLI 命令一致。
+
+在已安装 v6 影子执行数据库入口的隔离环境，使用 `platform worker --queue shadow-execution --tenant-id <租户 UUID>`
+启动专用 Worker。省略 `--queue` 时领取普通作业。
+
+#### 从空库运行隔离研究续接
+
+在专用于合成数据的 PostgreSQL 16.14 实例中创建一个空数据库。从仓库根目录运行以下命令，
+将该库专用管理登录的 `postgresql+psycopg` DSN 通过环境提供给安装进程。
+`--archive-root` 指向历史 P1、C9 和 v6 固定 SQL 的共同父目录。仓库需含原 F0 ACL 提交
+`f8e93c30ad8716e1ac281d76a3e7086b0f814558`。安装器会核对原 SQL 的 SHA-256，
+在同一事务内安装原生依赖和 O30/O34 研究入口，并在提交后输出有序 SQL 的 SHA-256。
+
+```bash
+export DAYU_SHADOW_RESEARCH_INSTALL_DSN='<空库专用管理 DSN>'
+python -m utils.install_shadow_research_staging \
+  --database dayu_shadow_research --archive-root /path/to/archive-root
+unset DAYU_SHADOW_RESEARCH_INSTALL_DSN
+```
+
+为应用与 SYSTEM 各建一个独立的受限 PostgreSQL 登录。应用登录设为 `NOINHERIT`，取得
+`dayu_platform_app` 成员资格时使用 `WITH INHERIT FALSE, SET TRUE, ADMIN FALSE`。SYSTEM 登录继承
+`dayu_platform_system_executor`，使用 `WITH INHERIT TRUE, SET FALSE, ADMIN FALSE`。两条 DSN
+使用同一 PostgreSQL 主机、端口和数据库名。使用已在隔离库准备好的合成租户启动 Worker，
+由 Worker 从已提交的 O01 自动发现并处理研究续接。
+
+```bash
+export DAYU_PLATFORM_ENABLED=1
+export DAYU_PLATFORM_PROFILE=integration
+export DAYU_PLATFORM_POSTGRES_DSN='<应用登录 DSN>'
+export DAYU_SHADOW_RESEARCH_SYSTEM_DSN='<受限 SYSTEM 登录 DSN>'
+dayu-cli platform worker --queue shadow-research --tenant-id "$SHADOW_TENANT_ID"
+```
+
+#### 安装 O16 前置发布
+
+在已运行 `utils.install_shadow_research_staging` 的专用 PostgreSQL 16.14 库中，使用该库的独立
+安装登录和相同原 SQL 归档父目录。该命令安装 Genesis8、原 W01/QP 发布与 C13 前置守卫。
+
+```bash
+export DAYU_SHADOW_O16_PREREQUISITE_INSTALL_DSN='<同一专用库的安装 DSN>'
+python -B -m utils.install_shadow_o16_prerequisites \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root"
+unset DAYU_SHADOW_O16_PREREQUISITE_INSTALL_DSN
+```
+
+通过后输出有序安装 SQL 的 SHA-256。同一完整安装可按同命令只读复核。发布合成 W01 和 QP
+仍由原独立审批登录及 SYSTEM 例程完成。此安装只负责前置组件，首次 R21 审批与三臂 O16 发布需另行接入。
+
+#### 安装并执行 R21 审批
+
+在同一专用 PostgreSQL 库已通过 P1 后，准备一个活跃的合成租户及两个独立的非特权数据库登录。
+初装为审核者与后续运行者分别绑定租户。成功输出 `SHADOW_R21_APPROVAL_INSTALLED` 和实际安装
+的两项原 R21 SQL 及授权 SQL 的有序摘要。完整同版用同一参数只读复核。
+
+```bash
+export DAYU_SHADOW_O16_COHORT_INSTALL_DSN='<同一专用库的安装 DSN>'
+python -B -m utils.install_shadow_o16_cohort \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID" --r21-reviewer "$R21_REVIEWER" --o16-runner "$O16_RUNNER"
+unset DAYU_SHADOW_O16_COHORT_INSTALL_DSN
+```
+
+在真实 W01/QP 与合成 Q12 已持久化后，审核者使用专用登录和三项独立核对的摘要审批实际 Q06 估值。
+
+```bash
+export DAYU_SHADOW_R21_REVIEW_DSN='<该合成租户审核者的受限 DSN>'
+python -B -m dayu.investment.storage.postgres_shadow_o16 approve-mark \
+  --tenant-id "$SHADOW_TENANT_ID" --unit-id "$Q12_UNIT_ID" \
+  --unit-version "$Q12_UNIT_VERSION" --unit-sha256 "$Q12_UNIT_SHA256" \
+  --content-sha256 "$R21_VALUES_SHA256" --market-bytes-sha256 "$R21_MARKET_SHA256" \
+  --source-roster-sha256 "$R21_ROSTER_SHA256"
+unset DAYU_SHADOW_R21_REVIEW_DSN
+```
+
+审批 Q03 前收盘时，使用 `approve-reference` 及实际 Q03 manifest 摘要。合格单元需要同范围的
+`--decision-slot-id`，原不合格缺价且原覆盖证据完整时省略该参数。成功返回实际已提交的父键、摘要和批准时刻。
+此入口可审批 R21。三臂材料化由同一合成库的 O16 专用运行登录执行。
+
+#### 安装并发布 Q0 成交配置
+
+在同一个专用合成库确有一批持久 R21 审批后，使用原部署管理登录及单独预配的发行者登录。
+初装会启用原请求绑定，须在该库尚无原 v6 请求时运行。安装与审批使用
+`DAYU_SHADOW_O16_Q0_OWNER_DSN`，原发行与激活使用独立的 `DAYU_SHADOW_O16_Q0_PUBLISH_DSN`。
+
+```bash
+python -B -m utils.install_shadow_o16_q0_owner install \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID" --publisher "$Q0_PUBLISHER"
+```
+
+使用同模块的 `approve-release` 和 `publish`，分别以对应的专用登录传入数据库、租户、
+`--artifact-id`、`--artifact-version` 和 `--config-file`。按已发布配置的真实来源闭包，
+以原部署身份运行 `approve-source`，指定 `--rule-version`、`--config-version`、
+`--source-file` 和 `--inline-sha256`。然后由发行者运行 `activate`。首次激活省略三个
+`--expected-*` 参数，之后传入实际当前规则、配置和行版本。各命令仅返回已提交的安全摘要。
+激活后新原请求会绑定该版本，历史请求继续使用初次绑定的配置。
+
+#### 发布三臂 O16 基线
+
+使用已安装 R21、已启用原 Q0 配置且来源审批完整的专用合成库。
+安装通过原部署管理登录，运行通过 R21 安装时绑定的独立 O16 运行登录。
+
+```bash
+export DAYU_SHADOW_O16_RUNTIME_INSTALL_DSN='<专用合成库部署 DSN>'
+python -B -m utils.install_shadow_o16_runtime \
+  --database dayu_shadow_research --archive-root "/path/to/archive-root" \
+  --tenant-id "$SHADOW_TENANT_ID"
+unset DAYU_SHADOW_O16_RUNTIME_INSTALL_DSN
+```
+
+成功输出 `SHADOW_O16_RUNTIME_INSTALLED` 及装配来源摘要，覆盖固定 SQL 执行顺序和原 G02 编码变换。同版重入只读复核。
+用已有的已批准实验和 C13 批次执行三臂发布。
+
+```bash
+export DAYU_SHADOW_O16_RUNTIME_DSN='<已绑定的 O16 运行登录 DSN>'
+python -B -m dayu.investment.storage.postgres_shadow_o16 materialize \
+  --database dayu_shadow_research --tenant-id "$SHADOW_TENANT_ID" \
+  --experiment-id "$EXPERIMENT_ID" --experiment-version "$EXPERIMENT_VERSION" \
+  --experiment-config-sha256 "$EXPERIMENT_CONFIG_SHA256" \
+  --decision-batch-id "$DECISION_BATCH_ID" --decision-batch-version "$DECISION_BATCH_VERSION" \
+  --decision-batch-sha256 "$DECISION_BATCH_SHA256"
+unset DAYU_SHADOW_O16_RUNTIME_DSN
+```
+
+成功返回经新物理只读事务核实的 `FOUND` JSON，含原三臂 Q22/Q23 标识、动作和两份 Q02 摘要。
+用相同参数把 `materialize` 换为 `read` 可独立核对已持久结果。读取未发布的合法批次时返回
+`ABSENT`，发现持久完整性冲突时返回 `CONFLICT`。
+
+#### 运行隔离影子结算
+
+使用同一隔离库的 `DAYU_PLATFORM_ENABLED=1`、`DAYU_PLATFORM_PROFILE=integration` 和
+`DAYU_PLATFORM_POSTGRES_DSN`。数据库需已安装原 O15 结算入口及对应的影子执行写入例程。
+如需让 Worker 自动处理待结算的合成 T+1 义务，将同一数据库的独立受限 SYSTEM 登录
+DSN 放在 `DAYU_SHADOW_SETTLEMENT_SYSTEM_DSN`。Worker 先用应用登录按义务身份入队，
+再用 SYSTEM 登录独立确认。没有配置该变量时，Worker 领取并完成已由 SYSTEM 确认的到期 Job。
+
+```bash
+dayu-cli platform worker --queue shadow-settlement --tenant-id "$SHADOW_TENANT_ID"
+```
+
+#### Production 进程
+
+production 模式需在进程启动前设置：
+
+```bash
+export DAYU_PLATFORM_ENABLED=1
+export DAYU_PLATFORM_PROFILE=production
+export DAYU_PLATFORM_POSTGRES_DSN='<postgresql-dsn>'
+export DAYU_PLATFORM_OBJECT_STORAGE='<object-storage-config>'
+export DAYU_PLATFORM_REDIS_URL='<redis-url-without-query-or-fragment>'
+export DAYU_PLATFORM_AUTH_KEY='<auth-key>'
+```
+
+production 必须先通过 Redis package/config/ping 准入，然后才创建 PostgreSQL、Host 和
+workspace 副作用；此时为 `REDIS` admission / event-assisted 模式。测试与本地 durable
+integration 可显式使用 `DAYU_PLATFORM_PROFILE=integration`，但该 profile 只允许
+`DAYU_PLATFORM_POSTGRES_DSN`，不得设置 object storage、Redis 或 auth；它是
+`POSTGRES_ONLY` admission / 纯 PG polling 模式。
+
+PostgreSQL 是 job、attempt、lease、receipt、schedule、cursor 和 occurrence 的持久化真源。Redis
+只发送 tenant-scoped wake-up hint；hint 丢失、重复、乱序或暂时断线都不会替代 PG
+claim 与 fencing。第一个 `SIGINT` / `SIGTERM` 关闭 intake 并进入 cooperative drain；第二个
+信号使进程以非零码 hard stop，不伪造业务终态，未完成 lease 由过期恢复接管。
+
+当前交付 generic Scheduler/Worker、durable 队列基础设施与 exact-one production Source Sync
+handler；production execution registry 仍无 research/Agent/Broker handler，启动期会构造并发布 platform
+production composition。本仓库当前不提供 production Compose，也不会自动调用真实 provider、模型、Broker
+或执行真实交易。production Compose 仅指部署编排文件，platform production composition 仅指平台装配。
 
 ### 2.2 Web 入口（Streamlit）
 
@@ -1727,6 +1982,20 @@ dayu-cli process --ticker AAPL --ci --document-id fil_001 --document-id fil_002
 - 快照会写入 `workspace/portfolio/{ticker}/processed`。
 - 传入 `--document-id` 时，只会重建这些文档的快照；不会清空同一 ticker 下其它 processed 结果。
 
+### 3.8 投资 Agent 实战验收（opt-in）
+
+把下载、价格 material 导入、预处理、双模型写作、研究工件物化与 monitoring/source-map 校验在同一个 AAPL 运行中闭合，并生成可复核的 acceptance receipt。完整 operator runbook 见 [docs/acceptance/investment-agent-aapl.md](docs/acceptance/investment-agent-aapl.md)。
+
+确定性验收（默认，CI 可运行，不联网、不调用模型）：
+
+```bash
+python -m utils.investment_agent_acceptance verify \
+  --fixture tests/fixtures/investment_agent/aapl_acceptance \
+  --json
+```
+
+Live 验收是 opt-in：必须先 `prepare`（固定 as-of、预算、wall-clock、run root 与显式 price snapshot），人工核对 plan/fingerprint 后 `run`，planned 阶段全部通过且人工复核仍未填写时以 `PENDING_MANUAL_REVIEW`/exit 3 交还 operator；人工完整填写 `quality-review.json` 后运行独立 `verify --plan --fingerprint --json` 得到 `PASS`/`FAIL`。live 涉及 SEC 下载与付费模型调用，**绝不进入 CI**，执行前必须取得本次费用/模型/数据来源授权。三个子命令都必须显式传 `--json`。
+
 ## 4. 自动写作详解
 
 `write` 命令怎么用，在前面已经说明清楚。  
@@ -2297,6 +2566,7 @@ dayu-render workspace/draft/AAPL/AAPL_qual_report.md report.html
 - Engine 包开发手册：[dayu/engine/README.md](dayu/engine/README.md)
 - Fins 包开发手册：[dayu/fins/README.md](dayu/fins/README.md)
 - 配置说明手册：[dayu/config/README.md](dayu/config/README.md)
+- 投资 Agent 实战验收 runbook：[docs/acceptance/investment-agent-aapl.md](docs/acceptance/investment-agent-aapl.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 10. 开源与许可证

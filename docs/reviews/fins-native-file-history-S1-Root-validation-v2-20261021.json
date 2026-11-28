@@ -1,0 +1,97 @@
+{
+  "schema": "dayu.root-validation",
+  "version": 2,
+  "created_at": "2026-10-20T21:13:32.820361+00:00",
+  "slice": "S1",
+  "fix_artifact_sha256": "27358c2b8e51dd9ca3234a427c74df267bb230ebef359907eb35be4a87ea22a1",
+  "tests": {
+    "passed": 142,
+    "exit_code": 0,
+    "seconds": 2.22,
+    "argv": [
+      ".venv/bin/python",
+      "-m",
+      "pytest",
+      "tests/fins/test_native_file_history_models.py",
+      "tests/fins/test_native_file_history_records.py",
+      "--noconftest",
+      "-q",
+      "-o",
+      "addopts=",
+      "-p",
+      "no:cacheprovider",
+      "--cov=dayu/fins/domain",
+      "--cov=dayu/fins/storage",
+      "--cov-config=/dev/null",
+      "--cov-branch",
+      "--cov-report=json:/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix1.json"
+    ],
+    "environment": {
+      "COVERAGE_FILE": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix1.data"
+    }
+  },
+  "pyright": {
+    "errors": 0,
+    "warnings": 0,
+    "informations": 0,
+    "scope": "same exact5 files; --pythonpath .venv/bin/python"
+  },
+  "coverage": {
+    "json": "/Users/wsk/workspace/dayu-agent/workspace/tmp/native-history-S1-Root-q2ln6bgk/coverage-fix1.json",
+    "sha256": "a7e368d9fac65a67720b4d78ba7dc97cc7f1cc5758c799a009d53464c8448ec7",
+    "summaries": {
+      "dayu/fins/domain/file_history.py": {
+        "covered_lines": 669,
+        "num_statements": 791,
+        "percent_covered": 80.63410454155955,
+        "percent_covered_display": "81",
+        "missing_lines": 122,
+        "excluded_lines": 0,
+        "percent_statements_covered": 84.57648546144121,
+        "percent_statements_covered_display": "85",
+        "num_branches": 376,
+        "num_partial_branches": 96,
+        "covered_branches": 272,
+        "missing_branches": 104,
+        "percent_branches_covered": 72.34042553191489,
+        "percent_branches_covered_display": "72"
+      },
+      "dayu/fins/storage/native_history_settings.py": {
+        "covered_lines": 77,
+        "num_statements": 86,
+        "percent_covered": 87.93103448275862,
+        "percent_covered_display": "88",
+        "missing_lines": 9,
+        "excluded_lines": 0,
+        "percent_statements_covered": 89.53488372093024,
+        "percent_statements_covered_display": "90",
+        "num_branches": 30,
+        "num_partial_branches": 5,
+        "covered_branches": 25,
+        "missing_branches": 5,
+        "percent_branches_covered": 83.33333333333333,
+        "percent_branches_covered_display": "83"
+      },
+      "dayu/fins/storage/native_history_records.py": {
+        "covered_lines": 250,
+        "num_statements": 260,
+        "percent_covered": 94.20731707317073,
+        "percent_covered_display": "94",
+        "missing_lines": 10,
+        "excluded_lines": 0,
+        "percent_statements_covered": 96.15384615384616,
+        "percent_statements_covered_display": "96",
+        "num_branches": 68,
+        "num_partial_branches": 9,
+        "covered_branches": 59,
+        "missing_branches": 9,
+        "percent_branches_covered": 86.76470588235294,
+        "percent_branches_covered_display": "87"
+      }
+    },
+    "gate_pass": true
+  },
+  "S1_accepted": false,
+  "reason": "code re-review has remaining findings; tests/type/coverage do not supersede them",
+  "default_coverage_unchanged": true
+}

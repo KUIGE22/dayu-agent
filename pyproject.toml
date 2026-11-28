@@ -34,8 +34,11 @@ classifiers = [
 
 # 运行依赖：与 requirements.txt 的“生产依赖”段保持一致。
 dependencies = [
+    "psutil>=7.2.2,<7.3.0",
     "requests>=2.32.2",
     "httpx>=0.28.0",
+    "PyJWT[crypto]>=2.15.1,<3.0.0",
+    "cryptography>=50.0.2,<51.0.0",
     "beautifulsoup4>=4.12.3",
     "PyYAML>=6.0.2",
     # `trafilatura>=1.12.0` 已要求 `charset-normalizer>=3.2.0`；
@@ -58,6 +61,26 @@ dependencies = [
     "markdownify>=0.13.1",
     "html2text>=2024.2.26",
     "tabulate>=0.9.0",
+    # 投资平台 PostgreSQL 存储依赖（Slice 1.1）：
+    # - SQLAlchemy 2.x 提供同步 ORM 与事务边界，上限锁在 2.x 生态窗口；
+    # - psycopg 3 二进制包提供 PostgreSQL 16 驱动，不引入旧版 2.x 语义；
+    # - Alembic 管理 dayu_platform 全新 schema 迁移。
+    "SQLAlchemy>=2.0.51,<2.1.0",
+    "psycopg[binary]>=3.3.4,<3.4.0",
+    "alembic>=1.18.5,<1.19.0",
+    # S3-compatible Fins blob repository（Slice 1.4）：
+    # boto3 是唯一运行时 S3 client；MinIO server 只属于 integration 环境。
+    "boto3>=1.34.0,<2.0.0",
+    # durable queue wake-up（Slice 2.2）：
+    # - redis 8.1.x 是唯一 redis-py 依赖 owner（Host 层经
+    #   dayu.host.redis_wakeup 唯一 import）；固定 client 8.1.x +
+    #   server 8.4 组合只使用向后兼容 RESP2（protocol=2），不启用
+    #   RESP3 push、不装 hiredis；
+    # - croniter 6.2.x 只在 ScheduleService cron calculator 使用，
+    #   只接收/返回 naive local datetime，ZoneInfo round-trip 是唯一
+    #   DST classifier。
+    "redis>=8.1.0,<8.2.0",
+    "croniter>=6.2.4,<6.3.0",
 ]
 
 [project.optional-dependencies]
@@ -74,6 +97,8 @@ web = [
 ]
 # 测试与静态检查工具链。
 test = [
+    "pglast==6.17",
+    "PyNaCl==1.6.2",
     "pytest>=7.4.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=4.1.0",
@@ -86,6 +111,11 @@ dev = [
     "pyright>=1.1.0",
     "ruff>=0.0.290",
     "black>=23.7.0",
+    # S3FileStore 的 typed stubs（Slice 1.4），与 boto3 运行时版本窗对齐。
+    "boto3-stubs[s3]>=1.34.0,<2.0.0",
+    "botocore-stubs>=1.34.0,<2.0.0",
+    "mypy-boto3-s3>=1.34.0,<2.0.0",
+    "types-s3transfer>=0.9.0,<1.0.0",
 ]
 
 [project.urls]
@@ -98,6 +128,7 @@ dayu-cli = "dayu.cli.main:main"
 dayu-web = "dayu.web.__main__:main"
 dayu-wechat = "dayu.wechat.main:main"
 dayu-render = "dayu.render.render:main"
+dayu-host-store-v3 = "dayu.packaging.host_store_v3.runtime_broker:main"
 
 
 [tool.setuptools.packages.find]
@@ -113,6 +144,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+"dayu.investment.storage" = ["o20_profile_assets/b1/*.sql", "o20_profile_assets/preal/*.sql"]
 # 随包分发的默认配置、prompts 模板等非 .py 资源。
 "dayu.config" = [
     "*.json",
@@ -132,6 +164,11 @@ exclude = [
     "*.docx",
     "*.xlsx",
     "*.mmd",
+]
+
+"dayu.packaging.host_store_v3" = [
+    "assets/macos/com.dayu.host-store-v3-runtime-broker.plist",
+    "assets/linux/dayu-host-store-v3-runtime-broker.service",
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,15 @@
+{
+  "status": "AWAITING_BUSINESS_TENANT_AND_LEDGER_NAMESPACE_APPROVAL",
+  "deployment_record": "FIRST-SHADOW-DEPLOYMENT-RECORD.md",
+  "docker_context": "colima",
+  "database": "dayu_preal_shadow",
+  "database_oid": "16384",
+  "system_identifier": "7711691185278681132",
+  "installation_id": "364f423e-f5c8-4a83-93bd-e6b702501a83",
+  "tenant_id": null,
+  "ledger_namespace": null,
+  "ledger_namespace_proposal": "91c8c7d1-c6e4-563b-be96-0243b20c64ca",
+  "ledger_namespace_proposal_name": "dayu.preal.install-ledger.v1",
+  "ledger_rows": 0,
+  "organization_note": "Only the default bootstrap organization exists. Business tenant issuance is pending."
+}

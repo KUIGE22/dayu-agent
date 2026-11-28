@@ -1,0 +1,45 @@
+{
+  "controller_acceptance": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-S0b-R6-binding-accepted-source-commit-go.json",
+    "byte_count": 34527,
+    "sha256": "ea205b30440573b3fd605fef31573ad207f65570a1cc9720a94aa54a5d5a9ffa",
+    "stat": {
+      "dev": 16777232,
+      "ino": 106438890,
+      "uid": 501,
+      "gid": 20,
+      "mode": 33060,
+      "nlink": 1,
+      "size": 34527,
+      "mtime_ns": 1795364677619855870,
+      "ctime_ns": 1795364677619868162,
+      "flags": 64
+    }
+  },
+  "copies": [
+    {
+      "original": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-S0b-R6-binding-accepted-source-commit-go.json",
+      "archive": "docs/reviews/o20-independent-f-20261122/binding-controller-archives/6f76c36eef599695-controller-S0b-R6-binding-accepted-source-commit-go.json",
+      "sha256": "ea205b30440573b3fd605fef31573ad207f65570a1cc9720a94aa54a5d5a9ffa",
+      "copy_not_physical_authority": true
+    },
+    {
+      "original": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-S0b-binding-metadata-r6-fix-go.json",
+      "archive": "docs/reviews/o20-independent-f-20261122/binding-controller-archives/75fcd6e3a3d10a9e-controller-S0b-binding-metadata-r6-fix-go.json",
+      "sha256": "f23f834cc332a00a2524e3e88457e964e109a33575adb11bc7beb5c9e05b6acb",
+      "copy_not_physical_authority": true
+    },
+    {
+      "original": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-S0b-canonical-helper-binding-r5-implementation-go.json",
+      "archive": "docs/reviews/o20-independent-f-20261122/binding-controller-archives/9a96a4ad775f0f98-controller-S0b-canonical-helper-binding-r5-implementation-go.json",
+      "sha256": "b918102ae7c65e3b33be09fad09de039a67849217d5394fbf0b3b5ef558b02d3",
+      "copy_not_physical_authority": true
+    },
+    {
+      "original": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/controller-S0b-source-commit-hold-for-helper-binding.json",
+      "archive": "docs/reviews/o20-independent-f-20261122/binding-controller-archives/57e11f6e9c424037-controller-S0b-source-commit-hold-for-helper-binding.json",
+      "sha256": "b8426b093fafbd40bb3355fbb1f31ddb4f2ee62fdd0920fa3e8370b095496da3",
+      "copy_not_physical_authority": true
+    }
+  ]
+}

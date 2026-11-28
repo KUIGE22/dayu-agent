@@ -153,9 +153,7 @@ def filter_requested_document_ids(
     if requested_document_ids is None:
         return list(document_ids)
     normalized_requested_ids = {
-        str(document_id).strip()
-        for document_id in requested_document_ids
-        if str(document_id).strip()
+        str(document_id).strip() for document_id in requested_document_ids if str(document_id).strip()
     }
     if not normalized_requested_ids:
         return list(document_ids)
@@ -278,66 +276,6 @@ def upsert_processed_document(
         financials=financials,
     )
     repository.create_processed(request)
-
-
-def register_processed_snapshot_document(
-    *,
-    repository: ProcessedDocumentRepositoryProtocol,
-    ticker: str,
-    document_id: str,
-    source_kind: SourceKind,
-    source_meta: dict[str, Any],
-    parser_signature: str,
-    has_xbrl: bool,
-) -> None:
-    """把已落盘 snapshot 显式登记到 processed 仓储。
-
-    `process/process_filing/process_material` 会先把 `tool_snapshot_*.json`
-    直接写入 `processed/{document_id}`。如果不再显式回写一次
-    `update_processed()`，则 `processed/manifest.json` 不会同步更新，后续
-    只能读到目录下的 `tool_snapshot_meta.json`，却无法通过
-    `list_processed_documents()` 发现文档。
-
-    Args:
-        repository: processed 文档仓储。
-        ticker: 股票代码。
-        document_id: 文档 ID。
-        source_kind: 来源类型。
-        source_meta: 源文档元数据。
-        parser_signature: 当前解析器签名。
-        has_xbrl: 当前 snapshot 是否包含 XBRL 财务能力。
-
-    Returns:
-        无。
-
-    Raises:
-        FileNotFoundError: `processed/{document_id}` 尚不存在时抛出。
-        OSError: 仓储写入失败时抛出。
-    """
-
-    internal_document_id = str(source_meta.get("internal_document_id") or document_id)
-    request = ProcessedUpdateRequest(
-        ticker=ticker,
-        document_id=document_id,
-        internal_document_id=internal_document_id,
-        source_kind=source_kind.value,
-        form_type=source_meta.get("form_type"),
-        meta={
-            "form_type": source_meta.get("form_type"),
-            "fiscal_year": source_meta.get("fiscal_year"),
-            "fiscal_period": source_meta.get("fiscal_period"),
-            "report_date": source_meta.get("report_date"),
-            "filing_date": source_meta.get("filing_date"),
-            "amended": bool(source_meta.get("amended", False)),
-            "source_document_version": str(source_meta.get("document_version", "v1")),
-            "source_fingerprint": str(source_meta.get("source_fingerprint", "")),
-            "parser_version": parser_signature,
-        },
-        sections=None,
-        tables=None,
-        financials={"snapshot_registered": True} if has_xbrl else None,
-    )
-    repository.update_processed(request)
 
 
 def extract_process_identity_fields(

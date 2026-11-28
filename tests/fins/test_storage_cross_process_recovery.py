@@ -28,9 +28,7 @@ import pytest
 
 from dayu.fins.domain.document_models import SourceDocumentUpsertRequest
 from dayu.fins.domain.enums import SourceKind
-from dayu.fins.storage._fs_repository_factory import build_fs_repository_set
 from tests.fins.storage_testkit import build_fs_storage_test_context
-
 
 _CRASH_HOLDER_READY_TIMEOUT_SEC = 15.0
 _CRASH_HOLDER_POLL_INTERVAL_SEC = 0.05
@@ -63,8 +61,7 @@ def _build_crash_holder_script() -> str:
         无。
     """
 
-    return textwrap.dedent(
-        """
+    return textwrap.dedent("""
         import json
         import os
         import sys
@@ -100,8 +97,7 @@ def _build_crash_holder_script() -> str:
         )
 
         os._exit(7)
-        """
-    )
+        """)
 
 
 def _spawn_crash_holder(
@@ -175,9 +171,7 @@ def _wait_for_crash_then_exit(
         time.sleep(_CRASH_HOLDER_POLL_INTERVAL_SEC)
 
     stdout, stderr = process.communicate(timeout=5)
-    assert payload is not None, (
-        f"worker 未在崩溃前写出 ready 状态:\nstdout={stdout}\nstderr={stderr}"
-    )
+    assert payload is not None, f"worker 未在崩溃前写出 ready 状态:\nstdout={stdout}\nstderr={stderr}"
     assert process.returncode == _CRASH_HOLDER_EXIT_CODE, (
         f"worker 退出码应为 {_CRASH_HOLDER_EXIT_CODE} (os._exit 模拟崩溃),"
         f"实际={process.returncode}\nstdout={stdout}\nstderr={stderr}"
@@ -208,16 +202,14 @@ def test_cross_process_crash_leaves_recoverable_orphan(tmp_path: Path) -> None:
             form_type="10-K",
             primary_document="main.html",
             file_entries=[
-                {"name": "main.html", "uri": "local://CRASH/fil_stable_001/main.html"}
+                {"native_history": None, "name": "main.html", "uri": "local://CRASH/fil_stable_001/main.html"}
             ],
             meta={"fiscal_year": 2024, "fiscal_period": "FY"},
         ),
         source_kind=SourceKind.FILING,
     )
 
-    stable_meta_before = ctx.source_repository.get_source_meta(
-        "CRASH", "fil_stable_001", SourceKind.FILING
-    )
+    stable_meta_before = ctx.source_repository.get_source_meta("CRASH", "fil_stable_001", SourceKind.FILING)
 
     ready_path = tmp_path / "crash-ready.json"
     process = _spawn_crash_holder(tmp_path, "CRASH", ready_path)
@@ -236,22 +228,14 @@ def test_cross_process_crash_leaves_recoverable_orphan(tmp_path: Path) -> None:
         remaining = recovered_ctx.core.recover_orphan_batches(dry_run=True)
         # 当前进程的活跃 batch 不应出现在 orphan 列表中(归活跃 ticker 锁保护)。
         for entry in remaining:
-            assert new_token.token_id not in str(entry), (
-                f"活跃 batch token 不应被列为 orphan: {entry}"
-            )
+            assert new_token.token_id not in str(entry), f"活跃 batch token 不应被列为 orphan: {entry}"
     finally:
         recovered_ctx.core.rollback_batch(new_token)
 
     # 验证 3:target 目录 stable doc 数据未受 worker staging 写入影响。
-    stable_meta_after = recovered_ctx.source_repository.get_source_meta(
-        "CRASH", "fil_stable_001", SourceKind.FILING
-    )
-    assert stable_meta_after == stable_meta_before, (
-        "worker 只写了 staging,主进程读 target 不应受影响"
-    )
+    stable_meta_after = recovered_ctx.source_repository.get_source_meta("CRASH", "fil_stable_001", SourceKind.FILING)
+    assert stable_meta_after == stable_meta_before, "worker 只写了 staging,主进程读 target 不应受影响"
 
     # 验证 4:worker staging 写入的 fil_crash_orphan 不应渗透到 target。
     with pytest.raises(FileNotFoundError):
-        recovered_ctx.source_repository.get_source_meta(
-            "CRASH", "fil_crash_orphan", SourceKind.FILING
-        )
+        recovered_ctx.source_repository.get_source_meta("CRASH", "fil_crash_orphan", SourceKind.FILING)

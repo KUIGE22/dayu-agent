@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from dayu.fins.domain.document_models import DocumentMeta
+from dayu.fins.domain.file_history import NativeHistoryError, NativeHistoryErrorCode
+from dayu.fins.storage import FsSourceDocumentRepository
 from typing import Optional, cast
 
 import pytest
@@ -192,3 +196,57 @@ def test_resolve_document_version_uses_increment_only_when_fingerprint_changes()
         == "v9"
     )
     assert increment_calls == ["v3"]
+
+
+@pytest.mark.parametrize("code", [NativeHistoryErrorCode.MIGRATION_REQUIRED, NativeHistoryErrorCode.INVALID_RECORD])
+def test_native_error_identity_is_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: NativeHistoryErrorCode
+) -> None:
+    """真实 source 仓储边界的新错误不得转为空值。
+
+    Args:
+        tmp_path: 隔离测试工作区。
+        monkeypatch: 仓储错误注入工具。
+        code: 固定历史错误代码。
+    Returns:
+        无。
+    Raises:
+        AssertionError: 原异常对象丢失。
+    """
+    repository = FsSourceDocumentRepository(tmp_path)
+    original = NativeHistoryError(code)
+    repository_error = _NativeMetaFailure(original)
+    monkeypatch.setattr(repository, "get_source_meta", repository_error.read)
+    with pytest.raises(NativeHistoryError) as failure:
+        sec_safe_meta_access.safe_get_filing_source_meta(repository, ticker="AAPL", document_id="doc")
+    assert failure.value is original
+
+
+class _NativeMetaFailure:
+    """持有唯一错误实例的明确 source 读取探针。"""
+
+    def __init__(self, error: NativeHistoryError) -> None:
+        """保存错误身份。
+
+        Args:
+            error: 应原样传播的错误对象。
+        Returns:
+            无。
+        Raises:
+            无。
+        """
+        self.error = error
+
+    def read(self, ticker: str, document_id: str, source_kind: SourceKind) -> DocumentMeta:
+        """从 source metadata 边界传播既定错误。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+            source_kind: 源文档类别。
+        Returns:
+            不返回。
+        Raises:
+            NativeHistoryError: 始终传播原错误对象。
+        """
+        raise self.error

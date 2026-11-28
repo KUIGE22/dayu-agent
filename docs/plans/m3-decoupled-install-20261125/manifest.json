@@ -1,0 +1,99 @@
+{
+  "assets": [
+    {
+      "bytes": 150,
+      "path": "dayu/investment/storage/human_session_migrations/__init__.py",
+      "sha256": "5b19e92b1e0904173c99c72478f4831af10fc1045fc3de0733e130342733cfbe"
+    },
+    {
+      "bytes": 1122,
+      "path": "dayu/investment/storage/human_session_migrations/bootstrap.py",
+      "sha256": "3210c413cce6bbfa79d54274be741ed16df13b833cdcf5fbe85ab4306c9b7836"
+    },
+    {
+      "bytes": 27284,
+      "path": "dayu/investment/storage/human_session_migrations/schema.py",
+      "sha256": "dca4a73ff168c25f3b733094348e21badf7859999e19b6d36cd1e9d9999840cc"
+    },
+    {
+      "bytes": 3935,
+      "path": "dayu/investment/storage/human_session_migrations/env.py",
+      "sha256": "72f3513ad45ee66e822f033b2d73617c6607291cf69b82f9d2d3f2d918a141ab"
+    },
+    {
+      "bytes": 8029,
+      "path": "dayu/investment/storage/human_session_migrations/catalog.py",
+      "sha256": "ced2dfcd3c4eaa53f14e62d6c39d528e730130011240f9a432a8c1d4662de745"
+    },
+    {
+      "bytes": 4472,
+      "path": "dayu/investment/storage/human_session_migrations/platform_frontier.py",
+      "sha256": "71d2386607e7c25a703baaa2d68af40fdf2d6b1df62976a0ba31e0a3e0bd822b"
+    },
+    {
+      "bytes": 2303,
+      "path": "dayu/investment/storage/human_session_migrations/versions/0009_human_sessions.py",
+      "sha256": "7bf0ac8f14eaed0ca10064ec02da42a1bb10c036a4bcf5621a110d1b6345dc84"
+    },
+    {
+      "bytes": 9746,
+      "path": "dayu/investment/storage/human_session_runtime.py",
+      "sha256": "7e8da4e592bd17ba117753a614087943619630283bc9e0cfa1e049a67f53f7b7"
+    },
+    {
+      "bytes": 4660,
+      "path": "dayu/cli/workspace_migrations/human_sessions.py",
+      "sha256": "d8f58f4121d052dcd6b4cac3b68c6533811f8eb743a3f1d2d1e43fbe8722f31a"
+    },
+    {
+      "bytes": 4468,
+      "path": "dayu/cli/workspace_migrations/runner.py",
+      "sha256": "459b424f8474b725f9fd5f573cd6570aca87c596584a02658f5d8202f1c9db82"
+    },
+    {
+      "bytes": 11569,
+      "path": "docs/plans/shadow-execution-owner-20261114/bounded-brief-human-ack.sql",
+      "sha256": "c7b510e5a48e8efb9ad4b727ba78de7df68d621f2e8508f9f21c255b47d300fe"
+    }
+  ],
+  "bootstrap_ddl_sha256": "881cfdadde501bde6a31898906e17beccb28fd7a0a7e1491a935ca7a9f7c915c",
+  "business_ddl_sha256": "66f848ba153fc95d9bb9ebcf3e0e02d3cc655d7262289e75f8e7a0d88e720a9f",
+  "business_tables": [
+    "subject_mappings",
+    "mapping_revocations",
+    "sessions",
+    "session_revocations",
+    "decisions"
+  ],
+  "cross_schema_foreign_keys": false,
+  "formal_end_to_end_proven": false,
+  "formal_q60_provider_installation_proven": false,
+  "format": "DAYU_M3_DECOUPLED_INSTALL_V1",
+  "function_bodies": {
+    "provision_subject": "9452bb74554b4e4b57d5521999049eea02117511423fc9477da2ecbe36268efa",
+    "read_decision": "7029eb724df442653110aac3582412ab9add604eb246540dccc5f176b7a19497",
+    "record_decision": "6c550ee0024d056b1b0d0132382e3327a377543dd0e56a97535f9283a59f67fa",
+    "register_session": "4e61820e82d69784898ca53192e987640f4b9620fe91a50261288dd4ac6d5fd6",
+    "reject_change": "57d11b9a28ffc53269d015a1ca97f8b478909c2727a7cd7bbea329098605caac",
+    "require_context": "afb06b991654aa13ae3f22b26f0ce2079a1a40ebc9a87150aa6397ff4e46589b",
+    "require_q60": "c3c377be4ab9e15d8ea7f5f44fdf8d936ae01728fa33475d6ef881b436aca810",
+    "require_target": "9b0b8886c74673baa042823c9904c7d1d5cb4718feb6f5e5553d7ad22728f8e9",
+    "revoke_mapping": "e5d92a527225a38fef497574a3c604800ec2d1aabc8b8b3d54c07d34ec725b09",
+    "revoke_session": "b0a1ce1d377f7ebf1e13909cc92dd172f6a6ede9cc1883d7585fbd3d5796c6ee"
+  },
+  "m3_root_revision": "0009_human_sessions",
+  "m3_version_table": "dayu_human_session_v1.alembic_version",
+  "original_ack_body_sha256": "55d19b75a854d860e421bb70ea2c93a9a4194e3b620b79e24215236b2b568c10",
+  "original_ack_tail_from_first_grant_sha256": "3952bf76be9a99cfe132ffb8a589c80c67b7e7eb48985b30ed931e42ed6db4be",
+  "original_ack_tail_unchanged": true,
+  "original_authorize_body_sha256": "62d19ee5c0d8bf306e85d013376062d4ca47dbdcf419e36aa0b9ffc866f86c82",
+  "platform_head": "0008_candidate_intake",
+  "accepted_platform_frontiers": ["0008_candidate_intake", "0010_agent_run_outcomes"],
+  "f0_i_requires_original_reconciliation": true,
+  "q60_required_at_install": false,
+  "runtime_errors": [
+    "M3_Q60_NOT_INSTALLED",
+    "M3_Q60_AUTHORITY_MISMATCH",
+    "M3_BRIEF_TARGET_MISMATCH"
+  ]
+}

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from dayu.fins.domain.processed_snapshot import ProcessedSnapshotPublication
+
 from typing import BinaryIO, Optional, Protocol
 
 from dayu.engine.processors.source import Source
@@ -187,6 +189,33 @@ class SourceDocumentRepositoryProtocol(Protocol):
 
 class ProcessedDocumentRepositoryProtocol(Protocol):
     """processed 产物仓储协议。"""
+
+    def ensure_processed_snapshot_manifest(self, ticker: str, document_id: str) -> None:
+        """恢复快照 manifest。
+
+        Args:
+            ticker: 股票代码。
+            document_id: 文档身份。
+        Returns:
+            无。
+        Raises:
+            OSError: 仓储操作失败。
+            ValueError: 快照格式非法。
+        """
+        ...
+
+    def publish_processed_snapshot(self, request: ProcessedSnapshotPublication) -> DocumentHandle:
+        """发布类型化快照。
+
+        Args:
+            request: 本次发布请求。
+        Returns:
+            文档句柄。
+        Raises:
+            OSError: 仓储操作失败。
+            ValueError: 快照格式非法。
+        """
+        ...
 
     def create_processed(self, req: ProcessedCreateRequest) -> DocumentHandle:
         """创建 processed 文档。"""

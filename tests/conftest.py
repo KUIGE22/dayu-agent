@@ -10,9 +10,30 @@ import sys
 import tempfile
 from typing import Any, cast
 from pathlib import Path
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock
 
 import pytest
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """为 Linux 上的 HostStore 测试保留真实私有目录语义。
+
+    Args:
+        config: 当前 pytest 会话的运行选项。
+
+    Returns:
+        无。显式配置的临时根继续由运行者提供。
+
+    Raises:
+        OSError: 无法创建 pytest 专用私有目录。
+    """
+    if (sys.platform != "linux" or config.getoption("basetemp") is not None
+            or "PYTEST_DEBUG_TEMPROOT" in os.environ):
+        return
+    synthetic_root = tempfile.TemporaryDirectory(prefix=".dayu-pytest-", dir=Path.home().resolve())
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = synthetic_root.name
+    config.add_cleanup(synthetic_root.cleanup)
+    config.add_cleanup(lambda: os.environ.pop("PYTEST_DEBUG_TEMPROOT", None))
 
 
 def _detect_symlink_capability() -> tuple[bool, str]:

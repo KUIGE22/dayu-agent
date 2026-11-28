@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+
 import hashlib
 from typing import TypeAlias
 
@@ -15,7 +16,6 @@ from dayu.fins.domain.document_models import (
     FileObjectMeta,
     FilingCreateRequest,
     FilingUpdateRequest,
-    SourceHandle,
     now_iso8601,
 )
 from dayu.fins.domain.enums import SourceKind
@@ -73,6 +73,15 @@ def build_cn_file_entry(
         "size": file_meta.size,
         "content_type": file_meta.content_type,
         "sha256": file_meta.sha256,
+        "native_history": (
+            None
+            if file_meta.native_history is None
+            else {
+                "repository_id": str(file_meta.native_history.repository_id),
+                "file_version_id": str(file_meta.native_history.file_version_id),
+                "record_sha256": file_meta.native_history.record_sha256,
+            }
+        ),
         "source": label,
         "ingested_at": now_iso8601(),
     }

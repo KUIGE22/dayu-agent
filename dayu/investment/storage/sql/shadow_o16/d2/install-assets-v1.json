@@ -1,0 +1,766 @@
+{
+  "executable_manifest_sha256": "d9383af7a00c2ddf64be8527e0d4a0150bd852394ced5f1f21d3d1c99ad357ab",
+  "format": "dayu-o16-d2-install-assets-v1",
+  "source_manifest_sha256": "9e21abd42e5b152ebe113ff527652f515f8482d8b3a979db81df54b2ea6a8f46",
+  "steps": [
+    {
+      "id": "archive-original-protection",
+      "mode": "verify",
+      "path": "c9-real-reservation-worktree-20261025/dayu/investment/storage/sql/c9_revocation/original395-native-order.sql",
+      "root": "archive",
+      "sha256": "2bc27aecf3083e29ea7ca04e3241c7861d59d604330d858d9aacd4ebd554bc6e",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform._normal_settlement_economic_v1_internal(uuid,uuid)": "75588cb499ba59e468e39df690d1fb583e0b27e219a7aa36bbdb8531cf550d71"
+        }
+      }
+    },
+    {
+      "id": "r0-o15-confirmation",
+      "mode": "verify",
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-confirmation.sql",
+      "root": "repo",
+      "sha256": "4af13aeb500b170811e6d4aa1ba9e0541fa43410d77e2cad0ec699596b2ca8f6",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform._stage_o15_assert_system_v1(uuid)": "b62dda1586c256ad544c31b431e1853cb993a9ccb4e0bcbf78013660ec6a8c14"
+        }
+      }
+    },
+    {
+      "id": "q0-existing-config-binder",
+      "mode": "verify",
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-config-binding.sql",
+      "root": "repo",
+      "sha256": "0914c3989e5c302e94b6c3e28f965092f4733d6f117a324b2227925bd41363f1",
+      "verify": {
+        "relations": [
+          "dayu_fill_control.producer_config_v1",
+          "dayu_fill_control.request_config_binding_v1"
+        ],
+        "always_triggers": {
+          "dayu_shadow_execution.shadow_execution_requests": [
+            "bind_fill_request_config_v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "o44-exact-frozen-successor",
+      "mode": "apply",
+      "path": "assets/o44-exact-frozen-successor.sql",
+      "root": "package",
+      "sha256": "e3afc5256e4a40ba441dfc1d393d5ca09097e6bd504efa2bfcb6081d007ad6b8",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform._economic_plan_authority_v1_internal(dayu_platform.shadow_portfolios,character,text,bytea,timestamptz)": "fa442833ee745927899e776c9159e105689c122bd01a14e5b0afb43eb0469c4c",
+          "dayu_platform._append_shadow_projection_receipt_v1_internal(uuid,uuid,bigint,text,uuid,character,text,bytea,timestamptz)": "30760b631eeca336321a3eaf1184d3bccdb1e7cf768216eb9fab3077625e57fc"
+        }
+      }
+    },
+    {
+      "id": "buy-claim-economic-inputs",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-claim-economic-inputs.sql",
+      "root": "repo",
+      "sha256": "a543703d43f5334e9cfd28af36e875ec66da7924662d8446788dbd62d0276f71"
+    },
+    {
+      "id": "buy-opening-funding-preflight",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-opening-funding-preflight.sql",
+      "root": "repo",
+      "sha256": "267f291bbb87bc3553c088001f96083aafd58f3ab1f7f6402813ca655aae460f"
+    },
+    {
+      "id": "buy-admission-reserve-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-reserve-plan.sql",
+      "root": "repo",
+      "sha256": "b8235e58c43829053373c8b368a9880d1085d6858530e6c13468521a5c47232f"
+    },
+    {
+      "id": "buy-admission-intent",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-intent.sql",
+      "root": "repo",
+      "sha256": "3688112f3435f2b0bb271385a04cea3aed4eedfa31b0bc0e2f498e2c42ffeb59"
+    },
+    {
+      "id": "buy-admission-checkpoint-before",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-checkpoint-before.sql",
+      "root": "repo",
+      "sha256": "15197899972ac7a3e4166310e00d0973b31b2edf8ab3fa57c16e734debbf04d3"
+    },
+    {
+      "id": "buy-checkpoint-treatment",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-checkpoint-treatment.sql",
+      "root": "repo",
+      "sha256": "ac074271a37c0e5cddae96bb21a6c210bf54330e5b124bb84abb50037d6a3ee0"
+    },
+    {
+      "id": "buy-admission-checkpoint-proposal-ready",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-checkpoint-proposal-ready.sql",
+      "root": "repo",
+      "sha256": "c9844749154cd4aa98904be9bd0161354be75bcefbfffd4f4c722eb88035eef0"
+    },
+    {
+      "id": "shadow-execution-late-claim",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-execution-late-claim.sql",
+      "root": "repo",
+      "sha256": "8eafe607e420617552c5ac29aa2b8c4105758af837cce7b5043e71474b86686d"
+    },
+    {
+      "id": "buy-admission-owner-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-owner-plan.sql",
+      "root": "repo",
+      "sha256": "83ed50242b7eaaa477ff8c3396a9f4194398eced63eaf63563669405976ec3e9"
+    },
+    {
+      "id": "shadow-fill-intent",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-fill-intent.sql",
+      "root": "repo",
+      "sha256": "aeb66654bad25e6c8e2f49b4e4e4be7a287fb20337c4fd7b713af7d5d3a09424"
+    },
+    {
+      "id": "buy-admission-locked-capture",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-locked-capture.sql",
+      "root": "repo",
+      "sha256": "2ab4bd4da2ce344791da4e0583c0c9fb78388c5d112c19cc563dfeecc1204260"
+    },
+    {
+      "id": "buy-locked-capture-owner-grants",
+      "mode": "apply",
+      "path": "assets/buy-locked-capture-owner-grants.sql",
+      "root": "package",
+      "sha256": "1044fdbbb7e0ab07e64f725fb8fd0fff41b1e3735c991f9c35cd203c45da9904"
+    },
+    {
+      "id": "admission-pre-e-codecs",
+      "mode": "apply",
+      "path": "assets/admission-pre-e-codecs.sql",
+      "root": "package",
+      "sha256": "4f4d8188688b206397ef72534ff88b61b88d76e575bc9854e677fd659908d642"
+    },
+    {
+      "id": "buy-admission-pre-e",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-pre-e.sql",
+      "root": "repo",
+      "sha256": "649de2dbcac306e0838b18d7d525b982e3788087e0d20837d15a1ae408cb9cfa"
+    },
+    {
+      "id": "admission-projection-recipe-coinstall",
+      "mode": "apply",
+      "path": "assets/admission-projection-recipe-coinstall.sql",
+      "root": "package",
+      "sha256": "b52fd9e96617b7171aedb2eb27cb3f526606fbda8fce2f62fc8a009adf635df2",
+      "verify": {
+        "routine_sha256": {
+          "dayu_fill_control._admission_q016_projection_v1(dayu_platform.shadow_cash_accounts)": "ff430e59fc1756e31d518fe938f576545a216b29aab4f000d83674c57d50354f",
+          "dayu_fill_control._admission_recipe_roots_v1(dayu_fill_control.admission_recipe_rule_v1,dayu_platform.execution_effect_bundles,dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_position_lots[],dayu_platform.shadow_position_lots[],uuid[],uuid[])": "be9ae80fd8faf3d28311232ed2395e6ca0489a0c24ea12d0a6e34fce0a6ea5af",
+          "dayu_fill_control._admission_recipe_assert_actual_v1(dayu_fill_control.admission_recipe_rule_v1,dayu_platform.execution_effect_bundles,dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_position_lots[],dayu_platform.shadow_position_lots[],uuid[],uuid[],dayu_fill_control.admission_recipe_roots_v1)": "a81d18feeae34ccecaab6a8788107fd4ad710b2740da7f74bbe072b44a1ada1b",
+          "dayu_fill_control._admission_recipe_expand_v1(dayu_fill_control.admission_recipe_rule_v1,dayu_platform.execution_effect_bundles,dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_cash_accounts[],dayu_platform.shadow_position_lots[],dayu_platform.shadow_position_lots[],uuid[],uuid[])": "4b50cbe2b25c75ed69811f55be026a1bcfe10e7ad93cb15e819aed612362fc09"
+        }
+      }
+    },
+    {
+      "id": "buy-admission-reservation-hashes",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-reservation-hashes.sql",
+      "root": "repo",
+      "sha256": "201e6dcacd137481b037d79510c50d9c5f19c8e5c0c6e2d91f19ca8d1669b09d"
+    },
+    {
+      "id": "buy-admission-ledger-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-ledger-plan.sql",
+      "root": "repo",
+      "sha256": "9b2f40fe8184fbd7596e9a50765f2c5c8f5ee3da8f1ffa2e47755b8a0f35a99e"
+    },
+    {
+      "id": "buy-admission-effect-carrier",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-effect-carrier.sql",
+      "root": "repo",
+      "sha256": "b4ba8fee26fd2597aa955b897c7bcc359918a1108c2aaede9af130a39330dd2d"
+    },
+    {
+      "id": "buy-admission-reservation-rows",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-reservation-rows.sql",
+      "root": "repo",
+      "sha256": "64361ae74810a2a9d97193217604f3c9b4e36e31d43c7d2a36d5342b3e9c7319"
+    },
+    {
+      "id": "buy-admission-order",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-order.sql",
+      "root": "repo",
+      "sha256": "713a564b58a3bb3546a2f28c54ea7e25d24297673d6b36020a59b1b7dd0ced4d"
+    },
+    {
+      "id": "buy-admission-replay",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-replay.sql",
+      "root": "repo",
+      "sha256": "9b37e14dd0c70d9edc4952dafe9290b241b58ef8342b670aba69e1f45040c889"
+    },
+    {
+      "id": "buy-admission-child-manifest",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-child-manifest.sql",
+      "root": "repo",
+      "sha256": "130cd97434bcef68c51dacd995ad6aeccbb4fd2ed522fc80c71a40425c394f7a"
+    },
+    {
+      "id": "buy-admission-owner-checkpoint",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-owner-checkpoint.sql",
+      "root": "repo",
+      "sha256": "97a01fb08bb3dd35f5040076d3ec3dee42f13f7a43d150e42ddbf6069ff7dd66"
+    },
+    {
+      "id": "buy-admission-write",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-write.sql",
+      "root": "repo",
+      "sha256": "b05f65fab44875db27f488c14fe8231de4ed9365c2539725a0e4a5f1d22e07f7"
+    },
+    {
+      "id": "buy-fill-native-key-codecs",
+      "mode": "apply",
+      "path": "assets/buy-fill-native-key-codecs.sql",
+      "root": "package",
+      "sha256": "1a5c3d1cba9b68f3ec6424eba18436345462ed955b8825db0b95f734e9f2827f"
+    },
+    {
+      "id": "buy-admission-deployment-pin",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-deployment-pin.sql",
+      "root": "repo",
+      "sha256": "84ea0b25daab6db4bf05d8265f828cd100f37b6ae7bc5e5dbef40d1b9f780d27",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "21fa1806c957f5fef6c9f67dba9b6e2c77dc0d751b04117a9a3ace5024546da0"
+        }
+      }
+    },
+    {
+      "id": "buy-fill-economic-source",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-economic-source.sql",
+      "root": "repo",
+      "sha256": "bf5be3d62075bada12803aff88370aeafd27665c8d35ed61e0609aa2c6f3ee26"
+    },
+    {
+      "id": "buy-fill-native-leaves",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-native-leaves.sql",
+      "root": "repo",
+      "sha256": "1fe482a8d00f32428749dbab0d197b86917418dc0cf514c02ff2d62e66c99146"
+    },
+    {
+      "id": "buy-fill-state-roots",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-state-roots.sql",
+      "root": "repo",
+      "sha256": "59a76662b9a4886522879ebff902bde5456edb33c50eb48a60bcf2a131941247"
+    },
+    {
+      "id": "buy-fill-pre-e",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-pre-e.sql",
+      "root": "repo",
+      "sha256": "cb45a143a5981358aff25159b71f2e49106ab46c7d319e54548f9c81f83a12ae"
+    },
+    {
+      "id": "staged-o14-buy-t1-parent",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-o14-buy-t1-parent.sql",
+      "root": "repo",
+      "sha256": "b6ebc6097e17586dcc0d8644077f1f6de2979531d790a1fbd574400d3b98350b"
+    },
+    {
+      "id": "staged-o15-buy-t1-obligation",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-obligation.sql",
+      "root": "repo",
+      "sha256": "27489b14d093fcb3b4e5b7ee8bb487312927c8ecc560c2f5ba35b3d666f97482"
+    },
+    {
+      "id": "buy-fill-t1-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-t1-plan.sql",
+      "root": "repo",
+      "sha256": "a83800229893086a2941f59d9424f9f09effa59492241d5cc6abdd886fe317f2"
+    },
+    {
+      "id": "buy-fill-ledger-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-ledger-plan.sql",
+      "root": "repo",
+      "sha256": "1bd89cbe54649684ef63ca333bd8fd56edbb6bc5c4a8f2e75edce330a677201e"
+    },
+    {
+      "id": "buy-fill-t1-detached",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-t1-detached.sql",
+      "root": "repo",
+      "sha256": "4f240f251ba43a3ae1bcfc7a52030d3ecc8d8f8e86bd9fc24a7a609303bde2f3"
+    },
+    {
+      "id": "buy-fill-native-transitions",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-native-transitions.sql",
+      "root": "repo",
+      "sha256": "fcac29c1bd5d35416f1235eb3790793959349cb93ce83a00d64a7c59fea1b025"
+    },
+    {
+      "id": "buy-fill-child-manifest",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-child-manifest.sql",
+      "root": "repo",
+      "sha256": "7bddf01500bc7b6256ad6d6237693d6e5ee59f3b389143d2a478c1e85a124d9d"
+    },
+    {
+      "id": "buy-fill-write",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-fill-write.sql",
+      "root": "repo",
+      "sha256": "d055665c37cfbfdf7c2cb1ec1befd0b79a076d512050d2e57d4479b8601771ab"
+    },
+    {
+      "id": "buy-fill-owner-grants",
+      "mode": "apply",
+      "path": "assets/buy-fill-owner-grants.sql",
+      "root": "package",
+      "sha256": "7ef748ad7dd83b0defdbbad25f710f2956c151f8ffa5b4cc96c720129e3aa4a0"
+    },
+    {
+      "id": "buy-admission-fill-combined",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-admission-fill-combined.sql",
+      "root": "repo",
+      "sha256": "e0acef1b2d36ca1e9208ca9fc447e9deedeac03eb8b710dc7bf90fea8d982d5c"
+    },
+    {
+      "id": "g02-restore-r5-quote",
+      "mode": "apply",
+      "path": "assets/g02-restore-r5-quote.sql",
+      "root": "package",
+      "sha256": "866e1049887352e0b374d4a885ee04bface619cb7c6e7876b4227c944bad0ebb",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.quote_pg_retained_canonical_string_v1(text)": "6bc7fa610565948c489f0c37139fef2151396cfb7e91e80cac39323ccfc0d86b"
+        }
+      }
+    },
+    {
+      "id": "buy-combined-deployment-pin",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-combined-deployment-pin.sql",
+      "root": "repo",
+      "sha256": "e8b24745629bcff85a15be12b95465229933d7a8f35fd0c77e181a6a11d89989",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "b785878e88110904506ef3129233739ca19aa405a9a28e736999e0bb9860d62b"
+        }
+      }
+    },
+    {
+      "id": "ineligible-treatment-lines",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-treatment-lines.sql",
+      "root": "repo",
+      "sha256": "84d607500a08e04becfb27debcd3b7c0c56dad9853518279b8cbc2e86830d45f"
+    },
+    {
+      "id": "o29-eligible-treatment",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/o29-eligible-treatment.sql",
+      "root": "repo",
+      "sha256": "aa67343d5b6b95d07051d4fa939e35d3c8606bb007e47d0af1710e884510dc0b"
+    },
+    {
+      "id": "ineligible-proposal-finalization",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-proposal-finalization.sql",
+      "root": "repo",
+      "sha256": "12c5ca9339e52b652372558b13f02cac58bf9d8a4ab209466bdeee08a80ab1f3"
+    },
+    {
+      "id": "o26-mixed-proposal",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/o26-mixed-proposal.sql",
+      "root": "repo",
+      "sha256": "51f7c9a016b38d9261d14b3d65d719016bbe3806e1aa3d5055cc53ebfad28a9d"
+    },
+    {
+      "id": "ineligible-checkpoints",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/ineligible-checkpoints.sql",
+      "root": "repo",
+      "sha256": "4f9c8d8d31d677cae08e5e275c7710c7841469f9194a9e5f057ceab7ac7c4c70"
+    },
+    {
+      "id": "guard-q016-native-always",
+      "mode": "apply",
+      "path": "assets/guard-q016-native-always.sql",
+      "root": "package",
+      "sha256": "78f8f89be9b102658209948feddd95f0d75c250b10da775e47fdf28aca8649e6",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.guard_q016_storage_v1()": "cc452b59b3425b8c7f352d8d979fe869219afcca8e6ccf28c0a154b5ef589ef1"
+        },
+        "always_triggers": {
+          "dayu_platform.shadow_cash_accounts": [
+            "tr_q016_storage_v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "guard-q017-native-always",
+      "mode": "apply",
+      "path": "assets/guard-q017-native-always.sql",
+      "root": "package",
+      "sha256": "581576420613d641ca28f37c379ea07834115b87ca1554e489d7efd178ea1876",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.guard_q017_storage_v1()": "bf5e802c866fe2a87ddf123e43af071f8e77e32c015e54d011d37fd9f4afeb2c"
+        },
+        "always_triggers": {
+          "dayu_platform.shadow_position_lots": [
+            "tr_q017_storage_v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "sell-admission-members",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-members.sql",
+      "root": "repo",
+      "sha256": "0d20b9de2477266b2d5bcaacacdfab3eed10aceb1a16ee18f275a48e42d20e0d"
+    },
+    {
+      "id": "sell-admission-locked-resources",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-locked-resources.sql",
+      "root": "repo",
+      "sha256": "dca228728569b6c16e755053b7c3c3fa9f08f4b1b93cafbc1fb4005ca991bc25"
+    },
+    {
+      "id": "sell-admission-reservation-rows",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-reservation-rows.sql",
+      "root": "repo",
+      "sha256": "206c6af550d93cc81d430ba5119ed0ab966b8737766b3cf46206db75e8dadd10"
+    },
+    {
+      "id": "sell-admission-ledger-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-ledger-plan.sql",
+      "root": "repo",
+      "sha256": "eb4af439a7139afb5b2a68efa566cb72d66b294d00cb201a7dc5995cf302b380"
+    },
+    {
+      "id": "sell-admission-effect-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-effect-plan.sql",
+      "root": "repo",
+      "sha256": "f808b10569c05692fd9d805b0d909edb7e04697f322735eb878976f80d520091"
+    },
+    {
+      "id": "sell-admission-commit",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-commit.sql",
+      "root": "repo",
+      "sha256": "b3f47684d541a46dc2f625e07d26c78e1c3836f2fa5b8c31bb0df00d409a75ac"
+    },
+    {
+      "id": "guard-q048-native-always",
+      "mode": "apply",
+      "path": "assets/guard-q048-native-always.sql",
+      "root": "package",
+      "sha256": "d6d0be20241bca5b87f91260b5a06b0996d40f55e8dbc12ad1458ef30f14a653",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.guard_q048_storage_v1()": "0fe1b749cd09a801cdbe7153b3f054c9e8bada65cc8c35f26ba37a5cdebf56db"
+        },
+        "always_triggers": {
+          "dayu_platform.unit_arm_continuation_checkpoints": [
+            "tr_q048_storage_v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "sell-protected-admission-source",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-protected-admission-source.sql",
+      "root": "repo",
+      "sha256": "88076a2d2f39e759f006d171a9e50834b9996c345107c95eb6e77ab64e101a52"
+    },
+    {
+      "id": "sell-protected-admission-checkpoint",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-protected-admission-checkpoint.sql",
+      "root": "repo",
+      "sha256": "a5d47a465cfe89de01670b124d4dd154493a64de41944f7a32d4da4223f34610"
+    },
+    {
+      "id": "sell-protected-admission-job",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-protected-admission-job.sql",
+      "root": "repo",
+      "sha256": "a69d55c9fceeeae6d952f32684e6761f584b0f0994dda5fc58c998c46662ebe3"
+    },
+    {
+      "id": "sell-protected-admission-deployment",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-protected-admission-deployment.sql",
+      "root": "repo",
+      "sha256": "fd7904bfe6780b702e3a3166422167ec3bb4bf257b6bdef0f8ad2742c1b95d4c",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "4bc1860e857c1538bb8346403a024da3f9e66696ef9e7e9b2ae9454675a3d2f4"
+        }
+      }
+    },
+    {
+      "id": "sell-fill-source",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-source.sql",
+      "root": "repo",
+      "sha256": "f938d46a913f36bf4ea4d397d069508cc7900fcac9300a43f8e23f5702d0ff44"
+    },
+    {
+      "id": "sell-fill-native-leaves",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-native-leaves.sql",
+      "root": "repo",
+      "sha256": "ea16dde0e9a1bdf86ddccee6e7f349318764cfdb8dbe8ccdc89e89693374fbcc"
+    },
+    {
+      "id": "sell-fill-ledger-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-ledger-plan.sql",
+      "root": "repo",
+      "sha256": "a3c7db7d9bdba6bcac1f2180023ec8367a50d2c31dbf5f6b6f9bb0f3bd1101f5"
+    },
+    {
+      "id": "sell-fill-locked-plan",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-locked-plan.sql",
+      "root": "repo",
+      "sha256": "dabdc26d8c39d2ce0d5af89001517ee2ed0bace56b73ac7a15229039afdb141c"
+    },
+    {
+      "id": "sell-fill-candidate",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-candidate.sql",
+      "root": "repo",
+      "sha256": "0238757c078fb3a25f7a4335e0fd7229e5da4ffd6dc3b33b44018df2da8f85fc"
+    },
+    {
+      "id": "sell-fill-t0-legacy-compat",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-legacy-compat.sql",
+      "root": "repo",
+      "sha256": "05cc5baf8e55d948b71322b3aeff74dc74a8800ab2ee6f7d3957f3b3d0064872",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution._verify_buy_producer_deployment_v1()": "d430b874c8557f29c2f2481fdda9c285bb1e2dd1e32062be7890905510856fcd",
+          "dayu_shadow_execution._verify_buy_combined_deployment_v1()": "7b04a4307cbdf8abd916e6e1d30b2b047d739e6d752a0cba52d2772a120fdf75",
+          "dayu_shadow_execution._verify_sell_admission_deployment_v1()": "e5724866b410d8bb5782eaac10da41cc0057d57a623c3220701ce933dc09b535",
+          "dayu_shadow_execution._materialize_sell_proposal_checkpoint_v1(uuid,uuid)": "2269889d828f0a73b62a1160c6835455a85a406bd0612b1b2b2756bac0a3f3ef",
+          "dayu_platform.parse_pg_retained_canonical_document_v1(bytea)": "589348935f25ee94b734a17f6d471cdc1acd3b3f15c1141b507c5e5ad1c4b077"
+        }
+      }
+    },
+    {
+      "id": "guard-q018-native-always",
+      "mode": "apply",
+      "path": "assets/guard-q018-native-always.sql",
+      "root": "package",
+      "sha256": "5e29a9b0d1d68a3a440c8d0983796c73b37192acae11a0f36167238990cc97ee",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.guard_q018_storage_v1()": "262c22a338bafd7f5c5e5b54effd47774a1a1ff36a45a3e1cb264b8ac2458273"
+        },
+        "always_triggers": {
+          "dayu_platform.shadow_reservations": [
+            "tr_q018_storage_v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "sell-fill-fee-population",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-fee-population.sql",
+      "root": "repo",
+      "sha256": "e34c32e2badb81a9d82f6d6fb29af4eae10299f4d941eaca5c81b44e2cd698c5"
+    },
+    {
+      "id": "sell-fill-t0-checkpoint",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-checkpoint.sql",
+      "root": "repo",
+      "sha256": "f42c17799518cf5f630961b47d30135e0cf5dfb3a17e5b5b8ad3d061df58fb90"
+    },
+    {
+      "id": "sell-fill-effect-manifest",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-effect-manifest.sql",
+      "root": "repo",
+      "sha256": "4cc12c7697341aa0fbc6d480d01a66fc7547e74f859880c5dc4530ebb2796f4c"
+    },
+    {
+      "id": "sell-fill-t0-positive-native",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-positive-native.sql",
+      "root": "repo",
+      "sha256": "eca5e4eb5bff8a8f1695bdbed74037ca3a79e31ffc9463984c2163ab04e12608"
+    },
+    {
+      "id": "sell-fill-reservation-close",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-reservation-close.sql",
+      "root": "repo",
+      "sha256": "8f10d014b43e39e63a5b8a5a5d190866edda19ae77f8ac6a1b49648dbf997ce5"
+    },
+    {
+      "id": "sell-fill-t0-surplus-native",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-surplus-native.sql",
+      "root": "repo",
+      "sha256": "4285a4611dff5ce83b1fbe63e27a854c72bf0479c64b63bed055f45036ac68df"
+    },
+    {
+      "id": "sell-fill-t0-native-install",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-native-install.sql",
+      "root": "repo",
+      "sha256": "d13ccfdef9a14ddf251cde8bc5c6d4718df53a379530f349ad0d709cf9067946",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.guard_q048_storage_v1()": "cfd7cf4020d36df0c710d7c662333082fee4dbcff9f98cb1797dd4960710f568",
+          "dayu_platform._ledger_effect_operation_v2(uuid,uuid,bigint)": "58a4e5bbf7352765a970f1a191c8a7b2c7b28ede17163385061dc988c66ce775",
+          "dayu_platform._ledger_native_effect_operation_v1_internal(uuid,uuid,bigint,dayu_platform.shadow_ledger_transactions[],dayu_platform.shadow_ledger_postings[])": "eb382a048f749e27bbf642eb039835ebd46a2f29c7fc7f27afee1b6fb6a932aa",
+          "dayu_platform._post_ledger_transaction_v1_internal(dayu_platform.shadow_ledger_transactions[],dayu_platform.shadow_ledger_postings[])": "d5a02b72279c4a8fc13bf2cb89b2d9f8143d14246f118253b55d285920e635ee"
+        }
+      }
+    },
+    {
+      "id": "sell-fill-t0-write",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-fill-t0-write.sql",
+      "root": "repo",
+      "sha256": "112900fda11adf12c54905e3c844e12ba1acd3b48c451088e4b050def1eddc2b"
+    },
+    {
+      "id": "sell-admission-fill-t0-combined",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-admission-fill-t0-combined.sql",
+      "root": "repo",
+      "sha256": "9ec808282163b63a13263bb7f0dfa446cbc3bf0d704e92d2bb6e7a6acf54637b"
+    },
+    {
+      "id": "sell-protected-fill-t0-deployment",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-protected-fill-t0-deployment.sql",
+      "root": "repo",
+      "sha256": "b5d0434b45f271b679ea328ab8ca36c4aa4b7860f1970c16c24171be15cc9e3f",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "6304f2a1f1f2865b13a3b3c0f23cf75a5b70938a672936b1cbd7f8f241a02edd"
+        }
+      }
+    },
+    {
+      "id": "o27-opening-risk",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/o27-opening-risk.sql",
+      "root": "repo",
+      "sha256": "10fe0b3f5122a36df45cb6a0dbd4416af1480e4c13a03f341ddb75a2179893f9"
+    },
+    {
+      "id": "shadow-execution-member-request",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/shadow-execution-member-request.sql",
+      "root": "repo",
+      "sha256": "377d6a94cb1c04b0e7d03b99eb1192f89cc8037461ce173c436d5ec0e1288098"
+    },
+    {
+      "id": "sell-mixed-execution",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/sell-mixed-execution.sql",
+      "root": "repo",
+      "sha256": "84dbaac985fc106d5688583c456a2b349cf8a8047e843d3cd2ae75ca18a25560",
+      "verify": {
+        "routine_sha256": {
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "3d5db4419c2df6f8841e6242849312a2744afd72ec5af99950332d515f190e9f"
+        }
+      }
+    },
+    {
+      "id": "g02-funding-source-authority",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/g02-funding-source-authority.sql",
+      "root": "repo",
+      "sha256": "e5d0784bcfee0f19fbe7a372545f5eaced3e7ebb57e199bbcf7dbe6572f9e671"
+    },
+    {
+      "id": "g02-native-opening-bridge",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/g02-native-opening-bridge.sql",
+      "root": "repo",
+      "sha256": "0435fc993b01d9adb95bb463241b17811dcd11503b7754b9574f8f0325c4a56c",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform.quote_pg_retained_canonical_string_v1(text)": "6cd84d32f63f15f9f1961e415b74990a35c27b31fd3a6a1f44cd4d36be06b4f3",
+          "dayu_shadow_execution.execute_request_v1(uuid,uuid,uuid,uuid,bigint,text)": "e3d33e467295e847467d8e2e31ab5a50e4388383a9b9a96dce4da8be52c29c77",
+          "dayu_platform._ledger_opening_plan_v2(uuid,uuid,bigint)": "97b54e42f14187be1b76852f2e1df8f0cdcdc10c8da74a260253e5f910b4a9b9",
+          "dayu_shadow_execution._sell_t0_legacy_routines_v1()": "36de239cd32930b335406d80c32951e2025b5b24661952ac2544289a3116fe39",
+          "dayu_shadow_execution._verify_sell_admission_deployment_v1()": "6fb72f4de7c4c5c4cf6de175a0a50907d46f7cbaee792e83d985c4748f4d2204"
+        }
+      }
+    },
+    {
+      "id": "buy-mixed-execution",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/buy-mixed-execution.sql",
+      "root": "repo",
+      "sha256": "0a996e51618e5911722fe607cd5d0737e0662fe9f464b56809077dd87c2c2018"
+    },
+    {
+      "id": "o15-settlement-owner-grants",
+      "mode": "apply",
+      "path": "assets/o15-settlement-owner-grants.sql",
+      "root": "package",
+      "sha256": "7c88e8687b0d0c047ea528199da09e4fc47485f86dfd626ae3dbc4bc0e1f6eee"
+    },
+    {
+      "id": "staged-o15-buy-t1-fill-proposal",
+      "mode": "apply",
+      "path": "docs/plans/shadow-execution-owner-20261114/staged-o15-buy-t1-fill-proposal.sql",
+      "root": "repo",
+      "sha256": "e73986c494e462092a23bda075d203b97962a2fb94ae7d0e1f66a3fcd0f298a9",
+      "verify": {
+        "routine_sha256": {
+          "dayu_platform._normal_settlement_effect_plan_v2_internal(dayu_platform.shadow_settlement_obligations,dayu_platform.shadow_settlement_obligation_events,dayu_platform.shadow_position_lots,dayu_platform.unit_arm_continuation_checkpoints,dayu_platform.shadow_portfolios,timestamptz,integer)": "6556b7b91b10a4a1c4404df48e92acf139a893d4c36c844661a9f84fa37dd6a5"
+        }
+      }
+    }
+  ]
+}

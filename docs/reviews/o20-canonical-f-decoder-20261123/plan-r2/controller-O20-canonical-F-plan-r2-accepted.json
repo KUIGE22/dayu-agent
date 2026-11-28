@@ -1,0 +1,75 @@
+{
+  "gate": "accepted plan only; new isolated worktree bound",
+  "plan": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1/plan-r2.md",
+    "bytes": 37176,
+    "sha256": "14059285a5296d93651d0ba9c1da4b75efd75016d685a3a0c373c0683b85a52c",
+    "stat9": [
+      16777232,
+      106448152,
+      501,
+      20,
+      33060,
+      1,
+      37176,
+      1795368410958056434,
+      1795368410958064559
+    ],
+    "flags": 64
+  },
+  "inputs": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-r1/actual-inputs-r2.json",
+    "bytes": 8056,
+    "sha256": "32b635f57f99bd5b471da52b6d876fff7d3ddf1ef7e58593ff956551def7a21c",
+    "stat9": [
+      16777232,
+      106448151,
+      501,
+      20,
+      33060,
+      1,
+      8056,
+      1795368410957745804,
+      1795368410957756554
+    ],
+    "flags": 64
+  },
+  "review": {
+    "path": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/host-outcome-recovery-reads-native.lbdz1f9t/qa/o20-canonical-f-decoder-plan-rereview-r2.md",
+    "bytes": 10063,
+    "sha256": "215a545796bfe569d4003d99cf37ad1ff37993ccf2aca5286da13de070790ed8",
+    "stat9": [
+      16777232,
+      106448733,
+      501,
+      20,
+      33060,
+      1,
+      10063,
+      1795368875367342373,
+      1795368875367358749
+    ],
+    "flags": 64
+  },
+  "closed_findings": [
+    "M-O20-F-PLAN-01",
+    "M-O20-F-PLAN-02"
+  ],
+  "open_H_M_L": [
+    0,
+    0,
+    0
+  ],
+  "worktree": "/Users/wsk/Documents/ChatGPT/投资agent/workspace/tmp/O16-O20-Canonical-F-Decoder-worktree-20261123",
+  "branch": "codex/o16-o20-canonical-f-decoder-20261123",
+  "baseline_HEAD": "19ce80b5a54b8054c483b57830df96cf85c5bf42",
+  "baseline_tree": "778312f051b8270eaf2e13d0b2f408296344ccd4",
+  "AGENTS_sha256": "a23286913c328e1041659a8bc58c49345a23cec89ab78127123228a532f9296e",
+  "scope": "A baseline7 then rename final8 independently accepted; B final10 requires later separate Root GO",
+  "residual_owners": {
+    "Root A": "actualbaseline strict0 andimport purity/newsourcecoverage; anybaselinefailureSTOP notignore",
+    "Root B": "candidateF parser after Aacceptance only",
+    "integration": "G1G2G3 originaltrustedsource/history/deployment, independentF/4writes/Q32/fullsamecohort remainOPEN"
+  },
+  "whole_goal_complete": false
+}
